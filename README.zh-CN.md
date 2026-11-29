@@ -142,6 +142,7 @@ npx agy-lens status --json
 
 - **提交 Bug 或功能建议**：欢迎前往 [GitHub Issues](https://github.com/xukp20/agy-lens/issues/new/choose) 反馈问题或提出希望扩展的能力。
 - **参与贡献**：请查看 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md) 了解本地单测命令（`node --test scripts/test_*.mjs`）与设计原则。
+- **社区交流与认可**：感谢 [LINUX DO](https://linux.do/) 社区的交流与反馈，本项目已于社区 `#开源推广` 板块同步分享。
 - **灵感与致谢**：感谢 [`ahmetdotsh/agy-context`](https://github.com/ahmetdotsh/agy-context)、[`ahmetdotsh/agy-usage`](https://github.com/ahmetdotsh/agy-usage)、[`steipete/CodexBar`](https://github.com/steipete/CodexBar)、`cc-switch`、`ccusage` 以及 [`antigravity-cli#1533`](https://github.com/google-antigravity/antigravity-cli/issues/1533) 中的社区讨论。
 
 <p align="center">
