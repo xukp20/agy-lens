@@ -3106,6 +3106,32 @@ button { cursor: pointer; }
   font-size: 11px;
   color: var(--fg);
   min-width: 0;
+  flex-wrap: wrap;
+}
+
+.aq-target-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-soft, rgba(127, 127, 127, 0.1));
+  border: 1px solid var(--line);
+  font-size: 10.5px;
+  color: var(--fg);
+  max-width: 110px;
+}
+
+.aq-target-arrow {
+  color: var(--fg-muted);
+  font-size: 10px;
+  flex: none;
+}
+
+.aq-target-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .aq-dot {

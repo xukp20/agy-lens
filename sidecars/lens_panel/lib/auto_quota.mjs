@@ -944,6 +944,21 @@ function getLatestAnchorTimeForAccount(cacheDb, accountId) {
   return Number(row?.max_cap || 0);
 }
 
+function getLastSyncAtForAccount(state, accountId) {
+  const byAcc = state?.lastSyncAtByAccount;
+  if (byAcc && typeof byAcc === 'object' && accountId && Number.isFinite(Number(byAcc[accountId]))) {
+    return Number(byAcc[accountId]);
+  }
+  const legacyLastSyncAt = Number(state?.lastSyncAt || 0);
+  if (!legacyLastSyncAt) return 0;
+  // Legacy state files only stored a single global lastSyncAt + lastAccountId.
+  // Reuse it only if it belongs to the same account (or before multi-account was used).
+  if (!state?.lastAccountId || !accountId || state.lastAccountId === accountId) {
+    return legacyLastSyncAt;
+  }
+  return 0;
+}
+
 /**
  * Evaluate whether automatic background quota alignment is eligible right now.
  * Strictly requires ALL 3: cooldown elapsed AND newTurns >= minTurns AND newSpendUsd >= minSpendUsd.
@@ -952,7 +967,7 @@ export function evaluateAutoQuotaGate(cacheDb, pricingState, autoCfg, state, now
   const cfg = sanitizeAutoQuotaConfig(autoCfg);
   const target = resolveTargetAccount(cacheDb, cfg, { atMs: nowMs });
   const latestAnchorMs = getLatestAnchorTimeForAccount(cacheDb, target.accountId);
-  const lastSyncAt = Number(state?.lastSyncAt || 0);
+  const lastSyncAt = getLastSyncAtForAccount(state, target.accountId);
   const lastAttemptAt = Number(state?.lastAttemptAt || 0);
   const sinceMs = Math.max(latestAnchorMs, lastSyncAt) || Math.max(0, nowMs - 7 * 24 * 3600_000);
 
@@ -1216,6 +1231,12 @@ export function createAutoQuotaManager({
       syncing: Boolean(inFlight),
       lastAttemptAt: state.lastAttemptAt || null,
       lastSyncAt: state.lastSyncAt || null,
+      lastSyncAtByAccount:
+        state.lastSyncAtByAccount && typeof state.lastSyncAtByAccount === 'object'
+          ? { ...state.lastSyncAtByAccount }
+          : state.lastSyncAt && state.lastAccountId
+            ? { [state.lastAccountId]: state.lastSyncAt }
+            : {},
       lastStatus: state.lastStatus || 'idle', // 'idle' | 'synced' | 'unchanged' | 'error'
       lastErrorCode: state.lastErrorCode || '',
       lastError: state.lastError || '',
@@ -1285,8 +1306,19 @@ export function createAutoQuotaManager({
         }));
 
       const status = applied.inserted.length > 0 ? 'synced' : 'unchanged';
+      const prevByAcc =
+        state.lastSyncAtByAccount && typeof state.lastSyncAtByAccount === 'object'
+          ? state.lastSyncAtByAccount
+          : state.lastSyncAt && state.lastAccountId
+            ? { [state.lastAccountId]: state.lastSyncAt }
+            : {};
+      const nextByAcc = { ...prevByAcc };
+      if (applied.accountId) {
+        nextByAcc[applied.accountId] = nowMs;
+      }
       persistState({
         lastSyncAt: nowMs,
+        lastSyncAtByAccount: nextByAcc,
         lastStatus: status,
         lastErrorCode: '',
         lastError: '',
@@ -1302,6 +1334,7 @@ export function createAutoQuotaManager({
         status,
         layer: parsed.layer,
         accountId: applied.accountId,
+        matchedBy: applied.matchedBy,
         inserted: applied.inserted,
         skipped: applied.skipped,
         summary,

@@ -482,26 +482,233 @@ test('HTTP routes serve auto-quota status, probe, sync and enforce read-only gua
   }
 });
 
-test('web/app.js defines all helper functions referenced by multi-account auto-quota settings UI', () => {
+test('evaluateAutoQuotaGate isolates per-account cooldown across account switches', () => {
+  const dir = makeTempDataDir();
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    const pricing = loadPricingState(dir);
+    const t0 = Date.UTC(2026, 10, 29, 14, 0, 0);
+
+    const { account: accB } = createAccount(db, { name: 'Account B' }, t0 - 3600_000);
+    // Switch CLI to Account B 15 minutes ago (outside +/-5m near-switch band)
+    addAccountSwitch(db, { source: 'cli', accountId: accB.id, effectiveFromMs: t0 - 15 * 60_000 }, t0 - 15 * 60_000);
+
+    // Insert enough turns & spend on Account B since the switch
+    for (let i = 0; i < 6; i++) {
+      insertSyntheticTurn(db, {
+        convId: 'conv-acc-b',
+        completedAtMs: t0 - (10 - i) * 60_000,
+        inputTokens: 200000,
+        outputTokens: 60000,
+        model: 'gemini-4-neon',
+        source: 'cli',
+      });
+    }
+
+    const cfg = { enabled: true, intervalMinutes: 120, minTurns: 5, minSpendUsd: 1, accountMode: 'timeline' };
+
+    // Account 'default' synced 10m ago — Account B must NOT inherit default's 2h cooldown
+    const gateB = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      cfg,
+      {
+        lastSyncAt: t0 - 10 * 60_000,
+        lastAccountId: 'default',
+        lastSyncAtByAccount: { default: t0 - 10 * 60_000 },
+      },
+      t0
+    );
+    assert.equal(gateB.targetAccountId, accB.id);
+    assert.equal(gateB.cooldownRemainingMs, 0);
+    assert.equal(gateB.eligible, true);
+    assert.equal(gateB.reason, 'eligible');
+
+    // Legacy state (no lastSyncAtByAccount map, only lastSyncAt + lastAccountId='default') also isolates Account B
+    const gateBLegacy = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      cfg,
+      { lastSyncAt: t0 - 10 * 60_000, lastAccountId: 'default' },
+      t0
+    );
+    assert.equal(gateBLegacy.cooldownRemainingMs, 0);
+    assert.equal(gateBLegacy.eligible, true);
+
+    // Once Account B itself syncs, Account B IS subject to its own 2h cooldown
+    const gateBCooldown = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      cfg,
+      {
+        lastSyncAt: t0 - 10 * 60_000,
+        lastAccountId: accB.id,
+        lastSyncAtByAccount: { default: t0 - 30 * 60_000, [accB.id]: t0 - 10 * 60_000 },
+      },
+      t0
+    );
+    assert.equal(gateBCooldown.eligible, false);
+    assert.equal(gateBCooldown.reason, 'cooldown');
+    assert.ok(gateBCooldown.cooldownRemainingMs > 100 * 60_000);
+
+    // Consecutive CLI errors still enforce global backoff across accounts
+    const gateBackoff = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      cfg,
+      {
+        lastAttemptAt: t0 - 10 * 60_000,
+        consecutiveFailures: 1,
+        lastSyncAt: t0 - 10 * 60_000,
+        lastAccountId: 'default',
+      },
+      t0
+    );
+    assert.equal(gateBackoff.eligible, false);
+    assert.equal(gateBackoff.reason, 'backoff');
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('manual POST /api/auto-quota/sync follows active CLI switch timeline & fixed binding instead of viewed account', async () => {
+  const dir = makeTempDataDir();
+  let mockRemaining = 0.8123;
+  const mockExec = async (_cmd, args) => {
+    if (args.includes('--version')) {
+      return { stdout: '1.5.20\n', stderr: '' };
+    }
+    return {
+      stdout: JSON.stringify({
+        status: 'SUCCESS',
+        num_turns: 0,
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                id: 'gemini',
+                buckets: [
+                  {
+                    id: 'gemini-weekly',
+                    window: 'weekly',
+                    remaining_fraction: mockRemaining,
+                    reset_time: new Date(Date.now() + 5 * 86400_000).toISOString(),
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+      stderr: '',
+    };
+  };
+
+  try {
+    const rt = createLensRuntime({
+      dataDir: dir,
+      readOnly: false,
+      autoQuotaOptions: {
+        platform: 'linux',
+        env: { PATH: '/usr/local/bin' },
+        fileExistsFn: (p) => p === '/usr/local/bin/agy',
+        execFileFn: mockExec,
+      },
+    });
+    const routes = new Map();
+    rt.registerRoutes((method, p, handler) => routes.set(`${method} ${p}`, handler));
+
+    // Create Account B and switch CLI to Account B right now (inside +/-5m near-switch band)
+    const accRes = await routes.get('POST /api/accounts')({ name: 'Account B' });
+    const accBId = accRes.account.id;
+    await routes.get('POST /api/accounts/switch')({
+      accountId: accBId,
+      source: 'cli',
+      effectiveFromMs: Date.now() - 30_000,
+    });
+    await routes.get('POST /api/config')({
+      autoQuota: { enabled: true, accountMode: 'timeline', accountId: '' },
+    });
+
+    // User is currently VIEWING 'default', clicks manual Sync Now (frontend omits accountId, passes viewAccountId='default')
+    const sync1 = await routes.get('POST /api/auto-quota/sync')({
+      viewAccountId: 'default',
+    });
+    assert.equal(sync1.syncResult.ok, true);
+    assert.equal(sync1.syncResult.accountId, accBId, 'manual sync must write to active CLI account B, not viewed default');
+    assert.equal(sync1.syncResult.matchedBy, 'timeline');
+    assert.equal(sync1.syncResult.inserted.length, 1);
+    assert.equal(sync1.autoQuota.lastAccountId, accBId);
+    assert.ok(Number(sync1.autoQuota.lastSyncAtByAccount[accBId]) > 0);
+    // Returned quota view stays on 'default' with zero leaked anchors
+    assert.equal(sync1.quota.accountId, 'default');
+    assert.equal(sync1.quota.anchors.length, 0);
+
+    // Verify Account B actually owns the anchor
+    const qB = await routes.get('GET /api/quota/anchors')({ account: accBId });
+    assert.equal(qB.anchors.length, 1);
+    assert.equal(qB.anchors[0].remainingPct, 81.23);
+
+    // Fixed mode: bind CLI to 'default', view Account B -> must write to 'default'
+    mockRemaining = 0.6543;
+    await routes.get('POST /api/config')({
+      autoQuota: { enabled: true, accountMode: 'fixed', accountId: 'default' },
+    });
+    const sync2 = await routes.get('POST /api/auto-quota/sync')({
+      viewAccountId: accBId,
+    });
+    assert.equal(sync2.syncResult.ok, true);
+    assert.equal(sync2.syncResult.accountId, 'default', 'fixed binding must write to default even when viewing B');
+    assert.equal(sync2.syncResult.matchedBy, 'fixed');
+    assert.equal(sync2.syncResult.inserted.length, 1);
+    assert.ok(Number(sync2.autoQuota.lastSyncAtByAccount.default) > 0);
+    assert.ok(Number(sync2.autoQuota.lastSyncAtByAccount[accBId]) > 0);
+
+    rt.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('web/app.js defines all helper functions referenced by multi-account auto-quota UI and decouples manual sync from viewed filter', () => {
   const appPath = path.resolve(import.meta.dirname, '../sidecars/lens_panel/web/app.js');
   const src = readFileSync(appPath, 'utf8');
   const definedFns = new Set([...src.matchAll(/\bfunction\s+([A-Za-z0-9_$]+)\s*\(/g)].map((m) => m[1]));
   assert.ok(definedFns.has('getActiveAccountsList'), 'getActiveAccountsList must be defined in web/app.js');
+  assert.ok(definedFns.has('getAutoQuotaTargetAccountId'), 'getAutoQuotaTargetAccountId must be defined in web/app.js');
+  assert.ok(
+    definedFns.has('getAutoQuotaLastSyncAtForTarget'),
+    'getAutoQuotaLastSyncAtForTarget must be defined in web/app.js'
+  );
 
-  const sectionStart = src.indexOf('function renderSettingsAutoQuotaSection()');
+  // triggerAutoQuotaSync must NOT send state.accountId as accountId
+  const syncStart = src.indexOf('async function triggerAutoQuotaSync()');
+  const syncEnd = src.indexOf('function renderQuotaAutoBar()');
+  assert.ok(syncStart > 0 && syncEnd > syncStart, 'triggerAutoQuotaSync bounds found');
+  const syncSrc = src.slice(syncStart, syncEnd);
+  assert.ok(
+    !/accountId\s*:/.test(syncSrc),
+    'triggerAutoQuotaSync must not pass accountId override from viewed filter'
+  );
+
+  // Check helper calls across both renderQuotaAutoBar and renderSettingsAutoQuotaSection
+  const barStart = syncEnd;
   const sectionEnd = src.indexOf('function renderSettingsUpdateSection()');
-  assert.ok(sectionStart > 0 && sectionEnd > sectionStart, 'renderSettingsAutoQuotaSection bounds found');
-  const sectionSrc = src.slice(sectionStart, sectionEnd);
+  assert.ok(barStart > 0 && sectionEnd > barStart, 'auto-quota render bounds found');
+  const sectionSrc = src.slice(barStart, sectionEnd);
 
   const helperCalls = new Set();
   for (const line of sectionSrc.split('\n')) {
     if (/^\s*\/\//.test(line)) continue;
     for (const m of line.matchAll(
-      /(?<![.\w$])((?:get|set|render|fmt|is|has|format|helpTip|poolLabel|esc|num|t)[A-Z0-9_a-z$]*)\s*\(/g
+      /(?<![.\w$])((?:get|set|render|fmt|is|has|format|helpTip|poolLabel|safeColor|esc|num|t)[A-Z0-9_a-z$]*)\s*\(/g
     )) {
       helperCalls.add(m[1]);
     }
   }
   const missing = [...helperCalls].filter((fn) => !definedFns.has(fn));
-  assert.deepEqual(missing, [], `undefined helpers called in renderSettingsAutoQuotaSection: ${missing.join(', ')}`);
+  assert.deepEqual(missing, [], `undefined helpers called in auto-quota UI: ${missing.join(', ')}`);
 });

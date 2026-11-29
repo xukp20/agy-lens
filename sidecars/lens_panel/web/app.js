@@ -1002,13 +1002,18 @@
         gateNearSwitch: '距切号点不足 5 分钟，暂缓自动对齐',
         syncOkInserted: '已写入 {n} 条高精度快照',
         syncOkUnchanged: '额度无变化，已跳过重复写入',
+        syncOkInsertedAcc: '已写入 {n} 条高精度快照（{acc}）',
+        syncOkUnchangedAcc: '额度无变化，已跳过重复写入（{acc}）',
+        syncNowTargetTip: '对齐当前 CLI 绑定账号：{acc}',
+        targetAccPrefix: '目标：{acc}',
         badgeAuto: '自动',
         badgeAutoTitle: '由官方 agy CLI 自动对齐写入',
         quotaBarOff: '自动对齐：关',
         quotaBarGoSettings: '去设置',
         quotaBarOn: '自动 {h}h',
         quotaBarWarn: 'CLI 未就绪',
-        quotaBarTip: '间隔 ≥{h}h · 累计 {turns}/{minTurns} 轮 · {spend}/{minSpend} · 上次：{last}'
+        quotaBarTip: '间隔 ≥{h}h · 累计 {turns}/{minTurns} 轮 · {spend}/{minSpend} · 上次：{last}',
+        quotaBarTipAcc: '目标：{acc} · 间隔 ≥{h}h · 累计 {turns}/{minTurns} 轮 · {spend}/{minSpend} · 上次：{last}'
       }
     },
     en: {
@@ -1861,13 +1866,18 @@
         gateNearSwitch: 'Near account switch (<5m) — paused',
         syncOkInserted: 'Recorded {n} precision snapshot(s)',
         syncOkUnchanged: 'No quota change — skipped duplicate',
+        syncOkInsertedAcc: 'Recorded {n} precision snapshot(s) ({acc})',
+        syncOkUnchangedAcc: 'No quota change — skipped duplicate ({acc})',
+        syncNowTargetTip: 'Sync to bound CLI account: {acc}',
+        targetAccPrefix: 'Target: {acc}',
         badgeAuto: 'Auto',
         badgeAutoTitle: 'Auto-synced via official agy CLI',
         quotaBarOff: 'Auto sync: Off',
         quotaBarGoSettings: 'Settings',
         quotaBarOn: 'Auto {h}h',
         quotaBarWarn: 'CLI not ready',
-        quotaBarTip: 'Interval ≥{h}h · {turns}/{minTurns} turns · {spend}/{minSpend} · Last: {last}'
+        quotaBarTip: 'Interval ≥{h}h · {turns}/{minTurns} turns · {spend}/{minSpend} · Last: {last}',
+        quotaBarTipAcc: 'Target: {acc} · Interval ≥{h}h · {turns}/{minTurns} turns · {spend}/{minSpend} · Last: {last}'
       }
     }
   };
@@ -2274,6 +2284,32 @@
     const deskAct = state.accountsState?.activeBySource?.desktop;
     if (deskAct && active.some((a) => a.id === deskAct)) return deskAct;
     return active[0]?.id || 'default';
+  }
+
+  function getAutoQuotaTargetAccountId() {
+    if (!isMultiAccountActive()) return 'default';
+    const cfg = state.config.autoQuota || DEFAULT_CONFIG.autoQuota;
+    if (cfg.accountMode === 'fixed' && cfg.accountId && getAccountById(cfg.accountId)) {
+      return cfg.accountId;
+    }
+    const cliAct = state.accountsState?.activeBySource?.cli;
+    if (cliAct && getAccountById(cliAct)) return cliAct;
+    const gateTarget = state.autoQuota.data?.gate?.targetAccountId;
+    if (gateTarget && getAccountById(gateTarget)) return gateTarget;
+    return 'default';
+  }
+
+  function getAutoQuotaLastSyncAtForTarget(st, targetAccId) {
+    if (!st) return null;
+    if (!isMultiAccountActive()) return st.lastSyncAt || null;
+    const byAcc = st.lastSyncAtByAccount;
+    if (byAcc && typeof byAcc === 'object' && targetAccId && Number(byAcc[targetAccId]) > 0) {
+      return Number(byAcc[targetAccId]);
+    }
+    if (st.lastSyncAt && (!st.lastAccountId || st.lastAccountId === targetAccId)) {
+      return st.lastSyncAt;
+    }
+    return null;
   }
 
   function reconcileSelectedAccount() {
@@ -9118,15 +9154,9 @@
     if (state.settingsOpen) renderSettings();
     renderGrid();
     try {
-      const cfg = state.config.autoQuota || DEFAULT_CONFIG.autoQuota;
-      const targetAcc =
-        isMultiAccountActive() && state.accountId !== 'all'
-          ? state.accountId
-          : cfg.accountMode === 'fixed' && cfg.accountId
-            ? cfg.accountId
-            : '';
+      // Do NOT pass the currently viewed filter (`state.accountId`) as target account:
+      // manual sync must follow the same CLI switch timeline / fixed-account binding as background auto sync.
       const res = await postJson('/api/auto-quota/sync', {
-        accountId: targetAcc || undefined,
         viewAccountId: state.accountId || 'all'
       });
       if (res.autoQuota) {
@@ -9140,7 +9170,15 @@
       const sr = res.syncResult || {};
       if (sr.ok) {
         const n = Array.isArray(sr.inserted) ? sr.inserted.length : 0;
-        aq.msg = n > 0 ? t('autoQuota.syncOkInserted', { n }) : t('autoQuota.syncOkUnchanged');
+        if (isMultiAccountActive() && sr.accountId) {
+          const accName = getAccountDisplayName(sr.accountId);
+          aq.msg =
+            n > 0
+              ? t('autoQuota.syncOkInsertedAcc', { n, acc: accName })
+              : t('autoQuota.syncOkUnchangedAcc', { acc: accName });
+        } else {
+          aq.msg = n > 0 ? t('autoQuota.syncOkInserted', { n }) : t('autoQuota.syncOkUnchanged');
+        }
         aq.msgTone = 'ok';
       } else {
         aq.msg = formatAutoQuotaError(sr.code, sr.error);
@@ -9176,16 +9214,31 @@
       (st?.cli && (!st.cli.installed || !st.cli.ok)) || st?.lastStatus === 'error'
     );
     const gate = st?.gate;
-    const lastStr = st?.lastSyncAt ? fmtRelTime(st.lastSyncAt) : t('autoQuota.neverSynced');
+    const multiAcc = isMultiAccountActive();
+    const targetAccId = getAutoQuotaTargetAccountId();
+    const targetAcc = multiAcc ? getAccountById(targetAccId) : null;
+    const targetAccName = multiAcc ? getAccountDisplayName(targetAccId) : '';
+    const targetLastSyncAt = getAutoQuotaLastSyncAtForTarget(st, targetAccId);
+    const lastStr = targetLastSyncAt ? fmtRelTime(targetLastSyncAt) : t('autoQuota.neverSynced');
     const tipStr = gate
-      ? t('autoQuota.quotaBarTip', {
-          h: hrs,
-          turns: gate.newTurns,
-          minTurns: gate.minTurns,
-          spend: fmtUsd(gate.newSpendUsd),
-          minSpend: fmtUsd(gate.minSpendUsd),
-          last: lastStr
-        })
+      ? multiAcc && targetAccName
+        ? t('autoQuota.quotaBarTipAcc', {
+            acc: targetAccName,
+            h: hrs,
+            turns: gate.newTurns,
+            minTurns: gate.minTurns,
+            spend: fmtUsd(gate.newSpendUsd),
+            minSpend: fmtUsd(gate.minSpendUsd),
+            last: lastStr
+          })
+        : t('autoQuota.quotaBarTip', {
+            h: hrs,
+            turns: gate.newTurns,
+            minTurns: gate.minTurns,
+            spend: fmtUsd(gate.newSpendUsd),
+            minSpend: fmtUsd(gate.minSpendUsd),
+            last: lastStr
+          })
       : '';
 
     const warnLabel =
@@ -9193,16 +9246,24 @@
         ? t('autoQuota.quotaBarWarn')
         : formatAutoQuotaError(st?.lastErrorCode || st?.cli?.status, st?.lastError || st?.cli?.error);
 
+    const targetChipHtml =
+      multiAcc && targetAccName
+        ? `<span class="aq-target-chip" title="${esc(t('autoQuota.syncNowTargetTip', { acc: targetAccName }))}"><span class="aq-target-arrow">→</span><span class="acc-dot" style="background:${safeColor(targetAcc?.color)}"></span><span class="aq-target-name">${esc(targetAccName)}</span></span>`
+        : '';
+
     const statusBadge = hasCliErr
       ? `<button type="button" class="pill warn aq-pill-btn" data-action="open-settings-auto-quota" title="${esc(warnLabel)}">⚠ ${esc(t('autoQuota.quotaBarWarn'))}</button>`
-      : `<span class="aq-status-pill" title="${esc(tipStr)}"><span class="aq-dot ok"></span><span>${esc(t('autoQuota.quotaBarOn', { h: hrs }))}</span>${st?.lastSyncAt ? `<span class="muted-note num">· ${esc(lastStr)}</span>` : ''}</span>`;
+      : `<span class="aq-status-pill" title="${esc(tipStr)}"><span class="aq-dot ok"></span><span>${esc(t('autoQuota.quotaBarOn', { h: hrs }))}</span>${targetChipHtml}${targetLastSyncAt ? `<span class="muted-note num">· ${esc(lastStr)}</span>` : ''}</span>`;
+
+    const syncBtnTitle =
+      multiAcc && targetAccName ? ` title="${esc(t('autoQuota.syncNowTargetTip', { acc: targetAccName }))}"` : '';
 
     return `
       <div class="aq-quota-bar-wrap" data-stop-card>
         <div class="aq-quota-bar">
           ${statusBadge}
           <div style="display:flex;align-items:center;gap:6px;flex:none">
-            <button type="button" class="btn-sm" data-action="sync-auto-quota-now" ${aq.syncing || ro ? 'disabled' : ''}>${esc(aq.syncing ? t('autoQuota.syncingBtn') : t('autoQuota.syncNowBtn'))}</button>
+            <button type="button" class="btn-sm" data-action="sync-auto-quota-now"${syncBtnTitle} ${aq.syncing || ro ? 'disabled' : ''}>${esc(aq.syncing ? t('autoQuota.syncingBtn') : t('autoQuota.syncNowBtn'))}</button>
             <button type="button" class="aq-link-btn" data-action="open-settings-auto-quota">${esc(t('autoQuota.quotaBarGoSettings'))}</button>
           </div>
         </div>
@@ -9266,7 +9327,13 @@
         const cliOk = Boolean(cli && cli.ok);
         const cliErrored = Boolean(cli && !cli.ok);
         const verStr = cli?.version ? `v${cli.version}` : '';
-        const lastSyncStr = st?.lastSyncAt ? fmtTimeShort(st.lastSyncAt) : t('autoQuota.neverSynced');
+        const multiAcc = isMultiAccountActive();
+        const targetAccName = multiAcc ? getAccountDisplayName(getAutoQuotaTargetAccountId()) : '';
+        const lastSyncBase = st?.lastSyncAt ? fmtTimeShort(st.lastSyncAt) : t('autoQuota.neverSynced');
+        const lastSyncStr =
+          multiAcc && st?.lastSyncAt && st?.lastAccountId
+            ? `${lastSyncBase} (${getAccountDisplayName(st.lastAccountId)})`
+            : lastSyncBase;
         const summaryStr = Array.isArray(st?.lastSummary) && st.lastSummary.length > 0
           ? st.lastSummary
               .map((b) => `${poolLabel(b.pool)} ${b.windowType} ${fmtPctDirect(b.remainingPct, b.precisionStep ?? 0.01)}`)
@@ -9277,6 +9344,8 @@
           : st?.lastStatus === 'error' && (st.lastErrorCode || st.lastError)
             ? `<div class="muted-note" style="color:var(--bad);font-size:11px">${esc(formatAutoQuotaError(st.lastErrorCode, st.lastError))}</div>`
             : '';
+        const syncBtnTitle =
+          multiAcc && targetAccName ? ` title="${esc(t('autoQuota.syncNowTargetTip', { acc: targetAccName }))}"` : '';
 
         cliStatusHtml = `
           <div class="aq-ready-box">
@@ -9288,7 +9357,7 @@
               </span>
               <div style="display:flex;gap:6px;flex:none">
                 <button type="button" class="btn-sm" data-action="probe-auto-quota" ${aq.probing || ro ? 'disabled' : ''}>${esc(aq.probing ? t('autoQuota.rechecking') : t('autoQuota.recheckBtn'))}</button>
-                <button type="button" class="btn-sm primary" data-action="sync-auto-quota-now" ${aq.syncing || ro ? 'disabled' : ''}>${esc(aq.syncing ? t('autoQuota.syncingBtn') : t('autoQuota.syncNowBtn'))}</button>
+                <button type="button" class="btn-sm primary" data-action="sync-auto-quota-now"${syncBtnTitle} ${aq.syncing || ro ? 'disabled' : ''}>${esc(aq.syncing ? t('autoQuota.syncingBtn') : t('autoQuota.syncNowBtn'))}</button>
               </div>
             </div>
             <div class="muted-note num" style="font-size:11px">
@@ -9303,6 +9372,10 @@
       // 2. Live gate progress string
       let gateLineHtml = '';
       if (gate) {
+        const targetPrefix =
+          isMultiAccountActive() && gate.targetAccountId
+            ? `${t('autoQuota.targetAccPrefix', { acc: getAccountDisplayName(gate.targetAccountId) })} · `
+            : '';
         const baseProg = t('autoQuota.progressLine', {
           turns: gate.newTurns,
           minTurns: gate.minTurns,
@@ -9317,7 +9390,7 @@
         } else if (gate.eligible) {
           tail = ` · ${t('autoQuota.gateReady')}`;
         }
-        gateLineHtml = `<div class="aq-progress-note num mono">${esc(baseProg + tail)}</div>`;
+        gateLineHtml = `<div class="aq-progress-note num mono">${esc(targetPrefix + baseProg + tail)}</div>`;
       }
 
       // 3. Multi-account CLI binding (only visible in multi-account mode)
