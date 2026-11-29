@@ -2306,7 +2306,10 @@
     if (byAcc && typeof byAcc === 'object' && targetAccId && Number(byAcc[targetAccId]) > 0) {
       return Number(byAcc[targetAccId]);
     }
-    if (st.lastSyncAt && (!st.lastAccountId || st.lastAccountId === targetAccId)) {
+    if (
+      st.lastSyncAt &&
+      ((!st.lastAccountId && (!targetAccId || targetAccId === 'default')) || st.lastAccountId === targetAccId)
+    ) {
       return st.lastSyncAt;
     }
     return null;
@@ -3168,7 +3171,10 @@
   }
 
   async function refreshAll(manual = false) {
-    if (state.refreshing) return;
+    if (state.refreshing) {
+      if (manual) state.pendingManualRefresh = true;
+      return;
+    }
     if (!manual && document.visibilityState !== 'visible') return;
 
     state.refreshing = true;
@@ -3275,16 +3281,21 @@
               state.quotaError = e.message;
             })
         );
-        if (state.config.autoQuota?.enabled && (manual || Date.now() - state.autoQuota.lastFetchedAt > 60000)) {
-          tasks.push(
-            getJson('/api/auto-quota/status')
-              .then((d) => {
-                state.autoQuota.data = d;
-                state.autoQuota.lastFetchedAt = Date.now();
-              })
-              .catch(() => {})
-          );
-        }
+      }
+
+      if (
+        state.config.autoQuota?.enabled &&
+        (needQuota || state.settingsOpen) &&
+        (manual || Date.now() - state.autoQuota.lastFetchedAt > 60000)
+      ) {
+        tasks.push(
+          getJson('/api/auto-quota/status')
+            .then((d) => {
+              state.autoQuota.data = d;
+              state.autoQuota.lastFetchedAt = Date.now();
+            })
+            .catch(() => {})
+        );
       }
 
       if (isModuleActiveForView('model-cost') && !state.pricing.data && !state.pricing.prefetching) {
@@ -3328,6 +3339,10 @@
       state.refreshing = false;
       dom.btnRefresh.classList.remove('spinning');
       renderAll(!manual);
+      if (state.pendingManualRefresh) {
+        state.pendingManualRefresh = false;
+        refreshAll(true);
+      }
     }
   }
 
@@ -9125,6 +9140,7 @@
       aq.probing = true;
       renderSettingsIfNotEditing();
     } else if (aq.loading) {
+      aq.pendingRefresh = true;
       return;
     } else {
       aq.loading = true;
@@ -9142,6 +9158,10 @@
       aq.probing = false;
       renderSettingsIfNotEditing();
       if (isModuleActiveForView('quota-budget')) renderGrid();
+      if (aq.pendingRefresh) {
+        aq.pendingRefresh = false;
+        fetchAutoQuotaStatus();
+      }
     }
   }
 
@@ -9220,7 +9240,10 @@
     const targetAccName = multiAcc ? getAccountDisplayName(targetAccId) : '';
     const targetLastSyncAt = getAutoQuotaLastSyncAtForTarget(st, targetAccId);
     const lastStr = targetLastSyncAt ? fmtRelTime(targetLastSyncAt) : t('autoQuota.neverSynced');
-    const tipStr = gate
+    const gateMatchesTarget = Boolean(
+      gate && (!multiAcc || !gate.targetAccountId || gate.targetAccountId === targetAccId)
+    );
+    const tipStr = gateMatchesTarget
       ? multiAcc && targetAccName
         ? t('autoQuota.quotaBarTipAcc', {
             acc: targetAccName,
@@ -9239,7 +9262,9 @@
             minSpend: fmtUsd(gate.minSpendUsd),
             last: lastStr
           })
-      : '';
+      : multiAcc && targetAccName
+        ? t('autoQuota.syncNowTargetTip', { acc: targetAccName })
+        : '';
 
     const warnLabel =
       st?.cli && !st.cli.installed
@@ -9369,9 +9394,13 @@
         `;
       }
 
-      // 2. Live gate progress string
+      // 2. Live gate progress string (skip if stale gate belongs to a different target during refresh)
+      const curTargetId = getAutoQuotaTargetAccountId();
+      const gateMatchesTarget = Boolean(
+        gate && (!isMultiAccountActive() || !gate.targetAccountId || gate.targetAccountId === curTargetId)
+      );
       let gateLineHtml = '';
-      if (gate) {
+      if (gateMatchesTarget) {
         const targetPrefix =
           isMultiAccountActive() && gate.targetAccountId
             ? `${t('autoQuota.targetAccPrefix', { acc: getAccountDisplayName(gate.targetAccountId) })} · `
@@ -11348,7 +11377,10 @@
         ? { accountMode: 'fixed', accountId: rawVal.slice(6) }
         : { accountMode: 'timeline', accountId: '' };
       state.config.autoQuota = { ...DEFAULT_CONFIG.autoQuota, ...(state.config.autoQuota || {}), ...patch };
+      state.autoQuota.msg = '';
+      state.autoQuota.msgTone = '';
       renderSettings();
+      if (isModuleActiveForView('quota-budget')) renderGrid();
       await saveConfigPatch({ autoQuota: patch });
       fetchAutoQuotaStatus();
       return;
@@ -11912,6 +11944,9 @@
       renderSettings();
       try {
         const res = await postJson('/api/accounts/merge', { fromId, toId, anchorAction });
+        if (res.config) {
+          normalizeConfigPayload(res.config);
+        }
         if (res.state) {
           state.accountsState = res.state;
           reconcileSelectedAccount();

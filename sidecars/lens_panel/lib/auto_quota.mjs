@@ -944,6 +944,18 @@ function getLatestAnchorTimeForAccount(cacheDb, accountId) {
   return Number(row?.max_cap || 0);
 }
 
+function buildLastSyncByAccountMap(st) {
+  if (st?.lastSyncAtByAccount && typeof st.lastSyncAtByAccount === 'object') {
+    return { ...st.lastSyncAtByAccount };
+  }
+  const legacyTs = Number(st?.lastSyncAt || 0);
+  if (legacyTs > 0) {
+    const key = st?.lastAccountId || DEFAULT_ACCOUNT_ID;
+    return { [key]: legacyTs };
+  }
+  return {};
+}
+
 function getLastSyncAtForAccount(state, accountId) {
   const byAcc = state?.lastSyncAtByAccount;
   if (byAcc && typeof byAcc === 'object' && accountId && Number.isFinite(Number(byAcc[accountId]))) {
@@ -951,9 +963,9 @@ function getLastSyncAtForAccount(state, accountId) {
   }
   const legacyLastSyncAt = Number(state?.lastSyncAt || 0);
   if (!legacyLastSyncAt) return 0;
-  // Legacy state files only stored a single global lastSyncAt + lastAccountId.
-  // Reuse it only if it belongs to the same account (or before multi-account was used).
-  if (!state?.lastAccountId || !accountId || state.lastAccountId === accountId) {
+  // Legacy state files only stored a single global lastSyncAt (and optionally lastAccountId).
+  // When lastAccountId is absent (pre-multi-account), attribute legacy lastSyncAt only to 'default'.
+  if ((!state?.lastAccountId && (!accountId || accountId === DEFAULT_ACCOUNT_ID)) || state?.lastAccountId === accountId) {
     return legacyLastSyncAt;
   }
   return 0;
@@ -1028,6 +1040,8 @@ export function applyParsedQuotaBuckets(
     return {
       ok: true,
       accountId: target.accountId,
+      matchedBy: target.matchedBy,
+      skippedByNearSwitch: true,
       inserted: [],
       skipped: [{ reason: 'near_switch' }],
     };
@@ -1231,12 +1245,7 @@ export function createAutoQuotaManager({
       syncing: Boolean(inFlight),
       lastAttemptAt: state.lastAttemptAt || null,
       lastSyncAt: state.lastSyncAt || null,
-      lastSyncAtByAccount:
-        state.lastSyncAtByAccount && typeof state.lastSyncAtByAccount === 'object'
-          ? { ...state.lastSyncAtByAccount }
-          : state.lastSyncAt && state.lastAccountId
-            ? { [state.lastAccountId]: state.lastSyncAt }
-            : {},
+      lastSyncAtByAccount: buildLastSyncByAccountMap(state),
       lastStatus: state.lastStatus || 'idle', // 'idle' | 'synced' | 'unchanged' | 'error'
       lastErrorCode: state.lastErrorCode || '',
       lastError: state.lastError || '',
@@ -1251,8 +1260,11 @@ export function createAutoQuotaManager({
     if (readOnly) {
       return { ok: false, code: 'read_only', error: 'Auto quota sync is disabled in read-only mode' };
     }
-    if (inFlight) {
-      return inFlight;
+    while (inFlight) {
+      const existing = await inFlight;
+      if (!(trigger === 'manual' && existing?.code === 'near_switch')) {
+        return existing;
+      }
     }
 
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
@@ -1295,6 +1307,21 @@ export function createAutoQuotaManager({
         forceAccountId: trigger === 'manual' ? accountId : '',
       });
 
+      if (applied.skippedByNearSwitch) {
+        return {
+          ok: true,
+          code: 'near_switch',
+          status: 'near_switch',
+          layer: parsed.layer,
+          accountId: applied.accountId,
+          matchedBy: applied.matchedBy,
+          inserted: [],
+          skipped: applied.skipped,
+          summary: [],
+          syncedAt: null,
+        };
+      }
+
       const summary = parsed.buckets
         .filter((b) => (cfg.include5h ? true : b.windowType === '7d'))
         .map((b) => ({
@@ -1306,13 +1333,7 @@ export function createAutoQuotaManager({
         }));
 
       const status = applied.inserted.length > 0 ? 'synced' : 'unchanged';
-      const prevByAcc =
-        state.lastSyncAtByAccount && typeof state.lastSyncAtByAccount === 'object'
-          ? state.lastSyncAtByAccount
-          : state.lastSyncAt && state.lastAccountId
-            ? { [state.lastAccountId]: state.lastSyncAt }
-            : {};
-      const nextByAcc = { ...prevByAcc };
+      const nextByAcc = buildLastSyncByAccountMap(state);
       if (applied.accountId) {
         nextByAcc[applied.accountId] = nowMs;
       }
@@ -1346,7 +1367,33 @@ export function createAutoQuotaManager({
     try {
       return await runPromise;
     } finally {
-      inFlight = null;
+      if (inFlight === runPromise) {
+        inFlight = null;
+      }
+    }
+  }
+
+  function migrateAccountId(fromId, toId) {
+    if (readOnly) return;
+    const src = String(fromId || '').trim();
+    const dst = String(toId || '').trim();
+    if (!src || !dst || src === dst) return;
+    const nextByAcc = buildLastSyncByAccountMap(state);
+    let changed = false;
+    if (Object.prototype.hasOwnProperty.call(nextByAcc, src)) {
+      const srcTs = Number(nextByAcc[src] || 0);
+      const dstTs = Number(nextByAcc[dst] || 0);
+      if (srcTs > dstTs) nextByAcc[dst] = srcTs;
+      delete nextByAcc[src];
+      changed = true;
+    }
+    const nextLastAccountId = state.lastAccountId === src ? dst : state.lastAccountId;
+    if (nextLastAccountId !== state.lastAccountId) changed = true;
+    if (changed) {
+      persistState({
+        lastAccountId: nextLastAccountId,
+        lastSyncAtByAccount: nextByAcc,
+      });
     }
   }
 
@@ -1365,6 +1412,7 @@ export function createAutoQuotaManager({
     probe,
     getStatus,
     syncNow,
+    migrateAccountId,
     maybeTriggerBackgroundSync,
   };
 }

@@ -620,7 +620,25 @@ export function createLensRuntime({
       '/api/accounts/merge',
       guardWrite((data) => {
         try {
-          return mergeAccount(cacheDb, data || {});
+          const result = mergeAccount(cacheDb, data || {});
+          const { fromId: mergedFrom, toId: mergedTo } = result.merged || {};
+          let nextConfig = null;
+          if (mergedFrom && mergedTo) {
+            autoQuotaMgr.migrateAccountId(mergedFrom, mergedTo);
+            const curCfg = loadConfig();
+            if (curCfg.autoQuota?.accountId === mergedFrom) {
+              const isFixed = curCfg.autoQuota?.accountMode === 'fixed';
+              const stillMulti = Boolean(result.state?.multiAccountActive);
+              const saved = saveConfig({
+                autoQuota:
+                  isFixed && stillMulti
+                    ? { accountMode: 'fixed', accountId: mergedTo }
+                    : { accountMode: 'timeline', accountId: '' },
+              });
+              nextConfig = buildConfigPayload(saved);
+            }
+          }
+          return nextConfig ? { ...result, config: nextConfig } : result;
         } catch (err) {
           return jsonError(400, err.message);
         }

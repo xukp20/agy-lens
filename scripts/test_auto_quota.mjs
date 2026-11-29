@@ -535,6 +535,72 @@ test('evaluateAutoQuotaGate isolates per-account cooldown across account switche
     assert.equal(gateBLegacy.cooldownRemainingMs, 0);
     assert.equal(gateBLegacy.eligible, true);
 
+    // Pre-v1.10.0 legacy state with ONLY lastSyncAt (no lastAccountId at all) must NOT leak default's cooldown to Account B
+    const gateBLegacyNoId = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      cfg,
+      { lastSyncAt: t0 - 10 * 60_000 },
+      t0
+    );
+    assert.equal(gateBLegacyNoId.cooldownRemainingMs, 0);
+    assert.equal(gateBLegacyNoId.eligible, true);
+
+    // Desktop-only switch near t0 must NOT shift CLI targetAccountId or trigger near_switch
+    addAccountSwitch(db, { source: 'desktop', accountId: 'default', effectiveFromMs: t0 - 60_000 }, t0 - 60_000);
+    const gateDesktopSwitch = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      cfg,
+      { lastSyncAt: t0 - 10 * 60_000, lastAccountId: 'default' },
+      t0
+    );
+    assert.equal(gateDesktopSwitch.targetAccountId, accB.id);
+    assert.equal(gateDesktopSwitch.blockedByNearSwitch, false);
+    assert.equal(gateDesktopSwitch.eligible, true);
+
+    // Switching CLI back to 'default' (which synced 4h ago while accB synced 10m ago) uses default's own cooldown
+    addAccountSwitch(db, { source: 'cli', accountId: 'default', effectiveFromMs: t0 - 8 * 60_000 }, t0 - 8 * 60_000);
+    for (let i = 0; i < 6; i++) {
+      insertSyntheticTurn(db, {
+        convId: 'conv-back-default',
+        completedAtMs: t0 - (7 - i) * 60_000,
+        inputTokens: 200000,
+        outputTokens: 60000,
+        model: 'gemini-4-neon',
+        source: 'cli',
+      });
+    }
+    const gateBackDefault = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      cfg,
+      {
+        lastSyncAt: t0 - 10 * 60_000,
+        lastAccountId: accB.id,
+        lastSyncAtByAccount: { default: t0 - 4 * 3600_000, [accB.id]: t0 - 10 * 60_000 },
+      },
+      t0
+    );
+    assert.equal(gateBackDefault.targetAccountId, 'default');
+    assert.equal(gateBackDefault.cooldownRemainingMs, 0);
+    assert.equal(gateBackDefault.eligible, true);
+
+    // Pre-v1.10.0 legacy state with ONLY lastSyncAt DOES still enforce cooldown for 'default' itself
+    const gateDefaultLegacyNoId = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      cfg,
+      { lastSyncAt: t0 - 10 * 60_000 },
+      t0
+    );
+    assert.equal(gateDefaultLegacyNoId.targetAccountId, 'default');
+    assert.equal(gateDefaultLegacyNoId.eligible, false);
+    assert.equal(gateDefaultLegacyNoId.reason, 'cooldown');
+
+    // Switch back to Account B for remaining assertions
+    addAccountSwitch(db, { source: 'cli', accountId: accB.id, effectiveFromMs: t0 - 6 * 60_000 }, t0 - 6 * 60_000);
+
     // Once Account B itself syncs, Account B IS subject to its own 2h cooldown
     const gateBCooldown = evaluateAutoQuotaGate(
       db,
@@ -667,7 +733,134 @@ test('manual POST /api/auto-quota/sync follows active CLI switch timeline & fixe
     assert.ok(Number(sync2.autoQuota.lastSyncAtByAccount.default) > 0);
     assert.ok(Number(sync2.autoQuota.lastSyncAtByAccount[accBId]) > 0);
 
+    // Merge Account B -> Account C (3-account merge): fixed binding & auto_quota_state migrate from B -> C
+    const accCRes = await routes.get('POST /api/accounts')({ name: 'Account C' });
+    const accCId = accCRes.account.id;
+    await routes.get('POST /api/config')({
+      autoQuota: { enabled: true, accountMode: 'fixed', accountId: accBId },
+    });
+    const syncB = await routes.get('POST /api/auto-quota/sync')({ viewAccountId: 'all' });
+    assert.equal(syncB.syncResult.accountId, accBId);
+    assert.equal(syncB.autoQuota.lastAccountId, accBId);
+
+    const mergeBC = await routes.get('POST /api/accounts/merge')({
+      fromId: accBId,
+      toId: accCId,
+      anchorAction: 'reassign',
+    });
+    assert.equal(mergeBC.config.config.autoQuota.accountMode, 'fixed');
+    assert.equal(mergeBC.config.config.autoQuota.accountId, accCId);
+    const stAfterBC = await routes.get('GET /api/auto-quota/status')({});
+    assert.equal(stAfterBC.lastAccountId, accCId);
+    assert.equal(stAfterBC.lastSyncAtByAccount[accBId], undefined);
+    assert.ok(Number(stAfterBC.lastSyncAtByAccount[accCId]) > 0);
+
+    // Merge Account C -> default (drops to single-account mode): fixed binding resets cleanly to timeline
+    const mergeCDef = await routes.get('POST /api/accounts/merge')({
+      fromId: accCId,
+      toId: 'default',
+      anchorAction: 'reassign',
+    });
+    assert.equal(mergeCDef.config.config.autoQuota.accountMode, 'timeline');
+    assert.equal(mergeCDef.config.config.autoQuota.accountId, '');
+    const stAfterDef = await routes.get('GET /api/auto-quota/status')({});
+    assert.equal(stAfterDef.lastAccountId, 'default');
+    assert.equal(stAfterDef.lastSyncAtByAccount[accCId], undefined);
+
     rt.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('syncNow auto near_switch does not stamp cooldown and lets concurrent manual sync proceed', async () => {
+  const dir = makeTempDataDir();
+  let releaseFirstFetch = null;
+  let fetchCalls = 0;
+  const mockExec = async (_cmd, args) => {
+    if (args.includes('--version')) {
+      return { stdout: '1.5.20\n', stderr: '' };
+    }
+    fetchCalls += 1;
+    if (fetchCalls === 1) {
+      await new Promise((resolve) => {
+        releaseFirstFetch = resolve;
+      });
+    }
+    return {
+      stdout: JSON.stringify({
+        status: 'SUCCESS',
+        num_turns: 0,
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                id: 'gemini',
+                buckets: [
+                  {
+                    id: 'gemini-weekly',
+                    window: 'weekly',
+                    remaining_fraction: 0.9125,
+                    reset_time: new Date(Date.now() + 5 * 86400_000).toISOString(),
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+      stderr: '',
+    };
+  };
+
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    const pricing = loadPricingState(dir);
+    const { account: accB } = createAccount(db, { name: 'Account B' }, Date.now() - 3600_000);
+    const mgr = createAutoQuotaManager({
+      dataDir: dir,
+      readOnly: false,
+      platform: 'linux',
+      env: { PATH: '/usr/local/bin' },
+      fileExistsFn: (p) => p === '/usr/local/bin/agy',
+      execFileFn: mockExec,
+    });
+    const cfg = { enabled: true, accountMode: 'timeline', accountId: '' };
+
+    // 1. Start auto sync; while fetch is in-flight, user switches CLI to accB (within +/-5m near-switch band)
+    const autoPromise = mgr.syncNow(db, pricing, cfg, { trigger: 'auto' });
+    await new Promise((r) => setTimeout(r, 15));
+    addAccountSwitch(db, { source: 'cli', accountId: accB.id, effectiveFromMs: Date.now() - 5_000 });
+    releaseFirstFetch();
+
+    const autoRes = await autoPromise;
+    assert.equal(autoRes.ok, true);
+    assert.equal(autoRes.code, 'near_switch');
+    assert.equal(autoRes.inserted.length, 0);
+    assert.equal(autoRes.syncedAt, null);
+
+    // Crucial: accB must NOT have been stamped with a cooldown timestamp!
+    const stAfterAuto = await mgr.getStatus(db, pricing, cfg);
+    assert.equal(stAfterAuto.lastSyncAt, null);
+    assert.equal(stAfterAuto.lastAccountId, null);
+    assert.equal(stAfterAuto.lastSyncAtByAccount[accB.id], undefined);
+
+    // 2. Concurrent auto (hits near_switch) + manual click must still run manual sync for accB
+    fetchCalls = 0;
+    const pAuto = mgr.syncNow(db, pricing, cfg, { trigger: 'auto' });
+    await new Promise((r) => setTimeout(r, 15));
+    const pManual = mgr.syncNow(db, pricing, cfg, { trigger: 'manual' });
+    releaseFirstFetch();
+
+    const [rAuto, rManual] = await Promise.all([pAuto, pManual]);
+    assert.equal(rAuto.code, 'near_switch');
+    assert.equal(rManual.ok, true);
+    assert.equal(rManual.code, 'synced');
+    assert.equal(rManual.accountId, accB.id);
+    assert.equal(rManual.inserted.length, 1);
+
+    db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
