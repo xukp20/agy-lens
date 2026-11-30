@@ -1,49 +1,62 @@
 {
-  "updatedAt": "2026-11-29T09:05:41.280Z",
+  "updatedAt": "2026-11-30T10:15:02.895Z",
   "latest": {
-    "capturedAt": "2026-11-29T09:05:41.280Z",
+    "capturedAt": "2026-11-30T10:15:02.895Z",
     "referrers": [
       {
         "referrer": "github.com",
-        "count": 38,
-        "uniques": 8
+        "count": 48,
+        "uniques": 10
       },
       {
         "referrer": "Google",
-        "count": 6,
-        "uniques": 3
+        "count": 11,
+        "uniques": 7
       },
       {
         "referrer": "Bing",
-        "count": 4,
+        "count": 5,
         "uniques": 2
+      },
+      {
+        "referrer": "reddit.com",
+        "count": 2,
+        "uniques": 1
       }
     ]
   },
   "seenReferrers": {
     "Bing": {
       "firstSeen": "2026-11-24",
-      "lastSeen": "2026-11-29",
-      "max14dCount": 4,
+      "lastSeen": "2026-11-30",
+      "max14dCount": 5,
       "max14dUniques": 2,
-      "lastSeen14dCount": 4,
+      "lastSeen14dCount": 5,
       "lastSeen14dUniques": 2
     },
     "Google": {
       "firstSeen": "2026-11-27",
-      "lastSeen": "2026-11-29",
-      "max14dCount": 6,
-      "max14dUniques": 3,
-      "lastSeen14dCount": 6,
-      "lastSeen14dUniques": 3
+      "lastSeen": "2026-11-30",
+      "max14dCount": 11,
+      "max14dUniques": 7,
+      "lastSeen14dCount": 11,
+      "lastSeen14dUniques": 7
     },
     "github.com": {
       "firstSeen": "2026-11-23",
-      "lastSeen": "2026-11-29",
-      "max14dCount": 38,
-      "max14dUniques": 8,
-      "lastSeen14dCount": 38,
-      "lastSeen14dUniques": 8
+      "lastSeen": "2026-11-30",
+      "max14dCount": 48,
+      "max14dUniques": 10,
+      "lastSeen14dCount": 48,
+      "lastSeen14dUniques": 10
+    },
+    "reddit.com": {
+      "firstSeen": "2026-11-30",
+      "lastSeen": "2026-11-30",
+      "max14dCount": 2,
+      "max14dUniques": 1,
+      "lastSeen14dCount": 2,
+      "lastSeen14dUniques": 1
     }
   },
   "snapshots": {
@@ -139,6 +152,28 @@
         "referrer": "Bing",
         "count": 4,
         "uniques": 2
+      }
+    ],
+    "2026-11-30": [
+      {
+        "referrer": "github.com",
+        "count": 48,
+        "uniques": 10
+      },
+      {
+        "referrer": "Google",
+        "count": 11,
+        "uniques": 7
+      },
+      {
+        "referrer": "Bing",
+        "count": 5,
+        "uniques": 2
+      },
+      {
+        "referrer": "reddit.com",
+        "count": 2,
+        "uniques": 1
       }
     ]
   }
