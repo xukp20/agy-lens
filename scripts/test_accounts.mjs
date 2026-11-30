@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { startStandaloneServer } from '../sidecars/lens_panel/standalone.mjs';
 
 import {
+  ACCOUNT_COLORS,
   DEFAULT_ACCOUNT_ID,
   UNATTRIBUTED_ACCOUNT_ID,
   addAccountSwitch,
@@ -20,6 +21,7 @@ import {
   listAccountsState,
   mergeAccount,
   parseSwitchAtArg,
+  pickUnusedAccountColor,
   previewSwitchImpact,
   setConversationAccountOverride,
   updateAccount,
@@ -387,6 +389,47 @@ test('HTTP /api/accounts* CRUD, --read-only 403 guards, and CLI switch/status', 
     }
   } finally {
     await roSrv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pickUnusedAccountColor & createAccount choose unused colors, archived fallback, then least-used', () => {
+  // 1. Out-of-order used colors -> picks first unused palette color
+  const picked1 = pickUnusedAccountColor([
+    { color: ACCOUNT_COLORS[0], archivedAt: null },
+    { color: ACCOUNT_COLORS[2], archivedAt: null },
+  ]);
+  assert.equal(picked1, ACCOUNT_COLORS[1]);
+
+  // 2. All colors used, one archived -> prefers archived account color
+  const allWithOneArchived = ACCOUNT_COLORS.map((hex, i) => ({
+    color: hex,
+    archivedAt: i === 4 ? 1700000000000 : null,
+  }));
+  assert.equal(pickUnusedAccountColor(allWithOneArchived), ACCOUNT_COLORS[4]);
+
+  // 3. All colors actively used once, plus index 0 used twice -> picks index 1 (least used, palette order)
+  const activeCounts = [
+    ...ACCOUNT_COLORS.map((hex) => ({ color: hex, archivedAt: null })),
+    { color: ACCOUNT_COLORS[0], archivedAt: null },
+  ];
+  assert.equal(pickUnusedAccountColor(activeCounts), ACCOUNT_COLORS[1]);
+
+  // 4. DB-level createAccount without explicit color picks unused colors even after manual out-of-order color
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-acc-color-'));
+  const { db } = openTelemetryCacheDb(dir);
+  try {
+    // Default account uses ACCOUNT_COLORS[0]
+    const manual = createAccount(db, { name: 'Manual C2', color: ACCOUNT_COLORS[2] }, 1000);
+    assert.equal(manual.account.color, ACCOUNT_COLORS[2]);
+
+    const auto1 = createAccount(db, { name: 'Auto C1' }, 2000);
+    assert.equal(auto1.account.color, ACCOUNT_COLORS[1]);
+
+    const auto2 = createAccount(db, { name: 'Auto C3' }, 3000);
+    assert.equal(auto2.account.color, ACCOUNT_COLORS[3]);
+  } finally {
+    db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

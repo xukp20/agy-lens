@@ -11,7 +11,7 @@ export const ACTIVE_IDLE_THRESHOLD_MS = 300_000; // <= 5m active coding zone
 export const OBS_TIME_GRANULARITIES = ['1h', '5h', '1d', '7d'];
 const MAX_GAP_BREAKPOINTS = 12;
 const MAX_BREAKPOINT_SEC = 24 * 3600;
-const MAX_SCATTER_POINTS = 450;
+const MAX_SCATTER_POINTS = 900;
 const MAX_TOP_ANOMALIES = 20;
 const MAX_TIME_SLICES = {
   '1h': 24,
@@ -875,6 +875,7 @@ export function analyzeTurnsForObservatory(
           .sort((a, b) => b.penaltyUsd - a.penaltyUsd || b.completedAt - a.completedAt)
           .slice(0, MAX_SCATTER_POINTS);
   const normalBudget = Math.max(0, MAX_SCATTER_POINTS - keptAnomalies.length);
+  normalScatter.sort((a, b) => a.completedAt - b.completedAt || a.idleGapMs - b.idleGapMs);
   const scatterPoints = [...keptAnomalies, ...downsampleEvenly(normalScatter, normalBudget)].sort(
     (a, b) => a.idleGapMs - b.idleGapMs
   );

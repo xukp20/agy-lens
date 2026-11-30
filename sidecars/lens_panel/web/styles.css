@@ -1203,6 +1203,13 @@ button { cursor: pointer; }
   display: flex;
   flex-direction: column;
   gap: 7px;
+  min-width: 0;
+}
+.cache-chart-box {
+  padding: 8px 9px 6px;
+  border-radius: var(--r-md);
+  background: var(--field);
+  border: 1px solid var(--line);
 }
 .obs-filter-pills {
   display: flex;
@@ -1215,6 +1222,113 @@ button { cursor: pointer; }
   width: 100%;
   height: auto;
   overflow: visible;
+}
+.obs-scatter-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.obs-scatter-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.obs-scatter-step-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-c);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.obs-scatter-step-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.obs-scatter-step-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+.obs-scatter-cur-lbl {
+  font-size: 10.5px;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.obs-scatter-strip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: thin;
+  scroll-snap-type: x proximity;
+}
+.obs-scatter-chip {
+  flex: none;
+  scroll-snap-align: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-c);
+  background: var(--surface);
+  color: var(--fg-2);
+  font-size: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+.obs-scatter-chip:hover {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+.obs-scatter-chip.active {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.obs-scatter-chip.is-compare-prev {
+  border-style: dashed;
+  border-color: #a78bfa;
+  background: color-mix(in srgb, #a78bfa 10%, var(--surface));
+  color: var(--fg);
+}
+.obs-scatter-cmp-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 10.5px;
+  padding: 3px 6px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.obs-swatch-hollow {
+  border-radius: 50%;
+  background: transparent;
+  border: 1.5px solid #a78bfa;
+  box-sizing: border-box;
 }
 .obs-axis-label { font-size: 9px; fill: var(--fg-muted); }
 .obs-pt { cursor: pointer; transition: opacity 0.1s ease; }
@@ -1506,16 +1620,23 @@ button { cursor: pointer; }
 .quota-pool-grid {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px;
 }
-@media (min-width: 460px) {
-  .quota-pool-grid { grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); }
-}
 .quota-pool-card {
-  padding: 8px 9px; border-radius: var(--r-md);
+  padding: 7px 10px; border-radius: var(--r-md);
   background: var(--field); border: 1px solid var(--line);
   display: flex; flex-direction: column; gap: 4px; min-width: 0;
 }
 .quota-pool-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.quota-pct { font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
+.quota-pool-top-left { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
+.quota-hero-row {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+}
+.quota-pct { font-size: 16px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; }
+.quota-proj { font-size: 11px; color: var(--fg-muted); }
+.quota-meta-row {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 3px 10px; flex-wrap: wrap; min-width: 0;
+}
+.quota-spend-inline { font-size: var(--text-2xs); color: var(--fg-muted); }
 .quota-sub { font-size: var(--text-2xs); color: var(--fg-muted); }
 .quota-cycle-span {
   font-size: 10px;
@@ -1763,6 +1884,41 @@ button { cursor: pointer; }
 }
 .calib-rec-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ok); flex: none; }
 .calib-unlock-hint { font-size: 10.5px; color: var(--fg-muted); line-height: 1.35; }
+.est-stat-row {
+  display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+}
+.est-stat-chip {
+  display: inline-flex; align-items: center;
+  height: 20px; padding: 0 7px; border-radius: var(--r-sm);
+  background: var(--surface); border: 1px solid var(--line);
+  font-size: 10.5px; color: var(--fg-2);
+}
+.calib-status-tags {
+  display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+}
+.calib-status-tag {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 20px; padding: 0 7px; border-radius: var(--r-sm);
+  border: 1px solid var(--line); background: var(--surface);
+  font-size: 10px; color: var(--fg-muted);
+  cursor: help;
+  transition: border-color 0.12s ease, color 0.12s ease;
+}
+.calib-status-tag strong { font-weight: 600; color: var(--fg-2); }
+.calib-status-tag:hover { border-color: var(--accent); color: var(--fg); }
+.calib-status-tag.is-locked { border-style: dashed; }
+.calib-status-tag.is-explore {
+  border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+  color: var(--warn);
+}
+.calib-status-tag.is-explore strong { color: var(--warn); }
+.calib-status-tag.is-ready {
+  border-color: color-mix(in srgb, var(--ok) 40%, transparent);
+  background: color-mix(in srgb, var(--ok) 8%, var(--surface));
+  color: var(--ok);
+}
+.calib-status-tag.is-ready strong { color: var(--ok); }
 .calib-subset-warn { font-size: 10.5px; color: var(--warn); line-height: 1.35; }
 .calib-smooth-pill {
   display: inline-flex; align-items: center; gap: 4px;

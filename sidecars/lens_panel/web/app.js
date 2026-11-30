@@ -256,8 +256,8 @@
         'cache-observatory': {
           title: '全局缓存观测台',
           desc: '跨对话追踪模型 × 空闲间隔命中率衰减、0% 意外断崖与边界截断',
-          setHelp: '展示内容：跨会话 Model × Idle-Gap 命中率矩阵、对数散点图、意外 0% Miss / 边界截断异常及一键脱敏 Issue 报告。\n何时开启：排查特定模型随请求间隔衰减、疑似 TTL 失效或上下文边界截断问题时开启（默认关闭）。\n扫描范围：按所选时间范围扫描历史索引中的全部连续轮次对。',
-          headHelp: 'Idle Gap = 本轮发起时间 - 上轮完成时间；Start Gap = 本轮发起时间 - 上轮发起时间。\nUnexpected 0% Miss：上轮命中 ≥70% 且未换模/未压缩，本轮却突然 0 命中。\nBoundary Cut：上轮命中 ≥70%，本轮骤降至 <40% 且 cacheRead 落在 5k~28k。\nBounce-Back：异常断崖后的下一轮立刻恢复 ≥70% 命中，指向瞬态路由/缓存抖动而非前缀变化。'
+          setHelp: '展示内容：跨会话「模型 × 空闲间隔」命中率矩阵、对数散点图、意外 0% 断崖 / 边界截断异常及一键脱敏 Issue 报告。\n何时开启：排查特定模型随请求间隔衰减、疑似 TTL 失效或上下文边界截断问题时开启（默认关闭）。\n扫描范围：按所选时间范围扫描历史索引中的全部连续轮次对。',
+          headHelp: '空闲间隔 = 本轮发起时间 - 上轮完成时间；发起间隔 = 本轮发起时间 - 上轮发起时间。\n意外 0% 断崖：上轮命中 ≥70% 且未换模/未压缩，本轮却突然 0 命中。\n边界截断：上轮命中 ≥70%，本轮骤降至 <40% 且缓存读落在 5k~28k。\n回弹恢复：异常断崖后的下一轮立刻恢复 ≥70% 命中，指向瞬态路由/缓存抖动而非前缀变化。'
         },
         'request-speed': {
           title: '请求日志与速度',
@@ -464,7 +464,7 @@
         kpiBoundarySub: '换模 {sw} · 压缩 {cmp}',
         kpiPenalty: 'Miss 额外代价',
         kpiWastedSub: '{tok} 浪费',
-        matrixTitle: 'Model × Idle-Gap 矩阵',
+        matrixTitle: '模型 × 空闲间隔 矩阵',
         matrixSub: '不含 Turn-0 冷启动 · 格内为命中率',
         matrixLegend: '主：{primary}{sub} · 悬停预览 / 点击固定全量',
         matrixLegendSub: ' · 副：{subs}',
@@ -526,7 +526,7 @@
         popClose: '关闭',
         colModel: '模型',
         colTotal: '总计',
-        scatterTitle: 'Idle-Gap vs 命中率对数散点图',
+        scatterTitle: '空闲间隔 vs 命中率（对数散点图）',
         filterAll: '全部',
         legendHit: '正常命中',
         legendFullMiss: '0% 断崖',
@@ -547,12 +547,20 @@
         tipHitsTotal: '命中/总轮: {hits}/{total} (Miss {misses})',
         tipAvgHit: '平均命中率: {pct}',
         tipWeighted: '加权命中率: {pct}',
-        tipIdleGap: 'Idle Gap',
-        tipStartGap: 'Start Gap',
+        tipIdleGap: '空闲间隔',
+        tipStartGap: '发起间隔',
         tipSeq: '前→本→后',
         tipBounce: '瞬态回弹',
         tipPenalty: '浪费 / 代价',
-        scatterAria: 'Idle-Gap 与命中率对数散点图',
+        scatterAria: '空闲间隔与命中率对数散点图',
+        scatterSliceLbl: '区段',
+        scatterGranAll: '全部',
+        scatterPrevBtn: '上一个区段',
+        scatterNextBtn: '下一个区段',
+        scatterComparePrev: '对比上一段',
+        scatterCurTag: '当前段',
+        scatterPrevTag: '上一段',
+        scatterFewSlices: '当前范围内该粒度仅有 {n} 个非空区段，可切更大时间范围查看历史对比。',
         viewMatrix: '矩阵',
         viewTimeline: '时段趋势',
         viewCompare: '区间对比',
@@ -618,12 +626,14 @@
         prevCycleRef: '上周期参考 ~{usd}',
         cycleTotalSpend: '本周期已耗 {usd}',
         originBootBadge: '周期起点推算',
-        originBootHint: '由周期起点 100% 推算（跨设备历史消耗未计入，置信上限开放）；再录一条有效消耗快照即自动切回纯差分校准。',
+        originBootHint: '当前从周期起点 100% 起算（不含跨设备消耗），再录一次快照后自动切回差分校准。',
         cycleOriginRef: '全周期口径对照 ~{usd}',
         resetConflictBadge: '重置时间冲突',
         resetConflictHint: '同周期内存在不兼容的重置时间读数，已优先采用最新显式录入。',
-        projectedNow: '推算当前: {pct}',
-        spentSince: '区间已耗 {usd}',
+        projectedNow: '推算 {pct}',
+        spentSince: '锚点后已耗 {usd}',
+        sinceAnchorShort: '锚点后 +{usd}',
+        spendBreakdownTip: '本周期累计 {cycle} · 上次对齐后新增 {since}',
         emptyDesc: '尚未记录订阅额度对齐点。展开卡片后可记录当前的精确剩余百分比（如 94.25%），自动反推周期隐含总额度。',
         formTitle: '快速记录对齐点',
         poolLabel: '额度池',
@@ -655,9 +665,11 @@
         statusLow: '低置信',
         statusCal: '校准中',
         statusNewCycle: '新周期',
-        calDesc: '已观测有效消耗 Δu = {du}%（{seg} 段），本周期累计 {usd}；需继续积累消耗百分比以完成反推校准。',
-        effDelta: '有效 Δu: {du}% ({seg} 段) · 校准段 {usd}',
-        impliedRem: '推算剩余: {usd}',
+        calObservedDelta: '观测变化 {du}%',
+        calSegCount: '有效段 {seg}',
+        calNextHint: '额度百分比尚未出现足够变化，继续使用后再对齐一次即可推算总额度。',
+        effDelta: '观测消耗 {du}% · {seg} 段 · 校准花费 {usd}',
+        impliedRem: '推算剩余 {usd}',
         ciOpenHigh: '[{low}, ∞)',
         mixedWarn: '⚠ 检测到同池内多模型混用方差较大，反推总额仅供参考。',
         historyTitle: '历史对齐记录 ({n})',
@@ -695,69 +707,81 @@
         factorM: '模型倍率 (M)',
         factorC: '缓存倍率 (C)',
         factorO: '输出倍率 (O)',
-        calibBadgeHelp: '正交 3 因子校准：模型倍率 (M)、缓存倍率 (C)、输出倍率 (O) 彼此独立，按双层门槛（手动探索 / 自动择优）独立解锁。\n自动模式仅在满足严格数据量与共线性门槛的子集中，按 LOOCV-MAE 与过离散校正 χ² 准则择优；所有子集的 95% CI 均按统一残差与完整 Delta 法协方差计算。',
+        factorShortM: 'M 模型',
+        factorShortC: 'C 缓存',
+        factorShortO: 'O 输出',
+        tagReady: '就绪',
+        tagExplore: '可试用',
+        tagLocked: '未解锁',
+        tagAllReady: 'M / C / O 全部就绪',
+        tagSingleModel: '仅 1 个',
+        tagLowShare: '占比 <{minPct}%',
+        tagLowVar: '波动不足',
+        tagNeedSegs: '{cur}/{req} 段',
+        tagNeedAnchors: '需 2+ 锚点',
+        calibBadgeHelp: '分别估算三项因素对实际扣额的影响：\n• 模型 (M)：不同模型的耗额倍率差异\n• 缓存 (C)：缓存读取是否按更低倍率扣额\n• 输出 (O)：长输出/思考是否更费额度\n数据不足时自动回退基准 API 价格，避免过拟合。',
         mixEqHint: '当前配比等效',
         clamped: '受限',
-        exploratoryBadge: '探索性',
-        exploratoryTip: '当前组合处于手动探索区间（未达自动择优门槛：{reason}），参数方差较大，结果仅供参考。',
+        exploratoryBadge: '试用中',
+        exploratoryTip: '当前组合处于手动试用阶段（未达自动采纳门槛：{reason}），波动会略大，仅供参考。',
         stripBase: '基准',
         stripCache: '缓存',
         stripOutput: '输出',
-        maeStrip: 'MAE ±{mae}pp',
+        maeStrip: '误差 ±{mae}pp',
         labTitle: '权重校准实验室',
         labSummary: '推荐 {rec} · {n} 段',
         modeAuto: '自动择优',
-        modeAutoHelp: '在通过严格准入的子集中按 LOOCV-MAE 与过离散校正 χ² 准则自动选择最优模型。',
+        modeAutoHelp: '在数据达标的组合中自动挑选预测误差最低的方案。',
         modeManual: '手动 {mode}',
-        allFactorsUnlocked: '全部 3 个正交因子已就绪，可自由组合或使用自动择优。',
-        exploreOnlyHint: '探索可手动点选（未达自动门槛）：{list}',
+        allFactorsUnlocked: '模型、缓存、输出三项因子数据都已充足，可自由组合或保持自动择优。',
+        exploreOnlyHint: '当前已可手动试用，但样本暂未达自动采纳标准：{reason}',
         manualFallbackHint: '组合 {subset} 暂不可用（{reason}），已回退至 {fallback}。',
-        subsetIneligible: '样本量或共线性条件未满足',
-        reasonNeedAnchors: '至少需要 2 条含有效额度消耗的对齐记录',
-        reasonMSingleModel: '本周期仅使用 1 个活跃模型',
-        reasonMLowShare: '需至少 2 个模型且副模型占比 ≥ {minPct}%',
-        reasonMLowStd: '各段模型配比变化偏低（std {std} < {minStd}）',
-        reasonMNeedSegs: '还需 {need} 个模型配比有变化的平滑段（{cur}/{req}）',
-        reasonMAutoShareOrSegs: '副模型占比 {sharePct}% < 10%（自动采纳需 ≥10% 或 ≥6 段）',
-        reasonCLowStd: '各段缓存占比变化偏低（std {std} < {minStd}）',
-        reasonCNeedSegs: '还需 {need} 个缓存占比有变化的平滑段（{cur}/{req}）',
-        reasonOLowStd: '各段输出占比变化偏低（std {std} < {minStd}）',
-        reasonONeedSegs: '还需 {need} 个输出占比有变化的平滑段（{cur}/{req}）',
-        reasonSubsetNeedSegs: '组合 {subset} 还需 {need} 个平滑段（{cur}/{req}）',
-        reasonSubsetCollinear: '组合 {subset} 维度共线性过高（VIF {vif} ≥ {maxVif}）',
-        reasonSubsetLowEffDf: '组合 {subset} 数据主导度偏低（{effDf} < {minEffDf}，主要由先验决定）',
+        subsetIneligible: '有效段数或区分度不足',
+        reasonNeedAnchors: '至少需要 2 条额度有明显下降的记录，才能形成校准段。',
+        reasonMSingleModel: '本周期只用到了 1 个模型，暂时无法对比不同模型的耗额倍率；混用 2 个以上模型后自动解锁。',
+        reasonMLowShare: '副模型花费占比不足 {minPct}%，样本太少，暂无法区分模型倍率。',
+        reasonMLowStd: '各段里的模型搭配比例几乎相同，暂时拆不开各自的耗额权重。',
+        reasonMNeedSegs: '还需要 {need} 段模型搭配不同的消耗记录（当前 {cur}/{req} 段），凑齐后即可拟合模型倍率。',
+        reasonMAutoShareOrSegs: '副模型占比 {sharePct}% 偏低（自动采纳需 ≥10% 或 ≥6 段）',
+        reasonCLowStd: '各段的缓存命中率几乎一致，暂时分不清缓存读取的独立扣额比例。',
+        reasonCNeedSegs: '还需要 {need} 段缓存命中率有波动的消耗记录（当前 {cur}/{req} 段），用于判断缓存读取的折扣倍率。',
+        reasonOLowStd: '各段的输出占比几乎一致，暂时分不清长输出/思考的独立扣额比例。',
+        reasonONeedSegs: '还需要 {need} 段输出占比有波动的消耗记录（当前 {cur}/{req} 段），用于判断输出 Token 是否更费额度。',
+        reasonSubsetNeedSegs: '同时拟合 {subset} 还需要 {need} 段记录（当前 {cur}/{req} 段）',
+        reasonSubsetCollinear: '{subset} 几项变化高度同步，暂时无法分开估算',
+        reasonSubsetLowEffDf: '{subset} 现有样本区分度偏低，暂不建议开启',
         promoIntro: '首销 {pct}% 优惠，截至 {date}',
-        smoothSegSummary: '{anchors} 锚点 → {segs} 平滑段 (合并 {merged} 处抖动)',
-        smoothHuberTag: 'Huber 降权 {n} 处跳变',
-        smoothTipInfo: '保守区间平滑：自动归并微小结算滞后与微幅回弹，保持总花费与 Δu 守恒；Huber 权重自动抑制偶发滞后异常点。',
-        baseAnchorLabel: '1.00× 基准锚点',
+        smoothSegSummary: '{anchors} 锚点 → {segs} 段 (合并 {merged} 处抖动)',
+        smoothHuberTag: '降权 {n} 处异常',
+        smoothTipInfo: '自动合并额度结算延迟造成的微小抖动，并降低偶发跳变的权重，让估算更稳定。',
+        baseAnchorLabel: '基准标尺模型',
         anchorSrcDefault: '默认',
         anchorSrcUser: '自定义',
         anchorSrcFallback: '自动回退',
-        anchorPoolQ: '锚点口径 Q: ~{usd}',
-        anchorPoolQHelp: '「锚点口径 Q」指完全使用所选 1.00× 基准模型时的周期总额度；卡片顶部大号数字为按当前混合配比折算的等效 API 总额度，切换因子组合时平滑不跳变。',
+        anchorPoolQ: '基准口径 Q: ~{usd}',
+        anchorPoolQHelp: '「基准口径 Q」指全部使用 1.00× 基准模型时的周期总额度。\n卡片顶部大字按你当前混用配比折算，方便切换选项时平滑对比。',
         paramBase: '基准 1.00×',
         paramFitted: '已拟合',
         paramDefault: '默认 1.00×',
-        paramCacheName: '缓存读取 (α_cache)',
-        paramOutName: '输出 / 思考 (α_out)',
-        interpBase: '以该模型 API 单价作为本池 1.00× 基准标尺。',
-        interpModelEff: '同 API 花费下，额度消耗约为基准模型的 {v}×（更省额度）。',
-        interpModelHeavy: '同 API 花费下，额度消耗约为基准模型的 {v}×（更费额度）。',
-        interpModelNeutral: '与基准模型额度消耗速率基本一致（~{v}×）。',
-        interpModelUnfit: '沿用 API 标价 1.00×（启用因子 M 后拟合）。',
-        interpCacheCheap: '同池消费加权平均：缓存读取按 API 缓存价的 {v}× 扣额（命中更划算）。',
-        interpCacheExpensive: '同池消费加权平均：缓存读取按 API 缓存价的 {v}× 扣额（折扣低于 API）。',
-        interpCacheNeutral: '同池消费加权平均：缓存读取扣额与官方 API 定价基本一致（~{v}×）。',
-        interpCacheUnfit: '按官方 API 缓存折扣计算（启用因子 C 后拟合池平均倍率）。',
-        interpOutExpensive: '同池消费加权平均：输出 / 思考按 API 输出价的 {v}× 扣额（输出更贵）。',
-        interpOutCheap: '同池消费加权平均：输出 / 思考按 API 输出价的 {v}× 扣额（输出更省）。',
-        interpOutNeutral: '同池消费加权平均：输出与输入消耗比基本符合官方 API 定价（~{v}×）。',
-        interpOutUnfit: '按官方 API 输出比例计算（启用因子 O 后拟合池平均倍率）。',
+        paramCacheName: '缓存读取倍率',
+        paramOutName: '输出 / 思考倍率',
+        interpBase: '作为本池 1.00× 参考标尺。',
+        interpModelEff: '同等 API 花费下耗额约为基准的 {v}×（更省额度）。',
+        interpModelHeavy: '同等 API 花费下耗额约为基准的 {v}×（更费额度）。',
+        interpModelNeutral: '耗额速率与基准基本一致（~{v}×）。',
+        interpModelUnfit: '沿用 API 标价 1.00×（开启 M 后拟合）。',
+        interpCacheCheap: '缓存读取约按 API 缓存价的 {v}× 扣额（更省额度）。',
+        interpCacheExpensive: '缓存读取约按 API 缓存价的 {v}× 扣额（折扣低于 API）。',
+        interpCacheNeutral: '缓存读取扣额与 API 定价基本一致（~{v}×）。',
+        interpCacheUnfit: '沿用 API 缓存折扣（开启 C 后拟合）。',
+        interpOutExpensive: '输出 / 思考约按 API 输出价的 {v}× 扣额（更费额度）。',
+        interpOutCheap: '输出 / 思考约按 API 输出价的 {v}× 扣额（更省额度）。',
+        interpOutNeutral: '输出与输入扣额比例基本符合 API 定价（~{v}×）。',
+        interpOutUnfit: '沿用 API 输出比例（开启 O 后拟合）。',
         trialNotAdopted: '未采纳 · 试算 {val}{clamped}（{reason}）',
-        trialReasonWorse: 'LOOCV ±{trial}pp 差于基准 ±{base}pp',
-        trialReasonMarginal: 'LOOCV ±{trial}pp 较基准 ±{base}pp 降幅不足 15%',
-        trialReasonChi2: '信息准则 χ² 改善未达门槛',
+        trialReasonWorse: '误差 ±{trial}pp 高于基准 ±{base}pp',
+        trialReasonMarginal: '误差 ±{trial}pp 较基准 ±{base}pp 改善不明显',
+        trialReasonChi2: '整体拟合改善未达到采纳门槛',
         promoNoteFollow: '提示：本周期内促销模型尚未跨越调价点，暂无法独立辨识订阅是否跟随促销折扣，当前按「跟随 API 促销价」假设校准。',
         promoNoteList: '提示：本周期内促销模型尚未跨越调价点，暂按「标准原价（不跟随促销）」假设校准。',
         residualTitle: '实测 vs 预测残差 (pp)',
@@ -1417,6 +1441,14 @@
         tipBounce: 'Bounce-Back',
         tipPenalty: 'Wasted / Penalty',
         scatterAria: 'Idle-Gap vs Hit-Rate log scatter plot',
+        scatterSliceLbl: 'Slice',
+        scatterGranAll: 'All',
+        scatterPrevBtn: 'Previous slice',
+        scatterNextBtn: 'Next slice',
+        scatterComparePrev: 'Compare prev',
+        scatterCurTag: 'Current',
+        scatterPrevTag: 'Previous',
+        scatterFewSlices: 'Only {n} non-empty slice in this range. Expand global range to compare history.',
         viewMatrix: 'Matrix',
         viewTimeline: 'Timeline',
         viewCompare: 'Compare',
@@ -1482,12 +1514,14 @@
         prevCycleRef: 'Prev cycle ref ~{usd}',
         cycleTotalSpend: 'Cycle spent {usd}',
         originBootBadge: 'From cycle start',
-        originBootHint: 'Bootstrapped from 100% cycle start (open upper bound for cross-device spend); log another active snapshot to switch to differential calibration.',
+        originBootHint: 'Bootstrapped from 100% cycle start (cross-device spend excluded). Log one more snapshot to switch to differential calibration.',
         cycleOriginRef: 'Full-cycle ref ~{usd}',
         resetConflictBadge: 'Reset conflict',
         resetConflictHint: 'Conflicting reset times inside this cycle; using the latest explicit entry.',
-        projectedNow: 'Projected now: {pct}',
-        spentSince: 'Spent since: {usd}',
+        projectedNow: 'Est. {pct}',
+        spentSince: 'Since anchor {usd}',
+        sinceAnchorShort: '+{usd} since anchor',
+        spendBreakdownTip: 'Cycle total {cycle} · {since} since last anchor',
         emptyDesc: 'No quota anchors yet. Expand to log your remaining % (e.g. 94.25%) and estimate the implied cycle budget.',
         formTitle: 'Record Alignment Anchor',
         poolLabel: 'Quota Pool',
@@ -1519,9 +1553,11 @@
         statusLow: 'Low CI',
         statusCal: 'Calibrating',
         statusNewCycle: 'New Cycle',
-        calDesc: 'Observed Δu = {du}% ({seg} segs), cycle spend {usd}; log more usage to complete budget inversion.',
-        effDelta: 'Effective Δu: {du}% ({seg} segs) · Calib {usd}',
-        impliedRem: 'Implied left: {usd}',
+        calObservedDelta: 'Delta {du}%',
+        calSegCount: '{seg} segs',
+        calNextHint: 'Waiting for an observable % drop — log another snapshot after more usage to estimate pool budget.',
+        effDelta: 'Δ {du}% · {seg} segs · Calib {usd}',
+        impliedRem: 'Est. left {usd}',
         ciOpenHigh: '[{low}, ∞)',
         mixedWarn: '⚠ High multi-model variance detected in this pool; implied budget is approximate.',
         historyTitle: 'Anchor History ({n})',
@@ -1559,69 +1595,81 @@
         factorM: 'Models (M)',
         factorC: 'Cache (C)',
         factorO: 'Output (O)',
-        calibBadgeHelp: 'Orthogonal 3-factor calibration: Models (M), Cache (C), and Output (O) use two-tier gates (manual exploration vs strict auto adoption).\nAuto evaluates auto-eligible subsets using LOOCV-MAE and overdispersion-scaled χ²; all 95% CIs use unified residual dispersion and full Delta-Method covariance.',
+        factorShortM: 'M Models',
+        factorShortC: 'C Cache',
+        factorShortO: 'O Output',
+        tagReady: 'Ready',
+        tagExplore: 'Try',
+        tagLocked: 'Locked',
+        tagAllReady: 'M / C / O all ready',
+        tagSingleModel: '1 model',
+        tagLowShare: '<{minPct}% share',
+        tagLowVar: 'low spread',
+        tagNeedSegs: '{cur}/{req} segs',
+        tagNeedAnchors: 'need 2+',
+        calibBadgeHelp: 'Estimates how three factors affect real quota burn:\n• Models (M): per-model burn rate difference\n• Cache (C): whether cache reads burn less quota\n• Output (O): whether output / thinking burns more\nFalls back to base API rates when data is sparse.',
         mixEqHint: 'Current-mix eq.',
         clamped: 'clamped',
-        exploratoryBadge: 'Exploratory',
-        exploratoryTip: 'Manual exploratory fit (below auto threshold: {reason}). Wider parameter variance; treat as directional only.',
+        exploratoryBadge: 'Trial',
+        exploratoryTip: 'Manual trial fit (below auto threshold: {reason}). Wider variance — treat as directional.',
         stripBase: 'Base',
         stripCache: 'Cache',
         stripOutput: 'Output',
-        maeStrip: 'MAE ±{mae}pp',
+        maeStrip: 'Err ±{mae}pp',
         labTitle: 'Weight Calibration Lab',
         labSummary: 'Rec {rec} · {n} segs',
         modeAuto: 'Auto',
-        modeAutoHelp: 'Evaluates strictly auto-eligible subsets via LOOCV-MAE & overdispersion-scaled χ² to pick the optimal model.',
+        modeAutoHelp: 'Automatically picks the lowest-error model among data-ready combinations.',
         modeManual: 'Manual {mode}',
-        allFactorsUnlocked: 'All 3 orthogonal factors are eligible.',
-        exploreOnlyHint: 'Manual explore only (below auto gate): {list}',
-        manualFallbackHint: 'Subset {subset} is ineligible ({reason}); showing {fallback}.',
-        subsetIneligible: 'insufficient segments or collinearity',
-        reasonNeedAnchors: 'Need at least 2 anchors with positive quota delta',
-        reasonMSingleModel: 'Only 1 active model in cycle',
-        reasonMLowShare: 'Need >=2 models with >={minPct}% cycle spend share',
-        reasonMLowStd: 'Model mix variation across segments too low (std {std} < {minStd})',
-        reasonMNeedSegs: 'Need {need} more smoothed segments with varied model mix ({cur}/{req})',
-        reasonMAutoShareOrSegs: 'Secondary model share {sharePct}% < 10% (auto needs >=10% or >=6 segments)',
-        reasonCLowStd: 'Cache-read share variation too low (std {std} < {minStd})',
-        reasonCNeedSegs: 'Need {need} more smoothed segments with varied cache-read share ({cur}/{req})',
-        reasonOLowStd: 'Output share variation too low (std {std} < {minStd})',
-        reasonONeedSegs: 'Need {need} more smoothed segments with varied output share ({cur}/{req})',
-        reasonSubsetNeedSegs: 'Need {need} more smoothed segments for {subset} ({cur}/{req})',
-        reasonSubsetCollinear: 'Collinear {subset} dimensions rejected (VIF {vif} >= {maxVif})',
-        reasonSubsetLowEffDf: 'Prior-dominated {subset} fit (data share {effDf} < {minEffDf})',
+        allFactorsUnlocked: 'All 3 factors have enough data — combine freely or leave on Auto.',
+        exploreOnlyHint: 'Available for manual trial (below auto threshold: {reason})',
+        manualFallbackHint: 'Subset {subset} is unavailable ({reason}); showing {fallback}.',
+        subsetIneligible: 'insufficient segments or signal spread',
+        reasonNeedAnchors: 'Need at least 2 snapshots with observable quota usage to form a calibration segment.',
+        reasonMSingleModel: 'Only 1 model used in this cycle — mix 2+ models to compare per-model burn rates.',
+        reasonMLowShare: 'Secondary model spend is below {minPct}%; too sparse to separate model rates.',
+        reasonMLowStd: 'Model mix barely varies across segments, so individual weights cannot be separated yet.',
+        reasonMNeedSegs: 'Need {need} more segments with varied model mix ({cur}/{req}) to fit model weights.',
+        reasonMAutoShareOrSegs: 'Secondary model share is {sharePct}% (auto adoption needs >=10% or >=6 segments)',
+        reasonCLowStd: 'Cache hit share barely varies across segments, so cache discount cannot be isolated yet.',
+        reasonCNeedSegs: 'Need {need} more segments with varied cache hit share ({cur}/{req}) to estimate cache discount.',
+        reasonOLowStd: 'Output share barely varies across segments, so output weight cannot be isolated yet.',
+        reasonONeedSegs: 'Need {need} more segments with varied output share ({cur}/{req}) to estimate output weight.',
+        reasonSubsetNeedSegs: 'Fitting {subset} together needs {need} more segments ({cur}/{req})',
+        reasonSubsetCollinear: 'Factors in {subset} move together too closely to separate reliably',
+        reasonSubsetLowEffDf: 'Current data signal for {subset} is still too weak',
         promoIntro: '{pct}% intro through {date}',
-        smoothSegSummary: '{anchors} anchors → {segs} smoothed segs ({merged} merged)',
-        smoothHuberTag: 'Huber downweighted {n}',
-        smoothTipInfo: 'Conservative smoothing merges tiny settlement-lag & micro-rebound intervals while conserving total spend & Δu; Huber IRLS downweights lag outliers.',
-        baseAnchorLabel: '1.00× Base Anchor',
+        smoothSegSummary: '{anchors} anchors → {segs} segs ({merged} merged)',
+        smoothHuberTag: '{n} outliers softened',
+        smoothTipInfo: 'Merges tiny settlement-lag jitters and softens occasional jump outliers for steadier estimates.',
+        baseAnchorLabel: 'Base Scale Model',
         anchorSrcDefault: 'Default',
         anchorSrcUser: 'Custom',
         anchorSrcFallback: 'Fallback',
-        anchorPoolQ: 'Anchor Q: ~{usd}',
-        anchorPoolQHelp: 'Anchor Q is the cycle budget measured in 1.00× Base Anchor API USD. The card headline shows your current-mix equivalent API budget so switching factor subsets stays smooth.',
+        anchorPoolQ: 'Base Scale Q: ~{usd}',
+        anchorPoolQHelp: 'Base Scale Q is the cycle budget in 1.00× base-model API USD.\nThe headline number reflects your current model mix so toggling factors stays smooth.',
         paramBase: 'Base 1.00×',
         paramFitted: 'Fitted',
         paramDefault: 'Default 1.00×',
-        paramCacheName: 'Cache Read (α_cache)',
-        paramOutName: 'Output / Thinking (α_out)',
-        interpBase: 'Reference 1.00× API price scale for this quota pool.',
-        interpModelEff: 'Consumes ~{v}× quota per API $ vs base (more efficient).',
-        interpModelHeavy: 'Consumes ~{v}× quota per API $ vs base (heavier drain).',
-        interpModelNeutral: 'Drains at nearly 1:1 rate vs base (~{v}×).',
-        interpModelUnfit: 'Uses 1.00× API list ratio (enable M to fit).',
-        interpCacheCheap: 'Spend-weighted pool avg: cache reads drain {v}× their API price (extra savings).',
-        interpCacheExpensive: 'Spend-weighted pool avg: cache reads drain {v}× their API price (smaller discount).',
-        interpCacheNeutral: 'Spend-weighted pool avg: cache read discount aligns with API pricing (~{v}×).',
-        interpCacheUnfit: 'Follows public API cache discount (enable C to fit pool average).',
-        interpOutExpensive: 'Spend-weighted pool avg: output / thinking weight is {v}× its API price (costlier).',
-        interpOutCheap: 'Spend-weighted pool avg: output / thinking weight is {v}× its API price (cheaper).',
-        interpOutNeutral: 'Spend-weighted pool avg: output-to-input weight aligns with API pricing (~{v}×).',
-        interpOutUnfit: 'Follows public API output ratio (enable O to fit pool average).',
+        paramCacheName: 'Cache Read Weight',
+        paramOutName: 'Output / Thinking Weight',
+        interpBase: 'Reference 1.00× price scale for this pool.',
+        interpModelEff: 'Burns ~{v}× quota per API $ vs base (more efficient).',
+        interpModelHeavy: 'Burns ~{v}× quota per API $ vs base (heavier burn).',
+        interpModelNeutral: 'Burns at ~1:1 rate vs base (~{v}×).',
+        interpModelUnfit: 'Uses 1.00× API list rate (enable M to fit).',
+        interpCacheCheap: 'Cache reads burn ~{v}× their API price (extra savings).',
+        interpCacheExpensive: 'Cache reads burn ~{v}× their API price (smaller discount).',
+        interpCacheNeutral: 'Cache read burn aligns with API pricing (~{v}×).',
+        interpCacheUnfit: 'Follows public API cache discount (enable C to fit).',
+        interpOutExpensive: 'Output / thinking burns ~{v}× its API price (costlier).',
+        interpOutCheap: 'Output / thinking burns ~{v}× its API price (cheaper).',
+        interpOutNeutral: 'Output-to-input burn aligns with API pricing (~{v}×).',
+        interpOutUnfit: 'Follows public API output ratio (enable O to fit).',
         trialNotAdopted: 'Not adopted · Trial {val}{clamped} ({reason})',
-        trialReasonWorse: 'LOOCV ±{trial}pp worse than base ±{base}pp',
-        trialReasonMarginal: 'LOOCV ±{trial}pp <15% gain vs base ±{base}pp',
-        trialReasonChi2: 'Overdispersed χ² gain below threshold',
+        trialReasonWorse: 'error ±{trial}pp worse than base ±{base}pp',
+        trialReasonMarginal: 'error ±{trial}pp improves too little over base ±{base}pp',
+        trialReasonChi2: 'overall fit improvement below adoption bar',
         promoNoteFollow: 'Note: Current segments have not crossed a price transition; promo pass-through is unidentifiable and assumed to follow the API promo price.',
         promoNoteList: 'Note: Current segments have not crossed a price transition; currently assumed to follow standard list price.',
         residualTitle: 'Observed vs Predicted Residuals (pp)',
@@ -2250,6 +2298,37 @@
     return /^#[0-9a-fA-F]{6}$/.test(String(c || '').trim()) ? String(c).trim() : ACCOUNT_PALETTE[0];
   }
 
+  function pickUnusedAccountColor(accounts = state.accountsState?.accounts) {
+    const list = Array.isArray(accounts) ? accounts : [];
+    const allUsed = new Set();
+    const activeCounts = new Map();
+    for (const hex of ACCOUNT_PALETTE) activeCounts.set(hex.toLowerCase(), 0);
+    for (const a of list) {
+      const c = String(a?.color || '').trim().toLowerCase();
+      if (!c) continue;
+      allUsed.add(c);
+      if (a?.archivedAt == null) {
+        if (activeCounts.has(c)) activeCounts.set(c, activeCounts.get(c) + 1);
+      }
+    }
+    for (const hex of ACCOUNT_PALETTE) {
+      if (!allUsed.has(hex.toLowerCase())) return hex;
+    }
+    for (const hex of ACCOUNT_PALETTE) {
+      if ((activeCounts.get(hex.toLowerCase()) || 0) === 0) return hex;
+    }
+    let best = ACCOUNT_PALETTE[0];
+    let bestCnt = Infinity;
+    for (const hex of ACCOUNT_PALETTE) {
+      const cnt = activeCounts.get(hex.toLowerCase()) || 0;
+      if (cnt < bestCnt) {
+        bestCnt = cnt;
+        best = hex;
+      }
+    }
+    return best;
+  }
+
   function isMultiAccountActive() {
     return Boolean(state.accountsState?.multiAccountActive);
   }
@@ -2759,6 +2838,9 @@
     // Cache Observatory UI state
     obsView: 'matrix', // 'matrix' (default) | 'timeline' | 'compare'
     obsModelFilter: 'all',
+    obsScatterGran: 'all', // 'all' | '1h' | '5h' | '1d'
+    obsScatterSliceKey: '',
+    obsScatterComparePrev: false,
     obsTimeGran: 'auto', // 'auto' | '1h' | '5h' | '1d' | '7d'
     obsTimeZone: 'active', // 'active' (<=5m) | 'all'
     obsTimeMode: 'chart', // 'chart' | 'heatmap'
@@ -4520,58 +4602,170 @@
     return { badges: statusBadge, body: html };
   }
 
+  function niceTokenCeil(v) {
+    const val = Math.max(1, num(v, 1));
+    const mag = 10 ** Math.floor(Math.log10(val));
+    const norm = val / mag;
+    const steps = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+    for (const s of steps) {
+      if (norm <= s) return Math.round(s * mag);
+    }
+    return Math.round(10 * mag);
+  }
+
+  function formatCompactStepTick(val, prevVal) {
+    const n = Math.round(Number(val));
+    if (!Number.isFinite(n)) return String(val ?? '');
+    if (prevVal == null || !Number.isFinite(Number(prevVal)) || n < 100) {
+      return String(n);
+    }
+    const prev = Math.round(Number(prevVal));
+    if (Math.floor(n / 1000) !== Math.floor(prev / 1000)) {
+      return String(n);
+    }
+    if (Math.floor(n / 100) !== Math.floor(prev / 100)) {
+      return n >= 1000 ? `'${String(n % 1000).padStart(3, '0')}` : String(n);
+    }
+    return `'${String(n % 100).padStart(2, '0')}`;
+  }
+
   function renderCacheExpanded(cd) {
-    const turns = Array.isArray(cd.turns) ? cd.turns.slice(-15) : [];
+    const turns = Array.isArray(cd.turns) ? cd.turns.slice(-40) : [];
     if (!turns.length) {
       return `<div class="card-expanded"><div class="muted-note">${esc(t('cache.noTrajectory'))}</div></div>`;
     }
 
-    const maxTot = Math.max(
-      1,
-      ...turns.map((tItem) => num(tItem.cacheRead, 0) + num(tItem.uncachedIn, 0))
-    );
-    const W = 300;
-    const H = 96;
-    const padB = 14;
-    const chartH = H - padB;
-    const slotW = W / Math.max(turns.length, 1);
-    const barW = clamp(slotW * 0.66, 6, 20);
+    const totals = turns.map((tItem) => Math.max(0, num(tItem.cacheRead, 0)) + Math.max(0, num(tItem.uncachedIn, 0)));
+    const rawMax = Math.max(1, ...totals);
+    const niceMax = niceTokenCeil(rawMax);
+    const avgTot = totals.reduce((a, b) => a + b, 0) / totals.length;
+
+    const W = 480;
+    const H = 132;
+    const padL = 38;
+    const padR = 10;
+    const padT = 10;
+    const padB = 20;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const baseY = padT + plotH;
+    const n = turns.length;
+    const slotW = plotW / Math.max(n, 1);
+    const barW = clamp(slotW * 0.62, 3, 10);
+    const barRx = barW >= 6 ? 2 : 1.2;
+
+    const yForTok = (tok) => baseY - (clamp(num(tok, 0), 0, niceMax) / niceMax) * plotH;
+    const cxForIdx = (i) => padL + i * slotW + slotW / 2;
+
+    // Horizontal grid lines + Y-axis labels (styled like log scatter plot)
+    const yTicks = [
+      { v: niceMax, label: fmtTokens(niceMax), dashed: true },
+      { v: niceMax / 2, label: fmtTokens(niceMax / 2), dashed: true },
+      { v: 0, label: '0', dashed: false }
+    ];
+    const gridSvg = yTicks
+      .map((tk) => {
+        const y = yForTok(tk.v);
+        return `
+          <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--line)" stroke-width="1"${tk.dashed ? ' stroke-dasharray="2,2"' : ''}/>
+          <text class="obs-axis-label mono" x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end">${esc(tk.label)}</text>
+        `;
+      })
+      .join('');
+
+    // Subtle average context reference line
+    let avgLineSvg = '';
+    if (n >= 4 && avgTot > 0 && avgTot < niceMax * 0.96) {
+      const yAvg = yForTok(avgTot);
+      const showAvgLbl = yAvg >= padT + 10 && yAvg <= baseY - 10;
+      avgLineSvg = `
+        <line x1="${padL}" y1="${yAvg.toFixed(1)}" x2="${W - padR}" y2="${yAvg.toFixed(1)}" stroke="var(--fg-muted)" stroke-width="0.9" stroke-dasharray="4,3" stroke-opacity="0.55"/>
+        ${showAvgLbl ? `<text class="obs-axis-label mono" x="${W - padR - 2}" y="${(yAvg - 3).toFixed(1)}" text-anchor="end" fill-opacity="0.85">avg ${esc(fmtTokens(avgTot))}</text>` : ''}
+      `;
+    }
+
+    // Select collision-free X-axis tick indices with compact prefix elision
+    const minTickPx = 30;
+    const tickStep = Math.max(1, Math.ceil((n * minTickPx) / plotW));
+    const lastCx = cxForIdx(n - 1);
+    const labeledIndices = [];
+    for (let i = 0; i < n; i++) {
+      const cx = cxForIdx(i);
+      const isFirst = i === 0;
+      const isLast = i === n - 1;
+      if (isFirst) {
+        labeledIndices.push(i);
+        continue;
+      }
+      if (isLast) {
+        if (n > 1 && cx - cxForIdx(labeledIndices[labeledIndices.length - 1]) >= 18) {
+          labeledIndices.push(i);
+        }
+        continue;
+      }
+      if (i % tickStep !== 0) continue;
+      const prevCx = cxForIdx(labeledIndices[labeledIndices.length - 1]);
+      if (cx - prevCx >= minTickPx * 0.82 && lastCx - cx >= minTickPx * 0.82) {
+        labeledIndices.push(i);
+      }
+    }
+    const tickLabelMap = new Map();
+    let prevStepVal = null;
+    for (const idx of labeledIndices) {
+      const rawStep = turns[idx].stepIdx ?? idx + 1;
+      tickLabelMap.set(idx, formatCompactStepTick(rawStep, prevStepVal));
+      if (Number.isFinite(Number(rawStep))) prevStepVal = Number(rawStep);
+    }
 
     const clipDefs = [];
-    const bars = turns.map((tItem, i) => {
-      const cr = num(tItem.cacheRead, 0);
-      const ui = num(tItem.uncachedIn, 0);
-      const tot = cr + ui;
-      const x = i * slotW + (slotW - barW) / 2;
-      const crH = (cr / maxTot) * (chartH - 8);
-      const uiH = (ui / maxTot) * (chartH - 8);
-      const totH = crH + uiH;
-      const yCr = chartH - crH;
-      const yUi = yCr - uiH;
-      const yTop = chartH - totH;
-      const tag = tItem.cold ? t('cache.tipCold') : tItem.drop ? t('cache.tipDrop') : '';
-      const tip = `Step #${tItem.stepIdx ?? i + 1}${tag}\n${t('cache.tipHit')}: ${fmtPct(tItem.hitRatio, 1)}\nCache Read: ${fmtTokens(cr)}\nUncached In: ${fmtTokens(ui)}`;
-      const clipId = `cache-bar-clip-${i}`;
-      if (totH > 0) {
-        clipDefs.push(`<clipPath id="${clipId}"><rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${totH.toFixed(1)}" rx="3" ry="3"/></clipPath>`);
-      }
+    const bars = turns
+      .map((tItem, i) => {
+        const cr = Math.max(0, num(tItem.cacheRead, 0));
+        const ui = Math.max(0, num(tItem.uncachedIn, 0));
+        const tot = cr + ui;
+        const cx = cxForIdx(i);
+        const x = cx - barW / 2;
+        const crH = (cr / niceMax) * plotH;
+        const uiH = (ui / niceMax) * plotH;
+        const totH = crH + uiH;
+        const yCr = baseY - crH;
+        const yUi = yCr - uiH;
+        const yTop = baseY - totH;
+        const tag = tItem.cold ? t('cache.tipCold') : tItem.drop ? t('cache.tipDrop') : '';
+        const tip = `Step #${tItem.stepIdx ?? i + 1}${tag}\n${t('cache.tipHit')}: ${fmtPct(tItem.hitRatio, 1)}\nCache Read: ${fmtTokens(cr)}\nUncached In: ${fmtTokens(ui)}`;
+        const clipId = `cache-bar-clip-${i}`;
+        if (totH > 0) {
+          clipDefs.push(
+            `<clipPath id="${clipId}"><rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${totH.toFixed(1)}" rx="${barRx}" ry="${barRx}"/></clipPath>`
+          );
+        }
 
-      return `
-        <g data-tip="${esc(tip)}" tabindex="0">
-          <rect x="${x.toFixed(1)}" y="0" width="${barW.toFixed(1)}" height="${chartH}" fill="transparent"/>
-          ${
-            totH > 0
-              ? `<g clip-path="url(#${clipId})">
-                  ${crH > 0 ? `<rect x="${x.toFixed(1)}" y="${yCr.toFixed(1)}" width="${barW.toFixed(1)}" height="${crH.toFixed(1)}" rx="0" ry="0" fill="var(--ch-cache)"/>` : ''}
-                  ${uiH > 0 ? `<rect x="${x.toFixed(1)}" y="${yUi.toFixed(1)}" width="${barW.toFixed(1)}" height="${uiH.toFixed(1)}" rx="0" ry="0" fill="${tItem.drop ? 'var(--bad)' : tItem.cold ? 'var(--warn)' : 'var(--ch-uncached)'}"/>` : ''}
-                 </g>`
-              : ''
-          }
-          ${(tItem.cold || tItem.drop) && tot > 0 ? `<circle cx="${(x + barW / 2).toFixed(1)}" cy="${Math.max(3, yUi - 4).toFixed(1)}" r="2.2" fill="${tItem.drop ? 'var(--bad)' : 'var(--warn)'}"/>` : ''}
-          <text x="${(x + barW / 2).toFixed(1)}" y="${H - 2}" text-anchor="middle" font-size="8" fill="var(--fg-muted)" class="mono">${esc(tItem.stepIdx ?? i + 1)}</text>
-        </g>
-      `;
-    }).join('');
+        const tickLbl = tickLabelMap.get(i);
+        const xTickSvg =
+          tickLbl !== undefined
+            ? `
+              <line x1="${cx.toFixed(1)}" y1="${baseY}" x2="${cx.toFixed(1)}" y2="${baseY + 3}" stroke="var(--fg-faint)" stroke-width="1"/>
+              <text class="obs-axis-label mono" x="${cx.toFixed(1)}" y="${H - 4}" text-anchor="${i === n - 1 && n > 1 ? 'end' : i === 0 && n > 1 ? 'start' : 'middle'}">${esc(tickLbl)}</text>
+            `
+            : '';
+
+        return `
+          <g data-tip="${esc(tip)}" tabindex="0">
+            <rect x="${(cx - slotW / 2).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH}" fill="transparent"/>
+            ${
+              totH > 0
+                ? `<g clip-path="url(#${clipId})">
+                    ${crH > 0 ? `<rect x="${x.toFixed(1)}" y="${yCr.toFixed(1)}" width="${barW.toFixed(1)}" height="${crH.toFixed(1)}" fill="var(--ch-cache)"/>` : ''}
+                    ${uiH > 0 ? `<rect x="${x.toFixed(1)}" y="${yUi.toFixed(1)}" width="${barW.toFixed(1)}" height="${uiH.toFixed(1)}" fill="${tItem.drop ? 'var(--bad)' : tItem.cold ? 'var(--warn)' : 'var(--ch-uncached)'}"/>` : ''}
+                   </g>`
+                : ''
+            }
+            ${(tItem.cold || tItem.drop) && tot > 0 ? `<circle cx="${cx.toFixed(1)}" cy="${Math.max(padT + 2.5, yUi - 4).toFixed(1)}" r="2" fill="${tItem.drop ? 'var(--bad)' : 'var(--warn)'}"/>` : ''}
+            ${xTickSvg}
+          </g>
+        `;
+      })
+      .join('');
 
     return `
       <div class="card-expanded">
@@ -4584,11 +4778,14 @@
             <span class="legend-item"><span class="legend-swatch" style="background:var(--bad)"></span>${esc(t('cache.legendDrop'))}</span>
           </div>
         </div>
-        <svg class="svg-chart" viewBox="0 0 ${W} ${H}" aria-label="${esc(t('cache.chartAria'))}">
-          <defs>${clipDefs.join('')}</defs>
-          <line x1="0" y1="${chartH}" x2="${W}" y2="${chartH}" stroke="var(--line)" stroke-width="1"/>
-          ${bars}
-        </svg>
+        <div class="cache-chart-box">
+          <svg class="svg-chart" viewBox="0 0 ${W} ${H}" aria-label="${esc(t('cache.chartAria'))}">
+            <defs>${clipDefs.join('')}</defs>
+            ${gridSvg}
+            ${avgLineSvg}
+            ${bars}
+          </svg>
+        </div>
       </div>
     `;
   }
@@ -5315,6 +5512,55 @@
       : 'all';
   }
 
+  function pointInObsSlice(ts, slice, gran) {
+    const tMs = num(ts, 0);
+    if (!slice || tMs <= 0) return false;
+    if (gran === '1h' || gran === '1d') {
+      return tMs >= slice.startMs && tMs < slice.endMs;
+    }
+    return tMs > slice.startMs && tMs <= slice.endMs;
+  }
+
+  function resolveObsScatterSlices(co, filteredPts, gran, activeFilter) {
+    if (!gran || gran === 'all') return { slices: [], curIdx: -1, curSlice: null, prevSlice: null };
+    const rawSlices = Array.isArray(co?.timeSeries?.granularities?.[gran])
+      ? co.timeSeries.granularities[gran]
+      : [];
+    const slices = [];
+    for (const sl of rawSlices) {
+      const pts = filteredPts.filter((pt) => pointInObsSlice(pt.completedAt, sl, gran));
+      if (pts.length === 0) continue;
+      slices.push({
+        slice: sl,
+        stats: getObsSliceStats(sl, activeFilter),
+        pts
+      });
+    }
+    if (slices.length === 0) return { slices: [], curIdx: -1, curSlice: null, prevSlice: null };
+    let curIdx = state.obsScatterSliceKey
+      ? slices.findIndex((x) => x.slice.key === state.obsScatterSliceKey)
+      : -1;
+    if (curIdx < 0) curIdx = slices.length - 1;
+    return {
+      slices,
+      curIdx,
+      curSlice: slices[curIdx],
+      prevSlice: curIdx > 0 ? slices[curIdx - 1] : null
+    };
+  }
+
+  function syncObsScatterStripScroll() {
+    const strip = dom.modulesGrid?.querySelector('.obs-scatter-strip');
+    if (!strip) return;
+    const active = strip.querySelector('.obs-scatter-chip.active');
+    if (!active) return;
+    const sRect = strip.getBoundingClientRect();
+    const aRect = active.getBoundingClientRect();
+    if (sRect.width <= 0) return;
+    const target = strip.scrollLeft + (aRect.left - sRect.left) - (sRect.width - aRect.width) / 2;
+    strip.scrollLeft = Math.max(0, Math.min(strip.scrollWidth - strip.clientWidth, target));
+  }
+
   function renderCacheObservatoryExpanded(co) {
     const activeBps = sanitizeObsGapBreakpoints(
       Array.isArray(co.gapBreakpointsSec) && co.gapBreakpointsSec.length
@@ -5546,8 +5792,9 @@
       `;
     }
 
-    // Viz 2: Idle-Gap vs Hit-Rate Log Scatter Plot
+    // Viz 2: Idle-Gap vs Hit-Rate Log Scatter Plot (with optional multi-slice stepping & prev overlay)
     const activeFilter = getActiveObsModelFilter(co);
+    const scatterGran = ['1h', '5h', '1d'].includes(state.obsScatterGran) ? state.obsScatterGran : 'all';
 
     const filteredPts = scatterAll.filter(
       (pt) =>
@@ -5556,6 +5803,12 @@
         Number.isFinite(Number(pt.idleGapMs)) &&
         (activeFilter === 'all' || pt.modelId === activeFilter)
     );
+
+    const sliceCtx = resolveObsScatterSlices(co, filteredPts, scatterGran, activeFilter);
+    const isSliced = scatterGran !== 'all';
+    const curSlicePts = isSliced ? (sliceCtx.curSlice ? sliceCtx.curSlice.pts : []) : filteredPts;
+    const compareActive = Boolean(isSliced && state.obsScatterComparePrev && sliceCtx.prevSlice);
+    const prevSlicePts = compareActive ? sliceCtx.prevSlice.pts : [];
 
     const W = 480;
     const H = 152;
@@ -5627,7 +5880,10 @@
 
     // Order points so anomalies always render above normal hits
     const kindOrder = { hit: 0, low_hit: 1, boundary_cut: 2, unexpected_full_miss: 3 };
-    const sortedPts = [...filteredPts].sort(
+    const sortedCurPts = [...curSlicePts].sort(
+      (a, b) => (kindOrder[a.kind] ?? 0) - (kindOrder[b.kind] ?? 0)
+    );
+    const sortedPrevPts = [...prevSlicePts].sort(
       (a, b) => (kindOrder[a.kind] ?? 0) - (kindOrder[b.kind] ?? 0)
     );
 
@@ -5638,41 +5894,168 @@
       return t('obs.kindHit');
     };
 
-    const ptsSvg = sortedPts
-      .map((pt) => {
-        const cx = xForMs(pt.idleGapMs);
-        const cy = yForRatio(pt.hitRatio);
-        const prevStr = pt.prevHitRatio != null ? fmtPct(pt.prevHitRatio, 0) : '—';
-        const curStr = fmtPct(pt.hitRatio, 0);
-        const nextStr = pt.nextHitRatio != null ? fmtPct(pt.nextHitRatio, 0) : '—';
-        const tipLines = [
-          `${pt.displayName || pt.modelId} · ${kindLabel(pt.kind)}`,
-          `${t('obs.tipIdleGap')}: ${fmtDurationMs(pt.idleGapMs)} · ${t('obs.tipStartGap')}: ${fmtDurationMs(pt.startGapMs)}`,
-          `${t('obs.tipSeq')}: ${prevStr} → ${curStr} → ${nextStr}`
-        ];
-        if (pt.kind === 'unexpected_full_miss' || pt.kind === 'boundary_cut') {
-          tipLines.push(`${t('obs.tipBounce')}: ${pt.bounceBack ? t('obs.bounceYes') : t('obs.bounceNo')}`);
-          tipLines.push(`${t('obs.tipPenalty')}: ${fmtTokens(pt.wastedTokens)} tok / ${fmtUsd(pt.penaltyUsd)}`);
-        }
-        const tipAttr = esc(tipLines.join('\n'));
+    const renderScatterPointSvg = (pt, isPrevLayer = false) => {
+      const cx = xForMs(pt.idleGapMs);
+      const cy = yForRatio(pt.hitRatio);
+      const prevStr = pt.prevHitRatio != null ? fmtPct(pt.prevHitRatio, 0) : '—';
+      const curStr = fmtPct(pt.hitRatio, 0);
+      const nextStr = pt.nextHitRatio != null ? fmtPct(pt.nextHitRatio, 0) : '—';
+      const layerPrefix = compareActive
+        ? `[${isPrevLayer ? t('obs.scatterPrevTag') : t('obs.scatterCurTag')}] `
+        : '';
+      const timeSuffix = pt.completedAt ? ` · ${fmtTimeShort(pt.completedAt)}` : '';
+      const tipLines = [
+        `${layerPrefix}${pt.displayName || pt.modelId} · ${kindLabel(pt.kind)}${timeSuffix}`,
+        `${t('obs.tipIdleGap')}: ${fmtDurationMs(pt.idleGapMs)} · ${t('obs.tipStartGap')}: ${fmtDurationMs(pt.startGapMs)}`,
+        `${t('obs.tipSeq')}: ${prevStr} → ${curStr} → ${nextStr}`
+      ];
+      if (pt.kind === 'unexpected_full_miss' || pt.kind === 'boundary_cut') {
+        tipLines.push(`${t('obs.tipBounce')}: ${pt.bounceBack ? t('obs.bounceYes') : t('obs.bounceNo')}`);
+        tipLines.push(`${t('obs.tipPenalty')}: ${fmtTokens(pt.wastedTokens)} tok / ${fmtUsd(pt.penaltyUsd)}`);
+      }
+      const tipAttr = esc(tipLines.join('\n'));
 
+      if (isPrevLayer) {
         if (pt.kind === 'unexpected_full_miss') {
-          return `<circle class="obs-pt" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4" fill="var(--bad)" fill-opacity="0.92" stroke="var(--surface)" stroke-width="0.8" data-tip="${tipAttr}" tabindex="0"/>`;
+          return `<circle class="obs-pt obs-pt-prev" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.2" fill="var(--surface)" fill-opacity="0.7" stroke="var(--bad)" stroke-width="1.35" stroke-dasharray="2,1.5" stroke-opacity="0.78" data-tip="${tipAttr}" tabindex="0"/>`;
         }
         if (pt.kind === 'boundary_cut') {
           const s = 4.2;
           const p1 = `${cx.toFixed(1)},${(cy - s).toFixed(1)}`;
           const p2 = `${(cx - s * 0.9).toFixed(1)},${(cy + s * 0.75).toFixed(1)}`;
           const p3 = `${(cx + s * 0.9).toFixed(1)},${(cy + s * 0.75).toFixed(1)}`;
-          return `<polygon class="obs-pt" points="${p1} ${p2} ${p3}" fill="var(--warn)" fill-opacity="0.92" stroke="var(--surface)" stroke-width="0.6" data-tip="${tipAttr}" tabindex="0"/>`;
+          return `<polygon class="obs-pt obs-pt-prev" points="${p1} ${p2} ${p3}" fill="var(--surface)" fill-opacity="0.7" stroke="var(--warn)" stroke-width="1.25" stroke-opacity="0.78" data-tip="${tipAttr}" tabindex="0"/>`;
         }
-        if (pt.kind === 'low_hit') {
-          return `<circle class="obs-pt" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="2.6" fill="var(--fg-muted)" fill-opacity="0.55" data-tip="${tipAttr}"/>`;
-        }
-        return `<circle class="obs-pt" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="2.8" fill="var(--ch-uncached)" fill-opacity="0.55" data-tip="${tipAttr}"/>`;
-      })
-      .join('');
+        return `<circle class="obs-pt obs-pt-prev" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.0" fill="none" stroke="#a78bfa" stroke-width="1.3" stroke-opacity="0.68" data-tip="${tipAttr}"/>`;
+      }
 
+      if (pt.kind === 'unexpected_full_miss') {
+        return `<circle class="obs-pt" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4" fill="var(--bad)" fill-opacity="0.92" stroke="var(--surface)" stroke-width="0.8" data-tip="${tipAttr}" tabindex="0"/>`;
+      }
+      if (pt.kind === 'boundary_cut') {
+        const s = 4.2;
+        const p1 = `${cx.toFixed(1)},${(cy - s).toFixed(1)}`;
+        const p2 = `${(cx - s * 0.9).toFixed(1)},${(cy + s * 0.75).toFixed(1)}`;
+        const p3 = `${(cx + s * 0.9).toFixed(1)},${(cy + s * 0.75).toFixed(1)}`;
+        return `<polygon class="obs-pt" points="${p1} ${p2} ${p3}" fill="var(--warn)" fill-opacity="0.92" stroke="var(--surface)" stroke-width="0.6" data-tip="${tipAttr}" tabindex="0"/>`;
+      }
+      if (pt.kind === 'low_hit') {
+        return `<circle class="obs-pt" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="2.6" fill="var(--fg-muted)" fill-opacity="0.55" data-tip="${tipAttr}"/>`;
+      }
+      return `<circle class="obs-pt" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="2.8" fill="var(--ch-uncached)" fill-opacity="0.55" data-tip="${tipAttr}"/>`;
+    };
+
+    const prevPtsSvg = sortedPrevPts.map((pt) => renderScatterPointSvg(pt, true)).join('');
+    const curPtsSvg = sortedCurPts.map((pt) => renderScatterPointSvg(pt, false)).join('');
+
+    const scatterGranSegHtml = `
+      <div class="obs-ctrl-item" data-stop-card>
+        <span class="obs-ctrl-lbl">${esc(t('obs.scatterSliceLbl'))}</span>
+        <div class="seg seg-xs">
+          <button type="button" class="${scatterGran === 'all' ? 'active' : ''}" data-action="set-obs-scatter-gran" data-gran="all">${esc(t('obs.scatterGranAll'))}</button>
+          ${['1h', '5h', '1d']
+            .map(
+              (g) =>
+                `<button type="button" class="${scatterGran === g ? 'active' : ''}" data-action="set-obs-scatter-gran" data-gran="${g}">${esc(t(`obs.gran${g}`))}</button>`
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+
+    const scatterTopBarHtml = `
+      <div class="obs-ctrl-row" data-stop-card>
+        ${renderObsModelSelect(matrix, activeFilter, true)}
+        ${scatterGranSegHtml}
+      </div>
+    `;
+
+    let scatterNavHtml = '';
+    let scatterCmpLegendHtml = '';
+    if (isSliced) {
+      const { slices, curIdx, curSlice, prevSlice } = sliceCtx;
+      if (curSlice) {
+        const curLbl = fmtObsSliceLabel(curSlice.slice, scatterGran, false);
+        const curTurns = num(curSlice.stats?.turns, curSlice.pts.length);
+        const curHit = curSlice.stats?.weightedHitRatio;
+        const canPrev = curIdx > 0;
+        const canNext = curIdx < slices.length - 1;
+        const chipsHtml =
+          slices.length >= 2
+            ? `<div class="obs-scatter-strip" data-stop-card role="listbox" aria-label="${esc(t('obs.scatterSliceLbl'))}">
+                ${slices
+                  .map((item, idx) => {
+                    const isCur = idx === curIdx;
+                    const isCmpPrev = compareActive && idx === curIdx - 1;
+                    const sTurns = num(item.stats?.turns, item.pts.length);
+                    return `<button type="button" role="option" aria-selected="${isCur ? 'true' : 'false'}" class="obs-scatter-chip mono${isCur ? ' active' : ''}${isCmpPrev ? ' is-compare-prev' : ''}" data-action="select-obs-scatter-slice" data-slice-key="${esc(item.slice.key)}" title="${esc(fmtObsSliceLabel(item.slice, scatterGran, false))}">${esc(fmtObsSliceLabel(item.slice, scatterGran, true))} <span class="muted-note">${sTurns}t</span></button>`;
+                  })
+                  .join('')}
+              </div>`
+            : '';
+
+        const fewCtaHtml =
+          slices.length < 2
+            ? (() => {
+                const canJump7d = state.rangeKey === '5h' || state.rangeKey === 'today';
+                const canJump30d = state.rangeKey === '7d';
+                const btnHtml = canJump7d
+                  ? `<button type="button" class="btn-sm" data-action="obs-jump-range" data-range="7d">${esc(t('obs.jumpRange7d'))}</button>`
+                  : canJump30d
+                    ? `<button type="button" class="btn-sm" data-action="obs-jump-range" data-range="30d">${esc(t('obs.jumpRange30d'))}</button>`
+                    : '';
+                return `<div class="obs-notice-row"><span class="muted-note">${esc(t('obs.scatterFewSlices', { n: slices.length }))}</span>${btnHtml}</div>`;
+              })()
+            : '';
+
+        scatterNavHtml = `
+          <div class="obs-scatter-nav" data-stop-card>
+            <div class="obs-scatter-stepper">
+              <button type="button" class="obs-scatter-step-btn" data-action="step-obs-scatter" data-dir="-1" aria-label="${esc(t('obs.scatterPrevBtn'))}" title="${esc(t('obs.scatterPrevBtn'))}" ${canPrev ? '' : 'disabled'}>‹</button>
+              <span class="obs-scatter-cur-lbl mono num">
+                <span>${esc(curLbl)}</span>
+                <span class="muted-note">· ${curTurns}t${curHit != null ? ` · ${fmtPct(curHit, 1)}` : ''} (${curIdx + 1}/${slices.length})</span>
+              </span>
+              <button type="button" class="obs-scatter-step-btn" data-action="step-obs-scatter" data-dir="1" aria-label="${esc(t('obs.scatterNextBtn'))}" title="${esc(t('obs.scatterNextBtn'))}" ${canNext ? '' : 'disabled'}>›</button>
+            </div>
+            <button type="button" class="sort-btn${compareActive ? ' active' : ''}" data-action="toggle-obs-scatter-compare" aria-pressed="${compareActive ? 'true' : 'false'}" ${canPrev ? '' : 'disabled'}>${esc(t('obs.scatterComparePrev'))}</button>
+          </div>
+          ${chipsHtml}
+          ${fewCtaHtml}
+        `;
+
+        if (compareActive && prevSlice) {
+          const prevLbl = fmtObsSliceLabel(prevSlice.slice, scatterGran, true);
+          const curShort = fmtObsSliceLabel(curSlice.slice, scatterGran, true);
+          const prevTurns = num(prevSlice.stats?.turns, prevSlice.pts.length);
+          const prevHit = prevSlice.stats?.weightedHitRatio;
+          let deltaBadge = '';
+          if (curHit != null && prevHit != null) {
+            const dpp = (curHit - prevHit) * 100;
+            const dCls = dpp >= 0.5 ? 'ok' : dpp <= -0.5 ? 'bad' : 'muted-note';
+            deltaBadge = `<strong class="mono num ${dCls}">${dpp >= 0 ? '+' : ''}${dpp.toFixed(1)}pp</strong>`;
+          }
+          scatterCmpLegendHtml = `
+            <div class="obs-scatter-cmp-bar num">
+              <span class="legend-item"><span class="legend-swatch" style="background:var(--ch-uncached);border-radius:50%"></span>${esc(t('obs.scatterCurTag'))} <span class="mono">${esc(curShort)}</span> (${curTurns}t${curHit != null ? ` · ${fmtPct(curHit, 1)}` : ''})</span>
+              <span class="legend-item"><span class="legend-swatch obs-swatch-hollow"></span>${esc(t('obs.scatterPrevTag'))} <span class="mono">${esc(prevLbl)}</span> (${prevTurns}t${prevHit != null ? ` · ${fmtPct(prevHit, 1)}` : ''})</span>
+              ${deltaBadge}
+            </div>
+          `;
+        }
+      } else {
+        const canJump7d = state.rangeKey === '5h' || state.rangeKey === 'today';
+        const canJump30d = state.rangeKey === '7d';
+        const btnHtml = canJump7d
+          ? `<button type="button" class="btn-sm" data-action="obs-jump-range" data-range="7d">${esc(t('obs.jumpRange7d'))}</button>`
+          : canJump30d
+            ? `<button type="button" class="btn-sm" data-action="obs-jump-range" data-range="30d">${esc(t('obs.jumpRange30d'))}</button>`
+            : '';
+        scatterNavHtml = `<div class="obs-notice-row"><span class="muted-note">${esc(t('obs.scatterFewSlices', { n: 0 }))}</span>${btnHtml}</div>`;
+      }
+    }
+
+    const totalPlotted = sortedCurPts.length + sortedPrevPts.length;
     const scatterHtml = `
       <div class="obs-section">
         <div class="obs-section-head">
@@ -5685,12 +6068,15 @@
           </div>
         </div>
         <div class="obs-scatter-box">
-          ${renderObsModelSelect(matrix, activeFilter)}
+          ${scatterTopBarHtml}
+          ${scatterNavHtml}
+          ${scatterCmpLegendHtml}
           ${
-            sortedPts.length > 0
+            totalPlotted > 0
               ? `<svg class="obs-scatter-svg" viewBox="0 0 ${W} ${H}" aria-label="${esc(t('obs.scatterAria'))}">
                   ${gridSvg}
-                  ${ptsSvg}
+                  ${prevPtsSvg}
+                  ${curPtsSvg}
                 </svg>`
               : `<div class="muted-note">${esc(t('obs.noScatterPoints'))}</div>`
           }
@@ -5733,7 +6119,7 @@
                       <span class="num mono" style="color:var(--bad);font-weight:600">-${fmtUsd(a.penaltyUsd)} <span class="muted-note" style="font-weight:400">(${fmtTokens(a.wastedTokens)} tok)</span></span>
                     </div>
                     <div class="obs-anomaly-sub num muted-note">
-                      <span>Idle ${fmtDurationMs(a.idleGapMs)} / Start ${fmtDurationMs(a.startGapMs)}</span>
+                      <span>${esc(t('obs.tipIdleGap'))} ${fmtDurationMs(a.idleGapMs)} / ${esc(t('obs.tipStartGap'))} ${fmtDurationMs(a.startGapMs)}</span>
                       <span class="mono" style="color:var(--fg-2)">${seqStr}</span>
                       <span class="mono truncate" title="${esc(reqRaw)}">${esc(reqShort)}</span>
                     </div>
@@ -6799,28 +7185,32 @@
                 : t('quota.cycleExpiredNew', { usd: fmtUsd(s.cycleSpendUsd) });
             const infSpanHtml =
               s.cycleWindowStart != null && s.cycleResetAt != null
-                ? `<div class="quota-cycle-span num mono">${esc(
+                ? `<span class="quota-cycle-span num mono">${esc(
                     t('quota.cycleWindowInferred', {
                       start: fmtTimeShort(s.cycleWindowStart),
                       end: fmtTimeShort(s.cycleResetAt),
                     })
-                  )}</div>`
+                  )}</span>`
                 : '';
             const prevRefHtml =
               s.previousCycleEstimation?.estimatedPoolUsd != null
-                ? `<div class="quota-ref-note num mono">${esc(
+                ? `<span class="quota-ref-note num mono">${esc(
                     t('quota.prevCycleRef', { usd: fmtUsd(s.previousCycleEstimation.estimatedPoolUsd) })
-                  )}</div>`
+                  )}</span>`
                 : '';
             return `
               <div class="quota-pool-card">
                 <div class="quota-pool-top">
-                  <span class="pill accent">${esc(poolLabel(s.pool))} · ${esc(s.windowType)}</span>
-                  <span class="pill warn">${esc(t('quota.statusNewCycle'))}</span>
+                  <div class="quota-pool-top-left">
+                    <span class="pill accent">${esc(poolLabel(s.pool))} · ${esc(s.windowType)}</span>
+                    <span class="pill warn">${esc(t('quota.statusNewCycle'))}</span>
+                  </div>
+                  ${prevRefHtml}
                 </div>
-                <div class="quota-sub num" style="color:var(--fg-2);font-weight:500">${esc(expStatus)}</div>
-                ${infSpanHtml}
-                ${prevRefHtml}
+                <div class="quota-meta-row num mono">
+                  <span class="quota-spend-inline" style="color:var(--fg-2);font-weight:500">${esc(expStatus)}</span>
+                  ${infSpanHtml}
+                </div>
               </div>
             `;
           }
@@ -6850,7 +7240,7 @@
 
           const cycleSpanHtml =
             s.cycleWindowStart != null && s.cycleResetAt != null
-              ? `<div class="quota-cycle-span num mono">${esc(
+              ? `<span class="quota-cycle-span num mono">${esc(
                   t(s.cycleInferred ? 'quota.cycleWindowInferred' : 'quota.cycleWindow', {
                     start: fmtTimeShort(s.cycleWindowStart),
                     end:
@@ -6861,28 +7251,43 @@
                         ? `${fmtTimeShort(s.cycleResetEarliest)}~${fmtTimeShort(s.cycleResetLatest)}`
                         : fmtTimeShort(s.cycleResetAt),
                   })
-                )}</div>`
+                )}</span>`
               : '';
 
-          const cycleSpendLine =
-            s.cycleSpendUsd != null && s.cycleWindowStart != null
-              ? `<div class="quota-sub num">${esc(t('quota.cycleTotalSpend', { usd: fmtUsd(s.cycleSpendUsd) }))}</div>`
-              : '';
+          const hasCycleSpend = s.cycleSpendUsd != null && s.cycleWindowStart != null;
+          const tailUsd = num(s.spendSinceLastUsd, 0);
+          let spendText = '';
+          let spendTip = '';
+          if (hasCycleSpend) {
+            const cycUsd = num(s.cycleSpendUsd, 0);
+            const showTailSuffix = tailUsd >= 0.005 && Math.abs(tailUsd - cycUsd) >= 0.005;
+            spendText = showTailSuffix
+              ? `${t('quota.cycleTotalSpend', { usd: fmtUsd(cycUsd) })} (${t('quota.sinceAnchorShort', { usd: fmtUsd(tailUsd) })})`
+              : t('quota.cycleTotalSpend', { usd: fmtUsd(cycUsd) });
+            spendTip = t('quota.spendBreakdownTip', { cycle: fmtUsd(cycUsd), since: fmtUsd(tailUsd) });
+          } else {
+            spendText = t('quota.spentSince', { usd: fmtUsd(tailUsd) });
+          }
 
-          const badgesRow = `${paceBadge}${bootBadge}${conflictBadge}`;
           return `
             <div class="quota-pool-card">
               <div class="quota-pool-top">
-                <span class="pill accent">${esc(poolLabel(s.pool))} · ${esc(s.windowType)}</span>
-                <span class="muted-note num" style="font-size:10.5px">${fmtRelTime(capAt)}</span>
+                <div class="quota-pool-top-left">
+                  <span class="pill accent">${esc(poolLabel(s.pool))} · ${esc(s.windowType)}</span>
+                  ${bootBadge}
+                  ${conflictBadge}
+                </div>
+                <span class="muted-note num" style="font-size:10.5px;flex:none">${fmtRelTime(capAt)}</span>
               </div>
-              <div class="quota-pct num mono">${esc(mode === 'used' ? t('quota.used') : t('quota.remaining'))} ${fmtPctDirect(shownPct, step)}</div>
-              <div class="quota-sub num">
-                ${projShown != null ? esc(t('quota.projectedNow', { pct: fmtPctDirect(projShown, 0.1) })) : esc(t('quota.spentSince', { usd: fmtUsd(s.spendSinceLastUsd) }))}
+              <div class="quota-hero-row">
+                <span class="quota-pct num mono">${esc(mode === 'used' ? t('quota.used') : t('quota.remaining'))} ${fmtPctDirect(shownPct, step)}</span>
+                ${paceBadge}
+                ${projShown != null ? `<span class="quota-proj num mono">${esc(t('quota.projectedNow', { pct: fmtPctDirect(projShown, 0.1) }))}</span>` : ''}
               </div>
-              ${cycleSpendLine}
-              ${cycleSpanHtml}
-              ${badgesRow ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${badgesRow}</div>` : ''}
+              <div class="quota-meta-row num mono">
+                <span class="quota-spend-inline"${spendTip ? ` title="${esc(spendTip)}"` : ''}>${esc(spendText)}</span>
+                ${cycleSpanHtml}
+              </div>
             </div>
           `;
         })
@@ -7153,7 +7558,12 @@
                         ? `<div class="est-total num mono" style="opacity:0.78">~${fmtUsd(e.estimatedPoolUsd)} <span class="muted-note" style="font-size:11px;font-weight:400">(${esc(st.text)})</span></div>`
                         : ''
                     }
-                    <div class="muted-note num">${esc(t('quota.calDesc', { du: deltaPct.toFixed(2), seg: num(e.segmentsUsed), usd: fmtUsd(e.cycleSpendUsd ?? e.windowSpendUsd) }))}</div>
+                    <div class="est-stat-row num mono">
+                      <span class="est-stat-chip">${esc(t('quota.calObservedDelta', { du: deltaPct.toFixed(2) }))}</span>
+                      <span class="est-stat-chip">${esc(t('quota.calSegCount', { seg: num(e.segmentsUsed) }))}</span>
+                      <span class="est-stat-chip">${esc(t('quota.cycleTotalSpend', { usd: fmtUsd(e.cycleSpendUsd ?? e.windowSpendUsd) }))}</span>
+                    </div>
+                    <div class="muted-note" style="font-size:11px;line-height:1.4">${esc(t('quota.calNextHint'))}</div>
                   `
                   : `
                     <div class="est-total num mono">~${fmtUsd(e.estimatedPoolUsd)} <span class="muted-note" style="font-size:11px;font-weight:400">${esc(ciText)}${!isBoot && activeSubset !== 'base' ? ` · ${esc(t('quota.mixEqHint'))}` : ''}</span></div>
@@ -7688,32 +8098,53 @@
           )}</div>`
         : '';
 
-    const lockedReasons = factorDefs
-      .map((fd) => ({ key: fd.key, obj: factorsMeta[fd.key] }))
-      .filter((x) => x.obj && !x.obj.eligible && (x.obj.reasonCode || x.obj.reason));
-
-    const exploratoryReasons = factorDefs
-      .map((fd) => ({ key: fd.key, obj: factorsMeta[fd.key] }))
-      .filter((x) => x.obj && x.obj.eligible && x.obj.exploratory && (x.obj.autoReasonCode || x.obj.autoReason));
-
-    const hintParts = [];
-    if (lockedReasons.length) {
-      hintParts.push(
-        lockedReasons
-          .map((x) => `${x.key}: ${formatCalibReason(x.obj.reasonCode, x.obj.reasonParams, x.obj.reason)}`)
-          .join(' · ')
-      );
+    function formatCalibFactorStatusTag(key, fMeta) {
+      const shortName = t(`quota.factorShort${key}`);
+      const obj = fMeta || {};
+      const p = obj.reasonParams && typeof obj.reasonParams === 'object' ? obj.reasonParams : {};
+      if (!obj.eligible) {
+        let shortVal = t('quota.tagLocked');
+        switch (obj.reasonCode) {
+          case 'm_single_model':
+            shortVal = t('quota.tagSingleModel');
+            break;
+          case 'm_low_share':
+            shortVal = t('quota.tagLowShare', { minPct: p.minPct ?? 5 });
+            break;
+          case 'm_need_segs':
+          case 'c_need_segs':
+          case 'o_need_segs':
+            shortVal = t('quota.tagNeedSegs', { cur: p.cur ?? 0, req: p.req ?? 3 });
+            break;
+          case 'm_low_std':
+          case 'c_low_std':
+          case 'o_low_std':
+            shortVal = t('quota.tagLowVar');
+            break;
+          case 'need_anchors':
+            shortVal = t('quota.tagNeedAnchors');
+            break;
+          default:
+            break;
+        }
+        const tip = formatCalibReason(obj.reasonCode, obj.reasonParams, obj.reason) || t('quota.subsetIneligible');
+        return `<span class="calib-status-tag is-locked num" data-tip="${esc(`${shortName}\n${tip}`)}" tabindex="0"><strong>${esc(shortName)}</strong><span>${esc(shortVal)}</span></span>`;
+      }
+      if (obj.exploratory) {
+        const reason = formatCalibReason(obj.autoReasonCode, obj.autoReasonParams, obj.autoReason) || t('quota.subsetIneligible');
+        const tip = t('quota.exploreOnlyHint', { reason });
+        return `<span class="calib-status-tag is-explore num" data-tip="${esc(`${shortName}\n${tip}`)}" tabindex="0"><strong>${esc(shortName)}</strong><span>${esc(t('quota.tagExplore'))}</span></span>`;
+      }
+      return `<span class="calib-status-tag is-ready num" data-tip="${esc(`${shortName}\n${t('quota.allFactorsUnlocked')}`)}" tabindex="0"><strong>${esc(shortName)}</strong><span>${esc(t('quota.tagReady'))}</span></span>`;
     }
-    if (exploratoryReasons.length) {
-      hintParts.push(
-        t('quota.exploreOnlyHint', {
-          list: exploratoryReasons
-            .map((x) => `${x.key} (${formatCalibReason(x.obj.autoReasonCode, x.obj.autoReasonParams, x.obj.autoReason)})`)
-            .join(' · ')
-        })
-      );
-    }
-    const unlockHint = hintParts.length ? hintParts.join(' · ') : t('quota.allFactorsUnlocked');
+
+    const allReady = factorDefs.every((fd) => {
+      const m = factorsMeta[fd.key];
+      return m && m.eligible && !m.exploratory;
+    });
+    const statusTagsHtml = allReady
+      ? `<div class="calib-status-tags"><span class="calib-status-tag is-ready" data-tip="${esc(t('quota.allFactorsUnlocked'))}" tabindex="0">✓ ${esc(t('quota.tagAllReady'))}</span></div>`
+      : `<div class="calib-status-tags">${factorDefs.map((fd) => formatCalibFactorStatusTag(fd.key, factorsMeta[fd.key])).join('')}</div>`;
 
     return `
       <div class="calib-controls-wrap">
@@ -7724,7 +8155,7 @@
           <div class="calib-factors-group">${chipsHtml}</div>
         </div>
         ${fallbackWarn}
-        <div class="calib-unlock-hint">${esc(unlockHint)}</div>
+        ${statusTagsHtml}
       </div>
     `;
   }
@@ -8610,6 +9041,7 @@
 
     dom.modulesGrid.innerHTML = cardsHtml;
     syncPinnedObsPopover();
+    syncObsScatterStripScroll();
   }
 
   // =========================================================================
@@ -10045,6 +10477,7 @@
     if (!r) return;
     state.userChangedRange = true;
     state.rangeKey = r;
+    state.obsScatterSliceKey = '';
     state.reqSpeed.model = 'all';
     state.reqSpeed.page = 1;
     state.reqSpeed.expandedKey = '';
@@ -10068,6 +10501,7 @@
   dom.btnApplyCustom.addEventListener('click', () => {
     state.customFrom = dom.customFrom.value;
     state.customTo = dom.customTo.value;
+    state.obsScatterSliceKey = '';
     state.reqSpeed.model = 'all';
     state.reqSpeed.page = 1;
     state.reqSpeed.expandedKey = '';
@@ -10264,6 +10698,7 @@
         state.obsModelFilter = actionEl.dataset.value || 'all';
         state.obsSelectedSliceKey = '';
         state.obsCompareKeys = [];
+        state.obsScatterSliceKey = '';
         renderGrid();
         return;
       }
@@ -10664,6 +11099,58 @@
         return;
       }
 
+      if (action === 'set-obs-scatter-gran') {
+        e.stopPropagation();
+        const g = actionEl.dataset.gran;
+        if (!['all', '1h', '5h', '1d'].includes(g)) return;
+        state.obsScatterGran = g;
+        state.obsScatterSliceKey = '';
+        renderGrid();
+        return;
+      }
+
+      if (action === 'step-obs-scatter') {
+        e.stopPropagation();
+        const dir = Number(actionEl.dataset.dir) < 0 ? -1 : 1;
+        const co = state.analytics?.cacheObservatory;
+        const gran = ['1h', '5h', '1d'].includes(state.obsScatterGran) ? state.obsScatterGran : 'all';
+        if (!co || gran === 'all') return;
+        const activeFilter = getActiveObsModelFilter(co);
+        const scatterAll = Array.isArray(co.scatterPoints) ? co.scatterPoints : [];
+        const filteredPts = scatterAll.filter(
+          (pt) =>
+            pt &&
+            pt.idleGapMs != null &&
+            Number.isFinite(Number(pt.idleGapMs)) &&
+            (activeFilter === 'all' || pt.modelId === activeFilter)
+        );
+        const { slices, curIdx } = resolveObsScatterSlices(co, filteredPts, gran, activeFilter);
+        if (slices.length === 0) return;
+        const nextIdx = clamp(curIdx + dir, 0, slices.length - 1);
+        if (nextIdx !== curIdx) {
+          state.obsScatterSliceKey = slices[nextIdx].slice.key;
+          renderGrid();
+        }
+        return;
+      }
+
+      if (action === 'select-obs-scatter-slice') {
+        e.stopPropagation();
+        const key = actionEl.dataset.sliceKey || '';
+        if (key) {
+          state.obsScatterSliceKey = key;
+          renderGrid();
+        }
+        return;
+      }
+
+      if (action === 'toggle-obs-scatter-compare') {
+        e.stopPropagation();
+        state.obsScatterComparePrev = !state.obsScatterComparePrev;
+        renderGrid();
+        return;
+      }
+
       if (action === 'set-obs-view') {
         e.stopPropagation();
         const v = actionEl.dataset.view;
@@ -10721,6 +11208,7 @@
         state.obsTimeGran = 'auto';
         state.obsSelectedSliceKey = '';
         state.obsCompareKeys = [];
+        state.obsScatterSliceKey = '';
         renderHeader();
         refreshAll(true);
         return;
@@ -10828,6 +11316,7 @@
         state.obsModelFilter = actionEl.dataset.model || 'all';
         state.obsSelectedSliceKey = '';
         state.obsCompareKeys = [];
+        state.obsScatterSliceKey = '';
         renderGrid();
         return;
       }
@@ -11179,6 +11668,7 @@
       state.obsModelFilter = tgt.value || 'all';
       state.obsSelectedSliceKey = '';
       state.obsCompareKeys = [];
+      state.obsScatterSliceKey = '';
       renderGrid();
     } else if (tgt.dataset?.action === 'req-filter-model') {
       state.reqSpeed.model = tgt.value || 'all';
@@ -11290,6 +11780,20 @@
       head.click();
     }
   });
+
+  // Smooth horizontal wheel scroll inside scatter slice chip strip
+  dom.modulesGrid.addEventListener(
+    'wheel',
+    (e) => {
+      const strip = e.target.closest?.('.obs-scatter-strip');
+      if (!strip || strip.scrollWidth <= strip.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        strip.scrollLeft += e.deltaY;
+      }
+    },
+    { passive: false }
+  );
 
   // Settings Drawer Delegation
   dom.settingsBody.addEventListener('click', async (e) => {
@@ -11561,6 +12065,7 @@
     if (action === 'toggle-acc-add') {
       if (isReadOnlyMode()) return;
       state.accSettings.addOpen = true;
+      state.accSettings.addColor = pickUnusedAccountColor();
       state.accSettings.error = '';
       state.accSettings.msg = '';
       renderSettings();
@@ -11874,8 +12379,7 @@
         as.addName = '';
         as.addNote = '';
         as.renameDefaultTo = '';
-        const nextIdx = (state.accountsState?.accounts?.length || 1) % ACCOUNT_PALETTE.length;
-        as.addColor = ACCOUNT_PALETTE[nextIdx];
+        as.addColor = pickUnusedAccountColor();
         as.msg = t('accounts.savedMsg');
         renderAll();
         await refreshAll(true);

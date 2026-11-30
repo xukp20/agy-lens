@@ -40,6 +40,37 @@ export function normalizeAccountColor(raw, fallbackIdx = 0) {
   return ACCOUNT_COLORS[Math.abs(Number(fallbackIdx) || 0) % ACCOUNT_COLORS.length];
 }
 
+export function pickUnusedAccountColor(accounts = []) {
+  const list = Array.isArray(accounts) ? accounts : [];
+  const allUsed = new Set();
+  const activeCounts = new Map();
+  for (const hex of ACCOUNT_COLORS) activeCounts.set(hex.toLowerCase(), 0);
+  for (const a of list) {
+    const c = String(a?.color || '').trim().toLowerCase();
+    if (!c) continue;
+    allUsed.add(c);
+    if (a?.archivedAt == null && a?.archived_at == null) {
+      if (activeCounts.has(c)) activeCounts.set(c, activeCounts.get(c) + 1);
+    }
+  }
+  for (const hex of ACCOUNT_COLORS) {
+    if (!allUsed.has(hex.toLowerCase())) return hex;
+  }
+  for (const hex of ACCOUNT_COLORS) {
+    if ((activeCounts.get(hex.toLowerCase()) || 0) === 0) return hex;
+  }
+  let best = ACCOUNT_COLORS[0];
+  let bestCnt = Infinity;
+  for (const hex of ACCOUNT_COLORS) {
+    const cnt = activeCounts.get(hex.toLowerCase()) || 0;
+    if (cnt < bestCnt) {
+      bestCnt = cnt;
+      best = hex;
+    }
+  }
+  return best;
+}
+
 export function normalizeAccountIdFilter(raw) {
   const s = String(raw || 'all').trim();
   if (!s || s.toLowerCase() === 'all') return 'all';
@@ -458,14 +489,18 @@ export function createAccount(db, payload = {}, nowMs = Date.now()) {
   const name = String(payload.name || '').trim().slice(0, 48);
   if (!name) throw new Error('Account name is required');
 
-  const existingCount = Number(db.prepare('SELECT COUNT(*) as cnt FROM accounts').get()?.cnt || 0);
   const id = `acc_${randomBytes(4).toString('hex')}`;
-  const color = normalizeAccountColor(payload.color, existingCount);
+  const rawColor = String(payload.color || '').trim();
   const note = String(payload.note || '').trim().slice(0, 160);
   const renameDefaultTo = String(payload.renameDefaultTo || '').trim().slice(0, 48);
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    const existingRows = db.prepare('SELECT color, archived_at FROM accounts').all();
+    const existingCount = existingRows.length;
+    const color = /^#[0-9a-f]{3,8}$/i.test(rawColor)
+      ? rawColor
+      : pickUnusedAccountColor(existingRows);
     if (renameDefaultTo) {
       db.prepare('UPDATE accounts SET name = ? WHERE id = ?').run(renameDefaultTo, DEFAULT_ACCOUNT_ID);
     }
