@@ -1228,14 +1228,16 @@ button { cursor: pointer; }
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 .obs-scatter-stepper {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  overflow: hidden;
 }
 .obs-scatter-step-btn {
   display: inline-flex;
@@ -1269,6 +1271,23 @@ button { cursor: pointer; }
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  flex: 0 1 auto;
+}
+.obs-scatter-cur-meta {
+  font-size: 9.5px;
+  color: var(--fg-muted);
+  font-weight: 400;
+  margin-left: 3px;
+}
+.obs-scatter-cmp-btn {
+  flex: none;
+  white-space: nowrap;
+  height: 22px;
+  padding: 0 7px;
+  font-size: 10px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
 }
 .obs-scatter-strip {
   position: relative;
@@ -1296,6 +1315,10 @@ button { cursor: pointer; }
   cursor: pointer;
   white-space: nowrap;
   transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+.obs-scatter-chip-cnt {
+  font-size: 9px;
+  color: var(--fg-muted);
 }
 .obs-scatter-chip:hover {
   border-color: var(--accent);
@@ -1331,6 +1354,7 @@ button { cursor: pointer; }
   box-sizing: border-box;
 }
 .obs-axis-label { font-size: 9px; fill: var(--fg-muted); }
+.obs-axis-avg { font-size: 8.2px; font-weight: 600; fill: var(--fg-2); }
 .obs-pt { cursor: pointer; transition: opacity 0.1s ease; }
 .obs-pt:hover { opacity: 1 !important; stroke: var(--fg); stroke-width: 1.2px; }
 

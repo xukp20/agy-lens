@@ -4642,7 +4642,7 @@
 
     const W = 480;
     const H = 132;
-    const padL = 38;
+    const padL = 52;
     const padR = 10;
     const padT = 10;
     const padB = 20;
@@ -4657,32 +4657,35 @@
     const yForTok = (tok) => baseY - (clamp(num(tok, 0), 0, niceMax) / niceMax) * plotH;
     const cxForIdx = (i) => padL + i * slotW + slotW / 2;
 
+    // Average context reference line (label placed on left Y-axis to never collide with bars)
+    const hasAvg = n >= 4 && avgTot > 0 && avgTot < niceMax * 0.96;
+    const yAvg = hasAvg ? yForTok(avgTot) : null;
+    const showAvgLbl = Boolean(hasAvg && yAvg >= padT + 10 && yAvg <= baseY - 10);
+    const yMid = yForTok(niceMax / 2);
+    const hideMidLbl = showAvgLbl && Math.abs(yMid - yAvg) < 11;
+
     // Horizontal grid lines + Y-axis labels (styled like log scatter plot)
     const yTicks = [
-      { v: niceMax, label: fmtTokens(niceMax), dashed: true },
-      { v: niceMax / 2, label: fmtTokens(niceMax / 2), dashed: true },
-      { v: 0, label: '0', dashed: false }
+      { v: niceMax, label: fmtTokens(niceMax), dashed: true, showLbl: true },
+      { v: niceMax / 2, label: fmtTokens(niceMax / 2), dashed: true, showLbl: !hideMidLbl },
+      { v: 0, label: '0', dashed: false, showLbl: true }
     ];
     const gridSvg = yTicks
       .map((tk) => {
         const y = yForTok(tk.v);
         return `
           <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--line)" stroke-width="1"${tk.dashed ? ' stroke-dasharray="2,2"' : ''}/>
-          <text class="obs-axis-label mono" x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end">${esc(tk.label)}</text>
+          ${tk.showLbl ? `<text class="obs-axis-label mono" x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end">${esc(tk.label)}</text>` : ''}
         `;
       })
       .join('');
 
-    // Subtle average context reference line
-    let avgLineSvg = '';
-    if (n >= 4 && avgTot > 0 && avgTot < niceMax * 0.96) {
-      const yAvg = yForTok(avgTot);
-      const showAvgLbl = yAvg >= padT + 10 && yAvg <= baseY - 10;
-      avgLineSvg = `
-        <line x1="${padL}" y1="${yAvg.toFixed(1)}" x2="${W - padR}" y2="${yAvg.toFixed(1)}" stroke="var(--fg-muted)" stroke-width="0.9" stroke-dasharray="4,3" stroke-opacity="0.55"/>
-        ${showAvgLbl ? `<text class="obs-axis-label mono" x="${W - padR - 2}" y="${(yAvg - 3).toFixed(1)}" text-anchor="end" fill-opacity="0.85">avg ${esc(fmtTokens(avgTot))}</text>` : ''}
-      `;
-    }
+    const avgLineSvg = hasAvg
+      ? `
+        <line x1="${padL}" y1="${yAvg.toFixed(1)}" x2="${W - padR}" y2="${yAvg.toFixed(1)}" stroke="var(--fg-muted)" stroke-width="0.9" stroke-dasharray="4,3" stroke-opacity="0.6" pointer-events="none"/>
+        ${showAvgLbl ? `<text class="obs-axis-label obs-axis-avg mono" x="${padL - 5}" y="${(yAvg + 3).toFixed(1)}" text-anchor="end">avg ${esc(fmtTokens(avgTot))}</text>` : ''}
+      `
+      : '';
 
     // Select collision-free X-axis tick indices with compact prefix elision
     const minTickPx = 30;
@@ -4782,8 +4785,8 @@
           <svg class="svg-chart" viewBox="0 0 ${W} ${H}" aria-label="${esc(t('cache.chartAria'))}">
             <defs>${clipDefs.join('')}</defs>
             ${gridSvg}
-            ${avgLineSvg}
             ${bars}
+            ${avgLineSvg}
           </svg>
         </div>
       </div>
@@ -5988,7 +5991,7 @@
                     const isCur = idx === curIdx;
                     const isCmpPrev = compareActive && idx === curIdx - 1;
                     const sTurns = num(item.stats?.turns, item.pts.length);
-                    return `<button type="button" role="option" aria-selected="${isCur ? 'true' : 'false'}" class="obs-scatter-chip mono${isCur ? ' active' : ''}${isCmpPrev ? ' is-compare-prev' : ''}" data-action="select-obs-scatter-slice" data-slice-key="${esc(item.slice.key)}" title="${esc(fmtObsSliceLabel(item.slice, scatterGran, false))}">${esc(fmtObsSliceLabel(item.slice, scatterGran, true))} <span class="muted-note">${sTurns}t</span></button>`;
+                    return `<button type="button" role="option" aria-selected="${isCur ? 'true' : 'false'}" class="obs-scatter-chip mono${isCur ? ' active' : ''}${isCmpPrev ? ' is-compare-prev' : ''}" data-action="select-obs-scatter-slice" data-slice-key="${esc(item.slice.key)}" title="${esc(fmtObsSliceLabel(item.slice, scatterGran, false))}">${esc(fmtObsSliceLabel(item.slice, scatterGran, true))} <span class="obs-scatter-chip-cnt">${sTurns}t</span></button>`;
                   })
                   .join('')}
               </div>`
@@ -6008,17 +6011,18 @@
               })()
             : '';
 
+        const curMetaText = `· ${curTurns}t${curHit != null ? ` · ${fmtPct(curHit, 1)}` : ''} (${curIdx + 1}/${slices.length})`;
         scatterNavHtml = `
           <div class="obs-scatter-nav" data-stop-card>
             <div class="obs-scatter-stepper">
               <button type="button" class="obs-scatter-step-btn" data-action="step-obs-scatter" data-dir="-1" aria-label="${esc(t('obs.scatterPrevBtn'))}" title="${esc(t('obs.scatterPrevBtn'))}" ${canPrev ? '' : 'disabled'}>‹</button>
-              <span class="obs-scatter-cur-lbl mono num">
+              <span class="obs-scatter-cur-lbl mono num" title="${esc(`${curLbl} ${curMetaText}`)}">
                 <span>${esc(curLbl)}</span>
-                <span class="muted-note">· ${curTurns}t${curHit != null ? ` · ${fmtPct(curHit, 1)}` : ''} (${curIdx + 1}/${slices.length})</span>
+                <span class="obs-scatter-cur-meta">${esc(curMetaText)}</span>
               </span>
               <button type="button" class="obs-scatter-step-btn" data-action="step-obs-scatter" data-dir="1" aria-label="${esc(t('obs.scatterNextBtn'))}" title="${esc(t('obs.scatterNextBtn'))}" ${canNext ? '' : 'disabled'}>›</button>
             </div>
-            <button type="button" class="sort-btn${compareActive ? ' active' : ''}" data-action="toggle-obs-scatter-compare" aria-pressed="${compareActive ? 'true' : 'false'}" ${canPrev ? '' : 'disabled'}>${esc(t('obs.scatterComparePrev'))}</button>
+            <button type="button" class="sort-btn obs-scatter-cmp-btn${compareActive ? ' active' : ''}" data-action="toggle-obs-scatter-compare" aria-pressed="${compareActive ? 'true' : 'false'}" ${canPrev ? '' : 'disabled'}>${esc(t('obs.scatterComparePrev'))}</button>
           </div>
           ${chipsHtml}
           ${fewCtaHtml}
