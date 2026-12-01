@@ -371,6 +371,7 @@ function createSettingsUi(ctx) {
 
     const resolveMini7dInfo = (s) => {
       const mode = state.config.quotaDisplayMode === 'used' ? 'used' : 'remaining';
+      const fmtIntPct = (v) => `${Math.round(Math.max(0, Math.min(100, Number(v))))}%`;
       if (s.cycleExpired && s.cycleState === 'awaiting_activity') {
         const shown = mode === 'used' ? 0 : 100;
         return {
@@ -378,7 +379,8 @@ function createSettingsUi(ctx) {
           shown,
           health: 'ok',
           isReset: true,
-          pctText: fmtPctDirect(shown, 1),
+          pctText: fmtIntPct(shown),
+          tipPctText: fmtPctDirect(shown, 1),
           resetLbl: t('quota.statusReset'),
           tipDetail: s.officialResetAt
             ? t('quota.trackOfficialResetTip', { time: fmtTimeShort(s.officialResetAt) })
@@ -402,7 +404,8 @@ function createSettingsUi(ctx) {
           shown,
           health,
           isReset: !s.cycleResetAt,
-          pctText: shown != null ? fmtPctDirect(shown, 1) : '—',
+          pctText: shown != null ? fmtIntPct(shown) : '—',
+          tipPctText: shown != null ? fmtPctDirect(shown, 0.1) : '—',
           resetLbl,
           tipDetail: s.cycleResetAt ? t('quota.resetAt', { time: fmtMiniResetTs(s.cycleResetAt) }) : t('quota.statusReset'),
         };
@@ -420,35 +423,42 @@ function createSettingsUi(ctx) {
         shown,
         health,
         isReset: false,
-        pctText: fmtPctDirect(shown, 1),
+        pctText: fmtIntPct(shown),
+        tipPctText: fmtPctDirect(shown, s.latestAnchor?.precisionStep ?? 0.1),
         resetLbl,
         tipDetail: resetLbl ? t('quota.resetAt', { time: resetLbl }) : '',
       };
     };
 
     const renderAccountMiniQuota = (accId, isArchived) => {
-      if (isArchived) return '';
+      if (isArchived) return '<span class="acc-mini-quota-slot"></span>';
       const sums = getSummariesForAcc(accId);
       const s7g = sums.find((s) => s.pool === 'gemini' && s.windowType === '7d' && s.latestAnchor != null) || null;
       const s7p = sums.find((s) => s.pool === '3p' && s.windowType === '7d' && s.latestAnchor != null) || null;
       const prim = s7g || s7p;
-      if (!prim) return '';
+      if (!prim) return '<span class="acc-mini-quota-slot"></span>';
       const info = resolveMini7dInfo(prim);
       const barW = info.shown != null ? Math.max(0, Math.min(100, info.shown)) : 0;
       const tipLines = [];
       for (const s of [s7g, s7p].filter(Boolean)) {
         const it = resolveMini7dInfo(s);
         const modeLbl = state.config.quotaDisplayMode === 'used' ? t('quota.used') : t('quota.remaining');
-        tipLines.push(`${poolLabel(s.pool)} 7d · ${modeLbl} ${it.pctText}${it.tipDetail ? ` · ${it.tipDetail}` : ''}`);
+        tipLines.push(`${poolLabel(s.pool)} 7d · ${modeLbl} ${it.tipPctText}${it.tipDetail ? ` · ${it.tipDetail}` : ''}`);
       }
       return `
         <span class="acc-mini-quota num" data-tip="${esc(tipLines.join('\n'))}" data-tip-anchor="1">
           <span class="acc-mini-bar"><span class="acc-mini-fill ${info.health}" style="width:${barW.toFixed(1)}%"></span></span>
           <span class="acc-mini-pct ${info.health}">${esc(info.pctText)}</span>
-          ${info.resetLbl ? `<span class="acc-mini-reset${info.isReset ? ' is-reset' : ''}">${esc(info.resetLbl)}</span>` : ''}
+          <span class="acc-mini-reset${info.isReset ? ' is-reset' : ''}">${esc(info.resetLbl || '')}</span>
         </span>
       `;
     };
+
+    const ICO_EDIT = '<svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M11.5 2.5l2 2-7.5 7.5-2.8.8.8-2.8 7.5-7.5z"/></svg>';
+    const ICO_CLOSE = '<svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
+    const ICO_ARCHIVE = '<svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11v2.5h-11zM3.5 6v6.5h9V6M6.5 9h3"/></svg>';
+    const ICO_RESTORE = '<svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5L2 4.5l2.5-2M2.5 4.5h6.5a4 4 0 1 1 0 8H5"/></svg>';
+    const ICO_MERGE = '<svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.4"/><circle cx="11.5" cy="3.5" r="1.4"/><circle cx="8" cy="12.5" r="1.4"/><path d="M4.5 5v1.5c0 1.6 3.5 2 3.5 4.5M11.5 5v1.5c0 1.6-3.5 2-3.5 4.5"/></svg>';
 
     const accountRowsHtml = accounts
       .map((a) => {
@@ -530,22 +540,25 @@ function createSettingsUi(ctx) {
           : '';
 
         const miniQuotaHtml = renderAccountMiniQuota(a.id, isArchived);
+        const editLbl = isEditing ? t('common.cancel') : t('common.edit');
+        const archLbl = isArchived ? t('accounts.restoreBtn') : t('accounts.archiveBtn');
+        const mergeLbl = isMerging ? t('common.cancel') : t('accounts.mergeBtn');
         return `
           <div class="acc-list-row">
             <div class="acc-list-top">
               <div class="acc-list-name">
                 <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
-                <span class="acc-list-title truncate">${esc(a.name)}</span>
+                <span class="acc-list-title truncate" title="${esc(a.name)}">${esc(a.name)}</span>
                 ${a.isDefault ? `<span class="pill outline" style="font-size:9.5px">${esc(t('accounts.defaultTag'))}</span>` : ''}
                 ${isArchived ? `<span class="pill warn" style="font-size:9.5px">${esc(t('accounts.archivedTag'))}</span>` : ''}
-                ${miniQuotaHtml}
               </div>
-              <div style="display:flex;gap:4px;flex:none">
-                <button type="button" class="btn-sm" data-action="toggle-acc-edit" data-id="${esc(a.id)}" ${ro || as.busy ? 'disabled' : ''}>${esc(isEditing ? t('common.cancel') : t('common.edit'))}</button>
+              ${miniQuotaHtml}
+              <div class="acc-row-actions">
+                <button type="button" class="icon-btn acc-icon-btn${isEditing ? ' active' : ''}" data-action="toggle-acc-edit" data-id="${esc(a.id)}" title="${esc(editLbl)}" aria-label="${esc(editLbl)}" ${ro || as.busy ? 'disabled' : ''}>${isEditing ? ICO_CLOSE : ICO_EDIT}</button>
                 ${
                   !a.isDefault
-                    ? `<button type="button" class="btn-sm" data-action="toggle-acc-archive" data-id="${esc(a.id)}" data-archived="${isArchived ? '0' : '1'}" ${ro || as.busy ? 'disabled' : ''}>${esc(isArchived ? t('accounts.restoreBtn') : t('accounts.archiveBtn'))}</button>
-                       <button type="button" class="btn-sm danger" data-action="toggle-acc-merge" data-id="${esc(a.id)}" ${ro || as.busy ? 'disabled' : ''}>${esc(t('accounts.mergeBtn'))}</button>`
+                    ? `<button type="button" class="icon-btn acc-icon-btn" data-action="toggle-acc-archive" data-id="${esc(a.id)}" data-archived="${isArchived ? '0' : '1'}" title="${esc(archLbl)}" aria-label="${esc(archLbl)}" ${ro || as.busy ? 'disabled' : ''}>${isArchived ? ICO_RESTORE : ICO_ARCHIVE}</button>
+                       <button type="button" class="icon-btn acc-icon-btn danger${isMerging ? ' active' : ''}" data-action="toggle-acc-merge" data-id="${esc(a.id)}" title="${esc(mergeLbl)}" aria-label="${esc(mergeLbl)}" ${ro || as.busy ? 'disabled' : ''}>${isMerging ? ICO_CLOSE : ICO_MERGE}</button>`
                     : ''
                 }
               </div>
