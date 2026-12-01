@@ -986,7 +986,9 @@ const I18N = {
       quotaBarOn: '自动 {h}h',
       quotaBarWarn: 'CLI 未就绪',
       quotaBarTip: '间隔 ≥{h}h · 累计 {turns}/{minTurns} 轮 · {spend}/{minSpend} · 上次：{last}',
-      quotaBarTipAcc: '目标：{acc} · 间隔 ≥{h}h · 累计 {turns}/{minTurns} 轮 · {spend}/{minSpend} · 上次：{last}'
+      quotaBarTipAcc: '目标：{acc} · 间隔 ≥{h}h · 累计 {turns}/{minTurns} 轮 · {spend}/{minSpend} · 上次：{last}',
+      advancedTitle: '对齐参数与路径设置',
+      advancedSummary: '{h}h · ≥{turns}轮 · ≥${spend}{w5}'
     }
   },
   en: {
@@ -1970,7 +1972,9 @@ const I18N = {
       quotaBarOn: 'Auto {h}h',
       quotaBarWarn: 'CLI not ready',
       quotaBarTip: 'Interval ≥{h}h · {turns}/{minTurns} turns · {spend}/{minSpend} · Last: {last}',
-      quotaBarTipAcc: 'Target: {acc} · Interval ≥{h}h · {turns}/{minTurns} turns · {spend}/{minSpend} · Last: {last}'
+      quotaBarTipAcc: 'Target: {acc} · Interval ≥{h}h · {turns}/{minTurns} turns · {spend}/{minSpend} · Last: {last}',
+      advancedTitle: 'Sync Options & CLI Path',
+      advancedSummary: '{h}h · ≥{turns}t · ≥${spend}{w5}'
     }
   }
 };

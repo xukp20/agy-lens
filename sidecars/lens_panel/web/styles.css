@@ -1946,7 +1946,11 @@ button { cursor: pointer; }
 }
 .quota-pop-sec-head {
   font-size: 10px; font-weight: 600; color: var(--fg-muted);
-  letter-spacing: 0.01em;
+  letter-spacing: 0.01em; display: flex; align-items: baseline;
+  justify-content: space-between; flex-wrap: wrap; gap: 2px 6px;
+}
+.quota-pop-span {
+  font-size: 9.5px; font-weight: 400; color: var(--fg-faint);
 }
 .quota-pop-rows {
   display: flex; flex-direction: column; gap: 3px;
@@ -3095,6 +3099,12 @@ button { cursor: pointer; }
   white-space: nowrap;
   flex: none;
 }
+.quota-acc-reset {
+  font-size: 9.5px;
+  color: var(--fg-muted);
+  opacity: 0.8;
+  line-height: 1.2;
+}
 .acc-list-scroll {
   max-height: 240px;
   overflow-y: auto;
@@ -3830,6 +3840,36 @@ button { cursor: pointer; }
   border-radius: var(--r-sm);
   background: var(--field);
   border: 1px solid var(--line);
+}
+.aq-adv-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.aq-disclosure-toggle.aq-adv-toggle {
+  width: 100%;
+  justify-content: space-between;
+  gap: 8px;
+}
+.aq-adv-toggle-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+.aq-adv-summary {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--fg-muted);
+  min-width: 0;
+}
+.aq-adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
 }
 
 .aq-disclosure-toggle {

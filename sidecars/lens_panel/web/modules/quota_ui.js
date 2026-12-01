@@ -71,6 +71,30 @@ function createQuotaUi(ctx) {
     return `${fmtTimeShort(startMs)} – ${endStr}`;
   }
 
+  function fmtResetEndShort(s) {
+    if (!s || s.cycleResetAt == null) return '';
+    const endMs = Number(s.cycleResetAt);
+    if (!Number.isFinite(endMs)) return '';
+    if (s.windowType === '5h') {
+      const now = new Date();
+      const de = new Date(endMs);
+      const sameDay =
+        now.getFullYear() === de.getFullYear() &&
+        now.getMonth() === de.getMonth() &&
+        now.getDate() === de.getDate();
+      const timeStr = sameDay ? fmtClockShort(endMs) : fmtTimeShort(endMs);
+      return t('quota.resetAt', { time: timeStr });
+    }
+    const endStr =
+      s.cycleInferred &&
+      s.cycleResetEarliest != null &&
+      s.cycleResetLatest != null &&
+      s.cycleResetLatest - s.cycleResetEarliest > 30 * 60 * 1000
+        ? `${fmtTimeShort(s.cycleResetEarliest)}~${fmtTimeShort(s.cycleResetLatest)}`
+        : fmtTimeShort(endMs);
+    return t('quota.resetAt', { time: endStr });
+  }
+
   function fmtDurationCompact(ms) {
     if (ms == null || !Number.isFinite(Number(ms)) || Number(ms) <= 0) return '';
     const totalMin = Math.round(Number(ms) / 60000);
@@ -418,10 +442,10 @@ function createQuotaUi(ctx) {
         ? `<span class="quota-pace-tick" style="left:${m.paceTickPct.toFixed(2)}%" aria-hidden="true"></span>`
         : '';
 
-    const spanStr = fmtCycleSpanShort(s);
+    const resetStr = fmtResetEndShort(s);
     const footLeft = m.isIdle5h
       ? t('quota.trackIdle5h')
-      : spanStr || (m.isExpired && s.cycleState === 'awaiting_activity' ? t('quota.trackNewCycleIdle') : '');
+      : resetStr || (m.isExpired && s.cycleState === 'awaiting_activity' ? t('quota.trackNewCycleIdle') : '');
     const drillBtn = m.isIdle5h ? '' : renderCycleDrillBtn(s.cycleWindowStart, s.cycleResetAt, { ghost: true });
 
     const footHtml =
@@ -576,9 +600,10 @@ function createQuotaUi(ctx) {
         });
       }
 
+      const fullSpan = fmtCycleSpanShort(s);
       return `
         <div class="quota-pop-sec">
-          <div class="quota-pop-sec-head">${esc(secTitle)}</div>
+          <div class="quota-pop-sec-head">${esc(secTitle)}${fullSpan ? ` <span class="quota-pop-span num">${esc(fullSpan)}</span>` : ''}</div>
           <div class="quota-pop-rows">
             ${rows
               .map(
@@ -918,6 +943,7 @@ function createQuotaUi(ctx) {
                     tipLines.push(`5h · ${p5Str}${c5Str}`);
                   }
                   const tipAttr = tipLines.length ? ` data-tip="${esc(tipLines.join('\n'))}" data-tip-anchor="1"` : '';
+                  const resetStr = pm.isIdle5h ? '' : fmtResetEndShort(prim);
 
                   return `
                     <div class="quota-acc-track"${tipAttr}>
@@ -938,6 +964,7 @@ function createQuotaUi(ctx) {
                         </div>
                         ${paceTickHtml}
                       </div>
+                      ${resetStr ? `<div class="quota-acc-reset num">${esc(resetStr)}</div>` : ''}
                     </div>
                   `;
                 })

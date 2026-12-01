@@ -907,78 +907,102 @@ function createSettingsUi(ctx) {
         `;
       }
 
+      const advOpen = Boolean(aq.advancedOpen);
+      const advSummary = t('autoQuota.advancedSummary', {
+        h: curIntervalItem.label.replace(/h$/, ''),
+        turns: num(cfg.minTurns, 20),
+        spend: num(cfg.minSpendUsd, 3),
+        w5: cfg.include5h ? ' · 5h' : ''
+      });
+
+      const advancedFieldsHtml = advOpen
+        ? `
+          <div class="aq-adv-body">
+            <div class="set-mod-row">
+              <div class="set-mod-meta">
+                <span class="set-mod-name">${esc(t('autoQuota.providerLabel'))}</span>
+              </div>
+              <div style="min-width:176px">
+                ${renderCustomDropdown({
+                  id: 'set-aq-provider',
+                  label: providerItems[0].label,
+                  items: providerItems,
+                  activeVal: cfg.provider || 'agy_cli',
+                  pickAction: 'pick-aq-provider',
+                  alignRight: true,
+                  small: true,
+                  fullWidth: true,
+                  disabled: ro
+                })}
+              </div>
+            </div>
+
+            <div class="set-mod-row">
+              <div class="set-mod-meta">
+                <span class="set-mod-name">
+                  <span>${esc(t('autoQuota.intervalLabel'))}</span>
+                  ${helpTip(t('autoQuota.gateHelp'))}
+                </span>
+              </div>
+              <div style="min-width:96px">
+                ${renderCustomDropdown({
+                  id: 'set-aq-interval',
+                  label: curIntervalItem.label,
+                  items: intervalItems,
+                  activeVal: curIntervalItem.value,
+                  pickAction: 'pick-aq-interval',
+                  alignRight: true,
+                  small: true,
+                  fullWidth: true,
+                  disabled: ro
+                })}
+              </div>
+            </div>
+
+            <div class="aq-thresh-grid">
+              <div class="field">
+                <label for="set-aq-min-turns">${esc(t('autoQuota.minTurnsLabel'))}</label>
+                <input id="set-aq-min-turns" type="number" min="0" max="10000" step="1" value="${esc(num(cfg.minTurns, 20))}" data-action="set-aq-min-turns" ${ro ? 'disabled' : ''}>
+              </div>
+              <div class="field">
+                <label for="set-aq-min-spend">${esc(t('autoQuota.minSpendLabel'))}</label>
+                <input id="set-aq-min-spend" type="number" min="0" max="10000" step="0.5" value="${esc(num(cfg.minSpendUsd, 3))}" data-action="set-aq-min-spend" ${ro ? 'disabled' : ''}>
+              </div>
+            </div>
+
+            ${accountBindHtml}
+
+            <div class="set-mod-row">
+              <div class="set-mod-meta">
+                <span class="set-mod-name">${esc(t('autoQuota.include5hLabel'))}</span>
+                <span class="set-mod-desc">${esc(t('autoQuota.include5hDesc'))}</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" data-action="toggle-aq-include-5h" ${cfg.include5h ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="field">
+              <label for="set-aq-cli-path">${esc(t('autoQuota.cliPathLabel'))}</label>
+              <input id="set-aq-cli-path" type="text" maxlength="320" placeholder="${esc(t('autoQuota.cliPathPlaceholder'))}" value="${esc(cfg.cliPath || '')}" data-action="set-aq-cli-path" ${ro ? 'disabled' : ''}>
+            </div>
+          </div>
+        `
+        : '';
+
       bodyHtml = `
         ${cliStatusHtml}
-
-        <div class="set-mod-row">
-          <div class="set-mod-meta">
-            <span class="set-mod-name">${esc(t('autoQuota.providerLabel'))}</span>
-          </div>
-          <div style="min-width:176px">
-            ${renderCustomDropdown({
-              id: 'set-aq-provider',
-              label: providerItems[0].label,
-              items: providerItems,
-              activeVal: cfg.provider || 'agy_cli',
-              pickAction: 'pick-aq-provider',
-              alignRight: true,
-              small: true,
-              fullWidth: true,
-              disabled: ro
-            })}
-          </div>
-        </div>
-
-        <div class="set-mod-row">
-          <div class="set-mod-meta">
-            <span class="set-mod-name">
-              <span>${esc(t('autoQuota.intervalLabel'))}</span>
-              ${helpTip(t('autoQuota.gateHelp'))}
-            </span>
-          </div>
-          <div style="min-width:96px">
-            ${renderCustomDropdown({
-              id: 'set-aq-interval',
-              label: curIntervalItem.label,
-              items: intervalItems,
-              activeVal: curIntervalItem.value,
-              pickAction: 'pick-aq-interval',
-              alignRight: true,
-              small: true,
-              fullWidth: true,
-              disabled: ro
-            })}
-          </div>
-        </div>
-
-        <div class="aq-thresh-grid">
-          <div class="field">
-            <label for="set-aq-min-turns">${esc(t('autoQuota.minTurnsLabel'))}</label>
-            <input id="set-aq-min-turns" type="number" min="0" max="10000" step="1" value="${esc(num(cfg.minTurns, 20))}" data-action="set-aq-min-turns" ${ro ? 'disabled' : ''}>
-          </div>
-          <div class="field">
-            <label for="set-aq-min-spend">${esc(t('autoQuota.minSpendLabel'))}</label>
-            <input id="set-aq-min-spend" type="number" min="0" max="10000" step="0.5" value="${esc(num(cfg.minSpendUsd, 3))}" data-action="set-aq-min-spend" ${ro ? 'disabled' : ''}>
-          </div>
-        </div>
-
         ${gateLineHtml}
-        ${accountBindHtml}
-
-        <div class="set-mod-row">
-          <div class="set-mod-meta">
-            <span class="set-mod-name">${esc(t('autoQuota.include5hLabel'))}</span>
-            <span class="set-mod-desc">${esc(t('autoQuota.include5hDesc'))}</span>
-          </div>
-          <label class="switch">
-            <input type="checkbox" data-action="toggle-aq-include-5h" ${cfg.include5h ? 'checked' : ''} ${ro ? 'disabled' : ''}>
-            <span class="switch-track"></span>
-          </label>
-        </div>
-
-        <div class="field">
-          <label for="set-aq-cli-path">${esc(t('autoQuota.cliPathLabel'))}</label>
-          <input id="set-aq-cli-path" type="text" maxlength="320" placeholder="${esc(t('autoQuota.cliPathPlaceholder'))}" value="${esc(cfg.cliPath || '')}" data-action="set-aq-cli-path" ${ro ? 'disabled' : ''}>
+        <div class="aq-adv-box">
+          <button type="button" class="aq-disclosure-toggle aq-adv-toggle ${advOpen ? 'open' : ''}" data-action="toggle-aq-advanced" aria-expanded="${advOpen}">
+            <span class="aq-adv-toggle-left">
+              <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+              <span>${esc(t('autoQuota.advancedTitle'))}</span>
+            </span>
+            ${!advOpen ? `<span class="aq-adv-summary num truncate">${esc(advSummary)}</span>` : ''}
+          </button>
+          ${advancedFieldsHtml}
         </div>
       `;
     }

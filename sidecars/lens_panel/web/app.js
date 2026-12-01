@@ -255,6 +255,7 @@
       probing: false,
       syncing: false,
       disclosureOpen: true,
+      advancedOpen: false,
       msg: '',
       msgTone: '',
       copyStatus: ''
@@ -2785,6 +2786,7 @@
 
       if (action === 'select-account') {
         e.stopPropagation();
+        hideTooltip();
         const accId = actionEl.dataset.accountId || 'all';
         state.userChangedAccount = true;
         state.accountId = accId;
@@ -3969,6 +3971,13 @@
     if (action === 'toggle-aq-disclosure') {
       e.stopPropagation();
       state.autoQuota.disclosureOpen = !state.autoQuota.disclosureOpen;
+      renderSettings();
+      return;
+    }
+
+    if (action === 'toggle-aq-advanced') {
+      e.stopPropagation();
+      state.autoQuota.advancedOpen = !state.autoQuota.advancedOpen;
       renderSettings();
       return;
     }
