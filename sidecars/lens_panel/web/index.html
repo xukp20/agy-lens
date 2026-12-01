@@ -83,7 +83,6 @@
           <button type="button" class="range-pill" data-range="5h">5h</button>
           <button type="button" class="range-pill" data-range="7d">7d</button>
           <button type="button" class="range-pill" data-range="30d">30d</button>
-          <button type="button" class="range-pill" data-range="90d">90d</button>
           <button type="button" class="range-pill" data-range="all">全部</button>
           <button type="button" class="range-pill" data-range="custom">自定义</button>
         </div>
@@ -91,9 +90,9 @@
       </div>
 
       <div id="custom-range-row" class="custom-range-row hidden">
-        <input id="custom-from" type="date" aria-label="开始日期">
+        <input id="custom-from" type="datetime-local" aria-label="开始时间">
         <span class="range-sep">→</span>
-        <input id="custom-to" type="date" aria-label="结束日期">
+        <input id="custom-to" type="datetime-local" aria-label="结束时间">
         <button id="btn-apply-custom" type="button" class="btn-sm primary">应用</button>
       </div>
     </header>

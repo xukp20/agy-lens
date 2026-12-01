@@ -1113,12 +1113,41 @@ export function localDateKey(ms) {
 }
 
 export function parseLocalDateRange(dateStr) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || '').trim());
+  const s = String(dateStr || '').trim();
+  const dtM = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(s);
+  if (dtM) {
+    const y = Number(dtM[1]);
+    const mo = Number(dtM[2]) - 1;
+    const da = Number(dtM[3]);
+    const hh = Number(dtM[4]);
+    const mm = Number(dtM[5]);
+    const ss = dtM[6] != null ? Number(dtM[6]) : null;
+    if (hh > 23 || mm > 59 || (ss != null && ss > 59)) return null;
+    const d = new Date(y, mo, da, hh, mm, ss ?? 0, 0);
+    if (
+      d.getFullYear() !== y ||
+      d.getMonth() !== mo ||
+      d.getDate() !== da ||
+      d.getHours() !== hh ||
+      d.getMinutes() !== mm
+    ) {
+      return null;
+    }
+    const start = d.getTime();
+    const end =
+      ss != null
+        ? new Date(y, mo, da, hh, mm, ss, 999).getTime()
+        : new Date(y, mo, da, hh, mm, 59, 999).getTime();
+    return { start, end };
+  }
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
   if (!m) return null;
   const y = Number(m[1]);
   const mo = Number(m[2]) - 1;
   const da = Number(m[3]);
-  const start = new Date(y, mo, da, 0, 0, 0, 0).getTime();
+  const d = new Date(y, mo, da, 0, 0, 0, 0);
+  if (d.getFullYear() !== y || d.getMonth() !== mo || d.getDate() !== da) return null;
+  const start = d.getTime();
   const end = new Date(y, mo, da, 23, 59, 59, 999).getTime();
   return { start, end };
 }
@@ -1141,13 +1170,21 @@ export function resolveTimeRange(rangeKey = '7d', fromParam = null, toParam = nu
 
   let fromMs = 0;
   let toMs = nowMs;
+  const parsedFrom = fromParam ? parseLocalDateRange(fromParam) : null;
+  const parsedTo = toParam ? parseLocalDateRange(toParam) : null;
   if (fromParam) {
-    const parsed = parseLocalDateRange(fromParam);
-    fromMs = parsed ? parsed.start : Number(fromParam) || 0;
+    fromMs = parsedFrom ? parsedFrom.start : Number(fromParam) || 0;
   }
   if (toParam) {
-    const parsed = parseLocalDateRange(toParam);
-    toMs = parsed ? parsed.end : Number(toParam) || nowMs;
+    toMs = parsedTo ? parsedTo.end : Number(toParam) || nowMs;
+  }
+  if (fromMs > toMs) {
+    if (parsedFrom && parsedTo) {
+      fromMs = parsedTo.start;
+      toMs = parsedFrom.end;
+    } else {
+      [fromMs, toMs] = [toMs, fromMs];
+    }
   }
   return { key: 'custom', fromMs, toMs };
 }

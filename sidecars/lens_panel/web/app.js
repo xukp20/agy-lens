@@ -197,8 +197,8 @@
         rangeToday: '今日',
         rangeAll: '全部',
         rangeCustom: '自定义',
-        fromDateAria: '开始日期',
-        toDateAria: '结束日期',
+        fromDateAria: '开始时间',
+        toDateAria: '结束时间',
         apply: '应用',
         sourcesBadgeTitle: '点击配置数据源',
         sourcesBoth: '桌面端 + CLI',
@@ -1085,8 +1085,8 @@
         rangeToday: 'Today',
         rangeAll: 'All',
         rangeCustom: 'Custom',
-        fromDateAria: 'Start date',
-        toDateAria: 'End date',
+        fromDateAria: 'Start time',
+        toDateAria: 'End time',
         apply: 'Apply',
         sourcesBadgeTitle: 'Click to configure data sources',
         sourcesBoth: 'Desktop + CLI',
@@ -2680,7 +2680,7 @@
   // 6. Default Config & Application State
   // =========================================================================
   const OBS_MATRIX_METRIC_IDS = ['weightedHit', 'keepRate', 'avgCost', 'totalCost', 'missPenalty', 'turns'];
-  const DEFAULT_OBS_GAP_BREAKPOINTS = [10, 60, 300, 600, 3600];
+  const DEFAULT_OBS_GAP_BREAKPOINTS = [60, 300, 600, 3600];
   const OBS_GAP_PRESETS = [2, 5, 10, 20, 60, 300, 600, 900, 1800, 3600, 7200, 21600];
 
   const DEFAULT_CONFIG = {
@@ -3154,6 +3154,11 @@
       obsMatrixPrimary,
       obsMatrixSubMetrics,
       obsGapBreakpointsSec,
+      defaultRange: cfg.defaultRange === '90d'
+        ? '30d'
+        : ['today', '5h', '7d', '30d', 'all'].includes(cfg.defaultRange)
+          ? cfg.defaultRange
+          : DEFAULT_CONFIG.defaultRange,
       updateMode: ['auto', 'notify', 'off'].includes(cfg.updateMode) ? cfg.updateMode : DEFAULT_CONFIG.updateMode,
       dismissedUpdateVersion: typeof cfg.dismissedUpdateVersion === 'string' ? cfg.dismissedUpdateVersion : '',
       autoQuota: {
@@ -6172,6 +6177,21 @@
       if (allowed.includes('5h') && countOf('5h') >= 2) return '5h';
       return allowed[0];
     }
+    if (rk === 'custom') {
+      const spanMs =
+        Number(state.analytics?.range?.toMs || 0) - Number(state.analytics?.range?.fromMs || 0);
+      if (spanMs > 0 && spanMs <= 24 * 3600 * 1000) {
+        if (allowed.includes('1h') && countOf('1h') >= 2) return '1h';
+        if (allowed.includes('5h') && countOf('5h') >= 2) return '5h';
+        return allowed[0];
+      }
+      if (spanMs > 0 && spanMs <= 3 * 86400 * 1000) {
+        if (allowed.includes('5h') && countOf('5h') >= 2) return '5h';
+        if (allowed.includes('1h') && countOf('1h') >= 2) return '1h';
+        if (allowed.includes('1d') && countOf('1d') >= 2) return '1d';
+        return allowed[0];
+      }
+    }
     if (rk === '7d') {
       if (allowed.includes('1d') && countOf('1d') >= 2) return '1d';
       if (allowed.includes('5h') && countOf('5h') >= 2) return '5h';
@@ -8530,8 +8550,14 @@
     const req = state.reqSpeed.periodGran;
     if (req && req !== 'auto' && Array.isArray(periods?.[req])) return req;
     if (state.rangeKey === '5h' || state.rangeKey === 'today') return '1h';
-    if (state.rangeKey === '7d') return '1d';
-    if (state.rangeKey === '30d' || state.rangeKey === '90d') return '1d';
+    if (state.rangeKey === '7d' || state.rangeKey === '30d') return '1d';
+    if (state.rangeKey === 'custom') {
+      const spanMs =
+        Number(state.analytics?.range?.toMs || 0) - Number(state.analytics?.range?.fromMs || 0);
+      if (spanMs > 0 && spanMs <= 24 * 3600 * 1000) return '1h';
+      if (spanMs > 0 && spanMs <= 3 * 86400 * 1000) return '5h';
+      if (spanMs > 0 && spanMs <= 45 * 86400 * 1000) return '1d';
+    }
     return '7d';
   }
 
@@ -10473,12 +10499,45 @@
     }
   });
 
+  function normalizeCustomDatetimeInput(raw, isEnd = false) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) return s.slice(0, 16);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return `${s}T${isEnd ? '23:59' : '00:00'}`;
+    return s;
+  }
+
+  function resolvePrefillCustomRange(prevRangeKey) {
+    const now = Date.now();
+    let fromMs = now - 7 * 86400 * 1000;
+    let toMs = now;
+    if (prevRangeKey === '5h') {
+      fromMs = now - 5 * 3600 * 1000;
+    } else if (prevRangeKey === 'today') {
+      const d = new Date(now);
+      fromMs = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime();
+    } else if (prevRangeKey === '30d') {
+      fromMs = now - 30 * 86400 * 1000;
+    } else if (
+      state.analytics?.range?.fromMs > 0 &&
+      state.analytics?.range?.toMs > state.analytics.range.fromMs
+    ) {
+      fromMs = state.analytics.range.fromMs;
+      toMs = state.analytics.range.toMs;
+    }
+    return {
+      from: toDatetimeLocalValue(fromMs),
+      to: toDatetimeLocalValue(toMs)
+    };
+  }
+
   // Range Pills
   dom.rangeBar.addEventListener('click', async (e) => {
     const btn = e.target.closest('.range-pill');
     if (!btn) return;
     const r = btn.dataset.range;
     if (!r) return;
+    const prevRange = state.rangeKey;
     state.userChangedRange = true;
     state.rangeKey = r;
     state.obsScatterSliceKey = '';
@@ -10486,12 +10545,9 @@
     state.reqSpeed.page = 1;
     state.reqSpeed.expandedKey = '';
     if (r === 'custom') {
-      if (!state.customTo) state.customTo = fmtLocalDateStr(new Date());
-      if (!state.customFrom) {
-        const d = new Date();
-        d.setDate(d.getDate() - 6);
-        state.customFrom = fmtLocalDateStr(d);
-      }
+      const prefill = resolvePrefillCustomRange(prevRange);
+      state.customFrom = normalizeCustomDatetimeInput(state.customFrom, false) || prefill.from;
+      state.customTo = normalizeCustomDatetimeInput(state.customTo, true) || prefill.to;
       dom.customFrom.value = state.customFrom;
       dom.customTo.value = state.customTo;
       renderHeader();
@@ -10503,8 +10559,15 @@
   });
 
   dom.btnApplyCustom.addEventListener('click', () => {
-    state.customFrom = dom.customFrom.value;
-    state.customTo = dom.customTo.value;
+    let fromVal = normalizeCustomDatetimeInput(dom.customFrom.value, false);
+    let toVal = normalizeCustomDatetimeInput(dom.customTo.value, true);
+    if (fromVal && toVal && fromVal > toVal) {
+      [fromVal, toVal] = [toVal, fromVal];
+      dom.customFrom.value = fromVal;
+      dom.customTo.value = toVal;
+    }
+    state.customFrom = fromVal;
+    state.customTo = toVal;
     state.obsScatterSliceKey = '';
     state.reqSpeed.model = 'all';
     state.reqSpeed.page = 1;
@@ -11206,7 +11269,7 @@
       if (action === 'obs-jump-range') {
         e.stopPropagation();
         const r = actionEl.dataset.range;
-        if (!r || !['5h', 'today', '7d', '30d', '90d', 'all'].includes(r)) return;
+        if (!r || !['5h', 'today', '7d', '30d', 'all'].includes(r)) return;
         state.userChangedRange = true;
         state.rangeKey = r;
         state.obsTimeGran = 'auto';

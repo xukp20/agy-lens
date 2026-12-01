@@ -6,7 +6,8 @@
 import { calcMissPenaltyUsd, calculateTurnCost } from './pricing.mjs';
 import { buildTurnAccountSql, hasAccountSchema, normalizeAccountIdFilter } from './accounts.mjs';
 
-export const DEFAULT_GAP_BREAKPOINTS_SEC = [10, 60, 300, 600, 3600];
+export const LEGACY_DEFAULT_GAP_BREAKPOINTS_SEC = [10, 60, 300, 600, 3600];
+export const DEFAULT_GAP_BREAKPOINTS_SEC = [60, 300, 600, 3600];
 export const ACTIVE_IDLE_THRESHOLD_MS = 300_000; // <= 5m active coding zone
 export const OBS_TIME_GRANULARITIES = ['1h', '5h', '1d', '7d'];
 const MAX_GAP_BREAKPOINTS = 12;

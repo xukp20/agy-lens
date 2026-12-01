@@ -281,15 +281,18 @@ button { cursor: pointer; }
 .source-pill:hover { color: var(--fg); border-color: var(--fg-faint); }
 
 .custom-range-row {
-  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
   padding-top: 2px;
 }
-.custom-range-row input[type="date"] {
+.custom-range-row input[type="date"],
+.custom-range-row input[type="datetime-local"] {
   height: 26px; padding: 0 6px; border-radius: var(--r-md);
   border: 1px solid var(--border-c); background: var(--surface);
-  font-size: var(--text-2xs); font-family: var(--font-mono);
+  color: var(--fg); font-size: 10.5px; font-family: var(--font-mono);
+  min-width: 0; max-width: 168px; flex: 1 1 138px;
 }
-.range-sep { color: var(--fg-muted); font-size: var(--text-xs); }
+.custom-range-row .btn-sm { flex: none; }
+.range-sep { color: var(--fg-muted); font-size: var(--text-xs); flex: none; }
 
 /* ------------------------------------------------------------------ */
 /* Main Grid & Modular Cards                                           */
@@ -310,6 +313,7 @@ button { cursor: pointer; }
   .header-row, .account-bar, .range-bar, .custom-range-row {
     width: 100%; max-width: 1120px; margin: 0 auto;
   }
+  .custom-range-row input[type="datetime-local"] { max-width: 210px; }
   .main { padding: 14px 18px 32px; }
   .modules-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

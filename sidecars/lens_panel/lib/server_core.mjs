@@ -50,6 +50,7 @@ import {
 } from './accounts.mjs';
 import {
   DEFAULT_GAP_BREAKPOINTS_SEC,
+  LEGACY_DEFAULT_GAP_BREAKPOINTS_SEC,
   sanitizeGapBreakpointsSec,
 } from './cache_observatory.mjs';
 import {
@@ -71,6 +72,32 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(__dirname, '..', '..', '..');
 const DEFAULT_WEB_DIR = resolve(__dirname, '..', 'web');
 const UPDATE_MODES = new Set(['auto', 'notify', 'off']);
+const VALID_DEFAULT_RANGES = new Set(['today', '5h', '7d', '30d', 'all']);
+
+function normalizeDefaultRange(raw, fallback = '7d') {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (s === '90d') return '30d';
+  if (VALID_DEFAULT_RANGES.has(s)) return s;
+  return VALID_DEFAULT_RANGES.has(fallback) ? fallback : '7d';
+}
+
+function isSameNumberArray(a, b) {
+  return Array.isArray(a) && a.length === b.length && a.every((v, i) => Number(v) === b[i]);
+}
+
+function migrateRawDiskConfig(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  const out = { ...raw };
+  if (out.defaultRange === '90d') out.defaultRange = '30d';
+  if (
+    Number(out.obsGapBreakpointsVersion || 0) < 2 &&
+    isSameNumberArray(out.obsGapBreakpointsSec, LEGACY_DEFAULT_GAP_BREAKPOINTS_SEC)
+  ) {
+    out.obsGapBreakpointsSec = [...DEFAULT_GAP_BREAKPOINTS_SEC];
+  }
+  out.obsGapBreakpointsVersion = 2;
+  return out;
+}
 
 const OBS_MATRIX_METRIC_ORDER = [
   'weightedHit',
@@ -125,6 +152,7 @@ export const DEFAULT_CONFIG = {
   obsMatrixPrimary: 'weightedHit',
   obsMatrixSubMetrics: ['keepRate', 'avgCost'],
   obsGapBreakpointsSec: [...DEFAULT_GAP_BREAKPOINTS_SEC],
+  obsGapBreakpointsVersion: 2,
   updateMode: 'auto',
   dismissedUpdateVersion: '',
   defaultRange: '7d',
@@ -274,6 +302,7 @@ export function deepMergeConfig(base, patch) {
     obsGapBreakpointsSec: Array.isArray(patch.obsGapBreakpointsSec)
       ? sanitizeGapBreakpointsSec(patch.obsGapBreakpointsSec)
       : sanitizeGapBreakpointsSec(base.obsGapBreakpointsSec),
+    obsGapBreakpointsVersion: 2,
     updateMode:
       typeof patch.updateMode === 'string' && UPDATE_MODES.has(patch.updateMode)
         ? patch.updateMode
@@ -288,8 +317,8 @@ export function deepMergeConfig(base, patch) {
           : '',
     defaultRange:
       typeof patch.defaultRange === 'string' && patch.defaultRange
-        ? patch.defaultRange
-        : base.defaultRange,
+        ? normalizeDefaultRange(patch.defaultRange, base.defaultRange)
+        : normalizeDefaultRange(base.defaultRange, '7d'),
     defaultAccountId:
       typeof patch.defaultAccountId === 'string' && patch.defaultAccountId.trim()
         ? patch.defaultAccountId.trim().slice(0, 48)
@@ -390,7 +419,7 @@ export function createLensRuntime({
       if (!existsSync(settingsFile)) {
         baseCfg = structuredClone(DEFAULT_CONFIG);
       } else {
-        const raw = JSON.parse(readFileSync(settingsFile, 'utf-8'));
+        const raw = migrateRawDiskConfig(JSON.parse(readFileSync(settingsFile, 'utf-8')));
         baseCfg = deepMergeConfig(DEFAULT_CONFIG, raw);
       }
     } catch {
@@ -410,7 +439,7 @@ export function createLensRuntime({
     let diskBase;
     try {
       diskBase = existsSync(settingsFile)
-        ? deepMergeConfig(DEFAULT_CONFIG, JSON.parse(readFileSync(settingsFile, 'utf-8')))
+        ? deepMergeConfig(DEFAULT_CONFIG, migrateRawDiskConfig(JSON.parse(readFileSync(settingsFile, 'utf-8'))))
         : structuredClone(DEFAULT_CONFIG);
     } catch {
       diskBase = structuredClone(DEFAULT_CONFIG);

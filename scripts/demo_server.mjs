@@ -123,7 +123,7 @@ const demoConfig = {
   quotaManualFactors: { M: false, C: false, O: false },
   obsMatrixPrimary: 'weightedHit',
   obsMatrixSubMetrics: ['keepRate', 'avgCost'],
-  obsGapBreakpointsSec: [10, 60, 300, 600, 3600],
+  obsGapBreakpointsSec: [60, 300, 600, 3600],
   updateMode: 'auto',
   dismissedUpdateVersion: '',
   defaultRange: '7d',

@@ -357,7 +357,7 @@ def build_aux_pane_svg(th: dict[str, Any], uid: str) -> str:
     parts.append(svg_gear(454, 13, 15, th["fg_muted"]))
 
     # Range Bar
-    ranges = ["Today", "5h", "7d", "30d", "90d", "All", "Custom"]
+    ranges = ["Today", "5h", "7d", "30d", "All", "Custom"]
     rx = 14.0
     for r in ranges:
         rw = len(r) * 6.4 + 14

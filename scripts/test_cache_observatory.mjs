@@ -2,10 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ACTIVE_IDLE_THRESHOLD_MS,
+  DEFAULT_GAP_BREAKPOINTS_SEC,
+  GAP_BUCKETS,
   OBS_TIME_GRANULARITIES,
   analyzeTurnsForObservatory,
   buildCompareMarkdown,
 } from '../sidecars/lens_panel/lib/cache_observatory.mjs';
+import { parseLocalDateRange, resolveTimeRange } from '../sidecars/lens_panel/lib/indexer.mjs';
+import { createLensRuntime } from '../sidecars/lens_panel/lib/server_core.mjs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const HOUR = 3600 * 1000;
 const DAY = 24 * HOUR;
@@ -241,4 +248,65 @@ test('1h slice keys use unique UTC hour startMs so repeated local hours never co
   assert.equal(hSlices[1].startMs - hSlices[0].startMs, HOUR);
   assert.ok(h1 + 1000 >= hSlices[0].startMs && h1 + 1000 < hSlices[0].endMs);
   assert.ok(h2 + 1000 >= hSlices[1].startMs && h2 + 1000 < hSlices[1].endMs);
+});
+
+test('default gap breakpoints omit 10s and start at 1m', () => {
+  assert.deepEqual(DEFAULT_GAP_BREAKPOINTS_SEC, [60, 300, 600, 3600]);
+  assert.deepEqual(GAP_BUCKETS, ['<=1m', '1-5m', '5-10m', '10-60m', '>1h']);
+});
+
+test('parseLocalDateRange & resolveTimeRange support minute-level custom ranges and validate dates', () => {
+  const day = parseLocalDateRange('2026-12-01');
+  assert.ok(day);
+  assert.equal(day.end - day.start, 86400 * 1000 - 1);
+
+  const minRange = parseLocalDateRange('2026-12-01T14:25');
+  assert.ok(minRange);
+  assert.equal(new Date(minRange.start).getHours(), 14);
+  assert.equal(new Date(minRange.start).getMinutes(), 25);
+  assert.equal(new Date(minRange.start).getSeconds(), 0);
+  assert.equal(new Date(minRange.end).getSeconds(), 59);
+  assert.equal(minRange.end - minRange.start, 59_999);
+
+  // Invalid date/time rejected
+  assert.equal(parseLocalDateRange('2026-02-31T10:00'), null);
+  assert.equal(parseLocalDateRange('2026-12-01T25:00'), null);
+
+  // resolveTimeRange minute bounds + inverted swap
+  const r1 = resolveTimeRange('custom', '2026-12-01T10:15', '2026-12-01T15:45');
+  assert.equal(r1.key, 'custom');
+  assert.equal(r1.fromMs, parseLocalDateRange('2026-12-01T10:15').start);
+  assert.equal(r1.toMs, parseLocalDateRange('2026-12-01T15:45').end);
+
+  const rSwapped = resolveTimeRange('custom', '2026-12-01T15:45', '2026-12-01T10:15');
+  assert.equal(rSwapped.fromMs, parseLocalDateRange('2026-12-01T10:15').start);
+  assert.equal(rSwapped.toMs, parseLocalDateRange('2026-12-01T15:45').end);
+});
+
+test('legacy config migrates 90d defaultRange and [10,60,300,600,3600] breakpoints once while preserving explicit 10s', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-cfg-mig-'));
+  try {
+    writeFileSync(
+      join(dir, 'settings.json'),
+      JSON.stringify({
+        defaultRange: '90d',
+        obsGapBreakpointsSec: [10, 60, 300, 600, 3600],
+      })
+    );
+    const rt = createLensRuntime({ dataDir: dir, mode: 'standalone' });
+    try {
+      const loaded = rt.loadConfig();
+      assert.equal(loaded.defaultRange, '30d');
+      assert.deepEqual(loaded.obsGapBreakpointsSec, [60, 300, 600, 3600]);
+
+      // Explicit user save restoring 10s must be preserved on subsequent loads
+      rt.saveConfig({ obsGapBreakpointsSec: [10, 60, 300, 600, 3600] });
+      const reloaded = rt.loadConfig();
+      assert.deepEqual(reloaded.obsGapBreakpointsSec, [10, 60, 300, 600, 3600]);
+    } finally {
+      rt.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

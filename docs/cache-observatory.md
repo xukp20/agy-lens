@@ -12,7 +12,7 @@ The **Global Cache Observatory** aggregates follow-up turns across all indexed D
 
 ## 1. Model × Idle-Gap Matrix
 
-- **Configurable Idle-Gap Buckets**: Groups follow-up turns by the elapsed idle gap since the previous turn (e.g. `<=10s`, `10–60s`, `1–5m`, `5–10m`, `10–60m`, `>1h`), with customizable breakpoints saved in settings.
+- **Configurable Idle-Gap Buckets**: Groups follow-up turns by the elapsed idle gap since the previous turn (e.g. `<=1m`, `1–5m`, `5–10m`, `10–60m`, `>1h`), with customizable breakpoints saved in settings.
 - **Customizable Cell Metrics**: Switch the primary heatmap metric (`Token Hit Ratio`, `Cache Keep Rate`, `Avg Cost / Turn`, `Bucket Total Cost`, `Miss Penalty`, `Follow-up Turns`) and stack any combination of secondary sub-metrics inside each cell.
 - **Hover Preview & Pinned Cell Popover**: Hover any cell for instant stats or click to pin the full breakdown (`Token Hit Ratio`, `Keep Rate`, anomaly counts, wasted tokens, miss penalty, and cache saved).
 
