@@ -1373,6 +1373,9 @@ const server = createServer(async (req, res) => {
       if (url.pathname === '/app.js') {
         return serveWebFile(res, 'app.js', 'application/javascript', '// app pending');
       }
+      if (/^\/modules\/[a-z0-9_]+\.js$/.test(url.pathname)) {
+        return serveWebFile(res, url.pathname.slice(1), 'application/javascript', '// module pending');
+      }
       if (url.pathname === '/logo.svg') {
         if (!existsSync(LOGO_PATH)) {
           res.writeHead(404);

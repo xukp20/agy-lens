@@ -882,22 +882,25 @@ test('syncNow auto near_switch does not stamp cooldown and lets concurrent manua
   }
 });
 
-test('web/app.js defines all helper functions referenced by multi-account auto-quota UI and decouples manual sync from viewed filter', () => {
-  const appPath = path.resolve(import.meta.dirname, '../sidecars/lens_panel/web/app.js');
-  const src = readFileSync(appPath, 'utf8');
-  const definedFns = new Set([...src.matchAll(/\bfunction\s+([A-Za-z0-9_$]+)\s*\(/g)].map((m) => m[1]));
-  assert.ok(definedFns.has('getActiveAccountsList'), 'getActiveAccountsList must be defined in web/app.js');
-  assert.ok(definedFns.has('getAutoQuotaTargetAccountId'), 'getAutoQuotaTargetAccountId must be defined in web/app.js');
+test('web/app.js & web/modules define all helper functions referenced by multi-account auto-quota UI and decouple manual sync from viewed filter', () => {
+  const webRoot = path.resolve(import.meta.dirname, '../sidecars/lens_panel/web');
+  const appSrc = readFileSync(path.join(webRoot, 'app.js'), 'utf8');
+  const fmtSrc = readFileSync(path.join(webRoot, 'modules', 'format.js'), 'utf8');
+  const setSrc = readFileSync(path.join(webRoot, 'modules', 'settings_ui.js'), 'utf8');
+  const combinedSrc = `${appSrc}\n${fmtSrc}\n${setSrc}`;
+  const definedFns = new Set([...combinedSrc.matchAll(/\bfunction\s+([A-Za-z0-9_$]+)\s*\(/g)].map((m) => m[1]));
+  assert.ok(definedFns.has('getActiveAccountsList'), 'getActiveAccountsList must be defined');
+  assert.ok(definedFns.has('getAutoQuotaTargetAccountId'), 'getAutoQuotaTargetAccountId must be defined');
   assert.ok(
     definedFns.has('getAutoQuotaLastSyncAtForTarget'),
-    'getAutoQuotaLastSyncAtForTarget must be defined in web/app.js'
+    'getAutoQuotaLastSyncAtForTarget must be defined'
   );
 
   // triggerAutoQuotaSync must NOT send state.accountId as accountId
-  const syncStart = src.indexOf('async function triggerAutoQuotaSync()');
-  const syncEnd = src.indexOf('function renderQuotaAutoBar()');
+  const syncStart = setSrc.indexOf('async function triggerAutoQuotaSync()');
+  const syncEnd = setSrc.indexOf('function renderQuotaAutoBar()');
   assert.ok(syncStart > 0 && syncEnd > syncStart, 'triggerAutoQuotaSync bounds found');
-  const syncSrc = src.slice(syncStart, syncEnd);
+  const syncSrc = setSrc.slice(syncStart, syncEnd);
   assert.ok(
     !/accountId\s*:/.test(syncSrc),
     'triggerAutoQuotaSync must not pass accountId override from viewed filter'
@@ -905,9 +908,9 @@ test('web/app.js defines all helper functions referenced by multi-account auto-q
 
   // Check helper calls across both renderQuotaAutoBar and renderSettingsAutoQuotaSection
   const barStart = syncEnd;
-  const sectionEnd = src.indexOf('function renderSettingsUpdateSection()');
+  const sectionEnd = setSrc.indexOf('function renderSettingsUpdateSection()');
   assert.ok(barStart > 0 && sectionEnd > barStart, 'auto-quota render bounds found');
-  const sectionSrc = src.slice(barStart, sectionEnd);
+  const sectionSrc = setSrc.slice(barStart, sectionEnd);
 
   const helperCalls = new Set();
   for (const line of sectionSrc.split('\n')) {
@@ -918,7 +921,7 @@ test('web/app.js defines all helper functions referenced by multi-account auto-q
       helperCalls.add(m[1]);
     }
   }
-  const missing = [...helperCalls].filter((fn) => !definedFns.has(fn));
+  const missing = [...helperCalls].filter((fn) => !definedFns.has(fn) && fn !== 't');
   assert.deepEqual(missing, [], `undefined helpers called in auto-quota UI: ${missing.join(', ')}`);
 });
 

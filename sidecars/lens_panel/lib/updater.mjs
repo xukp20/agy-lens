@@ -640,6 +640,12 @@ export async function stageUpdate(dataDir, pluginRoot, config) {
         'sidecars/lens_panel/web/index.html',
         'sidecars/lens_panel/web/app.js',
         'sidecars/lens_panel/web/styles.css',
+        'sidecars/lens_panel/web/modules/i18n.js',
+        'sidecars/lens_panel/web/modules/format.js',
+        'sidecars/lens_panel/web/modules/observatory.js',
+        'sidecars/lens_panel/web/modules/quota_ui.js',
+        'sidecars/lens_panel/web/modules/analytics_ui.js',
+        'sidecars/lens_panel/web/modules/settings_ui.js',
       ];
       const extractedSet = new Set(extracted.files.map((f) => f.relPath));
       for (const req of requiredFiles) {

@@ -1,0 +1,1127 @@
+/**
+ * AGY Lens — Settings Drawer, Multi-Account Manager, Auto-Quota Bar & Update Controls.
+ */
+export function createSettingsUi(ctx) {
+  const {
+    state,
+    dom,
+    ALL_MODULE_IDS,
+    DEFAULT_CONFIG,
+    getLang,
+    t,
+    getJson,
+    postJson,
+    isReadOnlyMode,
+    isModuleActiveForView,
+    getRefreshOptions,
+    getUpdateBlockedMessage,
+    getUpdateInstallLabel,
+    dropdownScopeOf,
+    renderCustomDropdown,
+    renderHeader,
+    renderGrid,
+    renderAccountSwitchPopover,
+    getReqSpeedAggMode,
+    formatPromoLabel,
+    fmt: {
+      ACCOUNT_PALETTE,
+      esc,
+      fmtDurationMs,
+      fmtPctDirect,
+      fmtRelTime,
+      fmtTimeShort,
+      fmtTokens,
+      fmtUsd,
+      getAccountById,
+      getAccountDisplayName,
+      getActiveAccountsList,
+      getAutoQuotaLastSyncAtForTarget,
+      getAutoQuotaTargetAccountId,
+      helpTip,
+      isMultiAccountActive,
+      num,
+      poolLabel,
+      pricingSourceLabel,
+      safeColor,
+    },
+  } = ctx;
+
+  function renderSettings() {
+    if (!state.settingsOpen) return;
+
+    const prevBodyScrollTop = dom.settingsBody.scrollTop;
+    const prevPricingScrollEl = dom.settingsBody.querySelector('[data-pricing-scroll]');
+    const prevPricingScrollTop = prevPricingScrollEl ? prevPricingScrollEl.scrollTop : 0;
+    const ro = isReadOnlyMode();
+
+    const lang = getLang();
+    const order = state.config.moduleOrder || DEFAULT_CONFIG.moduleOrder;
+    const modRows = order
+      .filter((id) => ALL_MODULE_IDS.includes(id))
+      .map((id, idx, arr) => {
+        const on = Boolean(state.config.modules[id]);
+        return `
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">
+                <span>${esc(t(`modules.${id}.title`))}</span>
+                ${helpTip(t(`modules.${id}.setHelp`))}
+              </span>
+              <span class="set-mod-desc">${esc(t(`modules.${id}.desc`))}</span>
+            </div>
+            <div class="set-mod-actions">
+              <button type="button" class="icon-btn" data-action="move-module" data-module="${esc(id)}" data-dir="-1" title="${esc(t('settings.moveUp'))}" aria-label="${esc(t('settings.moveUp'))}" ${idx === 0 ? 'disabled' : ''}>↑</button>
+              <button type="button" class="icon-btn" data-action="move-module" data-module="${esc(id)}" data-dir="1" title="${esc(t('settings.moveDown'))}" aria-label="${esc(t('settings.moveDown'))}" ${idx === arr.length - 1 ? 'disabled' : ''}>↓</button>
+              <label class="switch" title="${esc(t('settings.toggleModuleTitle'))}">
+                <input type="checkbox" data-action="toggle-module" data-module="${esc(id)}" ${on ? 'checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    const src = state.config.sources || {};
+    const idxSt = state.indexStatus || {};
+    const prSt = state.pricingStatus || {};
+    const pr = state.pricing;
+    const refreshVal = String(num(state.config.refreshSec, 30));
+
+    const defAnchors = pr.data?.defaultAnchors;
+    const defAnchorsNoteHtml =
+      defAnchors && typeof defAnchors === 'object' && Object.keys(defAnchors).length > 0
+        ? `<div class="pricing-anchors-note mono">${esc(
+            t('settings.defaultAnchorsNote', {
+              list: Object.entries(defAnchors)
+                .map(([p, model]) => `${poolLabel(p)}: ${model}`)
+                .join(' · ')
+            })
+          )}</div>`
+        : '';
+
+    let pricingModelsHtml = '';
+    if (pr.expanded) {
+      if (pr.loading) {
+        pricingModelsHtml = `<div class="muted-note">${esc(t('settings.loadingPricing'))}</div>`;
+      } else if (pr.error) {
+        pricingModelsHtml = `<div class="banner error">${esc(pr.error)}</div>`;
+      } else if (pr.data && Array.isArray(pr.data.models)) {
+        const rowsHtml = pr.data.models
+          .map((m) => {
+            const isEditing = !ro && pr.editingId === m.canonicalId;
+            const d = pr.draft || m;
+            return `
+              <div class="pricing-model-row">
+                <div class="model-item-top">
+                  <div class="model-item-name">
+                    <span class="mono truncate">${esc(m.canonicalId)}</span>
+                    <span class="pill ${m.source === 'override' ? 'accent' : 'outline'}">${esc(pricingSourceLabel(m.source))}</span>
+                    ${m.promoLabel ? `<span class="pill warn promo-pill" data-tip="${esc(formatPromoLabel(m.promoLabel))}">${esc(t('settings.promoBadge'))}</span>` : ''}
+                  </div>
+                  <div style="display:flex;gap:4px">
+                    <button type="button" class="btn-sm" data-action="toggle-edit-price" data-id="${esc(m.canonicalId)}" ${ro ? 'disabled' : ''}>${esc(isEditing ? t('common.cancel') : t('common.edit'))}</button>
+                    ${m.source === 'override' ? `<button type="button" class="btn-sm danger" data-action="reset-price-override" data-id="${esc(m.canonicalId)}" ${ro ? 'disabled' : ''}>${esc(t('settings.restoreDefault'))}</button>` : ''}
+                  </div>
+                </div>
+                <div class="muted-note num mono" style="font-size:11px">
+                  In $${num(m.inputPer1m)} · Out $${num(m.outputPer1m)} · CacheRead $${num(m.cacheReadPer1m)} / 1M
+                  ${m.longContextThreshold ? ` · &gt;${fmtTokens(m.longContextThreshold)}` : ''}
+                </div>
+                ${
+                  isEditing
+                    ? `<form class="pricing-editor" data-action="save-price-override" data-id="${esc(m.canonicalId)}">
+                        <div class="form-grid">
+                          <div class="field"><label>Input ($/1M)</label><input name="inputPer1m" type="number" step="0.001" min="0" value="${num(d.inputPer1m)}"></div>
+                          <div class="field"><label>Output ($/1M)</label><input name="outputPer1m" type="number" step="0.001" min="0" value="${num(d.outputPer1m)}"></div>
+                          <div class="field"><label>Cache Read ($/1M)</label><input name="cacheReadPer1m" type="number" step="0.0001" min="0" value="${num(d.cacheReadPer1m)}"></div>
+                          <div class="field"><label>${esc(t('settings.thThreshold'))}</label><input name="longContextThreshold" type="number" step="1000" min="0" placeholder="${esc(t('settings.thThresholdPlaceholder'))}" value="${d.longContextThreshold ?? ''}"></div>
+                          <div class="field"><label>${esc(t('settings.thInAbove'))}</label><input name="inputAbovePer1m" type="number" step="0.001" min="0" value="${d.inputAbovePer1m ?? ''}"></div>
+                          <div class="field"><label>${esc(t('settings.thOutAbove'))}</label><input name="outputAbovePer1m" type="number" step="0.001" min="0" value="${d.outputAbovePer1m ?? ''}"></div>
+                          <div class="field full"><label>${esc(t('settings.thCacheAbove'))}</label><input name="cacheReadAbovePer1m" type="number" step="0.0001" min="0" value="${d.cacheReadAbovePer1m ?? ''}"></div>
+                        </div>
+                        <div style="display:flex;justify-content:flex-end;gap:6px;margin-top:4px">
+                          <button type="submit" class="btn-sm primary">${esc(t('settings.saveOverride'))}</button>
+                        </div>
+                      </form>`
+                    : ''
+                }
+              </div>
+            `;
+          })
+          .join('');
+        pricingModelsHtml = `<div class="pricing-list-scroll" data-pricing-scroll>${rowsHtml}</div>`;
+      }
+    }
+
+    dom.settingsBody.innerHTML = `
+      <section class="set-section">
+        <div class="set-title-row">
+          <h3 class="set-title">${esc(t('settings.langSection'))}</h3>
+        </div>
+        <div class="set-card">
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">中文 / English</span>
+              <span class="set-mod-desc">${esc(t('settings.langDesc'))}</span>
+            </div>
+            <div class="seg">
+              <button type="button" class="${lang === 'zh-CN' ? 'active' : ''}" data-action="set-lang" data-lang="zh-CN">中文</button>
+              <button type="button" class="${lang === 'en' ? 'active' : ''}" data-action="set-lang" data-lang="en">English</button>
+            </div>
+          </div>
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">
+                <span>${esc(t('settings.autoRefreshName'))}</span>
+                ${helpTip(t('settings.autoRefreshHelp'))}
+              </span>
+              <span class="set-mod-desc">${esc(t('settings.autoRefreshDesc'))}</span>
+            </div>
+            ${(() => {
+              const refreshOpts = getRefreshOptions();
+              const curRefresh = refreshOpts.find((o) => o.value === refreshVal) || refreshOpts[2];
+              return renderCustomDropdown({
+                id: 'set-refresh',
+                label: curRefresh.label,
+                items: refreshOpts,
+                activeVal: refreshVal,
+                pickAction: 'pick-refresh-sec',
+                alignRight: true,
+                small: true,
+                compact: true,
+                ariaLabel: t('header.refreshIntervalAria')
+              });
+            })()}
+          </div>
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">
+                <span>${esc(t('reqSpeed.aggSettingName'))}</span>
+                ${helpTip(t('reqSpeed.aggSettingHelp'))}
+              </span>
+              <span class="set-mod-desc">${esc(t('reqSpeed.aggSettingDesc'))}</span>
+            </div>
+            <div class="seg">
+              <button type="button" class="${getReqSpeedAggMode() === 'weighted' ? 'active' : ''}" data-action="set-tps-agg" data-mode="weighted">${esc(t('reqSpeed.aggWeighted'))}</button>
+              <button type="button" class="${getReqSpeedAggMode() === 'p50' ? 'active' : ''}" data-action="set-tps-agg" data-mode="p50">${esc(t('reqSpeed.aggP50'))}</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="set-section">
+        <div class="set-title-row">
+          <h3 class="set-title">${esc(t('settings.modulesSection'))}</h3>
+        </div>
+        <div class="set-card">${modRows}</div>
+      </section>
+
+      <section class="set-section">
+        <div class="set-title-row">
+          <h3 class="set-title">
+            <span>${esc(t('settings.sourcesSection'))}</span>
+            ${helpTip(t('settings.sourcesHelp'))}
+          </h3>
+        </div>
+        <div class="set-card">
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">${esc(t('settings.desktopName'))}</span>
+              <span class="set-mod-desc">${esc(t('settings.desktopDesc', { n: num(idxSt.desktopDbs, 0) }))}</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-action="toggle-source" data-source="desktop" ${src.desktop ? 'checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">${esc(t('settings.cliName'))}</span>
+              <span class="set-mod-desc">${esc(t('settings.cliDesc', { n: num(idxSt.cliDbs, 0) }))}</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-action="toggle-source" data-source="cli" ${src.cli ? 'checked' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="chart-caption-row num">
+            <span>${esc(t('settings.indexedTurns', { n: num(idxSt.indexedTurns, 0).toLocaleString() }))}</span>
+            <span>${esc(t('settings.lastIndexed', { time: idxSt.lastIndexedAt ? fmtTimeShort(idxSt.lastIndexedAt) : '—' }))}</span>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span class="muted-note" style="font-size:11px">${esc(t('settings.rebuildHint'))}</span>
+            <button type="button" class="btn-sm" data-action="rebuild-index" ${state.rebuilding || ro ? 'disabled' : ''}>${esc(state.rebuilding ? t('settings.rebuilding') : t('settings.rebuildBtn'))}</button>
+          </div>
+          ${state.rebuildMsg ? `<div class="muted-note" style="color:var(--ok)">${esc(state.rebuildMsg)}</div>` : ''}
+        </div>
+      </section>
+
+      ${renderSettingsAccountsSection()}
+
+      ${renderSettingsAutoQuotaSection()}
+
+      <section class="set-section">
+        <div class="set-title-row">
+          <h3 class="set-title">${esc(t('settings.pricingSection'))}</h3>
+        </div>
+        <div class="set-card">
+          ${defAnchorsNoteHtml}
+          <div class="field">
+            <label>${esc(t('settings.defaultsPath'))}</label>
+            <div class="path-box">${esc(state.paths.defaultsFile || t('settings.builtinDefaults'))}</div>
+          </div>
+          <div class="field">
+            <label>${esc(t('settings.overridesPath'))}</label>
+            <div class="path-box">${esc(state.paths.overridesFile || '—')}</div>
+          </div>
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">
+                <span>${esc(t('settings.autoSyncName'))}</span>
+                ${helpTip(t('settings.autoSyncHelp'))}
+              </span>
+              <span class="set-mod-desc">${esc(t('settings.autoSyncDesc'))}</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-action="toggle-auto-sync" ${state.config.pricingAutoSync ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span class="muted-note num" style="font-size:11px">${esc(t('settings.lastSynced', { time: prSt.lastSyncedAt ? fmtTimeShort(prSt.lastSyncedAt) : t('settings.neverSynced') }))}</span>
+            <button type="button" class="btn-sm" data-action="sync-pricing" ${pr.syncing || ro ? 'disabled' : ''}>${esc(pr.syncing ? t('settings.syncing') : t('settings.syncBtn'))}</button>
+          </div>
+          ${pr.syncMsg ? `<div class="muted-note">${esc(pr.syncMsg)}</div>` : ''}
+          <div style="border-top:1px solid var(--line);padding-top:8px">
+            <button type="button" class="btn-sm" style="width:100%" data-action="toggle-pricing-list">
+              ${esc(pr.expanded ? t('settings.collapsePricing') : t('settings.expandPricing'))}${pr.expanded && Array.isArray(pr.data?.models) ? ` (${pr.data.models.length})` : ''}
+            </button>
+          </div>
+          ${pricingModelsHtml}
+        </div>
+      </section>
+
+      ${renderSettingsUpdateSection()}
+    `;
+
+    dom.settingsBody.scrollTop = prevBodyScrollTop;
+    if (prevPricingScrollTop > 0) {
+      const nextPricingScrollEl = dom.settingsBody.querySelector('[data-pricing-scroll]');
+      if (nextPricingScrollEl) nextPricingScrollEl.scrollTop = prevPricingScrollTop;
+    }
+  }
+
+  function renderSettingsAccountsSection() {
+    const ro = isReadOnlyMode();
+    const st = state.accountsState || {
+      accounts: [{ id: 'default', name: 'Default', color: ACCOUNT_PALETTE[0], note: '', archivedAt: null, isDefault: true }],
+      activeAccounts: [{ id: 'default', name: 'Default', color: ACCOUNT_PALETTE[0], note: '', archivedAt: null, isDefault: true }],
+      switches: [],
+      multiAccountActive: false,
+      unattributedTurns: 0
+    };
+    const as = state.accSettings;
+    const accounts = Array.isArray(st.accounts) ? st.accounts : [];
+    const switches = Array.isArray(st.switches) ? st.switches : [];
+    const showRenameDefaultHint =
+      accounts.length === 1 && accounts[0].id === 'default' && accounts[0].name === 'Default';
+
+    const renderSwatches = (selectedColor, actionName) =>
+      `<div class="acc-swatch-row">${ACCOUNT_PALETTE.map(
+        (hex) =>
+          `<button type="button" class="acc-swatch ${safeColor(selectedColor).toLowerCase() === hex ? 'active' : ''}" style="background:${hex}" data-action="${esc(actionName)}" data-color="${hex}" aria-label="${hex}" ${ro ? 'disabled' : ''}></button>`
+      ).join('')}</div>`;
+
+    const accountRowsHtml = accounts
+      .map((a) => {
+        const isArchived = a.archivedAt !== null;
+        const isEditing = !ro && as.editingId === a.id;
+        const isMerging = !ro && as.mergingId === a.id;
+        const mergeTargets = accounts.filter((x) => x.id !== a.id);
+
+        const editBoxHtml = isEditing
+          ? `<form class="acc-inline-box" data-action="save-acc-edit" data-id="${esc(a.id)}">
+               <div class="field">
+                 <label>${esc(t('accounts.nameLabel'))}</label>
+                 <input type="text" name="name" maxlength="48" value="${esc(as.editName)}" required>
+               </div>
+               <div class="field">
+                 <label>${esc(t('accounts.colorLabel'))}</label>
+                 ${renderSwatches(as.editColor, 'pick-acc-edit-color')}
+               </div>
+               <div class="field">
+                 <label>${esc(t('accounts.noteOptional'))}</label>
+                 <input type="text" name="note" maxlength="160" value="${esc(as.editNote)}">
+               </div>
+               <div style="display:flex;justify-content:flex-end;gap:6px">
+                 <button type="button" class="btn-sm" data-action="cancel-acc-edit">${esc(t('common.cancel'))}</button>
+                 <button type="submit" class="btn-sm primary" ${as.busy ? 'disabled' : ''}>${esc(t('quota.editResetSave'))}</button>
+               </div>
+             </form>`
+          : '';
+
+        const mergeTargetItems = mergeTargets.map((x) => ({
+          value: x.id,
+          label: `${x.name}${x.archivedAt != null ? ` (${t('accounts.archivedTag')})` : ''}`,
+          dotColor: x.color
+        }));
+        const curMergeTarget = mergeTargetItems.find((it) => it.value === as.mergeToId) || mergeTargetItems[0];
+        const mergeAnchorItems = [
+          { value: 'reassign', label: t('accounts.mergeAnchorReassign') },
+          { value: 'delete', label: t('accounts.mergeAnchorDelete') }
+        ];
+        const curMergeAnchorVal = as.mergeAnchorAction === 'delete' ? 'delete' : 'reassign';
+        const curMergeAnchor = mergeAnchorItems.find((it) => it.value === curMergeAnchorVal) || mergeAnchorItems[0];
+
+        const mergeBoxHtml = isMerging
+          ? `<form class="acc-inline-box" data-action="confirm-acc-merge" data-from-id="${esc(a.id)}">
+               <strong style="font-size:11.5px">${esc(t('accounts.mergeTitle', { name: a.name }))}</strong>
+               <div class="field">
+                 <label>${esc(t('accounts.mergeTarget'))}</label>
+                 ${renderCustomDropdown({
+                   id: `acc-merge-to-${a.id}`,
+                   label: curMergeTarget?.label || '',
+                   dotColor: curMergeTarget?.dotColor || '',
+                   items: mergeTargetItems,
+                   activeVal: curMergeTarget?.value || '',
+                   pickAction: 'pick-acc-merge-to',
+                   fullWidth: true,
+                   small: true,
+                   dropUp: true
+                 })}
+               </div>
+               <div class="field">
+                 <label>${esc(t('accounts.mergeAnchorLabel'))}</label>
+                 ${renderCustomDropdown({
+                   id: `acc-merge-anchor-${a.id}`,
+                   label: curMergeAnchor.label,
+                   items: mergeAnchorItems,
+                   activeVal: curMergeAnchorVal,
+                   pickAction: 'pick-acc-merge-anchor',
+                   fullWidth: true,
+                   small: true,
+                   dropUp: true
+                 })}
+               </div>
+               <div class="muted-note" style="font-size:10.5px;color:var(--warn)">${esc(t('accounts.mergeWarn'))}</div>
+               <div style="display:flex;justify-content:flex-end;gap:6px">
+                 <button type="button" class="btn-sm" data-action="cancel-acc-merge">${esc(t('common.cancel'))}</button>
+                 <button type="submit" class="btn-sm danger" ${as.busy ? 'disabled' : ''}>${esc(t('accounts.mergeConfirmBtn'))}</button>
+               </div>
+             </form>`
+          : '';
+
+        return `
+          <div class="acc-list-row">
+            <div class="acc-list-top">
+              <div class="acc-list-name">
+                <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
+                <span class="truncate">${esc(a.name)}</span>
+                ${a.isDefault ? `<span class="pill outline" style="font-size:9.5px">${esc(t('accounts.defaultTag'))}</span>` : ''}
+                ${isArchived ? `<span class="pill warn" style="font-size:9.5px">${esc(t('accounts.archivedTag'))}</span>` : ''}
+              </div>
+              <div style="display:flex;gap:4px;flex:none">
+                <button type="button" class="btn-sm" data-action="toggle-acc-edit" data-id="${esc(a.id)}" ${ro || as.busy ? 'disabled' : ''}>${esc(isEditing ? t('common.cancel') : t('common.edit'))}</button>
+                ${
+                  !a.isDefault
+                    ? `<button type="button" class="btn-sm" data-action="toggle-acc-archive" data-id="${esc(a.id)}" data-archived="${isArchived ? '0' : '1'}" ${ro || as.busy ? 'disabled' : ''}>${esc(isArchived ? t('accounts.restoreBtn') : t('accounts.archiveBtn'))}</button>
+                       <button type="button" class="btn-sm danger" data-action="toggle-acc-merge" data-id="${esc(a.id)}" ${ro || as.busy ? 'disabled' : ''}>${esc(t('accounts.mergeBtn'))}</button>`
+                    : ''
+                }
+              </div>
+            </div>
+            ${a.note ? `<div class="muted-note truncate" style="font-size:10.5px;padding-left:13px">${esc(a.note)}</div>` : ''}
+            ${editBoxHtml}
+            ${mergeBoxHtml}
+          </div>
+        `;
+      })
+      .join('');
+
+    const switchesSectionHtml =
+      st.multiAccountActive || switches.length > 0
+        ? `
+          <div style="border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:6px">
+            <div class="acc-switches-head">
+              <button type="button" class="acc-switches-toggle ${as.switchesOpen ? 'open' : ''}" data-action="toggle-acc-switches" aria-expanded="${as.switchesOpen}">
+                <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                <span>${esc(t('accounts.switchesTitle', { n: switches.length }))}</span>
+              </button>
+              <button type="button" class="btn-sm" data-action="open-acc-switch-from-settings" ${ro ? 'disabled' : ''}>${esc(t('accounts.backfillBtn'))}</button>
+            </div>
+            ${
+              as.switchesOpen
+                ? switches.length > 0
+                  ? `<div class="acc-switch-list">${switches
+                      .map((sw) => {
+                        const acc = getAccountById(sw.accountId);
+                        const srcLbl =
+                          sw.source === 'all' ? 'ALL' : sw.source === 'cli' ? 'CLI' : 'IDE';
+                        return `
+                          <div class="acc-switch-row">
+                            <div class="acc-switch-info">
+                              <div class="acc-switch-top num">
+                                <span class="acc-dot" style="background:${safeColor(acc?.color)}"></span>
+                                <strong>${esc(getAccountDisplayName(sw.accountId))}</strong>
+                                <span class="pill outline" style="font-size:9.5px">${srcLbl}</span>
+                                <span class="muted-note mono">${esc(fmtTimeShort(sw.effectiveFromMs))}</span>
+                              </div>
+                              ${sw.note ? `<div class="muted-note truncate" style="font-size:10.5px">${esc(sw.note)}</div>` : ''}
+                            </div>
+                            <button type="button" class="btn-sm danger" data-action="delete-acc-switch" data-id="${esc(sw.id)}" ${ro || as.busy ? 'disabled' : ''}>${esc(t('accounts.deleteSwitch'))}</button>
+                          </div>
+                        `;
+                      })
+                      .join('')}</div>`
+                  : `<div class="muted-note" style="font-size:11px">${esc(t('accounts.switchesEmpty'))}</div>`
+                : ''
+            }
+          </div>
+        `
+        : '';
+
+    return `
+      <section class="set-section">
+        <div class="set-title-row">
+          <h3 class="set-title">
+            <span>${esc(t('accounts.sectionTitle'))}</span>
+            ${helpTip(t('accounts.sectionHelp'))}
+          </h3>
+          <span class="pill outline num">${accounts.length}</span>
+        </div>
+        <div class="set-card">
+          ${!st.multiAccountActive ? `<div class="muted-note" style="font-size:11px;line-height:1.45">${esc(t('accounts.singleHint'))}</div>` : ''}
+          <div>${accountRowsHtml}</div>
+          ${
+            !ro
+              ? as.addOpen
+                ? `<form class="acc-inline-box" data-action="create-account">
+                     <strong style="font-size:11.5px">${esc(t('accounts.addTitle'))}</strong>
+                     <div class="field">
+                       <label for="set-acc-add-name">${esc(t('accounts.nameLabel'))}</label>
+                       <input id="set-acc-add-name" type="text" name="name" maxlength="48" placeholder="${esc(t('accounts.namePlaceholder'))}" value="${esc(as.addName)}" required>
+                     </div>
+                     <div class="field">
+                       <label>${esc(t('accounts.colorLabel'))}</label>
+                       ${renderSwatches(as.addColor, 'pick-acc-add-color')}
+                     </div>
+                     <div class="field">
+                       <label for="set-acc-add-note">${esc(t('accounts.noteOptional'))}</label>
+                       <input id="set-acc-add-note" type="text" name="note" maxlength="160" placeholder="${esc(t('accounts.noteFieldPlaceholder'))}" value="${esc(as.addNote)}">
+                     </div>
+                     ${
+                       showRenameDefaultHint
+                         ? `<div class="field">
+                              <label for="set-acc-rename-default">${esc(t('accounts.renameDefaultLabel'))}</label>
+                              <input id="set-acc-rename-default" type="text" name="renameDefaultTo" maxlength="48" placeholder="${esc(t('accounts.renameDefaultPlaceholder'))}" value="${esc(as.renameDefaultTo)}">
+                            </div>`
+                         : ''
+                     }
+                     <div style="display:flex;justify-content:flex-end;gap:6px">
+                       <button type="button" class="btn-sm" data-action="cancel-acc-add">${esc(t('common.cancel'))}</button>
+                       <button type="submit" class="btn-sm primary" ${as.adding ? 'disabled' : ''}>${esc(as.adding ? t('accounts.adding') : t('accounts.addBtn'))}</button>
+                     </div>
+                   </form>`
+                : `<button type="button" class="acc-add-toggle" data-action="toggle-acc-add">${esc(t('accounts.addToggleBtn'))}</button>`
+              : ''
+          }
+          ${as.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(as.error)}</div>` : ''}
+          ${as.msg ? `<div class="muted-note" style="color:var(--ok);font-size:11px">${esc(as.msg)}</div>` : ''}
+          ${switchesSectionHtml}
+          ${num(st.unattributedTurns, 0) > 0 ? `<div class="muted-note" style="font-size:10.5px;border-top:1px solid var(--line);padding-top:6px">${esc(t('accounts.unattributedNote', { n: num(st.unattributedTurns, 0) }))}</div>` : ''}
+        </div>
+      </section>
+    `;
+  }
+
+  function formatAutoQuotaError(code, fallbackMsg = '') {
+    switch (code) {
+      case 'not_installed':
+        return t('autoQuota.cliMissing');
+      case 'not_authenticated':
+        return t('autoQuota.cliAuthErr');
+      case 'network_error':
+        return t('autoQuota.cliNetErr');
+      case 'timeout':
+        return t('autoQuota.cliTimeoutErr');
+      case 'parse_error':
+        return t('autoQuota.cliParseErr');
+      default:
+        return fallbackMsg || code || t('common.readFailed');
+    }
+  }
+
+  function renderSettingsIfNotEditing() {
+    if (!state.settingsOpen) return;
+    const active = document.activeElement;
+    const ddScope = dropdownScopeOf(state.openDropdown);
+    const settingsDdMounted = ddScope === 'settings' && Boolean(dom.settingsBody.querySelector('.req-dd-menu'));
+    const editingSettings = Boolean(
+      (active && active.closest && active.closest('#settings-body input, #settings-body .req-dd-wrap')) ||
+        settingsDdMounted
+    );
+    if (!editingSettings) renderSettings();
+  }
+
+  async function fetchAutoQuotaStatus({ forceProbe = false } = {}) {
+    const aq = state.autoQuota;
+    if (forceProbe) {
+      if (isReadOnlyMode()) return;
+      aq.probing = true;
+      renderSettingsIfNotEditing();
+    } else if (aq.loading) {
+      aq.pendingRefresh = true;
+      return;
+    } else {
+      aq.loading = true;
+    }
+    try {
+      const data = forceProbe
+        ? await postJson('/api/auto-quota/probe', {})
+        : await getJson('/api/auto-quota/status');
+      aq.data = data;
+      aq.lastFetchedAt = Date.now();
+    } catch {
+      // ignore transient status errors
+    } finally {
+      aq.loading = false;
+      aq.probing = false;
+      renderSettingsIfNotEditing();
+      if (isModuleActiveForView('quota-budget')) renderGrid();
+      if (aq.pendingRefresh) {
+        aq.pendingRefresh = false;
+        fetchAutoQuotaStatus();
+      }
+    }
+  }
+
+  async function triggerAutoQuotaSync() {
+    if (isReadOnlyMode() || state.autoQuota.syncing) return;
+    const aq = state.autoQuota;
+    aq.syncing = true;
+    aq.msg = '';
+    aq.msgTone = '';
+    if (state.settingsOpen) renderSettings();
+    renderGrid();
+    try {
+      // Do NOT pass the currently viewed filter (`state.accountId`) as target account:
+      // manual sync must follow the same CLI switch timeline / fixed-account binding as background auto sync.
+      const res = await postJson('/api/auto-quota/sync', {
+        viewAccountId: state.accountId || 'all'
+      });
+      if (res.autoQuota) {
+        aq.data = res.autoQuota;
+        aq.lastFetchedAt = Date.now();
+      }
+      if (res.quota) {
+        state.quotaData = res.quota;
+        if (Array.isArray(res.quota.byAccount)) state.quotaOverviewByAccount = res.quota.byAccount;
+        state.quotaError = null;
+      }
+      const sr = res.syncResult || {};
+      if (sr.ok) {
+        if (sr.code === 'suspected_account_mismatch' && sr.switchHint?.suggestedAccountId) {
+          aq.msg = t('accounts.syncSkippedMismatch', {
+            acc: getAccountDisplayName(sr.switchHint.suggestedAccountId)
+          });
+          aq.msgTone = 'warn';
+        } else {
+          const n = Array.isArray(sr.inserted) ? sr.inserted.length : 0;
+          if (isMultiAccountActive() && sr.accountId) {
+            const accName = getAccountDisplayName(sr.accountId);
+            aq.msg =
+              n > 0
+                ? t('autoQuota.syncOkInsertedAcc', { n, acc: accName })
+                : t('autoQuota.syncOkUnchangedAcc', { acc: accName });
+          } else {
+            aq.msg = n > 0 ? t('autoQuota.syncOkInserted', { n }) : t('autoQuota.syncOkUnchanged');
+          }
+          aq.msgTone = 'ok';
+        }
+      } else {
+        aq.msg = formatAutoQuotaError(sr.code, sr.error);
+        aq.msgTone = 'bad';
+      }
+    } catch (err) {
+      aq.msg = err.message;
+      aq.msgTone = 'bad';
+    } finally {
+      aq.syncing = false;
+      if (state.settingsOpen) renderSettings();
+      renderGrid();
+    }
+  }
+
+  function renderQuotaAutoBar() {
+    const cfg = state.config.autoQuota || DEFAULT_CONFIG.autoQuota;
+    const aq = state.autoQuota;
+    const st = aq.data;
+    const ro = isReadOnlyMode();
+
+    if (!cfg.enabled) {
+      return `
+        <div class="aq-quota-bar muted" data-stop-card>
+          <span class="muted-note" style="font-size:11px">${esc(t('autoQuota.quotaBarOff'))}</span>
+          <button type="button" class="aq-link-btn" data-action="open-settings-auto-quota">${esc(t('autoQuota.quotaBarGoSettings'))}</button>
+        </div>
+      `;
+    }
+
+    const hrs = Math.round((num(cfg.intervalMinutes, 120) / 60) * 10) / 10;
+    const hasCliErr = Boolean(
+      (st?.cli && (!st.cli.installed || !st.cli.ok)) || st?.lastStatus === 'error'
+    );
+    const gate = st?.gate;
+    const multiAcc = isMultiAccountActive();
+    const targetAccId = getAutoQuotaTargetAccountId();
+    const targetAcc = multiAcc ? getAccountById(targetAccId) : null;
+    const targetAccName = multiAcc ? getAccountDisplayName(targetAccId) : '';
+    const targetLastSyncAt = getAutoQuotaLastSyncAtForTarget(st, targetAccId);
+    const lastStr = targetLastSyncAt ? fmtRelTime(targetLastSyncAt) : t('autoQuota.neverSynced');
+    const gateMatchesTarget = Boolean(
+      gate && (!multiAcc || !gate.targetAccountId || gate.targetAccountId === targetAccId)
+    );
+    const tipStr = gateMatchesTarget
+      ? multiAcc && targetAccName
+        ? t('autoQuota.quotaBarTipAcc', {
+            acc: targetAccName,
+            h: hrs,
+            turns: gate.newTurns,
+            minTurns: gate.minTurns,
+            spend: fmtUsd(gate.newSpendUsd),
+            minSpend: fmtUsd(gate.minSpendUsd),
+            last: lastStr
+          })
+        : t('autoQuota.quotaBarTip', {
+            h: hrs,
+            turns: gate.newTurns,
+            minTurns: gate.minTurns,
+            spend: fmtUsd(gate.newSpendUsd),
+            minSpend: fmtUsd(gate.minSpendUsd),
+            last: lastStr
+          })
+      : multiAcc && targetAccName
+        ? t('autoQuota.syncNowTargetTip', { acc: targetAccName })
+        : '';
+
+    const warnLabel =
+      st?.cli && !st.cli.installed
+        ? t('autoQuota.quotaBarWarn')
+        : formatAutoQuotaError(st?.lastErrorCode || st?.cli?.status, st?.lastError || st?.cli?.error);
+
+    const targetChipHtml =
+      multiAcc && targetAccName
+        ? `<span class="aq-target-chip" title="${esc(t('autoQuota.syncNowTargetTip', { acc: targetAccName }))}"><span class="aq-target-arrow">→</span><span class="acc-dot" style="background:${safeColor(targetAcc?.color)}"></span><span class="aq-target-name">${esc(targetAccName)}</span></span>`
+        : '';
+
+    const statusBadge = hasCliErr
+      ? `<button type="button" class="pill warn aq-pill-btn" data-action="open-settings-auto-quota" title="${esc(warnLabel)}">⚠ ${esc(t('autoQuota.quotaBarWarn'))}</button>`
+      : `<span class="aq-status-pill" title="${esc(tipStr)}"><span class="aq-dot ok"></span><span>${esc(t('autoQuota.quotaBarOn', { h: hrs }))}</span>${targetChipHtml}${targetLastSyncAt ? `<span class="muted-note num">· ${esc(lastStr)}</span>` : ''}</span>`;
+
+    const syncBtnTitle =
+      multiAcc && targetAccName ? ` title="${esc(t('autoQuota.syncNowTargetTip', { acc: targetAccName }))}"` : '';
+
+    return `
+      <div class="aq-quota-bar-wrap" data-stop-card>
+        <div class="aq-quota-bar">
+          ${statusBadge}
+          <div style="display:flex;align-items:center;gap:6px;flex:none">
+            <button type="button" class="btn-sm" data-action="sync-auto-quota-now"${syncBtnTitle} ${aq.syncing || ro ? 'disabled' : ''}>${esc(aq.syncing ? t('autoQuota.syncingBtn') : t('autoQuota.syncNowBtn'))}</button>
+            <button type="button" class="aq-link-btn" data-action="open-settings-auto-quota">${esc(t('autoQuota.quotaBarGoSettings'))}</button>
+          </div>
+        </div>
+        ${aq.msg ? `<div class="muted-note" style="font-size:10.5px;color:${aq.msgTone === 'bad' ? 'var(--bad)' : 'var(--ok)'}">${esc(aq.msg)}</div>` : ''}
+      </div>
+    `;
+  }
+
+  function renderSettingsAutoQuotaSection() {
+    const ro = isReadOnlyMode();
+    const cfg = { ...DEFAULT_CONFIG.autoQuota, ...(state.config.autoQuota || {}) };
+    const aq = state.autoQuota;
+    const st = aq.data;
+    const cli = st?.cli || null;
+    const gate = st?.gate || null;
+    const guide = st?.installGuidance || null;
+
+    const intervalItems = [
+      { value: '60', label: '1h' },
+      { value: '120', label: '2h' },
+      { value: '240', label: '4h' },
+      { value: '360', label: '6h' },
+      { value: '720', label: '12h' }
+    ];
+    const curIntervalVal = String(num(cfg.intervalMinutes, 120));
+    const curIntervalItem = intervalItems.find((it) => it.value === curIntervalVal) || {
+      value: curIntervalVal,
+      label: `${Math.round((num(cfg.intervalMinutes, 120) / 60) * 10) / 10}h`
+    };
+
+    const providerItems = [
+      { value: 'agy_cli', label: t('autoQuota.providerAgyCli') }
+    ];
+
+    let bodyHtml = '';
+    if (cfg.enabled) {
+      // 1. CLI readiness / status banner
+      let cliStatusHtml = '';
+      if (cli && !cli.installed) {
+        const installCmd = guide?.command || 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
+        const shellLbl = guide?.shellLabel || 'Terminal';
+        const docsUrl = guide?.docsUrl || 'https://antigravity.google/docs/getting-started?tab=cli';
+        cliStatusHtml = `
+          <div class="aq-install-box">
+            <div class="aq-install-head">
+              <span class="pill warn">${esc(t('autoQuota.cliMissing'))}</span>
+              <button type="button" class="btn-sm" data-action="probe-auto-quota" ${aq.probing || ro ? 'disabled' : ''}>${esc(aq.probing ? t('autoQuota.rechecking') : t('autoQuota.recheckBtn'))}</button>
+            </div>
+            <div class="muted-note" style="font-size:11px;line-height:1.45">${esc(t('autoQuota.installStep1', { shell: shellLbl }))}</div>
+            <div class="aq-cmd-row">
+              <code class="aq-cmd-code">${esc(installCmd)}</code>
+              <button type="button" class="btn-sm" data-action="copy-aq-install-cmd" data-cmd="${esc(installCmd)}">${esc(aq.copyStatus || t('autoQuota.copyCmdBtn'))}</button>
+            </div>
+            <div class="muted-note" style="font-size:11px;line-height:1.45">${esc(t('autoQuota.installStep2'))}</div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <a class="aq-docs-link" href="${esc(docsUrl)}" target="_blank" rel="noopener noreferrer">${esc(t('autoQuota.docsLink'))}</a>
+            </div>
+          </div>
+        `;
+      } else {
+        const cliOk = Boolean(cli && cli.ok);
+        const cliErrored = Boolean(cli && !cli.ok);
+        const verStr = cli?.version ? `v${cli.version}` : '';
+        const multiAcc = isMultiAccountActive();
+        const targetAccName = multiAcc ? getAccountDisplayName(getAutoQuotaTargetAccountId()) : '';
+        const lastSyncBase = st?.lastSyncAt ? fmtTimeShort(st.lastSyncAt) : t('autoQuota.neverSynced');
+        const lastSyncStr =
+          multiAcc && st?.lastSyncAt && st?.lastAccountId
+            ? `${lastSyncBase} (${getAccountDisplayName(st.lastAccountId)})`
+            : lastSyncBase;
+        const summaryStr = Array.isArray(st?.lastSummary) && st.lastSummary.length > 0
+          ? st.lastSummary
+              .map((b) => `${poolLabel(b.pool)} ${b.windowType} ${fmtPctDirect(b.remainingPct, b.precisionStep ?? 0.01)}`)
+              .join(' · ')
+          : '';
+        const errHtml = cliErrored && cli.error
+          ? `<div class="muted-note" style="color:var(--bad);font-size:11px">${esc(cli.error)}</div>`
+          : st?.lastStatus === 'error' && (st.lastErrorCode || st.lastError)
+            ? `<div class="muted-note" style="color:var(--bad);font-size:11px">${esc(formatAutoQuotaError(st.lastErrorCode, st.lastError))}</div>`
+            : '';
+        const syncBtnTitle =
+          multiAcc && targetAccName ? ` title="${esc(t('autoQuota.syncNowTargetTip', { acc: targetAccName }))}"` : '';
+
+        cliStatusHtml = `
+          <div class="aq-ready-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <span class="aq-status-pill">
+                <span class="aq-dot ${cliOk ? 'ok' : cliErrored ? 'warn' : 'idle'}"></span>
+                <strong>${esc(cliOk ? t('autoQuota.cliReady') : cliErrored ? t('autoQuota.quotaBarWarn') : t('autoQuota.rechecking'))}</strong>
+                ${verStr ? `<span class="muted-note mono">${esc(verStr)}</span>` : ''}
+              </span>
+              <div style="display:flex;gap:6px;flex:none">
+                <button type="button" class="btn-sm" data-action="probe-auto-quota" ${aq.probing || ro ? 'disabled' : ''}>${esc(aq.probing ? t('autoQuota.rechecking') : t('autoQuota.recheckBtn'))}</button>
+                <button type="button" class="btn-sm primary" data-action="sync-auto-quota-now"${syncBtnTitle} ${aq.syncing || ro ? 'disabled' : ''}>${esc(aq.syncing ? t('autoQuota.syncingBtn') : t('autoQuota.syncNowBtn'))}</button>
+              </div>
+            </div>
+            <div class="muted-note num" style="font-size:11px">
+              ${esc(t('autoQuota.lastSyncedAt', { time: lastSyncStr }))}${summaryStr ? ` · <span class="mono">${esc(summaryStr)}</span>` : ''}
+            </div>
+            ${aq.msg ? `<div class="muted-note" style="font-size:11px;color:${aq.msgTone === 'bad' ? 'var(--bad)' : 'var(--ok)'}">${esc(aq.msg)}</div>` : ''}
+            ${errHtml}
+          </div>
+        `;
+      }
+
+      // 2. Live gate progress string (skip if stale gate belongs to a different target during refresh)
+      const curTargetId = getAutoQuotaTargetAccountId();
+      const gateMatchesTarget = Boolean(
+        gate && (!isMultiAccountActive() || !gate.targetAccountId || gate.targetAccountId === curTargetId)
+      );
+      let gateLineHtml = '';
+      if (gateMatchesTarget) {
+        const targetPrefix =
+          isMultiAccountActive() && gate.targetAccountId
+            ? `${t('autoQuota.targetAccPrefix', { acc: getAccountDisplayName(gate.targetAccountId) })} · `
+            : '';
+        const baseProg = t('autoQuota.progressLine', {
+          turns: gate.newTurns,
+          minTurns: gate.minTurns,
+          spend: fmtUsd(gate.newSpendUsd),
+          minSpend: fmtUsd(gate.minSpendUsd)
+        });
+        let tail = '';
+        if (gate.reason === 'near_switch') {
+          tail = ` · ${t('autoQuota.gateNearSwitch')}`;
+        } else if (gate.cooldownRemainingMs > 0) {
+          tail = ` · ${t('autoQuota.cooldownWait', { dur: fmtDurationMs(gate.cooldownRemainingMs) })}`;
+        } else if (gate.eligible) {
+          tail = ` · ${t('autoQuota.gateReady')}`;
+        }
+        gateLineHtml = `<div class="aq-progress-note num mono">${esc(targetPrefix + baseProg + tail)}</div>`;
+      }
+
+      // 3. Multi-account CLI binding (only visible in multi-account mode)
+      let accountBindHtml = '';
+      if (isMultiAccountActive()) {
+        const activeAccs = getActiveAccountsList();
+        const accItems = [
+          { value: 'timeline', label: t('autoQuota.accountBindTimeline') },
+          ...activeAccs.map((a) => ({ value: `fixed:${a.id}`, label: a.name, dotColor: a.color }))
+        ];
+        if (cfg.accountMode === 'fixed' && cfg.accountId && !activeAccs.some((a) => a.id === cfg.accountId)) {
+          const archivedAcc = getAccountById(cfg.accountId);
+          if (archivedAcc) {
+            accItems.push({
+              value: `fixed:${archivedAcc.id}`,
+              label: `${archivedAcc.name} (${t('accounts.archivedTag')})`,
+              dotColor: archivedAcc.color
+            });
+          }
+        }
+        const curAccVal =
+          cfg.accountMode === 'fixed' && cfg.accountId ? `fixed:${cfg.accountId}` : 'timeline';
+        const curAccItem = accItems.find((it) => it.value === curAccVal) || accItems[0];
+        accountBindHtml = `
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">${esc(t('autoQuota.accountBindLabel'))}</span>
+            </div>
+            <div style="min-width:168px">
+              ${renderCustomDropdown({
+                id: 'set-aq-account',
+                label: curAccItem.label,
+                dotColor: curAccItem.dotColor || '',
+                items: accItems,
+                activeVal: curAccItem.value,
+                pickAction: 'pick-aq-account',
+                alignRight: true,
+                small: true,
+                fullWidth: true,
+                disabled: ro
+              })}
+            </div>
+          </div>
+        `;
+      }
+
+      bodyHtml = `
+        ${cliStatusHtml}
+
+        <div class="set-mod-row">
+          <div class="set-mod-meta">
+            <span class="set-mod-name">${esc(t('autoQuota.providerLabel'))}</span>
+          </div>
+          <div style="min-width:176px">
+            ${renderCustomDropdown({
+              id: 'set-aq-provider',
+              label: providerItems[0].label,
+              items: providerItems,
+              activeVal: cfg.provider || 'agy_cli',
+              pickAction: 'pick-aq-provider',
+              alignRight: true,
+              small: true,
+              fullWidth: true,
+              disabled: ro
+            })}
+          </div>
+        </div>
+
+        <div class="set-mod-row">
+          <div class="set-mod-meta">
+            <span class="set-mod-name">
+              <span>${esc(t('autoQuota.intervalLabel'))}</span>
+              ${helpTip(t('autoQuota.gateHelp'))}
+            </span>
+          </div>
+          <div style="min-width:96px">
+            ${renderCustomDropdown({
+              id: 'set-aq-interval',
+              label: curIntervalItem.label,
+              items: intervalItems,
+              activeVal: curIntervalItem.value,
+              pickAction: 'pick-aq-interval',
+              alignRight: true,
+              small: true,
+              fullWidth: true,
+              disabled: ro
+            })}
+          </div>
+        </div>
+
+        <div class="aq-thresh-grid">
+          <div class="field">
+            <label for="set-aq-min-turns">${esc(t('autoQuota.minTurnsLabel'))}</label>
+            <input id="set-aq-min-turns" type="number" min="0" max="10000" step="1" value="${esc(num(cfg.minTurns, 20))}" data-action="set-aq-min-turns" ${ro ? 'disabled' : ''}>
+          </div>
+          <div class="field">
+            <label for="set-aq-min-spend">${esc(t('autoQuota.minSpendLabel'))}</label>
+            <input id="set-aq-min-spend" type="number" min="0" max="10000" step="0.5" value="${esc(num(cfg.minSpendUsd, 3))}" data-action="set-aq-min-spend" ${ro ? 'disabled' : ''}>
+          </div>
+        </div>
+
+        ${gateLineHtml}
+        ${accountBindHtml}
+
+        <div class="set-mod-row">
+          <div class="set-mod-meta">
+            <span class="set-mod-name">${esc(t('autoQuota.include5hLabel'))}</span>
+            <span class="set-mod-desc">${esc(t('autoQuota.include5hDesc'))}</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-action="toggle-aq-include-5h" ${cfg.include5h ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+            <span class="switch-track"></span>
+          </label>
+        </div>
+
+        <div class="field">
+          <label for="set-aq-cli-path">${esc(t('autoQuota.cliPathLabel'))}</label>
+          <input id="set-aq-cli-path" type="text" maxlength="320" placeholder="${esc(t('autoQuota.cliPathPlaceholder'))}" value="${esc(cfg.cliPath || '')}" data-action="set-aq-cli-path" ${ro ? 'disabled' : ''}>
+        </div>
+      `;
+    }
+
+    return `
+      <section class="set-section" id="set-section-auto-quota">
+        <div class="set-title-row">
+          <h3 class="set-title">${esc(t('autoQuota.sectionTitle'))}</h3>
+        </div>
+        <div class="set-card">
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">${esc(t('autoQuota.enableLabel'))}</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-action="toggle-aq-enabled" ${cfg.enabled ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="aq-disclosure-box">
+            <button type="button" class="aq-disclosure-toggle ${aq.disclosureOpen ? 'open' : ''}" data-action="toggle-aq-disclosure" aria-expanded="${aq.disclosureOpen}">
+              <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+              <span>${esc(t('autoQuota.disclosureTitle'))}</span>
+            </button>
+            ${aq.disclosureOpen ? `<div class="aq-disclosure-body muted-note">${esc(t('autoQuota.disclosure'))}</div>` : ''}
+          </div>
+          ${bodyHtml}
+        </div>
+      </section>
+    `;
+  }
+
+  function renderSettingsUpdateSection() {
+    const u = state.update.data;
+    const ro = isReadOnlyMode();
+    const mode = state.config.updateMode || 'auto';
+    const verStr = u?.currentVersion || state.runningVersion || '—';
+    const installLbl = u ? getUpdateInstallLabel(u.installKind) : '';
+    const isStaged = Boolean(u && u.hasUpdate && u.stagedVersion === u.latestVersion);
+    const applyLbl = state.update.applying
+      ? t('update.applying')
+      : isStaged
+        ? t('update.restartBtn', { ver: u.latestVersion })
+        : t('update.applyBtn');
+
+    return `
+      <section class="set-section">
+        <div class="set-title-row">
+          <h3 class="set-title">${esc(t('update.sectionTitle'))}</h3>
+          <span class="pill outline mono">v${esc(verStr)}${installLbl ? ` · ${esc(installLbl)}` : ''}</span>
+        </div>
+        <div class="set-card">
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">
+                <span>${esc(t('update.modeLabel'))}</span>
+                ${helpTip(t('update.modeHelp'))}
+              </span>
+            </div>
+            <div class="seg">
+              <button type="button" class="${mode === 'auto' ? 'active' : ''}" data-action="set-update-mode" data-mode="auto" ${ro ? 'disabled' : ''}>${esc(t('update.modeAuto'))}</button>
+              <button type="button" class="${mode === 'notify' ? 'active' : ''}" data-action="set-update-mode" data-mode="notify" ${ro ? 'disabled' : ''}>${esc(t('update.modeNotify'))}</button>
+              <button type="button" class="${mode === 'off' ? 'active' : ''}" data-action="set-update-mode" data-mode="off" ${ro ? 'disabled' : ''}>${esc(t('update.modeOff'))}</button>
+            </div>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span class="muted-note num" style="font-size:11px">
+              ${
+                u && u.hasUpdate
+                  ? `<strong style="color:var(--accent)">v${esc(u.latestVersion)}</strong>${u.manualOnly ? ` <span class="pill outline" style="font-size:9.5px">${esc(t('update.manualOnlyBadge'))}</span>` : ''} · ${esc(t('update.lastChecked', { time: u.lastCheckedAt ? fmtTimeShort(u.lastCheckedAt) : t('update.neverChecked') }))}`
+                  : `${esc(t('update.upToDate'))} · ${esc(t('update.lastChecked', { time: u?.lastCheckedAt ? fmtTimeShort(u.lastCheckedAt) : t('update.neverChecked') }))}`
+              }
+            </span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn-sm" data-action="check-update" ${state.update.checking || ro ? 'disabled' : ''}>
+                ${esc(state.update.checking ? t('update.checking') : t('update.checkBtn'))}
+              </button>
+              ${
+                u && u.hasUpdate && u.canAutoApply
+                  ? `<button type="button" class="btn-sm primary" data-action="apply-update" ${state.update.applying || u.staging || ro ? 'disabled' : ''}>${esc(applyLbl)}</button>`
+                  : ''
+              }
+            </div>
+          </div>
+
+          ${u && u.hasUpdate && u.manualOnly ? `<div class="muted-note" style="font-size:11px">${esc(t('update.manualOnlyNote'))}</div>` : ''}
+          ${isStaged ? `<div class="muted-note" style="color:var(--ok);font-size:11px">${esc(t('update.stagedReady'))}</div>` : ''}
+          ${u && u.staging && !isStaged ? `<div class="muted-note" style="font-size:11px">${esc(t('update.staging'))}</div>` : ''}
+          ${u && u.hasUpdate && !u.canAutoApply ? `<div class="muted-note" style="color:var(--warn);font-size:11px">${esc(getUpdateBlockedMessage(u.blockedReason))}</div>` : ''}
+          ${u && u.failedVersion ? `<div class="muted-note" style="color:var(--warn);font-size:11px">${esc(t('update.failedWarn', { ver: u.failedVersion }))}</div>` : ''}
+          ${u && u.lastError ? `<div class="muted-note" style="color:var(--bad);font-size:11px">${esc(u.lastError)}</div>` : ''}
+
+          ${
+            u && u.canRollback && u.rollbackVersion
+              ? `<div style="border-top:1px solid var(--line);padding-top:8px;display:flex;align-items:center;justify-content:flex-end">
+                  <button type="button" class="btn-sm" data-action="rollback-update" ${state.update.rollingBack || ro ? 'disabled' : ''}>
+                    ${esc(state.update.rollingBack ? t('update.rollingBack') : t('update.rollbackBtn', { ver: u.rollbackVersion }))}
+                  </button>
+                </div>`
+              : ''
+          }
+        </div>
+      </section>
+    `;
+  }
+
+  function renderAll(isBackground = false) {
+    renderHeader(isBackground);
+    const active = document.activeElement;
+    const ddScope = dropdownScopeOf(state.openDropdown);
+    const gridDdMounted = ddScope === 'grid' && Boolean(dom.modulesGrid.querySelector('.req-dd-menu'));
+    const settingsDdMounted = ddScope === 'settings' && Boolean(dom.settingsBody.querySelector('.req-dd-menu'));
+    if (state.openDropdown && ddScope === 'grid' && !gridDdMounted) state.openDropdown = '';
+    if (state.openDropdown && ddScope === 'settings' && !settingsDdMounted) state.openDropdown = '';
+    const editingQuotaForm = Boolean(
+      isBackground &&
+        ((active &&
+          active.closest &&
+          (active.closest('#quota-anchor-form') ||
+            active.closest('.anchor-edit-inline') ||
+            active.closest('.session-acc-editor') ||
+            active.closest('.req-dd-wrap') ||
+            active.closest('[data-obs-gap-input="1"]'))) ||
+          gridDdMounted)
+    );
+    const editingSettingsInput = Boolean(
+      isBackground &&
+        ((active && active.closest && active.closest('#settings-body input, #settings-body .req-dd-wrap')) ||
+          settingsDdMounted)
+    );
+    const editingSwitchPop = Boolean(
+      isBackground && active && active.closest && active.closest('#account-switch-popover')
+    );
+    if (!editingQuotaForm) renderGrid();
+    if (!editingSettingsInput) renderSettings();
+    if (!editingSwitchPop) renderAccountSwitchPopover();
+  }
+
+  return {
+    renderSettings,
+    renderSettingsIfNotEditing,
+    fetchAutoQuotaStatus,
+    triggerAutoQuotaSync,
+    renderQuotaAutoBar,
+    renderAll,
+  };
+}

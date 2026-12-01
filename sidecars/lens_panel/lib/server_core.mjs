@@ -71,6 +71,15 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(__dirname, '..', '..', '..');
 const DEFAULT_WEB_DIR = resolve(__dirname, '..', 'web');
+export const WEB_MODULE_FILES = [
+  'i18n.js',
+  'format.js',
+  'observatory.js',
+  'quota_ui.js',
+  'analytics_ui.js',
+  'settings_ui.js',
+];
+
 const UPDATE_MODES = new Set(['auto', 'notify', 'off']);
 const VALID_DEFAULT_RANGES = new Set(['today', '5h', '7d', '30d', 'all']);
 
@@ -594,6 +603,11 @@ export function createLensRuntime({
         headers: { 'Cache-Control': 'no-store' },
       });
     });
+    for (const modFile of WEB_MODULE_FILES) {
+      register('GET', `/modules/${modFile}`, () =>
+        serveStaticFile(join('modules', modFile), 'application/javascript; charset=utf-8')
+      );
+    }
     register('GET', '/logo.svg', () => {
       if (!existsSync(logoPath)) {
         return httpResponse('', { status: 404, contentType: 'image/svg+xml' });

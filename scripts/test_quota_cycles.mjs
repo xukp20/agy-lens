@@ -383,12 +383,12 @@ test('Two pools (gemini, 3p) maintain completely independent 7d reset cycles and
 });
 
 test('I5: frontend parseResetInput anchors to capturedAt, handles Chinese durations, MM-DD year rollover, and rejects 7d in 5h', () => {
-  const appJs = readFileSync(join(__dirname, '..', 'sidecars', 'lens_panel', 'web', 'app.js'), 'utf-8');
-  const fnStart = appJs.indexOf('function parseResetInput(');
-  assert.ok(fnStart > 0, 'parseResetInput found in app.js');
-  // Extract parseResetInput body up to next section banner
-  const fnEnd = appJs.indexOf('// =========================================================================', fnStart);
-  const fnSrc = appJs.slice(fnStart, fnEnd);
+  const fmtJs = readFileSync(join(__dirname, '..', 'sidecars', 'lens_panel', 'web', 'modules', 'format.js'), 'utf-8');
+  const fnStart = fmtJs.indexOf('function parseResetInput(');
+  assert.ok(fnStart > 0, 'parseResetInput found in web/modules/format.js');
+  // Extract parseResetInput body up to module return statement
+  const fnEnd = fmtJs.indexOf('\n  return {', fnStart);
+  const fnSrc = fmtJs.slice(fnStart, fnEnd);
 
   const sandbox = {
     num: (v, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d),
@@ -915,13 +915,13 @@ test('v1.8.0: two-tier Manual Explore vs Auto Adopt gates, clamped boundary SE, 
   assert.ok(calClamp.subsets.C.params.cache.se != null && calClamp.subsets.C.params.cache.se > 0, 'clamped cache param must retain conservative SE');
   assert.ok(calClamp.subsets.C.seBetaMix > 0);
 
-  // Case 4: Every reasonCode emitted in quota_calibrator.mjs is handled in app.js formatCalibReason
+  // Case 4: Every reasonCode emitted in quota_calibrator.mjs is handled in quota_ui.js formatCalibReason
   const calSrc = readFileSync(join(__dirname, '..', 'sidecars', 'lens_panel', 'lib', 'quota_calibrator.mjs'), 'utf-8');
-  const appSrc = readFileSync(join(__dirname, '..', 'sidecars', 'lens_panel', 'web', 'app.js'), 'utf-8');
+  const quotaUiSrc = readFileSync(join(__dirname, '..', 'sidecars', 'lens_panel', 'web', 'modules', 'quota_ui.js'), 'utf-8');
   const codes = new Set([...calSrc.matchAll(/mkReason\(\s*'([a-z0-9_]+)'/g)].map((m) => m[1]));
   assert.ok(codes.size >= 10, 'expected structured reason codes in quota_calibrator.mjs');
   for (const code of codes) {
-    assert.ok(appSrc.includes(`case '${code}':`), `app.js formatCalibReason missing case '${code}'`);
+    assert.ok(quotaUiSrc.includes(`case '${code}':`), `quota_ui.js formatCalibReason missing case '${code}'`);
   }
 
   // Case 5: Strong Auto model + weak exploratory model must isolate Auto (weak model never leaks into Auto M fit)

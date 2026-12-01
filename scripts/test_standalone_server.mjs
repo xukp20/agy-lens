@@ -487,10 +487,13 @@ test('Review hardening: --trust-proxy without X-Forwarded-Host blocks DNS rebind
     });
     assert.equal(viaProxy.status, 200);
 
-    // /app.js injects __AGY_LENS_DISK_VERSION__ in standalone too
+    // /app.js injects __AGY_LENS_DISK_VERSION__ in standalone too & serves native ES modules
     const js = await rawHttp({ port: srv.port, path: '/app.js' });
     assert.equal(js.status, 200);
     assert.match(js.text, /window\.__AGY_LENS_DISK_VERSION__=/);
+    const modJs = await rawHttp({ port: srv.port, path: '/modules/i18n.js' });
+    assert.equal(modJs.status, 200);
+    assert.match(modJs.text, /export function createI18n/);
 
     // Blank canonicalId or array override returns 400
     const blankOv = await rawHttp({
