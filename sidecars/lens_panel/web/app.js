@@ -1,17 +1,18 @@
-import { createI18n } from './modules/i18n.js';
-import { createFormatHelpers } from './modules/format.js';
-import {
-  OBS_MATRIX_METRIC_IDS,
-  DEFAULT_OBS_GAP_BREAKPOINTS,
-  OBS_GAP_PRESETS,
-  createObservatoryUi,
-} from './modules/observatory.js';
-import { createQuotaUi } from './modules/quota_ui.js';
-import { createAnalyticsUi } from './modules/analytics_ui.js';
-import { createSettingsUi } from './modules/settings_ui.js';
-
 (function () {
   'use strict';
+
+  const M = window.__AGY_LENS_MODULES__ || {};
+  const { createI18n } = M.i18n;
+  const { createFormatHelpers } = M.format;
+  const {
+    OBS_MATRIX_METRIC_IDS,
+    DEFAULT_OBS_GAP_BREAKPOINTS,
+    OBS_GAP_PRESETS,
+    createObservatoryUi,
+  } = M.observatory;
+  const { createQuotaUi } = M.quotaUi;
+  const { createAnalyticsUi } = M.analyticsUi;
+  const { createSettingsUi } = M.settingsUi;
 
   // =========================================================================
   // 1. Theme Sync (mirrors swarm_board preload.js luminance probing)

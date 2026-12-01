@@ -1,7 +1,10 @@
+(() => {
+  "use strict";
+  const M = (window.__AGY_LENS_MODULES__ = window.__AGY_LENS_MODULES__ || {});
 /**
  * AGY Lens — Formatting, Escaping, Account Helpers & Quota Reset Parser.
  */
-export function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
+function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
   function esc(val) {
     return String(val ?? '')
       .replace(/&/g, '&amp;')
@@ -754,3 +757,6 @@ export function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
     parseResetInput,
   };
 }
+
+  M.format = { createFormatHelpers };
+})();

@@ -1,8 +1,11 @@
+(() => {
+  "use strict";
+  const M = (window.__AGY_LENS_MODULES__ = window.__AGY_LENS_MODULES__ || {});
 /**
  * AGY Lens — Modules 1–5 & 8 Renderers (Live Context, Cache Diagnostics, IO Flow,
  * Model Cost, Calendar Trends, and Request Log & Speed).
  */
-export function createAnalyticsUi(ctx) {
+function createAnalyticsUi(ctx) {
   const {
     state,
     getLang,
@@ -1563,3 +1566,6 @@ export function createAnalyticsUi(ctx) {
     renderRequestSpeed,
   };
 }
+
+  M.analyticsUi = { createAnalyticsUi };
+})();

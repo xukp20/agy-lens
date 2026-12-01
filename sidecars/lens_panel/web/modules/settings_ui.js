@@ -1,7 +1,10 @@
+(() => {
+  "use strict";
+  const M = (window.__AGY_LENS_MODULES__ = window.__AGY_LENS_MODULES__ || {});
 /**
  * AGY Lens — Settings Drawer, Multi-Account Manager, Auto-Quota Bar & Update Controls.
  */
-export function createSettingsUi(ctx) {
+function createSettingsUi(ctx) {
   const {
     state,
     dom,
@@ -1125,3 +1128,6 @@ export function createSettingsUi(ctx) {
     renderAll,
   };
 }
+
+  M.settingsUi = { createSettingsUi };
+})();

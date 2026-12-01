@@ -1,11 +1,14 @@
+(() => {
+  "use strict";
+  const M = (window.__AGY_LENS_MODULES__ = window.__AGY_LENS_MODULES__ || {});
 /**
  * AGY Lens — Module 6: Global Cache Observatory Renderer & Helpers.
  */
-export const OBS_MATRIX_METRIC_IDS = ['weightedHit', 'keepRate', 'avgCost', 'totalCost', 'missPenalty', 'turns'];
-export const DEFAULT_OBS_GAP_BREAKPOINTS = [60, 300, 600, 3600];
-export const OBS_GAP_PRESETS = [2, 5, 10, 20, 60, 300, 600, 900, 1800, 3600, 7200, 21600];
+const OBS_MATRIX_METRIC_IDS = ['weightedHit', 'keepRate', 'avgCost', 'totalCost', 'missPenalty', 'turns'];
+const DEFAULT_OBS_GAP_BREAKPOINTS = [60, 300, 600, 3600];
+const OBS_GAP_PRESETS = [2, 5, 10, 20, 60, 300, 600, 900, 1800, 3600, 7200, 21600];
 
-export function createObservatoryUi(ctx) {
+function createObservatoryUi(ctx) {
   const {
     state,
     dom,
@@ -1922,3 +1925,6 @@ export function createObservatoryUi(ctx) {
     buildObsCompareMarkdown,
   };
 }
+
+  M.observatory = { OBS_MATRIX_METRIC_IDS, DEFAULT_OBS_GAP_BREAKPOINTS, OBS_GAP_PRESETS, createObservatoryUi };
+})();

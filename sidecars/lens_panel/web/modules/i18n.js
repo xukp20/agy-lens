@@ -1,7 +1,10 @@
+(() => {
+  "use strict";
+  const M = (window.__AGY_LENS_MODULES__ = window.__AGY_LENS_MODULES__ || {});
 /**
  * AGY Lens — Bilingual I18N Dictionary (zh-CN / en) & Translator Factory.
  */
-export const I18N = {
+const I18N = {
   'zh-CN': {
     common: {
       help: '帮助说明',
@@ -1858,7 +1861,7 @@ export const I18N = {
   }
 };
 
-export function createI18n({ state, normalizeLang }) {
+function createI18n({ state, normalizeLang }) {
   function getLang() {
     if (state.query.lang) return state.query.lang;
     const cfgLang = normalizeLang(state.config.lang);
@@ -1898,3 +1901,6 @@ export function createI18n({ state, normalizeLang }) {
 
   return { getLang, t };
 }
+
+  M.i18n = { I18N, createI18n };
+})();

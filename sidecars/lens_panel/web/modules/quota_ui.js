@@ -1,7 +1,10 @@
+(() => {
+  "use strict";
+  const M = (window.__AGY_LENS_MODULES__ = window.__AGY_LENS_MODULES__ || {});
 /**
  * AGY Lens — Module 7: Quota Alignment, 5h/7d Dual-Track UI & Weight Calibration Lab.
  */
-export function createQuotaUi(ctx) {
+function createQuotaUi(ctx) {
   const {
     state,
     t,
@@ -1838,3 +1841,6 @@ export function createQuotaUi(ctx) {
     formatCalibReason,
   };
 }
+
+  M.quotaUi = { createQuotaUi };
+})();
