@@ -461,10 +461,24 @@ function queryConversationTurns(
   const withAcc = hasAccountSchema(cacheDb);
   const accSql = withAcc ? buildTurnAccountSql('t') : null;
 
+  const canonicalFilesSql = `(
+    SELECT conversation_id, source, title, workspace
+    FROM (
+      SELECT
+        conversation_id, source, title, workspace,
+        ROW_NUMBER() OVER (
+          PARTITION BY source, conversation_id
+          ORDER BY COALESCE(last_activity_ms, 0) DESC, COALESCE(indexed_at, 0) DESC, db_path DESC
+        ) AS rn
+      FROM indexed_files
+    )
+    WHERE rn = 1
+  )`;
+
   let activeConvSql = `
     SELECT DISTINCT t.conversation_id
     FROM turns t
-    LEFT JOIN indexed_files f ON f.conversation_id = t.conversation_id AND f.source = t.source
+    LEFT JOIN ${canonicalFilesSql} f ON f.conversation_id = t.conversation_id AND f.source = t.source
     ${withAcc && accFilter !== 'all' ? accSql.joinSql : ''}
     WHERE t.source IN (${placeholders})
       AND t.completed_at_ms >= ?
@@ -492,7 +506,7 @@ function queryConversationTurns(
       COALESCE(f.workspace, '') AS workspace
       ${withAcc ? `, (${accSql.exprSql}) AS account_id` : ''}
     FROM turns t
-    LEFT JOIN indexed_files f ON f.conversation_id = t.conversation_id AND f.source = t.source
+    LEFT JOIN ${canonicalFilesSql} f ON f.conversation_id = t.conversation_id AND f.source = t.source
     ${withAcc ? accSql.joinSql : ''}
     WHERE t.source IN (${placeholders})
       AND t.completed_at_ms <= ?

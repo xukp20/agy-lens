@@ -12,6 +12,7 @@ import {
   getIndexStatus,
   getSessionSnapshot,
   isValidConversationId,
+  isValidCustomRangeBound,
   listRecentConversations,
   openTelemetryCacheDb,
   rebuildIndex,
@@ -105,15 +106,6 @@ function migrateRawDiskConfig(raw) {
     out.obsGapBreakpointsSec = [...DEFAULT_GAP_BREAKPOINTS_SEC];
   }
   out.obsGapBreakpointsVersion = 2;
-  if (
-    Number(out.autoQuotaInclude5hVersion || 0) < 2 &&
-    out.autoQuota &&
-    typeof out.autoQuota === 'object' &&
-    out.autoQuota.include5h === false
-  ) {
-    out.autoQuota = { ...out.autoQuota, include5h: true };
-  }
-  out.autoQuotaInclude5hVersion = 2;
   return out;
 }
 
@@ -172,7 +164,6 @@ export const DEFAULT_CONFIG = {
   obsMatrixSubMetrics: ['keepRate', 'avgCost'],
   obsGapBreakpointsSec: [...DEFAULT_GAP_BREAKPOINTS_SEC],
   obsGapBreakpointsVersion: 2,
-  autoQuotaInclude5hVersion: 2,
   updateMode: 'auto',
   dismissedUpdateVersion: '',
   defaultRange: '7d',
@@ -349,7 +340,6 @@ export function deepMergeConfig(base, patch) {
       ? sanitizeGapBreakpointsSec(patch.obsGapBreakpointsSec)
       : sanitizeGapBreakpointsSec(base.obsGapBreakpointsSec),
     obsGapBreakpointsVersion: 2,
-    autoQuotaInclude5hVersion: 2,
     updateMode:
       typeof patch.updateMode === 'string' && UPDATE_MODES.has(patch.updateMode)
         ? patch.updateMode
@@ -786,6 +776,15 @@ export function createLensRuntime({
     register('GET', '/api/analytics', (data) => {
       touchActivity();
       const config = loadConfig();
+      const range = data?.range || config.defaultRange || '7d';
+      const fromParam = data?.from || null;
+      const toParam = data?.to || null;
+      if (
+        range === 'custom' &&
+        (!isValidCustomRangeBound(fromParam) || !isValidCustomRangeBound(toParam))
+      ) {
+        return jsonError(400, 'Invalid custom time range parameter');
+      }
       if (!readOnly) {
         maybeAutoSync(resolvedDataDir, config.pricingAutoSync, () => collectObservedModelIds(cacheDb));
       }
@@ -794,9 +793,9 @@ export function createLensRuntime({
       const modules = parseModulesSet(data?.modules);
       const accountId = normalizeAccountIdFilter(data?.account);
       return getAnalytics(cacheDb, pricingState, {
-        range: data?.range || config.defaultRange || '7d',
-        from: data?.from || null,
-        to: data?.to || null,
+        range,
+        from: fromParam,
+        to: toParam,
         sources,
         modules,
         workspace: typeof data?.workspace === 'string' ? data.workspace : '',
@@ -821,14 +820,19 @@ export function createLensRuntime({
     register('GET', '/api/requests', (data) => {
       touchActivity();
       const config = loadConfig();
+      const range = data?.range || config.defaultRange || '7d';
+      const fromParam = data?.from || null;
+      const toParam = data?.to || null;
+      if (
+        range === 'custom' &&
+        (!isValidCustomRangeBound(fromParam) || !isValidCustomRangeBound(toParam))
+      ) {
+        return jsonError(400, 'Invalid custom time range parameter');
+      }
       const sources = enabledSourcesList(config, data?.sources);
       runIncrementalIndex(cacheDb, { sources });
       const pricingState = loadPricingState(resolvedDataDir);
-      const rangeObj = resolveTimeRange(
-        data?.range || config.defaultRange || '7d',
-        data?.from || null,
-        data?.to || null
-      );
+      const rangeObj = resolveTimeRange(range, fromParam, toParam);
       const accountId = normalizeAccountIdFilter(data?.account);
       return {
         range: rangeObj,

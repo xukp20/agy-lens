@@ -8,7 +8,9 @@ import {
   analyzeTurnsForObservatory,
   buildCompareMarkdown,
 } from '../sidecars/lens_panel/lib/cache_observatory.mjs';
-import { getAnalytics, openTelemetryCacheDb, parseLocalDateRange, resolveTimeRange } from '../sidecars/lens_panel/lib/indexer.mjs';
+import { getAnalytics, listRecentConversations, openTelemetryCacheDb, parseLocalDateRange, resolveTimeRange } from '../sidecars/lens_panel/lib/indexer.mjs';
+import { addAccountSwitch, createAccount, ensureAccountSchema, mergeAccount } from '../sidecars/lens_panel/lib/accounts.mjs';
+import { queryRequestsPage } from '../sidecars/lens_panel/lib/request_speed.mjs';
 import { loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
 import { createLensRuntime } from '../sidecars/lens_panel/lib/server_core.mjs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -424,7 +426,248 @@ test('calendarTrends aggregates full all-time history beyond 90 days for cumulat
     assert.equal(oldDay.totalTokens, 153000);
     assert.ok(oldDay.costUsd > 0);
 
+    // Memo cache hit on identical call, then invalidation when a new turn arrives
+    const analytics2 = getAnalytics(db, pricing, {
+      range: 'today',
+      sources: ['cli'],
+      workspace: '/proj/cal-hist-only',
+      modules: new Set(['calendar-trends']),
+    });
+    assert.strictEqual(analytics2.calendarTrends, analytics.calendarTrends, 'calendarTrends should hit memo cache when DB is unchanged');
+
+    ins.run('conv-new-2', recentMs + 1000, recentMs + 1000);
+    db.prepare(`
+      INSERT INTO indexed_files (db_path, conversation_id, source, db_mtime_ms, db_size, wal_mtime_ms, wal_size, workspace, title, last_activity_ms, indexed_at)
+      VALUES ('/tmp/new2', 'conv-new-2', 'cli', ?, 100, 0, 0, '/proj/cal-hist-only', 'New Turn 2', ?, ?)
+    `).run(recentMs + 1000, recentMs + 1000, recentMs + 1000);
+    const analytics3 = getAnalytics(db, pricing, {
+      range: 'today',
+      sources: ['cli'],
+      workspace: '/proj/cal-hist-only',
+      modules: new Set(['calendar-trends']),
+    });
+    assert.notStrictEqual(analytics3.calendarTrends, analytics.calendarTrends, 'calendarTrends memo cache must invalidate after new turn');
+    assert.equal(
+      analytics3.calendarTrends.days.reduce((a, d) => a + d.turns, 0),
+      3,
+      'updated calendarTrends must reflect newly inserted turn'
+    );
+
+    // Account switch + mergeAccount must also invalidate per-account calendarTrendsCache
+    ensureAccountSchema(db);
+    const accA = createAccount(db, { name: 'Acc A' }).account;
+    const accB = createAccount(db, { name: 'Acc B' }).account;
+    addAccountSwitch(db, { source: 'cli', accountId: accA.id, effectiveFromMs: oldMs - 1000 });
+    const calA = getAnalytics(db, pricing, {
+      range: 'today',
+      sources: ['cli'],
+      workspace: '/proj/cal-hist-only',
+      accountId: accA.id,
+      modules: new Set(['calendar-trends']),
+    });
+    assert.equal(calA.calendarTrends.days.reduce((a, d) => a + d.turns, 0), 3);
+    const calB1 = getAnalytics(db, pricing, {
+      range: 'today',
+      sources: ['cli'],
+      workspace: '/proj/cal-hist-only',
+      accountId: accB.id,
+      modules: new Set(['calendar-trends']),
+    });
+    assert.equal(calB1.calendarTrends.days.length, 0);
+    mergeAccount(db, { fromId: accA.id, toId: accB.id });
+    const calB2 = getAnalytics(db, pricing, {
+      range: 'today',
+      sources: ['cli'],
+      workspace: '/proj/cal-hist-only',
+      accountId: accB.id,
+      modules: new Set(['calendar-trends']),
+    });
+    assert.notStrictEqual(calB2.calendarTrends, calB1.calendarTrends, 'mergeAccount must invalidate calendarTrendsCache');
+    assert.equal(calB2.calendarTrends.days.reduce((a, d) => a + d.turns, 0), 3, 'merged account must see transferred turns');
+
     db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('canonical indexed_files JOIN prevents turn duplication across duplicate db_path rows', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-dup-idx-'));
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    const pricing = loadPricingState(dir);
+    const base = Date.parse('2020-07-01T10:00:00Z');
+
+    // Same (source='cli', conversation_id='conv-dup') recorded under two different db_paths
+    db.prepare(`
+      INSERT INTO indexed_files (db_path, conversation_id, source, db_mtime_ms, db_size, wal_mtime_ms, wal_size, workspace, title, last_activity_ms, indexed_at)
+      VALUES ('/tmp/old/conv-dup.db', 'conv-dup', 'cli', ?, 100, 0, 0, '/proj/old-ws', 'Old Title', ?, ?),
+             ('/tmp/new/conv-dup.db', 'conv-dup', 'cli', ?, 200, 0, 0, '/proj/new-ws', 'Canonical Title', ?, ?)
+    `).run(base, base, base, base + 60_000, base + 60_000, base + 60_000);
+
+    const ins = db.prepare(`
+      INSERT INTO turns (
+        conversation_id, step_idx, source, created_at_ms, completed_at_ms,
+        canonical_model_id, display_name, pool, uncached_in, cache_read, cache_create,
+        thinking_out, visible_out, total_out
+      ) VALUES ('conv-dup', ?, 'cli', ?, ?, 'gemini-4-neon', 'Gemini 4 Neon', 'gemini', ?, ?, 0, 0, 100, 100)
+    `);
+    // 3 turns, 100k prompt each: 90k -> 0 -> 90k (2 follow-ups, weighted hit = 90k/200k = 45%)
+    ins.run(1, base, base + 1000, 10_000, 90_000);
+    ins.run(2, base + 15_000, base + 16_000, 100_000, 0);
+    ins.run(3, base + 30_000, base + 31_000, 10_000, 90_000);
+
+    const analytics = getAnalytics(db, pricing, {
+      range: 'custom',
+      from: String(base - 1000),
+      to: String(base + 60_000),
+      sources: ['cli'],
+      modules: new Set(['model-cost', 'cache-observatory']),
+    });
+
+    assert.equal(analytics.cacheObservatory.summary.followUpTurns, 2, 'followUpTurns must not double-count');
+    assert.ok(
+      Math.abs(analytics.cacheObservatory.summary.weightedFollowUpHitRatio - 0.45) < 0.001,
+      `expected weightedFollowUpHitRatio 0.45, got ${analytics.cacheObservatory.summary.weightedFollowUpHitRatio}`
+    );
+    assert.equal(analytics.modelCost.topSessions.length, 1);
+    assert.equal(analytics.modelCost.topSessions[0].turns, 3, 'topSessions turns must not double-count');
+    assert.equal(analytics.modelCost.topSessions[0].title, 'Canonical Title');
+    assert.equal(analytics.modelCost.topSessions[0].workspace, '/proj/new-ws');
+
+    // Old stale workspace must not match canonical metadata
+    const oldWsAnalytics = getAnalytics(db, pricing, {
+      range: 'custom',
+      from: String(base - 1000),
+      to: String(base + 60_000),
+      sources: ['cli'],
+      workspace: '/proj/old-ws',
+      modules: new Set(['model-cost', 'cache-observatory']),
+    });
+    assert.equal(oldWsAnalytics.modelCost.topSessions.length, 0);
+    assert.equal(oldWsAnalytics.cacheObservatory.summary.followUpTurns, 0);
+
+    // queryRequestsPage must also return exact 3 rows without duplication
+    const reqPage = queryRequestsPage(db, pricing, {
+      sources: ['cli'],
+      fromMs: base - 1000,
+      toMs: base + 60_000,
+      sort: 'cost',
+    });
+    assert.equal(reqPage.items.length, 3);
+    assert.equal(reqPage.items[0].title, 'Canonical Title');
+
+    // listRecentConversations must deduplicate duplicate db_path rows per (source, conversation_id)
+    const futureMs = Date.now() + 3_600_000;
+    db.prepare(`
+      INSERT INTO indexed_files (db_path, conversation_id, source, db_mtime_ms, db_size, wal_mtime_ms, wal_size, workspace, title, last_activity_ms, indexed_at)
+      VALUES ('/tmp/old/conv-dup-rec.db', 'conv-dup-rec', 'cli', ?, 100, 0, 0, '/proj/old-ws', 'Old Recent', ?, ?),
+             ('/tmp/new/conv-dup-rec.db', 'conv-dup-rec', 'cli', ?, 200, 0, 0, '/proj/new-ws', 'Canonical Recent', ?, ?)
+    `).run(futureMs, futureMs, futureMs, futureMs + 60_000, futureMs + 60_000, futureMs + 60_000);
+    const recent = listRecentConversations(db, { sources: ['cli'], limit: 15 });
+    const dupEntries = recent.filter((r) => r.conversationId === 'conv-dup-rec');
+    assert.equal(dupEntries.length, 1, 'listRecentConversations must return exactly 1 row per conversation');
+    assert.equal(dupEntries[0].title, 'Canonical Recent');
+    assert.equal(dupEntries[0].workspace, '/proj/new-ws');
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('topSessions returns union of Top-20 across sort keys, include5h:false is preserved, and invalid custom range returns 400', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-p1p2-'));
+  try {
+    // 1. Persisted autoQuota.include5h: false must NOT be overwritten on load
+    writeFileSync(
+      join(dir, 'settings.json'),
+      JSON.stringify({ autoQuota: { enabled: true, include5h: false } }),
+      'utf8'
+    );
+    const rt = createLensRuntime({ dataDir: dir, mode: 'standalone' });
+    try {
+      const routes = new Map();
+      rt.registerRoutes((m, p, h) => routes.set(`${m} ${p}`, h));
+      const cfgRes = await routes.get('GET /api/config')({});
+      assert.equal(cfgRes.config.autoQuota.enabled, true);
+      assert.equal(cfgRes.config.autoQuota.include5h, false, 'persisted include5h:false must be respected');
+
+      // 2. Invalid non-empty custom range parameter must return jsonError(400, ...) HTTP error payload
+      const badAn = await routes.get('GET /api/analytics')({
+        range: 'custom',
+        from: '2026-02-31T10:00',
+        to: '2026-03-01T10:00',
+      });
+      assert.equal(badAn.status, 400);
+      assert.ok(String(badAn.contentType || '').startsWith('application/json'));
+      assert.ok(JSON.parse(badAn.body).error, '400 response must serialize JSON error body');
+      const badReq = await routes.get('GET /api/requests')({
+        range: 'custom',
+        from: 'not-a-date',
+        to: '2026-03-01T10:00',
+      });
+      assert.equal(badReq.status, 400);
+      assert.ok(String(badReq.contentType || '').startsWith('application/json'));
+      assert.ok(JSON.parse(badReq.body).error, '400 response must serialize JSON error body');
+
+      // 3. Top Sessions multi-sort union: 20 expensive 1-turn sessions + 1 cheap 8-turn session
+      const db = rt.cacheDb;
+      const pricing = loadPricingState(dir);
+      const base = Date.parse('2020-08-01T10:00:00Z');
+      const insFile = db.prepare(`
+        INSERT INTO indexed_files (db_path, conversation_id, source, db_mtime_ms, db_size, wal_mtime_ms, wal_size, workspace, title, last_activity_ms, indexed_at)
+        VALUES (?, ?, 'cli', ?, 100, 0, 0, '/proj/union', ?, ?, ?)
+      `);
+      const insTurn = db.prepare(`
+        INSERT INTO turns (
+          conversation_id, step_idx, source, created_at_ms, completed_at_ms,
+          canonical_model_id, display_name, pool, uncached_in, cache_read, cache_create,
+          thinking_out, visible_out, total_out
+        ) VALUES (?, ?, 'cli', ?, ?, 'gemini-4-neon', 'Gemini 4 Neon', 'gemini', ?, 0, 0, 0, 100, 100)
+      `);
+      for (let i = 0; i < 20; i++) {
+        const cid = `exp-${i}`;
+        insFile.run(`/tmp/${cid}`, cid, base + i * 1000, `Exp ${i}`, base + i * 1000, base + i * 1000);
+        insTurn.run(cid, 1, base + i * 1000, base + i * 1000 + 500, 500_000);
+      }
+      // 21st session: cheap per turn, but 8 turns (#1 by turns!)
+      insFile.run('/tmp/many-turns', 'many-turns', base + 30_000, 'Many Turns', base + 30_000, base + 30_000);
+      for (let s = 1; s <= 8; s++) {
+        insTurn.run('many-turns', s, base + 30_000 + s * 100, base + 30_000 + s * 100 + 50, 1000);
+      }
+
+      const an = getAnalytics(db, pricing, {
+        range: 'custom',
+        from: String(base - 1000),
+        to: String(base + 100_000),
+        sources: ['cli'],
+        workspace: '/proj/union',
+        modules: new Set(['model-cost']),
+      });
+      const many = an.modelCost.topSessions.find((s) => s.conversationId === 'many-turns');
+      assert.ok(many, 'cheap 8-turn session must be included in topSessions union');
+      assert.equal(many.turns, 8);
+    } finally {
+      rt.close();
+    }
+
+    // Also verify missing include5h defaults to true
+    const dir2 = mkdtempSync(join(tmpdir(), 'agy-lens-inc5h-def-'));
+    try {
+      writeFileSync(join(dir2, 'settings.json'), JSON.stringify({ autoQuota: { enabled: true } }), 'utf8');
+      const rt2 = createLensRuntime({ dataDir: dir2, mode: 'standalone' });
+      try {
+        const routes2 = new Map();
+        rt2.registerRoutes((m, p, h) => routes2.set(`${m} ${p}`, h));
+        const cfg2 = await routes2.get('GET /api/config')({});
+        assert.equal(cfg2.config.autoQuota.include5h, true, 'missing include5h should default to true');
+      } finally {
+        rt2.close();
+      }
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

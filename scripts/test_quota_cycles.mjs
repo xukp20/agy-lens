@@ -1139,4 +1139,87 @@ test('5h/7d cross-window coupling computes pricing-free ratio, projects 5h via 7
   }
 });
 
+test('limitingWindow converts 5h/7d to shared units when ratio is known without USD, returns null when uncalibrated, and tie recommendations stay neutral', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-limit-unit-'));
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    const pricing = loadPricingState(dir);
+    const now = Date.parse('2026-06-10T12:00:00Z');
+    const reset7d = now + 4 * DAY;
+    const reset5h = now + 3 * HOUR;
+
+    // Single anchor per window -> no USD calibration yet!
+    // 5h = 42%, 7d = 12%, manual ratio P5h/P7d = 0.10 -> 5h effective = 4.2% of 7d < 12% => 5h binds!
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '7d', remainingPct: 12.0, capturedAt: now - 5 * MIN, resetAt: reset7d }, now - 5 * MIN);
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '5h', remainingPct: 42.0, capturedAt: now - 5 * MIN, resetAt: reset5h }, now - 5 * MIN);
+
+    const stRatio = getQuotaStatus(db, pricing, { quota5hRatioByPool: { gemini: 0.10 } }, now);
+    const s5Ratio = stRatio.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5Ratio.coupling.limitingWindow, '5h', '42% * 0.10 = 4.2% < 12% must report 5h as limiting');
+
+    // Reverse case: 5h = 90%, 7d = 5%, ratio = 0.10 -> 5h effective = 9% > 5% => 7d binds!
+    addQuotaAnchor(db, { pool: '3p', windowType: '7d', remainingPct: 5.0, capturedAt: now - 5 * MIN, resetAt: reset7d }, now - 5 * MIN);
+    addQuotaAnchor(db, { pool: '3p', windowType: '5h', remainingPct: 90.0, capturedAt: now - 5 * MIN, resetAt: reset5h }, now - 5 * MIN);
+    const stRev = getQuotaStatus(db, pricing, { quota5hRatioByPool: { '3p': 0.10 } }, now);
+    const s5Rev = stRev.summaries.find((s) => s.pool === '3p' && s.windowType === '5h');
+    assert.equal(s5Rev.coupling.limitingWindow, '7d', '90% * 0.10 = 9% > 5% must report 7d as limiting');
+
+    // Balanced case: 5h = 50%, 7d = 5%, ratio = 0.10 -> 5h effective = 5% == 5% => balanced
+    addQuotaAnchor(db, { pool: '3p', windowType: '5h', remainingPct: 50.0, capturedAt: now - 2 * MIN, resetAt: reset5h }, now - 2 * MIN);
+    const stBal = getQuotaStatus(db, pricing, { quota5hRatioByPool: { '3p': 0.10 } }, now);
+    const s5Bal = stBal.summaries.find((s) => s.pool === '3p' && s.windowType === '5h');
+    assert.equal(s5Bal.coupling.limitingWindow, 'balanced', '50% * 0.10 = 5% vs 5% 7d must report balanced');
+
+    // Zero 7d vs >0 5h without ratio -> 7d binds
+    addQuotaAnchor(db, { pool: '3p', windowType: '7d', remainingPct: 0.0, capturedAt: now - 1 * MIN, resetAt: reset7d }, now - 1 * MIN);
+    const stZero7 = getQuotaStatus(db, pricing, {}, now);
+    const s5Zero7 = stZero7.summaries.find((s) => s.pool === '3p' && s.windowType === '5h');
+    assert.equal(s5Zero7.coupling.limitingWindow, '7d', '0% 7d vs 50% 5h must report 7d even without ratio');
+
+    // Unknown ratio & no USD -> must NOT compare incomparable raw % (return null)
+    const stUnknown = getQuotaStatus(db, pricing, {}, now);
+    const s5Unk = stUnknown.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5Unk.coupling.limitingWindow, null, 'unknown ratio without USD must not guess from raw %');
+
+    // Zero-window case: 5h = 0% vs 7d = 12% without ratio -> 0 is 0 in any unit => 5h binds!
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '5h', remainingPct: 0.0, capturedAt: now - 1 * MIN, resetAt: reset5h }, now - 1 * MIN);
+    const stZero = getQuotaStatus(db, pricing, {}, now);
+    const s5Zero = stZero.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5Zero.coupling.limitingWindow, '5h', '0% 5h vs 12% 7d must report 5h even without ratio');
+
+    // Verify computeRecommendedAccounts does not arbitrarily pick first on exact tie without USD or with asymmetric USD
+    const { readFileSync } = await import('node:fs');
+    const vm = await import('node:vm');
+    const quotaUiSrc = readFileSync(new URL('../sidecars/lens_panel/web/modules/quota_ui.js', import.meta.url), 'utf8');
+    const ctxObj = { window: {} };
+    vm.runInNewContext(quotaUiSrc, ctxObj);
+    const ui = ctxObj.window.__AGY_LENS_MODULES__.quotaUi.createQuotaUi({
+      state: { config: {}, accountsState: {} },
+      t: (k) => k,
+      isReadOnlyMode: () => false,
+      renderCustomDropdown: () => '',
+      renderQuotaAutoBar: () => '',
+      fmt: { num: (v, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d) },
+    });
+    const mkEntry = (id, impliedRemainingUsd) => ({
+      account: { id },
+      summaries: [{
+        pool: 'gemini',
+        windowType: '7d',
+        cycleExpired: false,
+        latestAnchor: { remainingPct: 50 },
+        estimation: impliedRemainingUsd != null ? { impliedRemainingUsd } : {},
+      }],
+    });
+    assert.equal(ui.computeRecommendedAccounts([mkEntry('A'), mkEntry('B')]).bestGeminiId, '');
+    assert.equal(ui.computeRecommendedAccounts([mkEntry('B'), mkEntry('A')]).bestGeminiId, '');
+    assert.equal(ui.computeRecommendedAccounts([mkEntry('A', 40), mkEntry('B')]).bestGeminiId, '', 'asymmetric missing USD must not break tie');
+    assert.equal(ui.computeRecommendedAccounts([mkEntry('A', 80), mkEntry('B', 40)]).bestGeminiId, 'A', 'both valid USD with >15% gap should pick higher');
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 

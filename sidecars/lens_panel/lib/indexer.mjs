@@ -757,6 +757,20 @@ function discoverActiveConversationEntry(sourceDirs, sources = ['desktop', 'cli'
   return best;
 }
 
+const CANONICAL_INDEXED_FILES_SQL = `(
+  SELECT conversation_id, source, title, workspace, db_mtime_ms, wal_mtime_ms, last_activity_ms
+  FROM (
+    SELECT
+      conversation_id, source, title, workspace, db_mtime_ms, wal_mtime_ms, last_activity_ms,
+      ROW_NUMBER() OVER (
+        PARTITION BY source, conversation_id
+        ORDER BY COALESCE(last_activity_ms, 0) DESC, COALESCE(indexed_at, 0) DESC, db_path DESC
+      ) AS rn
+    FROM indexed_files
+  )
+  WHERE rn = 1
+)`;
+
 export function listRecentConversations(
   cacheDb,
   { limit = 15, sources = ['desktop', 'cli'], accountId = 'all' } = {}
@@ -788,7 +802,7 @@ export function listRecentConversations(
                   (SELECT MAX(COALESCE(t.completed_at_ms, t.created_at_ms)) FROM turns t
                    WHERE t.conversation_id = f.conversation_id AND t.source = f.source
                      AND COALESCE(t.completed_at_ms, t.created_at_ms, 0) > 0) AS last_turn_ms
-           FROM indexed_files f
+           FROM ${CANONICAL_INDEXED_FILES_SQL} f
            WHERE f.source IN (${placeholders})
          ),
          attributed AS (
@@ -832,7 +846,7 @@ export function listRecentConversations(
                    AND COALESCE(t.completed_at_ms, t.created_at_ms, 0) > 0) AS last_turn_ms,
                 'default' AS resolved_acc,
                 0 AS has_override
-         FROM indexed_files f
+         FROM ${CANONICAL_INDEXED_FILES_SQL} f
          WHERE f.source IN (${placeholders})
          ORDER BY recent_ms DESC
          LIMIT ?`
@@ -1152,6 +1166,17 @@ export function parseLocalDateRange(dateStr) {
   return { start, end };
 }
 
+export function isValidCustomRangeBound(raw) {
+  if (raw == null || raw === '') return true;
+  if (parseLocalDateRange(raw) !== null) return true;
+  if (typeof raw === 'number') return Number.isFinite(raw) && raw >= 0;
+  if (typeof raw === 'string' && /^\d+(\.\d+)?$/.test(raw.trim())) {
+    const n = Number(raw.trim());
+    return Number.isFinite(n) && n >= 0;
+  }
+  return false;
+}
+
 export function resolveTimeRange(rangeKey = '7d', fromParam = null, toParam = null, nowMs = Date.now()) {
   const key = ['today', '5h', '7d', '30d', '90d', 'all', 'custom'].includes(rangeKey)
     ? rangeKey
@@ -1189,6 +1214,75 @@ export function resolveTimeRange(rangeKey = '7d', fromParam = null, toParam = nu
   return { key: 'custom', fromMs, toMs };
 }
 
+const calendarTrendsCache = new WeakMap();
+
+function getCalendarCacheForDb(cacheDb) {
+  let map = calendarTrendsCache.get(cacheDb);
+  if (!map) {
+    map = new Map();
+    calendarTrendsCache.set(cacheDb, map);
+  }
+  return map;
+}
+
+function buildCalendarCacheKey(cacheDb, pricingState, { sources, workspace, accountId, nowMs }) {
+  const hasAcc = hasAccountSchema(cacheDb);
+  const dbFp = cacheDb
+    .prepare(
+      hasAcc
+        ? `SELECT
+            (SELECT COUNT(*) FROM turns) AS tc,
+            (SELECT COALESCE(MAX(rowid), 0) FROM turns) AS tmr,
+            (SELECT COALESCE(MAX(completed_at_ms), 0) FROM turns) AS tmx,
+            (SELECT COUNT(*) FROM indexed_files) AS fc,
+            (SELECT COALESCE(MAX(indexed_at), 0) FROM indexed_files) AS fmx,
+            (SELECT COALESCE(MAX(last_activity_ms), 0) FROM indexed_files) AS fla,
+            (SELECT COUNT(*) FROM accounts) AS ac,
+            (SELECT COUNT(*) FROM account_switches) AS sc,
+            (SELECT COALESCE(MAX(id), 0) FROM account_switches) AS smx,
+            (SELECT COALESCE(MAX(effective_from_ms), 0) FROM account_switches) AS sme,
+            (SELECT COALESCE(GROUP_CONCAT(source || ':' || from_ms || ':' || to_ms || ':' || account_id, ','), '')
+               FROM (SELECT source, from_ms, to_ms, account_id FROM account_intervals ORDER BY source, from_ms)) AS aiv,
+            (SELECT COUNT(*) FROM conversation_account_overrides) AS oc,
+            (SELECT COUNT(DISTINCT account_id) FROM conversation_account_overrides) AS oac,
+            (SELECT COALESCE(MAX(updated_at), 0) FROM conversation_account_overrides) AS omx`
+        : `SELECT
+            (SELECT COUNT(*) FROM turns) AS tc,
+            (SELECT COALESCE(MAX(rowid), 0) FROM turns) AS tmr,
+            (SELECT COALESCE(MAX(completed_at_ms), 0) FROM turns) AS tmx,
+            (SELECT COUNT(*) FROM indexed_files) AS fc,
+            (SELECT COALESCE(MAX(indexed_at), 0) FROM indexed_files) AS fmx,
+            (SELECT COALESCE(MAX(last_activity_ms), 0) FROM indexed_files) AS fla`
+    )
+    .get();
+  const pricingFp = [
+    pricingState?.defaults?.version || '',
+    pricingState?.remote?.fetchedAt || '',
+    pricingState?.remote?.cacheVersion || '',
+    pricingState?.overrides || {},
+  ];
+  const dbPart = hasAcc
+    ? [
+        dbFp.tc,
+        dbFp.tmr,
+        dbFp.tmx,
+        dbFp.fc,
+        dbFp.fmx,
+        dbFp.fla,
+        dbFp.ac,
+        dbFp.sc,
+        dbFp.smx,
+        dbFp.sme,
+        dbFp.aiv,
+        dbFp.oc,
+        dbFp.oac,
+        dbFp.omx,
+      ]
+    : [dbFp.tc, dbFp.tmr, dbFp.tmx, dbFp.fc, dbFp.fmx, dbFp.fla];
+  const tzOff = new Date(nowMs).getTimezoneOffset();
+  return JSON.stringify([sources, workspace, accountId, localDateKey(nowMs), tzOff, dbPart, pricingFp]);
+}
+
 function queryTurnsWithWorkspace(
   cacheDb,
   { sources, fromMs, toMs, workspace = '', accountId = 'all' }
@@ -1204,7 +1298,7 @@ function queryTurnsWithWorkspace(
     SELECT t.*, COALESCE(f.workspace, '') AS workspace, COALESCE(f.title, '') AS title,
            ${hasAcc ? `(${accSql.exprSql})` : "'default'"} AS resolved_acc
     FROM turns t
-    LEFT JOIN indexed_files f ON f.conversation_id = t.conversation_id AND f.source = t.source
+    LEFT JOIN ${CANONICAL_INDEXED_FILES_SQL} f ON f.conversation_id = t.conversation_id AND f.source = t.source
     ${hasAcc ? accSql.joinSql : ''}
     WHERE t.source IN (${placeholders})
       AND ${tsExpr} > 0
@@ -1448,38 +1542,52 @@ export function getAnalytics(
       .sort((a, b) => b.costUsd - a.costUsd || b.turns - a.turns);
 
     const workspaces = [...wsMap.values()].sort((a, b) => b.costUsd - a.costUsd || b.turns - a.turns);
-    const topSessions = [...sessionMap.values()]
-      .map((s) => {
-        let primaryModel = '';
-        let primaryDisplayName = '';
-        let bestCost = -1;
-        let bestTurns = -1;
-        for (const [mid, info] of s.modelCosts.entries()) {
-          if (info.costUsd > bestCost || (info.costUsd === bestCost && info.turns > bestTurns)) {
-            bestCost = info.costUsd;
-            bestTurns = info.turns;
-            primaryModel = mid;
-            primaryDisplayName = info.displayName;
-          }
+    const allSessions = [...sessionMap.values()].map((s) => {
+      let primaryModel = '';
+      let primaryDisplayName = '';
+      let bestCost = -1;
+      let bestTurns = -1;
+      for (const [mid, info] of s.modelCosts.entries()) {
+        if (info.costUsd > bestCost || (info.costUsd === bestCost && info.turns > bestTurns)) {
+          bestCost = info.costUsd;
+          bestTurns = info.turns;
+          primaryModel = mid;
+          primaryDisplayName = info.displayName;
         }
-        return {
-          conversationId: s.conversationId,
-          source: s.source,
-          title: s.title,
-          workspace: s.workspace,
-          primaryModel,
-          primaryDisplayName,
-          turns: s.turns,
-          totalTokens: s.totalTokens,
-          peakContextTokens: s.peakContextTokens,
-          cacheHitRatio: s.promptIn > 0 ? s.cacheRead / s.promptIn : 0,
-          costUsd: s.costUsd,
-          cacheSavedUsd: s.cacheSavedUsd,
-          lastTs: s.lastTs,
-        };
-      })
-      .sort((a, b) => b.costUsd - a.costUsd || b.turns - a.turns)
-      .slice(0, 20);
+      }
+      return {
+        conversationId: s.conversationId,
+        source: s.source,
+        title: s.title,
+        workspace: s.workspace,
+        primaryModel,
+        primaryDisplayName,
+        turns: s.turns,
+        totalTokens: s.totalTokens,
+        peakContextTokens: s.peakContextTokens,
+        cacheHitRatio: s.promptIn > 0 ? s.cacheRead / s.promptIn : 0,
+        costUsd: s.costUsd,
+        cacheSavedUsd: s.cacheSavedUsd,
+        lastTs: s.lastTs,
+      };
+    });
+
+    // Union of Top-20 across all 4 UI sort keys (cost, turns, tokens, cache) so every sort tab shows true Top 20.
+    const topSessionMap = new Map();
+    const takeTop = (cmp) => {
+      const sorted = [...allSessions].sort(cmp);
+      for (const item of sorted.slice(0, 20)) {
+        const key = `${item.source}:${item.conversationId}`;
+        if (!topSessionMap.has(key)) topSessionMap.set(key, item);
+      }
+    };
+    takeTop((a, b) => b.costUsd - a.costUsd || b.turns - a.turns);
+    takeTop((a, b) => b.turns - a.turns || b.costUsd - a.costUsd);
+    takeTop((a, b) => b.totalTokens - a.totalTokens || b.costUsd - a.costUsd);
+    takeTop((a, b) => b.cacheHitRatio - a.cacheHitRatio || b.turns - a.turns);
+    const topSessions = [...topSessionMap.values()].sort(
+      (a, b) => b.costUsd - a.costUsd || b.turns - a.turns
+    );
 
     modelCost = {
       totalCostUsd,
@@ -1494,81 +1602,98 @@ export function getAnalytics(
 
   let calendarTrends = null;
   if (wantCal) {
-    const calTurns = queryTurnsWithWorkspace(cacheDb, {
+    const calCacheKey = buildCalendarCacheKey(cacheDb, pricingState, {
       sources: activeSources,
-      fromMs: 0,
-      toMs: nowMs,
       workspace,
       accountId: accFilter,
+      nowMs,
     });
-    const dayMap = new Map();
-    const hourDayMatrix = Array.from({ length: 7 }, () => Array(24).fill(0));
+    const dbCalCache = getCalendarCacheForDb(cacheDb);
+    const cachedCal = dbCalCache.get(calCacheKey);
+    if (cachedCal) {
+      calendarTrends = cachedCal;
+    } else {
+      const calTurns = queryTurnsWithWorkspace(cacheDb, {
+        sources: activeSources,
+        fromMs: 0,
+        toMs: nowMs,
+        workspace,
+        accountId: accFilter,
+      });
+      const dayMap = new Map();
+      const hourDayMatrix = Array.from({ length: 7 }, () => Array(24).fill(0));
 
-    for (const t of calTurns) {
-      if (!t.completed_at_ms) continue;
-      const cost = calculateTurnCost(t, pricingState);
-      const dk = localDateKey(t.completed_at_ms);
-      let d = dayMap.get(dk);
-      if (!d) {
-        d = { date: dk, turns: 0, totalTokens: 0, costUsd: 0, cacheRead: 0, uncachedIn: 0, cacheCreate: 0 };
-        dayMap.set(dk, d);
+      for (const t of calTurns) {
+        if (!t.completed_at_ms) continue;
+        const cost = calculateTurnCost(t, pricingState);
+        const dk = localDateKey(t.completed_at_ms);
+        let d = dayMap.get(dk);
+        if (!d) {
+          d = { date: dk, turns: 0, totalTokens: 0, costUsd: 0, cacheRead: 0, uncachedIn: 0, cacheCreate: 0 };
+          dayMap.set(dk, d);
+        }
+        d.turns++;
+        d.totalTokens += t.uncached_in + t.cache_read + t.cache_create + t.total_out;
+        d.costUsd += cost.costUsd;
+        d.cacheRead += t.cache_read;
+        d.uncachedIn += t.uncached_in;
+        d.cacheCreate += t.cache_create;
+
+        const dt = new Date(t.completed_at_ms);
+        hourDayMatrix[dt.getDay()][dt.getHours()] += cost.costUsd;
       }
-      d.turns++;
-      d.totalTokens += t.uncached_in + t.cache_read + t.cache_create + t.total_out;
-      d.costUsd += cost.costUsd;
-      d.cacheRead += t.cache_read;
-      d.uncachedIn += t.uncached_in;
-      d.cacheCreate += t.cache_create;
 
-      const dt = new Date(t.completed_at_ms);
-      hourDayMatrix[dt.getDay()][dt.getHours()] += cost.costUsd;
-    }
+      const days = [...dayMap.values()]
+        .map((d) => {
+          const denom = d.cacheRead + d.uncachedIn + d.cacheCreate;
+          return {
+            date: d.date,
+            turns: d.turns,
+            totalTokens: d.totalTokens,
+            costUsd: d.costUsd,
+            cacheHitRatio: denom > 0 ? d.cacheRead / denom : 0,
+          };
+        })
+        .sort((a, b) => a.date.localeCompare(b.date));
 
-    const days = [...dayMap.values()]
-      .map((d) => {
-        const denom = d.cacheRead + d.uncachedIn + d.cacheCreate;
-        return {
-          date: d.date,
-          turns: d.turns,
-          totalTokens: d.totalTokens,
-          costUsd: d.costUsd,
-          cacheHitRatio: denom > 0 ? d.cacheRead / denom : 0,
-        };
-      })
-      .sort((a, b) => a.date.localeCompare(b.date));
+      const todayKey = localDateKey(nowMs);
+      const todayEntry = dayMap.get(todayKey);
+      const todayCostUsd = todayEntry ? todayEntry.costUsd : 0;
 
-    const todayKey = localDateKey(nowMs);
-    const todayEntry = dayMap.get(todayKey);
-    const todayCostUsd = todayEntry ? todayEntry.costUsd : 0;
-
-    let prev7Sum = 0;
-    for (let i = 1; i <= 7; i++) {
-      const k = localDateKey(nowMs - i * 86400 * 1000);
-      prev7Sum += dayMap.get(k)?.costUsd || 0;
-    }
-    const avg7dCostUsd = prev7Sum / 7;
-    const deltaVs7dPct = avg7dCostUsd > 0 ? ((todayCostUsd - avg7dCostUsd) / avg7dCostUsd) * 100 : null;
-
-    let streakDays = 0;
-    const startOffset = dayMap.has(todayKey) ? 0 : 1;
-    const maxStreakProbe = dayMap.size + 2;
-    for (let i = startOffset; i < maxStreakProbe; i++) {
-      const k = localDateKey(nowMs - i * 86400 * 1000);
-      if (dayMap.has(k) && dayMap.get(k).turns > 0) {
-        streakDays++;
-      } else {
-        break;
+      let prev7Sum = 0;
+      for (let i = 1; i <= 7; i++) {
+        const k = localDateKey(nowMs - i * 86400 * 1000);
+        prev7Sum += dayMap.get(k)?.costUsd || 0;
       }
-    }
+      const avg7dCostUsd = prev7Sum / 7;
+      const deltaVs7dPct = avg7dCostUsd > 0 ? ((todayCostUsd - avg7dCostUsd) / avg7dCostUsd) * 100 : null;
 
-    calendarTrends = {
-      days,
-      streakDays,
-      todayCostUsd,
-      avg7dCostUsd,
-      deltaVs7dPct,
-      hourDayMatrix,
-    };
+      let streakDays = 0;
+      const startOffset = dayMap.has(todayKey) ? 0 : 1;
+      const maxStreakProbe = dayMap.size + 2;
+      for (let i = startOffset; i < maxStreakProbe; i++) {
+        const k = localDateKey(nowMs - i * 86400 * 1000);
+        if (dayMap.has(k) && dayMap.get(k).turns > 0) {
+          streakDays++;
+        } else {
+          break;
+        }
+      }
+
+      calendarTrends = {
+        days,
+        streakDays,
+        todayCostUsd,
+        avg7dCostUsd,
+        deltaVs7dPct,
+        hourDayMatrix,
+      };
+      if (dbCalCache.size >= 16) {
+        const firstKey = dbCalCache.keys().next().value;
+        dbCalCache.delete(firstKey);
+      }
+      dbCalCache.set(calCacheKey, calendarTrends);
+    }
   }
 
   const cacheObservatory = wantObs

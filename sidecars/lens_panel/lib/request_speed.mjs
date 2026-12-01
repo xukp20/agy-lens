@@ -414,6 +414,20 @@ export function computeRequestSpeedSummary(turns, pricingState) {
 /**
  * Paginated request log query for `GET /api/requests`.
  */
+const CANONICAL_INDEXED_FILES_SQL = `(
+  SELECT conversation_id, source, title, workspace
+  FROM (
+    SELECT
+      conversation_id, source, title, workspace,
+      ROW_NUMBER() OVER (
+        PARTITION BY source, conversation_id
+        ORDER BY COALESCE(last_activity_ms, 0) DESC, COALESCE(indexed_at, 0) DESC, db_path DESC
+      ) AS rn
+    FROM indexed_files
+  )
+  WHERE rn = 1
+)`;
+
 export function queryRequestsPage(
   cacheDb,
   pricingState,
@@ -537,7 +551,7 @@ export function queryRequestsPage(
                 COALESCE(f.title, '') AS title,
                 ${hasAcc ? `(${accSql.exprSql})` : "'default'"} AS resolved_acc
          FROM turns t
-         LEFT JOIN indexed_files f ON f.conversation_id = t.conversation_id AND f.source = t.source
+         LEFT JOIN ${CANONICAL_INDEXED_FILES_SQL} f ON f.conversation_id = t.conversation_id AND f.source = t.source
          ${hasAcc ? accSql.joinSql : ''}
          ${fullWhere}
          ORDER BY ${orderExpr}
@@ -562,7 +576,7 @@ export function queryRequestsPage(
            COALESCE(f.title, '') AS title,
            ${hasAcc ? `(${accSql.exprSql})` : "'default'"} AS resolved_acc
     FROM turns t
-    LEFT JOIN indexed_files f ON f.conversation_id = t.conversation_id AND f.source = t.source
+    LEFT JOIN ${CANONICAL_INDEXED_FILES_SQL} f ON f.conversation_id = t.conversation_id AND f.source = t.source
     ${hasAcc ? accSql.joinSql : ''}
     ${baseWhere}
     ORDER BY ${tsExpr} DESC, t.step_idx DESC

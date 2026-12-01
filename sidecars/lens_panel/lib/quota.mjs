@@ -2076,15 +2076,47 @@ export function linkPool5hAnd7d(
       sum7d.projectedRemainingPct ?? sum7d.latestAnchor?.remainingPct ?? null;
     const rem5hUsd = sum5h.estimation?.impliedRemainingUsd ?? null;
     const rem7dUsd = sum7d.estimation?.impliedRemainingUsd ?? null;
+    const lowConfDerived5hUsd =
+      Boolean(sum5h.estimation?.derivedFrom7d) &&
+      source === 'observed' &&
+      rInfo.confidence === 'low';
+    const canCompareUsd =
+      !lowConfDerived5hUsd &&
+      rem5hUsd != null &&
+      rem7dUsd != null &&
+      Number.isFinite(rem5hUsd) &&
+      Number.isFinite(rem7dUsd);
 
-    if (rem5hUsd != null && rem7dUsd != null && (rem5hUsd > 0 || rem7dUsd > 0)) {
-      if (rem5hUsd < rem7dUsd * 0.85) limitingWindow = '5h';
+    if (canCompareUsd) {
+      if (rem5hUsd <= 0 && rem7dUsd > 0) limitingWindow = '5h';
+      else if (rem7dUsd <= 0 && rem5hUsd > 0) limitingWindow = '7d';
+      else if (rem5hUsd <= 0 && rem7dUsd <= 0) limitingWindow = 'balanced';
+      else if (rem5hUsd < rem7dUsd * 0.85) limitingWindow = '5h';
       else if (rem7dUsd < rem5hUsd * 0.85) limitingWindow = '7d';
       else limitingWindow = 'balanced';
-    } else if (rem5hPct != null && rem7dPct != null) {
-      if (rem5hPct <= 30 && rem5hPct + 10 < rem7dPct) limitingWindow = '5h';
-      else if (rem7dPct <= 30 && rem7dPct + 10 < rem5hPct) limitingWindow = '7d';
-      else limitingWindow = 'balanced';
+    } else if (
+      rem5hPct != null &&
+      rem7dPct != null &&
+      Number.isFinite(rem5hPct) &&
+      Number.isFinite(rem7dPct)
+    ) {
+      if (rem5hPct <= 0 && rem7dPct > 0) limitingWindow = '5h';
+      else if (rem7dPct <= 0 && rem5hPct > 0) limitingWindow = '7d';
+      else if (rem5hPct <= 0 && rem7dPct <= 0) limitingWindow = 'balanced';
+      else if (
+        effectiveRatio != null &&
+        Number.isFinite(effectiveRatio) &&
+        effectiveRatio > 0 &&
+        (source === 'manual' || (source === 'observed' && rInfo.confidence !== 'low'))
+      ) {
+        // Convert both windows into identical 7d-pool units: rem5hPct * (P_5h / P_7d) vs rem7dPct
+        const rem5hIn7d = rem5hPct * effectiveRatio;
+        if (rem5hIn7d < rem7dPct * 0.85) limitingWindow = '5h';
+        else if (rem7dPct < rem5hIn7d * 0.85) limitingWindow = '7d';
+        else limitingWindow = 'balanced';
+      }
+      // Without reliable USD valuation or a reliable 5h/7d ratio, leave limitingWindow null
+      // instead of comparing incomparable nominal percentages.
     }
   }
 

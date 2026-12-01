@@ -739,11 +739,12 @@ function createAnalyticsUi(ctx) {
       });
 
       topSessions.sort((a, b) => {
-        if (sortKey === 'turns') return num(b.turns, 0) - num(a.turns, 0);
-        if (sortKey === 'tokens') return num(b.totalTokens, 0) - num(a.totalTokens, 0);
-        if (sortKey === 'cache') return num(b.cacheHitRatio, 0) - num(a.cacheHitRatio, 0);
-        return num(b.costUsd, 0) - num(a.costUsd, 0);
+        if (sortKey === 'turns') return num(b.turns, 0) - num(a.turns, 0) || num(b.costUsd, 0) - num(a.costUsd, 0);
+        if (sortKey === 'tokens') return num(b.totalTokens, 0) - num(a.totalTokens, 0) || num(b.costUsd, 0) - num(a.costUsd, 0);
+        if (sortKey === 'cache') return num(b.cacheHitRatio, 0) - num(a.cacheHitRatio, 0) || num(b.turns, 0) - num(a.turns, 0);
+        return num(b.costUsd, 0) - num(a.costUsd, 0) || num(b.turns, 0) - num(a.turns, 0);
       });
+      const visibleSessions = topSessions.slice(0, 20);
 
       workspaces.sort((a, b) => num(b.costUsd, 0) - num(a.costUsd, 0));
 
@@ -753,7 +754,7 @@ function createAnalyticsUi(ctx) {
           <div class="toolbar-inline">
             <div class="seg">
               <button type="button" class="${state.modelView === 'models' ? 'active' : ''}" data-action="set-model-view" data-view="models">${esc(t('cost.byModel', { n: models.length }))}</button>
-              <button type="button" class="${state.modelView === 'sessions' ? 'active' : ''}" data-action="set-model-view" data-view="sessions">${esc(t('cost.bySession', { n: topSessions.length }))}</button>
+              <button type="button" class="${state.modelView === 'sessions' ? 'active' : ''}" data-action="set-model-view" data-view="sessions">${esc(t('cost.bySession', { n: visibleSessions.length }))}</button>
               <button type="button" class="${state.modelView === 'workspaces' ? 'active' : ''}" data-action="set-model-view" data-view="workspaces">${esc(t('cost.byWorkspace', { n: workspaces.length }))}</button>
             </div>
             ${
@@ -798,7 +799,7 @@ function createAnalyticsUi(ctx) {
                     }).join('');
                   })()
                 : state.modelView === 'sessions'
-                  ? topSessions.map((ss) => {
+                  ? visibleSessions.map((ss) => {
                       const label = ss.title || (ss.workspace ? baseName(ss.workspace) : '') || String(ss.conversationId || '').slice(0, 8);
                       const srcTag = ss.source === 'desktop' ? 'IDE' : 'CLI';
                       const modelTag = ss.primaryModel ? shortModelName(ss.primaryModel) : '';

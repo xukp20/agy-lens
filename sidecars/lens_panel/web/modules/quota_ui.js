@@ -779,14 +779,19 @@ function createQuotaUi(ctx) {
           score = rem5 * 0.8;
         }
         if (score != null && Number.isFinite(score)) {
-          const usd = s7?.estimation?.impliedRemainingUsd ?? 0;
-          scored.push({ aid, score, usd: num(usd, 0) });
+          const rawUsd = s7?.estimation?.impliedRemainingUsd;
+          const hasUsd = rawUsd != null && Number.isFinite(Number(rawUsd)) && Number(rawUsd) > 0;
+          scored.push({ aid, score, usd: hasUsd ? Number(rawUsd) : 0, hasUsd });
         }
       }
       if (scored.length < 2) return '';
       scored.sort((a, b) => b.score - a.score || b.usd - a.usd);
       if (scored[0].score < 20) return '';
-      if (scored[0].score - scored[1].score < 3 && scored[0].usd < scored[1].usd * 1.15) return '';
+      if (scored[0].score - scored[1].score < 3) {
+        const canBreakByUsd =
+          scored[0].hasUsd && scored[1].hasUsd && scored[0].usd >= scored[1].usd * 1.15;
+        if (!canBreakByUsd) return '';
+      }
       return scored[0].aid;
     };
 
