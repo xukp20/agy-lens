@@ -797,7 +797,28 @@
         segTipBase: '基准预测: {v}pp (误差 {err}pp)',
         segTipCur: '{lvl} 预测: {v}pp (误差 {err}pp)',
         segTipMerged: '合并了 {n} 个原始间隔',
-        segTipDownweighted: 'Huber 已降权（疑似滞后跳变）'
+        segTipDownweighted: 'Huber 已降权（疑似滞后跳变）',
+        rail5hIdle: '5h 满额待激活（下次请求起算）',
+        rail5hNewCycle: '新 5h 段已耗 {usd}',
+        rail5hBound: '5h 受限',
+        rail7dBound: '7d 受限',
+        rail5hEstCap: '/ ~{usd}',
+        drillCycleBtn: '筛选',
+        drillCycleTitle: '将顶部全局时间范围设为该周期起止时间',
+        couplingLabel: '5h/7d 比例',
+        couplingVal: '5h ≈ {pct}% × 7d',
+        couplingUsd: '(~{usd})',
+        couplingSrcObs: '同窗实测 {n} 组',
+        couplingSrcManual: '手动设定',
+        couplingSrcInd: '独立估算',
+        couplingSrcNone: '待双窗采样',
+        couplingHelp: '同一时间段内 5h 与 7d 消耗的加权费用完全一致，因此 5h/7d 池价比 = Δ7d / Δ5h，不受 API 定价和模型权重误差影响。\n学到比例后，可直接复用 7d 权重实时推算 5h 剩余额度。',
+        couplingEditBtn: '微调',
+        couplingInputLabel: '5h 占 7d (%)',
+        couplingResetAuto: '恢复自动',
+        couplingErrRange: '请输入 1 ~ 100 之间的比例百分比',
+        histFilterAll: '全部',
+        showAll5hOlder: '展开剩余 {n} 个 5h 周期'
       },
       settings: {
         title: '面板设置',
@@ -998,7 +1019,7 @@
         minSpendLabel: '新增等价费 ≥ ($)',
         gateHelp: '需同时满足“最短间隔 + 新增轮次 + 新增等价费”三项条件才在后台自动对齐；闲置期间零调用。',
         include5hLabel: '同时记录 5h 窗口',
-        include5hDesc: '默认仅记录 7d 周额度（已满足周预算与模型系数校准）',
+        include5hDesc: '默认开启：每次同步顺带记录 5h 窗口（0 额外调用），用于双周期联动推算',
         accountBindLabel: 'CLI 归属账号',
         accountBindTimeline: '跟随 CLI 切号时间轴',
         cliPathLabel: '自定义 agy 路径（可选）',
@@ -1685,7 +1706,28 @@
         segTipBase: 'Base Pred: {v}pp (err {err}pp)',
         segTipCur: '{lvl} Pred: {v}pp (err {err}pp)',
         segTipMerged: 'Merged {n} raw intervals',
-        segTipDownweighted: 'Huber downweighted (lag outlier)'
+        segTipDownweighted: 'Huber downweighted (lag outlier)',
+        rail5hIdle: '5h ready at 100% (starts on next turn)',
+        rail5hNewCycle: 'New 5h spent {usd}',
+        rail5hBound: '5h bound',
+        rail7dBound: '7d bound',
+        rail5hEstCap: '/ ~{usd}',
+        drillCycleBtn: 'Filter',
+        drillCycleTitle: 'Set top global time range to this cycle window',
+        couplingLabel: '5h/7d Ratio',
+        couplingVal: '5h ≈ {pct}% × 7d',
+        couplingUsd: '(~{usd})',
+        couplingSrcObs: '{n} paired samples',
+        couplingSrcManual: 'Manual',
+        couplingSrcInd: 'Independent',
+        couplingSrcNone: 'Needs paired samples',
+        couplingHelp: 'Over the same interval, 5h and 7d incur identical weighted spend, so 5h/7d pool ratio = Δ7d / Δ5h — independent of API prices or model weights.\nOnce learned, 5h projections automatically reuse calibrated 7d weights.',
+        couplingEditBtn: 'Tune',
+        couplingInputLabel: '5h / 7d (%)',
+        couplingResetAuto: 'Reset auto',
+        couplingErrRange: 'Enter a percentage between 1 and 100',
+        histFilterAll: 'All',
+        showAll5hOlder: 'Show {n} more 5h cycles'
       },
       settings: {
         title: 'Settings',
@@ -1886,7 +1928,7 @@
         minSpendLabel: 'New Spend ≥ ($)',
         gateHelp: 'Requires ALL 3 conditions (cooldown + new turns + new spend) before background sync triggers; zero calls while idle.',
         include5hLabel: 'Also record 5h window',
-        include5hDesc: 'Default records 7d weekly quota only (sufficient for weekly calibration)',
+        include5hDesc: 'Enabled by default: captures 5h snapshots alongside 7d (0 extra calls) for dual-window projection',
         accountBindLabel: 'CLI Account',
         accountBindTimeline: 'Follow CLI switch timeline',
         cliPathLabel: 'Custom agy path (optional)',
@@ -2714,6 +2756,7 @@
     defaultRange: '7d',
     defaultAccountId: 'all',
     quotaAnchorsByPool: {},
+    quota5hRatioByPool: {},
     quotaCalibMode: 'auto',
     quotaManualFactors: { M: false, C: false, O: false },
     obsMatrixPrimary: 'weightedHit',
@@ -2727,7 +2770,7 @@
       intervalMinutes: 120,
       minTurns: 20,
       minSpendUsd: 3.0,
-      include5h: false,
+      include5h: true,
       accountMode: 'timeline',
       accountId: '',
       cliPath: ''
@@ -2882,6 +2925,11 @@
     quotaCurrentOpen: false,
     quotaLabOpenByKey: new Map(),
     quotaOlderOpen: false,
+    quotaAnchorWinFilter: 'all', // 'all' | '7d' | '5h'
+    quotaShowAll5hOlder: false,
+    quotaEditingRatioPool: null, // 'gemini' | '3p' | null
+    quotaEditingRatioDraft: '',
+    quotaEditingRatioError: '',
     quotaEditingAnchorId: null,
     quotaEditingResetInput: '',
     quotaEditingOriginalText: '',
@@ -3147,6 +3195,9 @@
       sources: { ...DEFAULT_CONFIG.sources, ...(cfg.sources || {}) },
       quotaAnchorsByPool: {
         ...(cfg.quotaAnchorsByPool && typeof cfg.quotaAnchorsByPool === 'object' ? cfg.quotaAnchorsByPool : {})
+      },
+      quota5hRatioByPool: {
+        ...(cfg.quota5hRatioByPool && typeof cfg.quota5hRatioByPool === 'object' ? cfg.quota5hRatioByPool : {})
       },
       quotaCalibMode,
       quotaManualFactors,
@@ -7113,6 +7164,176 @@
   // =========================================================================
   // 16. Rendering: Module 7 — Quota Alignment & Cycle Budget
   // =========================================================================
+  function fmtClockShort(ms) {
+    if (ms == null || !Number.isFinite(Number(ms))) return '';
+    const d = new Date(Number(ms));
+    const pad = (x) => String(x).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function renderCycleDrillBtn(startMs, endMs) {
+    if (startMs == null || endMs == null) return '';
+    const s = Math.round(Number(startMs));
+    const e = Math.round(Number(endMs));
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return '';
+    return `<button type="button" class="quota-drill-btn" data-action="filter-cycle-range" data-start-ms="${s}" data-end-ms="${e}" data-stop-card title="${esc(t('quota.drillCycleTitle'))}">
+      <svg class="icon" width="10" height="10" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12l-4.5 5.2v3.8l-3 1.3V8.7L2 3.5z"/></svg>
+      <span>${esc(t('quota.drillCycleBtn'))}</span>
+    </button>`;
+  }
+
+  function renderPool5hRail(s5, mode) {
+    if (!s5 || s5.latestAnchor == null) return '';
+    const coupling = s5.coupling || null;
+    const boundBadge =
+      coupling?.limitingWindow === '5h'
+        ? `<span class="pill warn" style="font-size:9px;height:16px;padding:0 5px">${esc(t('quota.rail5hBound'))}</span>`
+        : '';
+    const drillBtn = renderCycleDrillBtn(s5.cycleWindowStart, s5.cycleResetAt);
+
+    if (s5.cycleExpired) {
+      const projRem = s5.projectedRemainingPct;
+      if (s5.cycleState === 'awaiting_activity' && projRem == null) {
+        return `
+          <div class="quota-5h-rail">
+            <div class="quota-5h-row">
+              <div class="quota-5h-left">
+                <span class="quota-5h-tag">5h</span>
+                <span class="quota-5h-idle">${esc(t('quota.rail5hIdle'))}</span>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+      const remForBar = projRem != null ? Math.max(0, Math.min(100, num(projRem))) : 100;
+      const shownPct = mode === 'used' ? 100 - remForBar : remForBar;
+      const fillPct = mode === 'used' ? 100 - remForBar : remForBar;
+      const fillCls = remForBar <= 15 ? 'bad' : remForBar <= 35 ? 'warn' : 'ok';
+      const estCap =
+        s5.estimation?.estimatedPoolUsd != null
+          ? ` ${t('quota.rail5hEstCap', { usd: fmtUsd(s5.estimation.estimatedPoolUsd) })}`
+          : '';
+      const spanStr =
+        s5.cycleWindowStart != null && s5.cycleResetAt != null
+          ? `${fmtClockShort(s5.cycleWindowStart)}–${fmtClockShort(s5.cycleResetAt)}`
+          : '';
+      return `
+        <div class="quota-5h-rail">
+          <div class="quota-5h-row num mono">
+            <div class="quota-5h-left">
+              <span class="quota-5h-tag">5h</span>
+              ${
+                projRem != null
+                  ? `<span class="quota-5h-pct">${esc(t('quota.projectedNow', { pct: fmtPctDirect(shownPct, 0.1) }))}</span>`
+                  : `<span class="quota-5h-idle">${esc(t('quota.rail5hNewCycle', { usd: fmtUsd(s5.cycleSpendUsd) }))}</span>`
+              }
+              ${boundBadge}
+            </div>
+            <div class="quota-5h-right">
+              ${spanStr ? `<span>${esc(spanStr)}</span>` : ''}
+              ${projRem != null && s5.cycleSpendUsd > 0 ? `<span>${esc(fmtUsd(s5.cycleSpendUsd))}${esc(estCap)}</span>` : ''}
+              ${drillBtn}
+            </div>
+          </div>
+          ${projRem != null ? `<div class="quota-5h-bar"><div class="quota-5h-fill ${fillCls}" style="width:${fillPct.toFixed(1)}%"></div></div>` : ''}
+        </div>
+      `;
+    }
+
+    const latest = s5.latestAnchor;
+    const remPct = num(latest.remainingPct ?? latest.remaining_pct, 0);
+    const step = num(latest.precisionStep ?? latest.precision_step, 1);
+    const shownPct = mode === 'used' ? 100 - remPct : remPct;
+    const projRem = s5.projectedRemainingPct;
+    const effRem = projRem != null ? Math.max(0, Math.min(100, num(projRem))) : remPct;
+    const projShown = projRem != null ? (mode === 'used' ? 100 - effRem : effRem) : null;
+    const fillPct = mode === 'used' ? 100 - effRem : effRem;
+    const fillCls = effRem <= 15 ? 'bad' : effRem <= 35 ? 'warn' : 'ok';
+    const estUsd = s5.estimation?.estimatedPoolUsd;
+    const spanStr =
+      s5.cycleWindowStart != null && s5.cycleResetAt != null
+        ? `${fmtClockShort(s5.cycleWindowStart)}–${fmtClockShort(s5.cycleResetAt)}`
+        : '';
+    const spendVal = s5.cycleWindowStart != null ? num(s5.cycleSpendUsd, 0) : num(s5.spendSinceLastUsd, 0);
+    const spendPart = `${fmtUsd(spendVal)}${estUsd != null ? ` ${t('quota.rail5hEstCap', { usd: fmtUsd(estUsd) })}` : ''}`;
+
+    return `
+      <div class="quota-5h-rail">
+        <div class="quota-5h-row num mono">
+          <div class="quota-5h-left">
+            <span class="quota-5h-tag">5h</span>
+            <span class="quota-5h-pct">${esc(mode === 'used' ? t('quota.used') : t('quota.remaining'))} ${fmtPctDirect(shownPct, step)}</span>
+            ${projShown != null ? `<span class="quota-5h-proj">${esc(t('quota.projectedNow', { pct: fmtPctDirect(projShown, 0.1) }))}</span>` : ''}
+            ${boundBadge}
+          </div>
+          <div class="quota-5h-right">
+            ${spanStr ? `<span>${esc(spanStr)}</span>` : ''}
+            <span>${esc(spendPart)}</span>
+            ${drillBtn}
+          </div>
+        </div>
+        <div class="quota-5h-bar"><div class="quota-5h-fill ${fillCls}" style="width:${fillPct.toFixed(1)}%"></div></div>
+      </div>
+    `;
+  }
+
+  function renderQuotaCouplingRow(s7, s5) {
+    const coupling = s7?.coupling || s5?.coupling || null;
+    if (!s7) return '';
+    const hasAnything = Boolean(
+      (s5 && s5.latestAnchor != null) ||
+      coupling?.ratio != null ||
+      s7.estimation?.estimatedPoolUsd != null
+    );
+    if (!hasAnything) return '';
+
+    const pool = s7.pool;
+    const ratio = coupling?.ratio ?? null;
+    const ratioPctStr = ratio != null ? (ratio * 100).toFixed(1) : '';
+    const derivedUsd = coupling?.derived5hPoolUsd ?? null;
+    const src = coupling?.source || 'none';
+    const srcLabel =
+      src === 'manual'
+        ? t('quota.couplingSrcManual')
+        : src === 'observed'
+          ? t('quota.couplingSrcObs', { n: num(coupling?.pairCount, 0) })
+          : src === 'independent'
+            ? t('quota.couplingSrcInd')
+            : t('quota.couplingSrcNone');
+    const isEditing = state.quotaEditingRatioPool === pool;
+    const ro = isReadOnlyMode();
+
+    const editHtml = isEditing
+      ? `
+        <div class="quota-coupling-edit">
+          <label for="qa-ratio-input-${esc(pool)}" style="color:var(--fg-muted)">${esc(t('quota.couplingInputLabel'))}</label>
+          <input id="qa-ratio-input-${esc(pool)}" type="number" min="1" max="100" step="0.1" data-ratio-input="${esc(pool)}" value="${esc(state.quotaEditingRatioDraft)}">
+          <button type="button" class="btn-sm primary" data-action="save-5h-ratio" data-pool="${esc(pool)}" ${ro ? 'disabled' : ''}>${esc(t('quota.editResetSave'))}</button>
+          ${src === 'manual' ? `<button type="button" class="btn-sm" data-action="reset-5h-ratio" data-pool="${esc(pool)}" ${ro ? 'disabled' : ''}>${esc(t('quota.couplingResetAuto'))}</button>` : ''}
+          <button type="button" class="btn-sm" data-action="cancel-5h-ratio">${esc(t('quota.editResetCancel'))}</button>
+          ${state.quotaEditingRatioError ? `<span style="color:var(--bad);font-size:10px;width:100%">${esc(state.quotaEditingRatioError)}</span>` : ''}
+        </div>
+      `
+      : '';
+
+    return `
+      <div class="quota-coupling-row num">
+        <div class="quota-coupling-main">
+          <span style="font-weight:600;color:var(--fg-2)">${esc(t('quota.couplingLabel'))}</span>
+          ${helpTip(t('quota.couplingHelp'))}
+          ${
+            ratio != null
+              ? `<span class="mono" style="color:var(--fg)">${esc(t('quota.couplingVal', { pct: ratioPctStr }))}${derivedUsd != null ? ` <span style="color:var(--fg-muted)">${esc(t('quota.couplingUsd', { usd: fmtUsd(derivedUsd) }))}</span>` : ''}</span>`
+              : ''
+          }
+          <span class="quota-coupling-src">${esc(srcLabel)}</span>
+        </div>
+        <button type="button" class="quota-drill-btn" data-action="edit-5h-ratio" data-pool="${esc(pool)}" data-ratio="${ratio != null ? ratio : ''}" ${ro ? 'disabled' : ''}>${esc(t('quota.couplingEditBtn'))}</button>
+        ${editHtml}
+      </div>
+    `;
+  }
+
   function renderQuotaBudget(expanded) {
     const mode = state.config.quotaDisplayMode === 'used' ? 'used' : 'remaining';
     const modeToggle = `
@@ -7129,7 +7350,6 @@
     const qd = state.quotaData || {};
     const summaries = Array.isArray(qd.summaries) ? qd.summaries : [];
     const anchors = Array.isArray(qd.anchors) ? qd.anchors : [];
-    const activeSummaries = summaries.filter((s) => s.latestAnchor != null);
     const isAllMulti =
       isMultiAccountActive() && state.accountId === 'all' && Array.isArray(qd.byAccount);
 
@@ -7145,32 +7365,55 @@
       const accCardsHtml = qd.byAccount
         .map((entry) => {
           const acc = entry.account || {};
-          const accSums = (Array.isArray(entry.summaries) ? entry.summaries : []).filter(
-            (s) => s.latestAnchor != null
-          );
+          const accAllSums = Array.isArray(entry.summaries) ? entry.summaries : [];
+          const poolPairs = ['gemini', '3p']
+            .map((p) => ({
+              pool: p,
+              s7: accAllSums.find((s) => s.pool === p && s.windowType === '7d' && s.latestAnchor != null) || null,
+              s5: accAllSums.find((s) => s.pool === p && s.windowType === '5h' && s.latestAnchor != null) || null,
+            }))
+            .filter((x) => x.s7 || x.s5);
+
           const actTags = [];
           if (cliAct === acc.id && deskAct === acc.id) actTags.push('CLI+IDE');
           else {
             if (cliAct === acc.id) actTags.push('CLI');
             if (deskAct === acc.id) actTags.push('IDE');
           }
-          const chipsHtml = accSums.length
-            ? `<div class="quota-acc-chips">${accSums
-                .map((s) => {
-                  if (s.cycleExpired) {
+          const chipsHtml = poolPairs.length
+            ? `<div class="quota-acc-chips">${poolPairs
+                .map(({ pool, s7, s5 }) => {
+                  const prim = s7 || s5;
+                  const fmtChipVal = (s) => {
+                    if (!s) return '';
+                    if (s.cycleExpired) {
+                      if (s.projectedRemainingPct != null) {
+                        const p = mode === 'used' ? 100 - num(s.projectedRemainingPct) : num(s.projectedRemainingPct);
+                        return `~${fmtPctDirect(p, 0.1)}`;
+                      }
+                      return s.windowType === '5h' && s.cycleState === 'awaiting_activity'
+                        ? (mode === 'used' ? '0%' : '100%')
+                        : t('quota.statusNewCycle');
+                    }
+                    const l = s.latestAnchor;
+                    const rem = num(l.remainingPct ?? l.remaining_pct, 0);
+                    const step = num(l.precisionStep ?? l.precision_step, 1);
+                    return fmtPctDirect(mode === 'used' ? 100 - rem : rem, step);
+                  };
+                  const sub5hHtml =
+                    s7 && s5
+                      ? `<span class="quota-acc-chip-sub">5h ${esc(fmtChipVal(s5))}</span>`
+                      : '';
+                  if (prim.cycleExpired) {
                     return `<div class="quota-acc-chip num">
-                      <span>${esc(poolLabel(s.pool))} · ${esc(s.windowType)}</span>
-                      <span class="pill warn" style="font-size:10px">${esc(t('quota.statusNewCycle'))}</span>
+                      <span>${esc(poolLabel(pool))} · ${esc(prim.windowType)}</span>
+                      <span><span class="pill warn" style="font-size:10px">${esc(t('quota.statusNewCycle'))}</span>${sub5hHtml}</span>
                     </div>`;
                   }
-                  const latest = s.latestAnchor;
-                  const remPct = num(latest.remainingPct ?? latest.remaining_pct, 0);
-                  const step = num(latest.precisionStep ?? latest.precision_step, 1);
-                  const shownPct = mode === 'used' ? 100 - remPct : remPct;
-                  const estUsd = s.estimation?.estimatedPoolUsd;
+                  const estUsd = prim.estimation?.estimatedPoolUsd;
                   return `<div class="quota-acc-chip num mono">
-                    <span>${esc(poolLabel(s.pool))} · ${esc(s.windowType)}</span>
-                    <span><strong>${fmtPctDirect(shownPct, step)}</strong>${estUsd != null ? ` · ~${fmtUsd(estUsd)}` : ''}</span>
+                    <span>${esc(poolLabel(pool))} · ${esc(prim.windowType)}</span>
+                    <span><strong>${esc(fmtChipVal(prim))}</strong>${estUsd != null ? ` · ~${fmtUsd(estUsd)}` : ''}${sub5hHtml}</span>
                   </div>`;
                 })
                 .join('')}</div>`
@@ -7198,10 +7441,28 @@
       return { badges: headerBadges, body: html };
     }
 
+    const poolEntries = ['gemini', '3p']
+      .map((p) => {
+        const s7 = summaries.find((s) => s.pool === p && s.windowType === '7d') || null;
+        const s5 = summaries.find((s) => s.pool === p && s.windowType === '5h') || null;
+        const has7 = Boolean(s7 && s7.latestAnchor != null);
+        const has5 = Boolean(s5 && s5.latestAnchor != null);
+        if (!has7 && !has5) return null;
+        return {
+          pool: p,
+          prim: has7 ? s7 : s5,
+          sub5h: has7 && has5 ? s5 : null,
+        };
+      })
+      .filter(Boolean);
+
     let compactHtml = '';
-    if (activeSummaries.length > 0) {
-      compactHtml = `<div class="quota-pool-grid">${activeSummaries
-        .map((s) => {
+    if (poolEntries.length > 0) {
+      compactHtml = `<div class="quota-pool-grid">${poolEntries
+        .map(({ prim: s, sub5h }) => {
+          const rail5hHtml = sub5h ? renderPool5hRail(sub5h, mode) : '';
+          const drillBtnHtml = renderCycleDrillBtn(s.cycleWindowStart, s.cycleResetAt);
+
           if (s.cycleExpired) {
             const expStatus =
               s.cycleState === 'awaiting_activity'
@@ -7209,12 +7470,12 @@
                 : t('quota.cycleExpiredNew', { usd: fmtUsd(s.cycleSpendUsd) });
             const infSpanHtml =
               s.cycleWindowStart != null && s.cycleResetAt != null
-                ? `<span class="quota-cycle-span num mono">${esc(
+                ? `<span class="quota-cycle-wrap"><span class="quota-cycle-span num mono">${esc(
                     t('quota.cycleWindowInferred', {
                       start: fmtTimeShort(s.cycleWindowStart),
                       end: fmtTimeShort(s.cycleResetAt),
                     })
-                  )}</span>`
+                  )}</span>${drillBtnHtml}</span>`
                 : '';
             const prevRefHtml =
               s.previousCycleEstimation?.estimatedPoolUsd != null
@@ -7235,6 +7496,7 @@
                   <span class="quota-spend-inline" style="color:var(--fg-2);font-weight:500">${esc(expStatus)}</span>
                   ${infSpanHtml}
                 </div>
+                ${rail5hHtml}
               </div>
             `;
           }
@@ -7261,10 +7523,14 @@
           const bootBadge = s.estimation?.originBootstrap
             ? `<span class="pill accent">${esc(t('quota.originBootBadge'))}</span>`
             : '';
+          const bound7dBadge =
+            sub5h && s.coupling?.limitingWindow === '7d'
+              ? `<span class="pill warn">${esc(t('quota.rail7dBound'))}</span>`
+              : '';
 
           const cycleSpanHtml =
             s.cycleWindowStart != null && s.cycleResetAt != null
-              ? `<span class="quota-cycle-span num mono">${esc(
+              ? `<span class="quota-cycle-wrap"><span class="quota-cycle-span num mono">${esc(
                   t(s.cycleInferred ? 'quota.cycleWindowInferred' : 'quota.cycleWindow', {
                     start: fmtTimeShort(s.cycleWindowStart),
                     end:
@@ -7275,7 +7541,7 @@
                         ? `${fmtTimeShort(s.cycleResetEarliest)}~${fmtTimeShort(s.cycleResetLatest)}`
                         : fmtTimeShort(s.cycleResetAt),
                   })
-                )}</span>`
+                )}</span>${drillBtnHtml}</span>`
               : '';
 
           const hasCycleSpend = s.cycleSpendUsd != null && s.cycleWindowStart != null;
@@ -7299,6 +7565,7 @@
                 <div class="quota-pool-top-left">
                   <span class="pill accent">${esc(poolLabel(s.pool))} · ${esc(s.windowType)}</span>
                   ${bootBadge}
+                  ${bound7dBadge}
                   ${conflictBadge}
                 </div>
                 <span class="muted-note num" style="font-size:10.5px;flex:none">${fmtRelTime(capAt)}</span>
@@ -7312,6 +7579,7 @@
                 <span class="quota-spend-inline"${spendTip ? ` title="${esc(spendTip)}"` : ''}>${esc(spendText)}</span>
                 ${cycleSpanHtml}
               </div>
+              ${rail5hHtml}
             </div>
           `;
         })
@@ -7460,14 +7728,29 @@
       return expHtml;
     }
 
-    const estList = summaries.filter(
-      (s) =>
-        (s.estimation && s.estimation.status !== 'no_data') ||
-        (s.cycleExpired && (s.previousCycleEstimation != null || s.cycleSpendUsd > 0 || s.latestAnchor != null))
-    );
-    if (estList.length > 0) {
-      expHtml += estList
-        .map((s) => {
+    const hasEstData = (s) =>
+      Boolean(
+        s &&
+          ((s.estimation && s.estimation.status !== 'no_data') ||
+            (s.cycleExpired &&
+              (s.previousCycleEstimation != null || s.cycleSpendUsd > 0 || s.latestAnchor != null)))
+      );
+    const estEntries = ['gemini', '3p']
+      .map((p) => {
+        const s7 = summaries.find((s) => s.pool === p && s.windowType === '7d') || null;
+        const s5 = summaries.find((s) => s.pool === p && s.windowType === '5h') || null;
+        if (hasEstData(s7)) return { s: s7, s7, s5 };
+        if (hasEstData(s5)) return { s: s5, s7, s5 };
+        return null;
+      })
+      .filter(Boolean);
+
+    if (estEntries.length > 0) {
+      expHtml += estEntries
+        .map(({ s, s7, s5 }) => {
+          const couplingHtml = s.windowType === '7d' ? renderQuotaCouplingRow(s7, s5) : '';
+          const drillBtnHtml = renderCycleDrillBtn(s.cycleWindowStart, s.cycleResetAt);
+
           if (s.cycleExpired) {
             const expStatus =
               s.cycleState === 'awaiting_activity'
@@ -7475,12 +7758,12 @@
                 : t('quota.cycleExpiredNew', { usd: fmtUsd(s.cycleSpendUsd) });
             const infSpanHtml =
               s.cycleWindowStart != null && s.cycleResetAt != null
-                ? `<div class="quota-cycle-span num mono">${esc(
+                ? `<div class="quota-cycle-wrap"><span class="quota-cycle-span num mono">${esc(
                     t('quota.cycleWindowInferred', {
                       start: fmtTimeShort(s.cycleWindowStart),
                       end: fmtTimeShort(s.cycleResetAt),
                     })
-                  )}</div>`
+                  )}</span>${drillBtnHtml}</div>`
                 : '';
             const prevRef = s.previousCycleEstimation;
             const prevRefHtml =
@@ -7504,6 +7787,7 @@
                 ${infSpanHtml}
                 <div class="muted-note num" style="color:var(--fg-2)">${esc(expStatus)}</div>
                 ${prevRefHtml}
+                ${couplingHtml}
               </div>
             `;
           }
@@ -7543,12 +7827,12 @@
 
           const estCycleHtml =
             s.cycleWindowStart != null && s.cycleResetAt != null
-              ? `<div class="quota-cycle-span num mono">${esc(
+              ? `<div class="quota-cycle-wrap"><span class="quota-cycle-span num mono">${esc(
                   t('quota.cycleWindow', {
                     start: fmtTimeShort(s.cycleWindowStart),
                     end: fmtTimeShort(s.cycleResetAt),
                   })
-                )} · ${esc(t('quota.cycleTotalSpend', { usd: fmtUsd(s.cycleSpendUsd ?? e.cycleSpendUsd ?? e.windowSpendUsd) }))}</div>`
+                )} · ${esc(t('quota.cycleTotalSpend', { usd: fmtUsd(s.cycleSpendUsd ?? e.cycleSpendUsd ?? e.windowSpendUsd) }))}</span>${drillBtnHtml}</div>`
               : '';
 
           const ciText =
@@ -7599,6 +7883,7 @@
                     ${refLineHtml}
                   `
               }
+              ${couplingHtml}
               ${weightStripHtml}
               ${
                 mix.length
@@ -7617,14 +7902,14 @@
         .join('');
     }
 
-    // Bottom anchor history:
-    // Default expanded: each pool's independent current 7d cycle (fallback to current 5h only if pool has no 7d at all).
-    // Default folded: older 7d cycles (grouped by pool + cycle window) & 5h window records.
+    // Bottom anchor history with window filter (all | 7d | 5h) and 5h history cap.
     const anchorById = new Map();
     for (const a of anchors) {
       if (a.id != null) anchorById.set(a.id, a);
     }
 
+    const winFilter = ['all', '7d', '5h'].includes(state.quotaAnchorWinFilter) ? state.quotaAnchorWinFilter : 'all';
+    const hasAny5hAnchors = anchors.some((a) => (a.windowType ?? a.window_type) === '5h');
     const poolOrder = ['gemini', '3p'];
     const currentGroups = [];
     const shownAnchorIds = new Set();
@@ -7636,7 +7921,7 @@
       const s5 = summaries.find((s) => s.pool === p && s.windowType === '5h');
 
       const hasAny7d = Boolean(s7 && s7.latestAnchor != null);
-      if (hasAny7d) {
+      if (hasAny7d && winFilter !== '5h') {
         const curRows = Array.isArray(s7.currentCycleAnchors) ? s7.currentCycleAnchors : [];
         for (const a of curRows) {
           if (a.id != null) shownAnchorIds.add(a.id);
@@ -7663,9 +7948,9 @@
         }
       }
 
-      if (s5 && s5.latestAnchor != null) {
+      if (s5 && s5.latestAnchor != null && winFilter !== '7d') {
         const cur5Rows = Array.isArray(s5.currentCycleAnchors) ? s5.currentCycleAnchors : [];
-        if (!hasAny7d) {
+        if (winFilter === '5h' || !hasAny7d || cur5Rows.length > 0) {
           for (const a of cur5Rows) {
             if (a.id != null) shownAnchorIds.add(a.id);
           }
@@ -7688,12 +7973,18 @@
       }
     }
 
+    const MAX_VISIBLE_5H_OLDER = 6;
+    const visible5hOlder = state.quotaShowAll5hOlder
+      ? other5hGroups
+      : other5hGroups.slice(0, MAX_VISIBLE_5H_OLDER);
+    const hidden5hCount = Math.max(0, other5hGroups.length - visible5hOlder.length);
+
     const totalCurrentAnchors = currentGroups.reduce((acc, g) => acc + g.anchors.length, 0);
     const totalOlderAnchors =
       older7dGroups.reduce((acc, g) => acc + g.anchors.length, 0) +
       other5hGroups.reduce((acc, g) => acc + g.anchors.length, 0);
 
-    if (currentGroups.length > 0 || totalOlderAnchors > 0) {
+    if (currentGroups.length > 0 || totalOlderAnchors > 0 || hasAny5hAnchors) {
       const currentHtml = currentGroups
         .map((g) => {
           const s = g.summary;
@@ -7711,6 +8002,7 @@
           } else {
             spanText = t('quota.poolCycleNoReset');
           }
+          const grpDrill = renderCycleDrillBtn(s.cycleWindowStart, s.cycleResetAt);
 
           let bodyHtml = '';
           if (g.anchors.length > 0) {
@@ -7730,6 +8022,7 @@
               <div class="quota-cycle-group-head">
                 <span class="pill accent">${esc(poolLabel(g.pool))} · ${esc(g.windowType)}</span>
                 <span class="quota-cycle-span num mono">${esc(spanText)}</span>
+                ${grpDrill ? `<span style="margin-left:auto">${grpDrill}</span>` : ''}
               </div>
               ${bodyHtml}
             </div>
@@ -7745,6 +8038,7 @@
               c && c.startMs != null && c.endMs != null
                 ? `${fmtTimeShort(c.startMs)} → ${fmtTimeShort(c.endMs)}`
                 : '';
+            const grpDrill = c ? renderCycleDrillBtn(c.startMs, c.endMs) : '';
             const metaParts = [];
             if (c?.spendUsd > 0) metaParts.push(t('quota.cycleGroupMeta', { usd: fmtUsd(c.spendUsd) }));
             if (c?.estimationBrief?.estimatedPoolUsd != null) {
@@ -7755,7 +8049,15 @@
                 <div class="quota-cycle-group-head">
                   <span class="pill outline">${esc(poolLabel(g.pool))} · ${esc(g.windowType)}</span>
                   ${spanStr ? `<span class="quota-cycle-span num mono">${esc(spanStr)}</span>` : ''}
-                  ${metaParts.length ? `<span class="muted-note num" style="font-size:10px;margin-left:auto">${esc(metaParts.join(' · '))}</span>` : ''}
+                  ${
+                    metaParts.length || grpDrill
+                      ? `<span style="margin-left:auto;display:inline-flex;align-items:center;gap:6px">${
+                          metaParts.length
+                            ? `<span class="muted-note num" style="font-size:10px">${esc(metaParts.join(' · '))}</span>`
+                            : ''
+                        }${grpDrill}</span>`
+                      : ''
+                  }
                 </div>
                 <div class="anchor-history">${renderAnchorRows(g.anchors, mode)}</div>
               </div>
@@ -7764,12 +8066,25 @@
           .join('');
       }
 
+      const winFilterHtml = hasAny5hAnchors
+        ? `
+          <div class="seg" role="group">
+            <button type="button" class="${winFilter === 'all' ? 'active' : ''}" data-action="set-quota-win-filter" data-win="all">${esc(t('quota.histFilterAll'))}</button>
+            <button type="button" class="${winFilter === '7d' ? 'active' : ''}" data-action="set-quota-win-filter" data-win="7d">7d</button>
+            <button type="button" class="${winFilter === '5h' ? 'active' : ''}" data-action="set-quota-win-filter" data-win="5h">5h</button>
+          </div>
+        `
+        : '';
+
       expHtml += `
         <div style="display:flex;flex-direction:column;gap:6px">
-          <button type="button" class="acc-switches-toggle quota-current-toggle ${state.quotaCurrentOpen ? 'open' : ''}" data-action="toggle-current-anchors" aria-expanded="${state.quotaCurrentOpen}">
-            <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-            <span>${esc(t('quota.currentHistoryTitle', { n: totalCurrentAnchors }))}</span>
-          </button>
+          <div class="quota-hist-head-row">
+            <button type="button" class="acc-switches-toggle quota-current-toggle ${state.quotaCurrentOpen ? 'open' : ''}" data-action="toggle-current-anchors" aria-expanded="${state.quotaCurrentOpen}">
+              <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+              <span>${esc(t('quota.currentHistoryTitle', { n: totalCurrentAnchors }))}</span>
+            </button>
+            ${winFilterHtml}
+          </div>
           ${
             state.quotaCurrentOpen
               ? currentGroups.length > 0
@@ -7794,8 +8109,12 @@
                             : ''
                         }
                         ${
-                          other5hGroups.length > 0
-                            ? `<div class="older-section-label">${esc(t('quota.olderGroup5h'))}</div>${renderFoldedCycleGroups(other5hGroups)}`
+                          visible5hOlder.length > 0
+                            ? `<div class="older-section-label">${esc(t('quota.olderGroup5h'))}</div>${renderFoldedCycleGroups(visible5hOlder)}${
+                                hidden5hCount > 0
+                                  ? `<button type="button" class="older-cycles-btn" data-action="toggle-all-5h-older">${esc(t('quota.showAll5hOlder', { n: hidden5hCount }))}</button>`
+                                  : ''
+                              }`
                             : ''
                         }
                       </div>
@@ -11526,6 +11845,116 @@
         return;
       }
 
+      if (action === 'set-quota-win-filter') {
+        e.stopPropagation();
+        const w = actionEl.dataset.win;
+        if (['all', '7d', '5h'].includes(w)) {
+          state.quotaAnchorWinFilter = w;
+          state.quotaShowAll5hOlder = false;
+          renderGrid();
+        }
+        return;
+      }
+
+      if (action === 'toggle-all-5h-older') {
+        e.stopPropagation();
+        state.quotaShowAll5hOlder = true;
+        renderGrid();
+        return;
+      }
+
+      if (action === 'filter-cycle-range') {
+        e.stopPropagation();
+        const sMs = Number(actionEl.dataset.startMs);
+        const rawEndMs = Number(actionEl.dataset.endMs);
+        if (!Number.isFinite(sMs) || !Number.isFinite(rawEndMs) || rawEndMs <= sMs) return;
+        const nowMs = Date.now();
+        const effEndMs = rawEndMs > nowMs && sMs < nowMs ? nowMs : rawEndMs;
+        state.userChangedRange = true;
+        state.rangeKey = 'custom';
+        state.customFrom = toDatetimeLocalValue(sMs);
+        state.customTo = toDatetimeLocalValue(effEndMs);
+        if (dom.customFrom) dom.customFrom.value = state.customFrom;
+        if (dom.customTo) dom.customTo.value = state.customTo;
+        state.obsScatterSliceKey = '';
+        state.obsSelectedSliceKey = '';
+        state.obsCompareKeys = [];
+        state.reqSpeed.model = 'all';
+        state.reqSpeed.page = 1;
+        state.reqSpeed.expandedKey = '';
+        renderHeader();
+        refreshAll(true);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
+      if (action === 'edit-5h-ratio') {
+        e.stopPropagation();
+        if (isReadOnlyMode()) return;
+        const pool = actionEl.dataset.pool;
+        if (pool !== 'gemini' && pool !== '3p') return;
+        if (state.quotaEditingRatioPool === pool) {
+          state.quotaEditingRatioPool = null;
+          state.quotaEditingRatioDraft = '';
+          state.quotaEditingRatioError = '';
+        } else {
+          state.quotaEditingRatioPool = pool;
+          const r = Number(actionEl.dataset.ratio);
+          state.quotaEditingRatioDraft = Number.isFinite(r) && r > 0 ? (r * 100).toFixed(1) : '';
+          state.quotaEditingRatioError = '';
+        }
+        renderGrid();
+        return;
+      }
+
+      if (action === 'cancel-5h-ratio') {
+        e.stopPropagation();
+        state.quotaEditingRatioPool = null;
+        state.quotaEditingRatioDraft = '';
+        state.quotaEditingRatioError = '';
+        renderGrid();
+        return;
+      }
+
+      if (action === 'save-5h-ratio' || action === 'reset-5h-ratio') {
+        e.stopPropagation();
+        if (isReadOnlyMode()) return;
+        const pool = actionEl.dataset.pool;
+        if (pool !== 'gemini' && pool !== '3p') return;
+        const targetAcc =
+          isMultiAccountActive() && state.accountId && state.accountId !== 'all'
+            ? state.accountId
+            : 'default';
+        const scopedKey = `${targetAcc}:${pool}`;
+        let nextVal = null;
+        if (action === 'save-5h-ratio') {
+          const pct = Number(String(state.quotaEditingRatioDraft || '').trim());
+          if (!Number.isFinite(pct) || pct < 1 || pct > 100) {
+            state.quotaEditingRatioError = t('quota.couplingErrRange');
+            renderGrid();
+            return;
+          }
+          nextVal = Math.round((pct / 100) * 10000) / 10000;
+        }
+        const patchMap = { [scopedKey]: nextVal };
+        if (nextVal === null) {
+          delete state.config.quota5hRatioByPool[scopedKey];
+          if (state.config.quota5hRatioByPool[pool] != null) {
+            patchMap[pool] = null;
+            delete state.config.quota5hRatioByPool[pool];
+          }
+        } else {
+          state.config.quota5hRatioByPool[scopedKey] = nextVal;
+        }
+        state.quotaEditingRatioPool = null;
+        state.quotaEditingRatioDraft = '';
+        state.quotaEditingRatioError = '';
+        renderGrid();
+        await saveConfigPatch({ quota5hRatioByPool: patchMap });
+        await refreshQuotaOnly();
+        return;
+      }
+
       if (action === 'edit-anchor-reset') {
         if (isReadOnlyMode()) return;
         const id = Number(actionEl.dataset.id);
@@ -11644,6 +12073,11 @@
     const tgt = e.target;
     if (tgt.dataset?.obsGapInput === '1') {
       state.obsGapDraft = tgt.value;
+      return;
+    }
+    if (tgt.dataset?.ratioInput) {
+      state.quotaEditingRatioDraft = tgt.value;
+      state.quotaEditingRatioError = '';
       return;
     }
     if (tgt.dataset?.editResetInput === '1') {
@@ -11838,8 +12272,14 @@
     }
   });
 
-  // Keyboard toggle on card headers
+  // Keyboard toggle on card headers & inline ratio save
   dom.modulesGrid.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target?.dataset?.ratioInput) {
+      e.preventDefault();
+      const saveBtn = e.target.closest('.quota-coupling-edit')?.querySelector('[data-action="save-5h-ratio"]');
+      if (saveBtn) saveBtn.click();
+      return;
+    }
     if (e.key !== 'Enter' && e.key !== ' ') return;
     const head = e.target.closest('.card-head[data-action="toggle-card"]');
     if (head && e.target === head) {
