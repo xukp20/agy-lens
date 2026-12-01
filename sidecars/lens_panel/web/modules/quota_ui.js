@@ -437,8 +437,8 @@ function createQuotaUi(ctx) {
         <div class="quota-track-hover-zone" data-tip="${esc(tip)}" data-tip-anchor="1" aria-label="${esc(ariaLabel)}">
           <div class="quota-track-top">
             <div class="quota-track-kpi">
-              <span class="quota-win-tag">${esc(s.windowType)}</span>
               ${pctHtml}
+              <span class="quota-win-tag">${esc(s.windowType)}</span>
             </div>
             ${spendHtml}
           </div>
