@@ -398,15 +398,13 @@ function createQuotaUi(ctx) {
 
     const pctHtml = m.noPct
       ? `<span class="quota-track-status-text">${esc(t('quota.trackNewCycleNoRef'))}</span>`
-      : `<span class="quota-track-pct ${pctToneCls} num mono">${
-          m.isEstimated ? '<span class="quota-tilde">~</span>' : ''
-        }${esc(m.pctDisplay)}</span>`;
+      : `<span class="quota-track-pct ${pctToneCls} num">${esc(m.pctDisplay)}</span>`;
 
     const spendHtml =
       m.estCapUsd != null
-        ? `<span class="quota-track-spend num mono"><span class="quota-spend-used">${esc(fmtUsd(m.cycleSpend))}</span><span class="quota-spend-cap"> / ~${esc(fmtUsd(m.estCapUsd))}</span></span>`
+        ? `<span class="quota-track-spend num"><span class="quota-spend-used">${esc(fmtUsd(m.cycleSpend))}</span><span class="quota-spend-cap"> / ${esc(fmtUsd(m.estCapUsd))}</span></span>`
         : !m.isIdle5h
-          ? `<span class="quota-track-spend num mono"><span class="quota-spend-used">${esc(fmtUsd(m.cycleSpend))}</span></span>`
+          ? `<span class="quota-track-spend num"><span class="quota-spend-used">${esc(fmtUsd(m.cycleSpend))}</span></span>`
           : '';
 
     const hasDriftSeg = m.driftWidth > 0;
@@ -429,7 +427,7 @@ function createQuotaUi(ctx) {
     const footHtml =
       footLeft || drillBtn
         ? `<div class="quota-track-foot">
-            <span class="quota-track-cycle num mono truncate">${esc(footLeft)}</span>
+            <span class="quota-track-cycle num truncate">${esc(footLeft)}</span>
             ${drillBtn}
           </div>`
         : '';
@@ -696,17 +694,19 @@ function createQuotaUi(ctx) {
 
     return `
       <div class="quota-coupling-row num">
-        <div class="quota-coupling-main">
-          <span style="font-weight:600;color:var(--fg-2)">${esc(t('quota.couplingLabel'))}</span>
-          ${helpTip(t('quota.couplingHelp'))}
-          ${
-            ratio != null
-              ? `<span class="mono" style="color:var(--fg)">${esc(t('quota.couplingVal', { pct: ratioPctStr }))}${derivedUsd != null ? ` <span style="color:var(--fg-muted)">${esc(t('quota.couplingUsd', { usd: fmtUsd(derivedUsd) }))}</span>` : ''}</span>`
-              : ''
-          }
-          <span class="quota-coupling-src">${esc(srcLabel)}</span>
+        <div class="quota-coupling-top">
+          <div class="quota-coupling-main">
+            <span style="font-weight:600;color:var(--fg-2)">${esc(t('quota.couplingLabel'))}</span>
+            ${helpTip(t('quota.couplingHelp'))}
+            ${
+              ratio != null
+                ? `<span class="num" style="color:var(--fg)">${esc(t('quota.couplingVal', { pct: ratioPctStr }))}${derivedUsd != null ? ` <span style="color:var(--fg-muted)">${esc(t('quota.couplingUsd', { usd: fmtUsd(derivedUsd) }))}</span>` : ''}</span>`
+                : ''
+            }
+            <span class="quota-coupling-src">${esc(srcLabel)}</span>
+          </div>
+          <button type="button" class="quota-drill-btn" data-action="edit-5h-ratio" data-pool="${esc(pool)}" data-ratio="${ratio != null ? ratio : ''}" ${ro ? 'disabled' : ''}>${esc(t('quota.couplingEditBtn'))}</button>
         </div>
-        <button type="button" class="quota-drill-btn" data-action="edit-5h-ratio" data-pool="${esc(pool)}" data-ratio="${ratio != null ? ratio : ''}" ${ro ? 'disabled' : ''}>${esc(t('quota.couplingEditBtn'))}</button>
         ${editHtml}
       </div>
     `;
@@ -1116,33 +1116,19 @@ function createQuotaUi(ctx) {
       expHtml += estEntries
         .map(({ s, s7, s5 }) => {
           const couplingHtml = s.windowType === '7d' ? renderQuotaCouplingRow(s7, s5) : '';
-          const drillBtnHtml = renderCycleDrillBtn(s.cycleWindowStart, s.cycleResetAt);
 
           if (s.cycleExpired) {
-            const expStatus =
-              s.cycleState === 'awaiting_activity'
-                ? t('quota.cycleAwaiting')
-                : t('quota.cycleExpiredNew', { usd: fmtUsd(s.cycleSpendUsd) });
-            const infSpanHtml =
-              s.cycleWindowStart != null && s.cycleResetAt != null
-                ? `<div class="quota-cycle-wrap"><span class="quota-cycle-span num mono">${esc(
-                    t('quota.cycleWindowInferred', {
-                      start: fmtTimeShort(s.cycleWindowStart),
-                      end: fmtTimeShort(s.cycleResetAt),
-                    })
-                  )}</span>${drillBtnHtml}</div>`
-                : '';
             const prevRef = s.previousCycleEstimation;
             const prevRefHtml =
               prevRef?.estimatedPoolUsd != null
-                ? `<div class="quota-ref-note num mono">${esc(
+                ? `<div class="quota-ref-note num">${esc(
                     t('quota.prevCycleRef', { usd: fmtUsd(prevRef.estimatedPoolUsd) })
                   )}${
                     prevRef.cycleWindowStart != null && prevRef.cycleResetAt != null
                       ? ` (${fmtTimeShort(prevRef.cycleWindowStart)} → ${fmtTimeShort(prevRef.cycleResetAt)})`
                       : ''
                   }</div>`
-                : '';
+                : `<div class="muted-note" style="font-size:11px">${esc(t('quota.calNextHint'))}</div>`;
             return `
               <div class="est-card">
                 <div class="est-head">
@@ -1151,8 +1137,6 @@ function createQuotaUi(ctx) {
                   </div>
                   <span class="pill warn">${esc(t('quota.statusNewCycle'))}</span>
                 </div>
-                ${infSpanHtml}
-                <div class="muted-note num" style="color:var(--fg-2)">${esc(expStatus)}</div>
                 ${prevRefHtml}
                 ${couplingHtml}
               </div>
@@ -1176,7 +1160,10 @@ function createQuotaUi(ctx) {
           const isBoot = Boolean(e.originBootstrap);
 
           const calibBadgeHtml = isBoot
-            ? `<span class="pill accent">${esc(t('quota.originBootBadge'))}</span>`
+            ? `
+              <span class="pill accent">${esc(t('quota.originBootBadge'))}</span>
+              ${helpTip(t('quota.originBootHint'))}
+            `
             : cal
               ? `
                 <span class="pill ${activeSubset !== 'base' ? 'accent' : 'outline'}">${esc(calibSubsetLabel(activeSubset))}</span>
@@ -1192,16 +1179,6 @@ function createQuotaUi(ctx) {
             !isBoot && cal && activeSubset !== 'base' && activeSubObj ? renderCalibWeightStrip(activeSubObj) : '';
           const calibLabHtml = !isBoot && cal ? buildCalibrationLabHtml(s, cal) : '';
 
-          const estCycleHtml =
-            s.cycleWindowStart != null && s.cycleResetAt != null
-              ? `<div class="quota-cycle-wrap"><span class="quota-cycle-span num mono">${esc(
-                  t('quota.cycleWindow', {
-                    start: fmtTimeShort(s.cycleWindowStart),
-                    end: fmtTimeShort(s.cycleResetAt),
-                  })
-                )} · ${esc(t('quota.cycleTotalSpend', { usd: fmtUsd(s.cycleSpendUsd ?? e.cycleSpendUsd ?? e.windowSpendUsd) }))}</span>${drillBtnHtml}</div>`
-              : '';
-
           const ciText =
             e.ciLowUsd != null && e.ciHighUsd != null
               ? `95% CI [${fmtUsd(e.ciLowUsd)}, ${fmtUsd(e.ciHighUsd)}]`
@@ -1211,8 +1188,12 @@ function createQuotaUi(ctx) {
 
           const refLineHtml =
             !isBoot && e.cycleOriginRefPoolUsd != null
-              ? `<div class="quota-ref-note num mono">${esc(t('quota.cycleOriginRef', { usd: fmtUsd(e.cycleOriginRefPoolUsd) }))}</div>`
+              ? `<div class="quota-ref-note num">${esc(t('quota.cycleOriginRef', { usd: fmtUsd(e.cycleOriginRefPoolUsd) }))}</div>`
               : '';
+
+          const deltaLineText = isBoot
+            ? t('quota.effDeltaShort', { du: deltaPct.toFixed(2), seg: num(e.segmentsUsed) })
+            : t('quota.effDelta', { du: deltaPct.toFixed(2), seg: num(e.segmentsUsed), usd: fmtUsd(e.windowSpendUsd) });
 
           return `
             <div class="est-card">
@@ -1224,29 +1205,26 @@ function createQuotaUi(ctx) {
                 </div>
                 <span class="pill ${st.cls}">${esc(st.text)}</span>
               </div>
-              ${estCycleHtml}
               ${
                 e.status === 'calibrating'
                   ? `
                     ${
                       e.estimatedPoolUsd != null
-                        ? `<div class="est-total num mono" style="opacity:0.78">~${fmtUsd(e.estimatedPoolUsd)} <span class="muted-note" style="font-size:11px;font-weight:400">(${esc(st.text)})</span></div>`
+                        ? `<div class="est-total num" style="opacity:0.78">~${fmtUsd(e.estimatedPoolUsd)} <span class="muted-note" style="font-size:11px;font-weight:400">(${esc(st.text)})</span></div>`
                         : ''
                     }
-                    <div class="est-stat-row num mono">
+                    <div class="est-stat-row num">
                       <span class="est-stat-chip">${esc(t('quota.calObservedDelta', { du: deltaPct.toFixed(2) }))}</span>
                       <span class="est-stat-chip">${esc(t('quota.calSegCount', { seg: num(e.segmentsUsed) }))}</span>
-                      <span class="est-stat-chip">${esc(t('quota.cycleTotalSpend', { usd: fmtUsd(e.cycleSpendUsd ?? e.windowSpendUsd) }))}</span>
                     </div>
                     <div class="muted-note" style="font-size:11px;line-height:1.4">${esc(t('quota.calNextHint'))}</div>
                   `
                   : `
-                    <div class="est-total num mono">~${fmtUsd(e.estimatedPoolUsd)} <span class="muted-note" style="font-size:11px;font-weight:400">${esc(ciText)}${!isBoot && activeSubset !== 'base' ? ` · ${esc(t('quota.mixEqHint'))}` : ''}</span></div>
+                    <div class="est-total num">~${fmtUsd(e.estimatedPoolUsd)} <span class="muted-note" style="font-size:11px;font-weight:400">${esc(ciText)}${!isBoot && activeSubset !== 'base' ? ` · ${esc(t('quota.mixEqHint'))}` : ''}</span></div>
                     <div class="chart-caption-row num">
-                      <span>${esc(t('quota.effDelta', { du: deltaPct.toFixed(2), seg: num(e.segmentsUsed), usd: fmtUsd(isBoot ? (e.cycleSpendUsd ?? e.windowSpendUsd) : e.windowSpendUsd) }))}</span>
+                      <span>${esc(deltaLineText)}</span>
                       <span>${esc(t('quota.impliedRem', { usd: e.impliedRemainingUsd != null ? fmtUsd(e.impliedRemainingUsd) : '—' }))}</span>
                     </div>
-                    ${isBoot ? `<div class="muted-note" style="font-size:10.5px;line-height:1.4">${esc(t('quota.originBootHint'))}</div>` : ''}
                     ${refLineHtml}
                   `
               }
@@ -1355,21 +1333,7 @@ function createQuotaUi(ctx) {
       const currentHtml = currentGroups
         .map((g) => {
           const s = g.summary;
-          let spanText = '';
-          if (s.cycleWindowStart != null && s.cycleResetAt != null) {
-            spanText = s.cycleInferred
-              ? t('quota.cycleWindowInferred', {
-                  start: fmtTimeShort(s.cycleWindowStart),
-                  end: fmtTimeShort(s.cycleResetAt),
-                })
-              : t('quota.cycleWindow', {
-                  start: fmtTimeShort(s.cycleWindowStart),
-                  end: fmtTimeShort(s.cycleResetAt),
-                });
-          } else {
-            spanText = t('quota.poolCycleNoReset');
-          }
-          const grpDrill = renderCycleDrillBtn(s.cycleWindowStart, s.cycleResetAt);
+          const missingReset = s.cycleWindowStart == null || s.cycleResetAt == null;
 
           let bodyHtml = '';
           if (g.anchors.length > 0) {
@@ -1388,8 +1352,7 @@ function createQuotaUi(ctx) {
             <div class="quota-cycle-group">
               <div class="quota-cycle-group-head">
                 <span class="pill accent">${esc(poolLabel(g.pool))} · ${esc(g.windowType)}</span>
-                <span class="quota-cycle-span num mono">${esc(spanText)}</span>
-                ${grpDrill ? `<span style="margin-left:auto">${grpDrill}</span>` : ''}
+                ${missingReset ? `<span class="muted-note" style="font-size:10px">${esc(t('quota.poolCycleNoReset'))}</span>` : ''}
               </div>
               ${bodyHtml}
             </div>
