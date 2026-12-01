@@ -341,6 +341,7 @@
     obsGapDraft: '',
     obsGapError: '',
     obsPinnedCell: null, // { modelIdx, bucketKey } | null
+    quotaPinnedPool: null, // 'gemini' | '3p' | null
     obsCopyStatus: '', // '' | 'copied' | 'failed'
     obsCopyTimer: null,
 
@@ -469,6 +470,7 @@
     settingsBody: $('settings-body'),
     chartTooltip: $('chart-tooltip'),
     obsCellPopover: $('obs-cell-popover'),
+    quotaDetailPopover: $('quota-detail-popover'),
     updatePopover: $('update-popover'),
     accountSwitchPopover: $('account-switch-popover'),
     accountFilterMenu: $('account-filter-menu')
@@ -498,6 +500,15 @@
       main.prepend(div);
       dom.updateBanner = div;
     }
+  }
+  if (!dom.quotaDetailPopover) {
+    const div = document.createElement('div');
+    div.id = 'quota-detail-popover';
+    div.className = 'quota-detail-popover hidden';
+    div.setAttribute('role', 'dialog');
+    div.setAttribute('aria-label', 'Quota details');
+    document.body.appendChild(div);
+    dom.quotaDetailPopover = div;
   }
   if (!dom.updatePopover) {
     const div = document.createElement('div');
@@ -1039,6 +1050,9 @@
     }
     if (dom.obsCellPopover) {
       dom.obsCellPopover.setAttribute('aria-label', t('header.matrixPopoverAria'));
+    }
+    if (dom.quotaDetailPopover) {
+      dom.quotaDetailPopover.setAttribute('aria-label', t('quota.popoverAria'));
     }
     if (dom.updatePopover) {
       dom.updatePopover.setAttribute('aria-label', t('header.updatePopoverAria'));
@@ -1881,6 +1895,7 @@
     computeRecommendedAccounts,
     renderSwitchHintBanner,
     renderQuotaBudget,
+    buildQuotaDetailPopoverHtml,
     formatPromoLabel,
     formatCalibReason,
   } = quotaUi;
@@ -1996,6 +2011,7 @@
 
     dom.modulesGrid.innerHTML = cardsHtml;
     syncPinnedObsPopover();
+    syncPinnedQuotaPopover();
     syncObsScatterStripScroll();
   }
 
@@ -2005,6 +2021,7 @@
   // =========================================================================
   function openSettings() {
     dismissHelpPin();
+    dismissQuotaDetailPopover();
     closeCustomDropdown();
     if (state.accSwitchOpen) {
       state.accSwitchOpen = false;
@@ -2129,6 +2146,7 @@
       e.preventDefault();
       e.stopPropagation();
       dismissObsCellPopover();
+      dismissQuotaDetailPopover();
       state.update.popoverOpen = false;
       renderUpdateUI();
       if (state.accSwitchOpen) {
@@ -2189,6 +2207,7 @@
       e.stopPropagation();
       if (isReadOnlyMode()) return;
       dismissObsCellPopover();
+      dismissQuotaDetailPopover();
       state.update.popoverOpen = false;
       renderUpdateUI();
       if (state.accFilterOpen) {
@@ -4821,6 +4840,89 @@
     showObsCellPopover(cellEl, true);
   }
 
+  function positionQuotaDetailPopover(anchorEl) {
+    if (!anchorEl || !dom.quotaDetailPopover) return;
+    const pad = 10;
+    const aRect = anchorEl.getBoundingClientRect();
+    const pRect = dom.quotaDetailPopover.getBoundingClientRect();
+    let x = aRect.right - pRect.width;
+    let y = aRect.bottom + 6;
+    if (y + pRect.height > window.innerHeight - pad) {
+      y = aRect.top - pRect.height - 6;
+    }
+    if (y < pad) {
+      y = Math.max(pad, window.innerHeight - pRect.height - pad);
+    }
+    if (x + pRect.width > window.innerWidth - pad) {
+      x = window.innerWidth - pRect.width - pad;
+    }
+    if (x < pad) x = pad;
+    dom.quotaDetailPopover.style.left = `${Math.round(x)}px`;
+    dom.quotaDetailPopover.style.top = `${Math.round(y)}px`;
+  }
+
+  function showQuotaDetailPopover(btnEl, pinned) {
+    if (!btnEl || !dom.quotaDetailPopover) return;
+    const pool = btnEl.dataset.quotaInfoPool;
+    if (!pool) return;
+    const html = buildQuotaDetailPopoverHtml(pool, pinned);
+    if (!html) return;
+    hideTooltip();
+    dom.quotaDetailPopover.innerHTML = html;
+    dom.quotaDetailPopover.classList.toggle('is-pinned', Boolean(pinned));
+    dom.quotaDetailPopover.classList.remove('hidden');
+    positionQuotaDetailPopover(btnEl);
+  }
+
+  function hideQuotaDetailPopover() {
+    if (!dom.quotaDetailPopover) return;
+    dom.quotaDetailPopover.classList.add('hidden');
+    dom.quotaDetailPopover.classList.remove('is-pinned');
+  }
+
+  function dismissQuotaDetailPopover() {
+    if (state.quotaPinnedPool) {
+      const prev = dom.modulesGrid.querySelector('.quota-info-btn.active');
+      if (prev) {
+        prev.classList.remove('active');
+        prev.setAttribute('aria-expanded', 'false');
+      }
+      state.quotaPinnedPool = null;
+    }
+    hideQuotaDetailPopover();
+  }
+
+  function syncPinnedQuotaPopover() {
+    if (!state.quotaPinnedPool) {
+      hideQuotaDetailPopover();
+      return;
+    }
+    const btnEl = dom.modulesGrid.querySelector(
+      `[data-quota-info-pool="${CSS.escape(state.quotaPinnedPool)}"]`
+    );
+    if (!btnEl) {
+      state.quotaPinnedPool = null;
+      hideQuotaDetailPopover();
+      return;
+    }
+    btnEl.classList.add('active');
+    btnEl.setAttribute('aria-expanded', 'true');
+    showQuotaDetailPopover(btnEl, true);
+  }
+
+  function repositionPinnedQuotaPopover() {
+    if (!state.quotaPinnedPool || !dom.quotaDetailPopover) return;
+    if (dom.quotaDetailPopover.classList.contains('hidden')) return;
+    const btnEl = dom.modulesGrid.querySelector(
+      `[data-quota-info-pool="${CSS.escape(state.quotaPinnedPool)}"]`
+    );
+    if (!btnEl) {
+      dismissQuotaDetailPopover();
+      return;
+    }
+    positionQuotaDetailPopover(btnEl);
+  }
+
   function positionTooltip(clientX, clientY) {
     const pad = 10;
     const rect = dom.chartTooltip.getBoundingClientRect();
@@ -4862,6 +4964,13 @@
   }
 
   document.addEventListener('pointerover', (e) => {
+    const quotaBtn = e.target.closest?.('[data-quota-info-pool]');
+    if (quotaBtn) {
+      if (!state.quotaPinnedPool) {
+        showQuotaDetailPopover(quotaBtn, false);
+      }
+      return;
+    }
     const obsCell = e.target.closest?.('[data-obs-cell="1"]');
     if (obsCell) {
       if (!state.obsPinnedCell && !state.obsMetricMenuOpen && !state.obsGapMenuOpen) {
@@ -4871,6 +4980,7 @@
     }
     const tipEl = e.target.closest?.('[data-tip]');
     if (!tipEl) return;
+    if (state.quotaPinnedPool && tipEl.closest?.('.quota-pool-card')) return;
     if (tipEl.classList.contains('help-tip') || tipEl.dataset.tipAnchor === '1') {
       showTooltipAtElement(tipEl);
     } else {
@@ -4890,6 +5000,13 @@
   });
 
   document.addEventListener('pointerout', (e) => {
+    const fromQuota = e.target.closest?.('[data-quota-info-pool]');
+    if (fromQuota) {
+      const toQuota = e.relatedTarget?.closest?.('[data-quota-info-pool]');
+      if (!toQuota && !state.quotaPinnedPool) {
+        hideQuotaDetailPopover();
+      }
+    }
     const fromObs = e.target.closest?.('[data-obs-cell="1"]');
     if (fromObs) {
       const toObs = e.relatedTarget?.closest?.('[data-obs-cell="1"]');
@@ -4926,6 +5043,40 @@
   });
 
   document.addEventListener('click', (e) => {
+    if (e.target.closest?.('[data-quota-pop-close="1"]')) {
+      e.preventDefault();
+      e.stopPropagation();
+      dismissQuotaDetailPopover();
+      return;
+    }
+
+    const quotaBtn = e.target.closest?.('[data-quota-info-pool]');
+    if (quotaBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const pool = quotaBtn.dataset.quotaInfoPool;
+      if (state.quotaPinnedPool === pool) {
+        dismissQuotaDetailPopover();
+      } else {
+        dismissObsCellPopover();
+        dismissHelpPin();
+        const prev = dom.modulesGrid.querySelector('.quota-info-btn.active');
+        if (prev) {
+          prev.classList.remove('active');
+          prev.setAttribute('aria-expanded', 'false');
+        }
+        state.quotaPinnedPool = pool;
+        quotaBtn.classList.add('active');
+        quotaBtn.setAttribute('aria-expanded', 'true');
+        showQuotaDetailPopover(quotaBtn, true);
+      }
+      return;
+    }
+
+    if (state.quotaPinnedPool && !e.target.closest?.('#quota-detail-popover')) {
+      dismissQuotaDetailPopover();
+    }
+
     if (e.target.closest?.('[data-obs-pop-close="1"]')) {
       e.preventDefault();
       e.stopPropagation();
@@ -5031,6 +5182,7 @@
       e.preventDefault();
       e.stopPropagation();
       dismissObsCellPopover();
+      dismissQuotaDetailPopover();
       closeCustomDropdown();
       state.update.popoverOpen = !state.update.popoverOpen;
       renderUpdateUI();
@@ -5096,6 +5248,7 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (state.quotaPinnedPool) dismissQuotaDetailPopover();
       if (state.obsPinnedCell) dismissObsCellPopover();
       if (state.obsMetricMenuOpen || state.obsGapMenuOpen) {
         state.obsMetricMenuOpen = false;
@@ -5136,12 +5289,20 @@
 
   window.addEventListener('resize', () => {
     if (state.obsPinnedCell) syncPinnedObsPopover();
+    if (state.quotaPinnedPool) repositionPinnedQuotaPopover();
     if (state.update.popoverOpen) positionUpdatePopover();
     if (state.accSwitchOpen) positionAccountSwitchPopover();
     if (state.accFilterOpen) positionAccountFilterMenu();
   });
-  window.addEventListener('scroll', () => {
+  window.addEventListener('scroll', (e) => {
     if (state.obsPinnedCell) syncPinnedObsPopover();
+    if (
+      state.quotaPinnedPool &&
+      e.target !== dom.quotaDetailPopover &&
+      !dom.quotaDetailPopover?.contains?.(e.target)
+    ) {
+      repositionPinnedQuotaPopover();
+    }
   }, true);
 
   const mqWide = window.matchMedia('(min-width: 680px)');

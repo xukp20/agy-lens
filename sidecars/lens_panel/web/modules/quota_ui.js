@@ -46,109 +46,612 @@ function createQuotaUi(ctx) {
     return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  function renderCycleDrillBtn(startMs, endMs) {
+  function fmtCycleSpanShort(s) {
+    if (!s || s.cycleWindowStart == null || s.cycleResetAt == null) return '';
+    const startMs = Number(s.cycleWindowStart);
+    const endMs = Number(s.cycleResetAt);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return '';
+    if (s.windowType === '5h') {
+      const ds = new Date(startMs);
+      const de = new Date(endMs);
+      const sameDay =
+        ds.getFullYear() === de.getFullYear() &&
+        ds.getMonth() === de.getMonth() &&
+        ds.getDate() === de.getDate();
+      if (sameDay) return `${fmtClockShort(startMs)} – ${fmtClockShort(endMs)}`;
+      return `${fmtTimeShort(startMs)} – ${fmtTimeShort(endMs)}`;
+    }
+    const endStr =
+      s.cycleInferred &&
+      s.cycleResetEarliest != null &&
+      s.cycleResetLatest != null &&
+      s.cycleResetLatest - s.cycleResetEarliest > 30 * 60 * 1000
+        ? `${fmtTimeShort(s.cycleResetEarliest)}~${fmtTimeShort(s.cycleResetLatest)}`
+        : fmtTimeShort(endMs);
+    return `${fmtTimeShort(startMs)} – ${endStr}`;
+  }
+
+  function fmtDurationCompact(ms) {
+    if (ms == null || !Number.isFinite(Number(ms)) || Number(ms) <= 0) return '';
+    const totalMin = Math.round(Number(ms) / 60000);
+    if (totalMin < 1) return '<1m';
+    if (totalMin < 60) return `${totalMin}m`;
+    const totalHours = Math.floor(totalMin / 60);
+    const remMin = totalMin % 60;
+    if (totalHours < 24) return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`;
+    const days = Math.floor(totalHours / 24);
+    const remHours = totalHours % 24;
+    return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+  }
+
+  function renderCycleDrillBtn(startMs, endMs, { ghost = false } = {}) {
     if (startMs == null || endMs == null) return '';
     const s = Math.round(Number(startMs));
     const e = Math.round(Number(endMs));
     if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return '';
-    return `<button type="button" class="quota-drill-btn" data-action="filter-cycle-range" data-start-ms="${s}" data-end-ms="${e}" data-stop-card title="${esc(t('quota.drillCycleTitle'))}">
+    const cls = ghost ? 'quota-filter-btn' : 'quota-drill-btn';
+    return `<button type="button" class="${cls}" data-action="filter-cycle-range" data-start-ms="${s}" data-end-ms="${e}" data-stop-card title="${esc(t('quota.drillCycleTitle'))}">
       <svg class="icon" width="10" height="10" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12l-4.5 5.2v3.8l-3 1.3V8.7L2 3.5z"/></svg>
       <span>${esc(t('quota.drillCycleBtn'))}</span>
     </button>`;
   }
 
-  function renderPool5hRail(s5, mode) {
-    if (!s5 || s5.latestAnchor == null) return '';
-    const coupling = s5.coupling || null;
-    const boundBadge =
-      coupling?.limitingWindow === '5h'
-        ? `<span class="pill warn" style="font-size:9px;height:16px;padding:0 5px">${esc(t('quota.rail5hBound'))}</span>`
-        : '';
-    const drillBtn = renderCycleDrillBtn(s5.cycleWindowStart, s5.cycleResetAt);
+  function resolveEstimationSourceLabel(s, usedPrevRef) {
+    if (!s) return t('quota.popSrcNone');
+    if (usedPrevRef) return t('quota.popSrcPrevCycle');
+    if (s.estimation?.derivedFrom7d) return t('quota.popSrcDerived7d');
+    if (s.estimation?.originBootstrap) return t('quota.popSrcOrigin');
+    if (s.estimation?.estimatedPoolUsd != null) {
+      return t('quota.popSrcCalib', { n: Math.max(1, num(s.estimation?.segmentsUsed, 1)) });
+    }
+    if (s.windowType === '5h' && s.coupling?.derived5hPoolUsd != null) {
+      return t('quota.popSrcDerived7d');
+    }
+    if (s.cycleExpired && s.previousCycleEstimation?.estimatedPoolUsd != null) {
+      return t('quota.popSrcPrevCycle');
+    }
+    return t('quota.popSrcNone');
+  }
 
-    if (s5.cycleExpired) {
-      const projRem = s5.projectedRemainingPct;
-      if (s5.cycleState === 'awaiting_activity' && projRem == null) {
-        return `
-          <div class="quota-5h-rail">
-            <div class="quota-5h-row">
-              <div class="quota-5h-left">
-                <span class="quota-5h-tag">5h</span>
-                <span class="quota-5h-idle">${esc(t('quota.rail5hIdle'))}</span>
-              </div>
+  function resolveTrackMetrics(s, mode) {
+    const isIdle5h =
+      s.windowType === '5h' &&
+      Boolean(s.cycleExpired) &&
+      s.cycleState === 'awaiting_activity' &&
+      s.projectedRemainingPct == null;
+    const isExpired = Boolean(s.cycleExpired);
+    const cycleSpend =
+      s.cycleWindowStart != null ? num(s.cycleSpendUsd, 0) : num(s.spendSinceLastUsd, 0);
+    const prevCap =
+      s.previousCycleEstimation?.estimatedPoolUsd != null &&
+      Number(s.previousCycleEstimation.estimatedPoolUsd) > 0
+        ? Number(s.previousCycleEstimation.estimatedPoolUsd)
+        : null;
+    const ownCap =
+      s.estimation?.estimatedPoolUsd != null && Number(s.estimation.estimatedPoolUsd) > 0
+        ? Number(s.estimation.estimatedPoolUsd)
+        : null;
+    const derived5hCap =
+      s.windowType === '5h' &&
+      s.coupling?.derived5hPoolUsd != null &&
+      Number(s.coupling.derived5hPoolUsd) > 0
+        ? Number(s.coupling.derived5hPoolUsd)
+        : null;
+
+    if (isIdle5h) {
+      const shownVal = mode === 'used' ? 0 : 100;
+      return {
+        isIdle5h: true,
+        isExpired: true,
+        noPct: false,
+        effRem: 100,
+        anchorRem: null,
+        step: 1,
+        isEstimated: false,
+        isFullHatched: false,
+        usedPrevRef: false,
+        driftPp: 0,
+        solidWidth: shownVal,
+        driftStart: 0,
+        driftWidth: 0,
+        healthCls: 'idle',
+        cycleSpend: 0,
+        estCapUsd: ownCap ?? derived5hCap ?? prevCap,
+        paceTickPct: null,
+        pctDisplay: fmtPctDirect(shownVal, 1),
+      };
+    }
+
+    if (isExpired) {
+      const hasBackendProj =
+        s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct));
+      let effRem = null;
+      let usedPrevRef = false;
+      let estCapUsd = ownCap;
+
+      if (hasBackendProj) {
+        effRem = clamp(Number(s.projectedRemainingPct), 0, 100);
+        if (estCapUsd == null) estCapUsd = derived5hCap ?? prevCap;
+      } else if (s.cycleState === 'awaiting_activity') {
+        effRem = 100;
+        if (estCapUsd == null && prevCap != null) {
+          estCapUsd = prevCap;
+          usedPrevRef = true;
+        }
+      } else if (prevCap != null && cycleSpend > 0) {
+        effRem = clamp(100 - (cycleSpend / prevCap) * 100, 0, 100);
+        estCapUsd = prevCap;
+        usedPrevRef = true;
+      } else if (estCapUsd == null) {
+        estCapUsd = prevCap ?? derived5hCap;
+      }
+
+      if (effRem == null) {
+        return {
+          isIdle5h: false,
+          isExpired: true,
+          noPct: true,
+          effRem: null,
+          anchorRem: null,
+          step: 1,
+          isEstimated: true,
+          isFullHatched: false,
+          usedPrevRef: false,
+          driftPp: 0,
+          solidWidth: 0,
+          driftStart: 0,
+          driftWidth: 0,
+          healthCls: 'muted',
+          cycleSpend,
+          estCapUsd,
+          paceTickPct: null,
+          pctDisplay: '',
+        };
+      }
+
+      const shownVal = mode === 'used' ? 100 - effRem : effRem;
+      const healthCls = effRem <= 15 ? 'bad' : effRem <= 35 ? 'warn' : 'ok';
+      return {
+        isIdle5h: false,
+        isExpired: true,
+        noPct: false,
+        effRem,
+        anchorRem: null,
+        step: 0.1,
+        isEstimated: true,
+        isFullHatched: true,
+        usedPrevRef,
+        driftPp: 0,
+        solidWidth: shownVal,
+        driftStart: 0,
+        driftWidth: 0,
+        healthCls,
+        cycleSpend,
+        estCapUsd,
+        paceTickPct: null,
+        pctDisplay: fmtPctDirect(shownVal, effRem === 100 ? 1 : 0.1),
+      };
+    }
+
+    const latest = s.latestAnchor || {};
+    const anchorRem = clamp(num(latest.remainingPct ?? latest.remaining_pct, 0), 0, 100);
+    const step = num(latest.precisionStep ?? latest.precision_step, 1);
+    const hasProj =
+      s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct));
+    const effRem = hasProj ? clamp(Number(s.projectedRemainingPct), 0, 100) : anchorRem;
+    const driftPp = hasProj ? Math.max(0, anchorRem - effRem) : 0;
+    const hasDrift = hasProj && driftPp >= 0.05;
+    const shownVal = mode === 'used' ? 100 - effRem : effRem;
+    const healthCls = effRem <= 15 ? 'bad' : effRem <= 35 ? 'warn' : 'ok';
+
+    let solidWidth = 0;
+    let driftStart = 0;
+    let driftWidth = 0;
+    if (mode === 'used') {
+      const anchorUsed = 100 - anchorRem;
+      const effUsed = 100 - effRem;
+      solidWidth = Math.min(anchorUsed, effUsed);
+      if (driftPp >= 0.25) {
+        driftStart = solidWidth;
+        driftWidth = Math.min(driftPp, Math.max(0, 100 - solidWidth));
+      } else {
+        solidWidth = effUsed;
+      }
+    } else {
+      solidWidth = effRem;
+      if (driftPp >= 0.25) {
+        driftStart = effRem;
+        driftWidth = Math.min(driftPp, Math.max(0, 100 - effRem));
+      }
+    }
+
+    let paceTickPct = null;
+    if (
+      s.windowType === '7d' &&
+      s.cycleWindowStart != null &&
+      s.cycleResetAt != null &&
+      Number(s.cycleResetAt) > Number(s.cycleWindowStart)
+    ) {
+      const elapsedFrac = clamp(
+        (Date.now() - Number(s.cycleWindowStart)) /
+          (Number(s.cycleResetAt) - Number(s.cycleWindowStart)),
+        0,
+        1
+      );
+      if (elapsedFrac > 0.02 && elapsedFrac < 0.98) {
+        paceTickPct = mode === 'used' ? elapsedFrac * 100 : (1 - elapsedFrac) * 100;
+      }
+    }
+
+    return {
+      isIdle5h: false,
+      isExpired: false,
+      noPct: false,
+      effRem,
+      anchorRem,
+      step,
+      isEstimated: hasDrift,
+      isFullHatched: false,
+      usedPrevRef: false,
+      driftPp,
+      solidWidth,
+      driftStart,
+      driftWidth,
+      healthCls,
+      cycleSpend,
+      estCapUsd: ownCap,
+      paceTickPct,
+      pctDisplay: hasDrift ? fmtPctDirect(shownVal, 0.1) : fmtPctDirect(shownVal, step),
+    };
+  }
+
+  function buildTrackHoverTip(s, m, mode) {
+    if (m.isIdle5h) return t('quota.trackIdle5hTip');
+    const lines = [];
+    const modeLbl = mode === 'used' ? t('quota.used') : t('quota.remaining');
+
+    if (m.isExpired) {
+      if (m.noPct) {
+        lines.push(t('quota.trackTipNoRef', { usd: fmtUsd(m.cycleSpend) }));
+      } else if (m.usedPrevRef) {
+        lines.push(t('quota.trackTipInferred'));
+      } else if (s.estimation?.derivedFrom7d) {
+        lines.push(
+          t('quota.trackTipCap', {
+            usd: fmtUsd(m.estCapUsd),
+            src: resolveEstimationSourceLabel(s, false),
+          })
+        );
+      } else if (s.cycleState === 'awaiting_activity') {
+        lines.push(t('quota.cycleAwaiting'));
+      }
+    } else if (s.latestAnchor) {
+      const capAt = num(s.latestAnchor.capturedAt ?? s.latestAnchor.captured_at, 0);
+      const anchorVal = mode === 'used' ? 100 - m.anchorRem : m.anchorRem;
+      const anchorPctStr = fmtPctDirect(anchorVal, m.step);
+      const tailUsd = num(s.spendSinceLastUsd, 0);
+      if (tailUsd >= 0.005) {
+        lines.push(
+          t('quota.trackTipAnchorDelta', {
+            mode: modeLbl,
+            pct: anchorPctStr,
+            ago: fmtRelTime(capAt),
+            usd: fmtUsd(tailUsd),
+          })
+        );
+      } else {
+        lines.push(
+          t('quota.trackTipAnchor', {
+            mode: modeLbl,
+            pct: anchorPctStr,
+            ago: fmtRelTime(capAt),
+          })
+        );
+      }
+    }
+
+    if (m.estCapUsd != null && !(m.isExpired && s.estimation?.derivedFrom7d)) {
+      const src = resolveEstimationSourceLabel(s, m.usedPrevRef);
+      const ciLo = !m.isExpired ? s.estimation?.ciLowUsd : null;
+      const ciHi = !m.isExpired ? s.estimation?.ciHighUsd : null;
+      if (ciLo != null && Number.isFinite(Number(ciLo))) {
+        const ciStr =
+          ciHi != null && Number.isFinite(Number(ciHi))
+            ? `${fmtUsd(ciLo)}–${fmtUsd(ciHi)}`
+            : `${fmtUsd(ciLo)}+`;
+        lines.push(t('quota.trackTipCapCi', { usd: fmtUsd(m.estCapUsd), ci: ciStr, src }));
+      } else {
+        lines.push(t('quota.trackTipCap', { usd: fmtUsd(m.estCapUsd), src }));
+      }
+    }
+
+    if (
+      s.windowType === '7d' &&
+      !m.isExpired &&
+      s.evenUsePaceRatio != null &&
+      Number.isFinite(Number(s.evenUsePaceRatio))
+    ) {
+      const pr = Number(s.evenUsePaceRatio);
+      const lbl = pr > 1.3 ? t('quota.paceFastBad') : pr > 1.05 ? t('quota.paceFastWarn') : t('quota.paceOk');
+      lines.push(t('quota.trackTipPace', { ratio: pr.toFixed(2), lbl }));
+    }
+
+    return lines.join('\n');
+  }
+
+  function renderQuotaTrack(s, { primary, mode }) {
+    const m = resolveTrackMetrics(s, mode);
+    const tip = buildTrackHoverTip(s, m, mode);
+    const modeLbl = mode === 'used' ? t('quota.used') : t('quota.remaining');
+    const ariaLabel = m.noPct
+      ? `${s.windowType} ${t('quota.trackNewCycleNoRef')}`
+      : `${s.windowType} ${modeLbl} ${m.isEstimated ? '~' : ''}${m.pctDisplay}`;
+
+    const pctToneCls =
+      m.isIdle5h || m.noPct
+        ? 'muted'
+        : m.healthCls === 'bad'
+          ? 'bad'
+          : m.healthCls === 'warn'
+            ? 'warn'
+            : '';
+
+    const pctHtml = m.noPct
+      ? `<span class="quota-track-status-text">${esc(t('quota.trackNewCycleNoRef'))}</span>`
+      : `<span class="quota-track-pct ${pctToneCls} num mono">${
+          m.isEstimated ? '<span class="quota-tilde">~</span>' : ''
+        }${esc(m.pctDisplay)}</span>`;
+
+    const spendHtml =
+      m.estCapUsd != null
+        ? `<span class="quota-track-spend num mono"><span class="quota-spend-used">${esc(fmtUsd(m.cycleSpend))}</span><span class="quota-spend-cap"> / ~${esc(fmtUsd(m.estCapUsd))}</span></span>`
+        : !m.isIdle5h
+          ? `<span class="quota-track-spend num mono"><span class="quota-spend-used">${esc(fmtUsd(m.cycleSpend))}</span></span>`
+          : '';
+
+    const hasDriftSeg = m.driftWidth > 0;
+    const fillCls = `quota-bar-fill ${m.healthCls}${m.isFullHatched ? ' is-hatched' : ''}${hasDriftSeg ? ' has-drift' : ''}`;
+    const driftCls = `quota-bar-drift ${m.healthCls}${m.solidWidth <= 0.01 ? ' is-solo' : ''}`;
+    const driftHtml = hasDriftSeg
+      ? `<div class="${driftCls}" style="left:${m.driftStart.toFixed(2)}%;width:${m.driftWidth.toFixed(2)}%"></div>`
+      : '';
+    const paceTickHtml =
+      m.paceTickPct != null
+        ? `<span class="quota-pace-tick" style="left:${m.paceTickPct.toFixed(2)}%" aria-hidden="true"></span>`
+        : '';
+
+    const spanStr = fmtCycleSpanShort(s);
+    const footLeft = m.isIdle5h
+      ? t('quota.trackIdle5h')
+      : spanStr || (m.isExpired && s.cycleState === 'awaiting_activity' ? t('quota.trackNewCycleIdle') : '');
+    const drillBtn = m.isIdle5h ? '' : renderCycleDrillBtn(s.cycleWindowStart, s.cycleResetAt, { ghost: true });
+
+    const footHtml =
+      footLeft || drillBtn
+        ? `<div class="quota-track-foot">
+            <span class="quota-track-cycle num mono truncate">${esc(footLeft)}</span>
+            ${drillBtn}
+          </div>`
+        : '';
+
+    return `
+      <div class="quota-track ${primary ? 'is-primary' : 'is-secondary'}">
+        <div class="quota-track-hover-zone" data-tip="${esc(tip)}" data-tip-anchor="1" aria-label="${esc(ariaLabel)}">
+          <div class="quota-track-top">
+            <div class="quota-track-kpi">
+              <span class="quota-win-tag">${esc(s.windowType)}</span>
+              ${pctHtml}
+            </div>
+            ${spendHtml}
+          </div>
+          <div class="quota-bar-track ${primary ? 'is-primary' : 'is-secondary'}">
+            <div class="quota-bar-clip">
+              <div class="${fillCls}" style="width:${m.solidWidth.toFixed(2)}%"></div>
+              ${driftHtml}
+            </div>
+            ${paceTickHtml}
+          </div>
+        </div>
+        ${footHtml}
+      </div>
+    `;
+  }
+
+  function buildQuotaDetailPopoverHtml(pool, pinned) {
+    const qd = state.quotaData || {};
+    const summaries = Array.isArray(qd.summaries) ? qd.summaries : [];
+    const s7 = summaries.find((s) => s.pool === pool && s.windowType === '7d' && s.latestAnchor != null) || null;
+    const s5 = summaries.find((s) => s.pool === pool && s.windowType === '5h' && s.latestAnchor != null) || null;
+    if (!s7 && !s5) return '';
+
+    const mode = state.config.quotaDisplayMode === 'used' ? 'used' : 'remaining';
+    const modeLbl = mode === 'used' ? t('quota.used') : t('quota.remaining');
+    const dotCls = pool === 'gemini' ? 'gemini' : 'p3';
+
+    const renderSection = (s) => {
+      const m = resolveTrackMetrics(s, mode);
+      const secTitle = s.windowType === '7d' ? t('quota.popWin7d') : t('quota.popWin5h');
+      const rows = [];
+
+      // 1. Current effective %
+      if (m.isIdle5h) {
+        rows.push({
+          k: t('quota.popRowCurrent'),
+          v: `${modeLbl} ${m.pctDisplay} · ${t('quota.trackIdle5h')}`,
+        });
+      } else if (m.noPct) {
+        rows.push({
+          k: t('quota.popRowCurrent'),
+          v: t('quota.trackNewCycleNoRef'),
+        });
+      } else {
+        const tag = m.usedPrevRef
+          ? t('quota.popInferredPrevTag')
+          : m.isEstimated
+            ? t('quota.popProjectedTag')
+            : t('quota.popDirectRead');
+        rows.push({
+          k: t('quota.popRowCurrent'),
+          v: `${modeLbl} ${m.isEstimated ? '~' : ''}${m.pctDisplay}`,
+          sub: tag,
+          tone: m.healthCls === 'bad' ? 'bad' : m.healthCls === 'warn' ? 'warn' : '',
+        });
+      }
+
+      // 2. Last Anchor + delta since anchor
+      if (s.latestAnchor && !m.isExpired) {
+        const capAt = num(s.latestAnchor.capturedAt ?? s.latestAnchor.captured_at, 0);
+        const anchorVal = mode === 'used' ? 100 - m.anchorRem : m.anchorRem;
+        const tailUsd = num(s.spendSinceLastUsd, 0);
+        const deltaStr = tailUsd >= 0.005 ? ` · ${t('quota.popAfterAnchor', { usd: fmtUsd(tailUsd) })}` : '';
+        rows.push({
+          k: t('quota.popRowAnchor'),
+          v: `${fmtPctDirect(anchorVal, m.step)} · ${fmtTimeShort(capAt)}`,
+          sub: `${fmtRelTime(capAt)}${deltaStr}`,
+        });
+      }
+
+      // 3. Cycle spend / estimated cap (+ CI)
+      const capPart = m.estCapUsd != null ? ` / ~${fmtUsd(m.estCapUsd)}` : '';
+      let ciSub = '';
+      const ciLo = !m.isExpired ? s.estimation?.ciLowUsd : null;
+      const ciHi = !m.isExpired ? s.estimation?.ciHighUsd : null;
+      if (ciLo != null && Number.isFinite(Number(ciLo))) {
+        ciSub =
+          ciHi != null && Number.isFinite(Number(ciHi))
+            ? `95% [${fmtUsd(ciLo)}, ${fmtUsd(ciHi)}]`
+            : `95% [${fmtUsd(ciLo)}, ∞)`;
+      }
+      rows.push({
+        k: t('quota.popRowSpendCap'),
+        v: `${fmtUsd(m.cycleSpend)}${capPart}`,
+        sub: ciSub,
+      });
+
+      // 4. Estimation source
+      rows.push({
+        k: t('quota.popRowSource'),
+        v: resolveEstimationSourceLabel(s, m.usedPrevRef),
+      });
+
+      // 5. Pace & forecast (when active and evenUsePaceRatio available)
+      if (!m.isExpired && s.evenUsePaceRatio != null && Number.isFinite(Number(s.evenUsePaceRatio))) {
+        const pr = Number(s.evenUsePaceRatio);
+        const pTone = pr > 1.3 ? 'bad' : pr > 1.05 ? 'warn' : 'ok';
+        const pLbl = pr > 1.3 ? t('quota.paceFastBad') : pr > 1.05 ? t('quota.paceFastWarn') : t('quota.paceOk');
+        let forecastSub = '';
+        if (
+          s.cycleWindowStart != null &&
+          s.cycleResetAt != null &&
+          m.effRem != null &&
+          m.effRem > 0
+        ) {
+          const nowMs = Date.now();
+          const elapsedMs = nowMs - Number(s.cycleWindowStart);
+          const remMs = Number(s.cycleResetAt) - nowMs;
+          const usedPct = 100 - m.effRem;
+          if (elapsedMs > 0 && remMs > 0 && usedPct > 0.1) {
+            const remBurn = (usedPct / elapsedMs) * remMs;
+            if (remBurn < m.effRem) {
+              const resetRem = Math.max(0, Math.round((m.effRem - remBurn) * 10) / 10);
+              forecastSub = t('quota.popPaceResetRem', { pct: fmtPctDirect(resetRem, 0.1) });
+            } else {
+              const depMs = (m.effRem / usedPct) * elapsedMs;
+              forecastSub = t('quota.popPaceDepleteIn', { time: fmtDurationCompact(depMs) });
+            }
+          }
+        }
+        rows.push({
+          k: t('quota.popRowPace'),
+          v: `${pr.toFixed(2)}× · ${pLbl}`,
+          sub: forecastSub,
+          tone: pTone,
+        });
+      }
+
+      // 6. Conflict notice
+      if (s.resetConflict) {
+        rows.push({
+          k: t('quota.popRowNote'),
+          v: t('quota.resetConflictHint'),
+          tone: 'warn',
+        });
+      }
+
+      return `
+        <div class="quota-pop-sec">
+          <div class="quota-pop-sec-head">${esc(secTitle)}</div>
+          <div class="quota-pop-rows">
+            ${rows
+              .map(
+                (r) => `
+                  <div class="quota-pop-row">
+                    <span class="quota-pop-k">${esc(r.k)}</span>
+                    <div class="quota-pop-v-wrap">
+                      <span class="quota-pop-v num mono${r.tone ? ` ${r.tone}` : ''}">${esc(r.v)}</span>
+                      ${r.sub ? `<span class="quota-pop-sub num mono">${esc(r.sub)}</span>` : ''}
+                    </div>
+                  </div>`
+              )
+              .join('')}
+          </div>
+        </div>
+      `;
+    };
+
+    const coupling = s7?.coupling || s5?.coupling || null;
+    let couplingHtml = '';
+    if (s7 && s5 && (coupling?.ratio != null || coupling?.limitingWindow)) {
+      let ratioText = '';
+      if (coupling?.ratio != null) {
+        const srcLbl =
+          coupling.source === 'manual'
+            ? t('quota.couplingSrcManual')
+            : coupling.source === 'observed'
+              ? t('quota.couplingSrcObs', { n: num(coupling.pairCount, 0) })
+              : coupling.source === 'independent'
+                ? t('quota.couplingSrcInd')
+                : t('quota.couplingSrcNone');
+        ratioText = t('quota.popCouplingSummary', {
+          pct: (coupling.ratio * 100).toFixed(1),
+          src: srcLbl,
+        });
+      }
+      const boundText =
+        coupling?.limitingWindow === '5h'
+          ? t('quota.popBound5h')
+          : coupling?.limitingWindow === '7d'
+            ? t('quota.popBound7d')
+            : '';
+      if (ratioText || boundText) {
+        couplingHtml = `
+          <div class="quota-pop-coupling">
+            <span class="quota-pop-k">${esc(t('quota.popRowCoupling'))}</span>
+            <div class="quota-pop-v-wrap">
+              ${ratioText ? `<span class="quota-pop-v num mono">${esc(ratioText)}</span>` : ''}
+              ${boundText ? `<span class="quota-pop-sub">${esc(boundText)}</span>` : ''}
             </div>
           </div>
         `;
       }
-      const remForBar = projRem != null ? Math.max(0, Math.min(100, num(projRem))) : 100;
-      const shownPct = mode === 'used' ? 100 - remForBar : remForBar;
-      const fillPct = mode === 'used' ? 100 - remForBar : remForBar;
-      const fillCls = remForBar <= 15 ? 'bad' : remForBar <= 35 ? 'warn' : 'ok';
-      const estCap =
-        s5.estimation?.estimatedPoolUsd != null
-          ? ` ${t('quota.rail5hEstCap', { usd: fmtUsd(s5.estimation.estimatedPoolUsd) })}`
-          : '';
-      const spanStr =
-        s5.cycleWindowStart != null && s5.cycleResetAt != null
-          ? `${fmtClockShort(s5.cycleWindowStart)}–${fmtClockShort(s5.cycleResetAt)}`
-          : '';
-      return `
-        <div class="quota-5h-rail">
-          <div class="quota-5h-row num mono">
-            <div class="quota-5h-left">
-              <span class="quota-5h-tag">5h</span>
-              ${
-                projRem != null
-                  ? `<span class="quota-5h-pct">${esc(t('quota.projectedNow', { pct: fmtPctDirect(shownPct, 0.1) }))}</span>`
-                  : `<span class="quota-5h-idle">${esc(t('quota.rail5hNewCycle', { usd: fmtUsd(s5.cycleSpendUsd) }))}</span>`
-              }
-              ${boundBadge}
-            </div>
-            <div class="quota-5h-right">
-              ${spanStr ? `<span>${esc(spanStr)}</span>` : ''}
-              ${projRem != null && s5.cycleSpendUsd > 0 ? `<span>${esc(fmtUsd(s5.cycleSpendUsd))}${esc(estCap)}</span>` : ''}
-              ${drillBtn}
-            </div>
-          </div>
-          ${projRem != null ? `<div class="quota-5h-bar"><div class="quota-5h-fill ${fillCls}" style="width:${fillPct.toFixed(1)}%"></div></div>` : ''}
-        </div>
-      `;
     }
 
-    const latest = s5.latestAnchor;
-    const remPct = num(latest.remainingPct ?? latest.remaining_pct, 0);
-    const step = num(latest.precisionStep ?? latest.precision_step, 1);
-    const shownPct = mode === 'used' ? 100 - remPct : remPct;
-    const projRem = s5.projectedRemainingPct;
-    const effRem = projRem != null ? Math.max(0, Math.min(100, num(projRem))) : remPct;
-    const projShown = projRem != null ? (mode === 'used' ? 100 - effRem : effRem) : null;
-    const fillPct = mode === 'used' ? 100 - effRem : effRem;
-    const fillCls = effRem <= 15 ? 'bad' : effRem <= 35 ? 'warn' : 'ok';
-    const estUsd = s5.estimation?.estimatedPoolUsd;
-    const spanStr =
-      s5.cycleWindowStart != null && s5.cycleResetAt != null
-        ? `${fmtClockShort(s5.cycleWindowStart)}–${fmtClockShort(s5.cycleResetAt)}`
-        : '';
-    const spendVal = s5.cycleWindowStart != null ? num(s5.cycleSpendUsd, 0) : num(s5.spendSinceLastUsd, 0);
-    const spendPart = `${fmtUsd(spendVal)}${estUsd != null ? ` ${t('quota.rail5hEstCap', { usd: fmtUsd(estUsd) })}` : ''}`;
-
     return `
-      <div class="quota-5h-rail">
-        <div class="quota-5h-row num mono">
-          <div class="quota-5h-left">
-            <span class="quota-5h-tag">5h</span>
-            <span class="quota-5h-pct">${esc(mode === 'used' ? t('quota.used') : t('quota.remaining'))} ${fmtPctDirect(shownPct, step)}</span>
-            ${projShown != null ? `<span class="quota-5h-proj">${esc(t('quota.projectedNow', { pct: fmtPctDirect(projShown, 0.1) }))}</span>` : ''}
-            ${boundBadge}
-          </div>
-          <div class="quota-5h-right">
-            ${spanStr ? `<span>${esc(spanStr)}</span>` : ''}
-            <span>${esc(spendPart)}</span>
-            ${drillBtn}
-          </div>
+      <div class="quota-pop-head">
+        <div class="quota-pop-title">
+          <span class="quota-pool-dot ${dotCls}" aria-hidden="true"></span>
+          <span>${esc(t('quota.popTitle', { pool: poolLabel(pool) }))}</span>
         </div>
-        <div class="quota-5h-bar"><div class="quota-5h-fill ${fillCls}" style="width:${fillPct.toFixed(1)}%"></div></div>
+        ${
+          pinned
+            ? `<button type="button" class="obs-pop-close" data-quota-pop-close="1" aria-label="${esc(t('quota.popClose'))}">×</button>`
+            : ''
+        }
       </div>
+      ${s7 ? renderSection(s7) : ''}
+      ${s5 ? renderSection(s5) : ''}
+      ${couplingHtml}
+      ${!pinned ? `<div class="obs-pop-foot">${esc(t('quota.popPinHint'))}</div>` : ''}
     `;
   }
 
@@ -365,31 +868,22 @@ function createQuotaUi(ctx) {
                   const prim = s7 || s5;
                   const fmtChipVal = (s) => {
                     if (!s) return '';
-                    if (s.cycleExpired) {
-                      if (s.projectedRemainingPct != null) {
-                        const p = mode === 'used' ? 100 - num(s.projectedRemainingPct) : num(s.projectedRemainingPct);
-                        return `~${fmtPctDirect(p, 0.1)}`;
-                      }
-                      return s.windowType === '5h' && s.cycleState === 'awaiting_activity'
-                        ? (mode === 'used' ? '0%' : '100%')
-                        : t('quota.statusNewCycle');
-                    }
-                    const l = s.latestAnchor;
-                    const rem = num(l.remainingPct ?? l.remaining_pct, 0);
-                    const step = num(l.precisionStep ?? l.precision_step, 1);
-                    return fmtPctDirect(mode === 'used' ? 100 - rem : rem, step);
+                    const m = resolveTrackMetrics(s, mode);
+                    if (m.noPct) return t('quota.statusNewCycle');
+                    return `${m.isEstimated ? '~' : ''}${m.pctDisplay}`;
                   };
                   const sub5hHtml =
                     s7 && s5
                       ? `<span class="quota-acc-chip-sub">5h ${esc(fmtChipVal(s5))}</span>`
                       : '';
-                  if (prim.cycleExpired) {
+                  const pm = resolveTrackMetrics(prim, mode);
+                  if (pm.noPct) {
                     return `<div class="quota-acc-chip num">
                       <span>${esc(poolLabel(pool))} · ${esc(prim.windowType)}</span>
                       <span><span class="pill warn" style="font-size:10px">${esc(t('quota.statusNewCycle'))}</span>${sub5hHtml}</span>
                     </div>`;
                   }
-                  const estUsd = prim.estimation?.estimatedPoolUsd;
+                  const estUsd = pm.estCapUsd;
                   return `<div class="quota-acc-chip num mono">
                     <span>${esc(poolLabel(pool))} · ${esc(prim.windowType)}</span>
                     <span><strong>${esc(fmtChipVal(prim))}</strong>${estUsd != null ? ` · ~${fmtUsd(estUsd)}` : ''}${sub5hHtml}</span>
@@ -441,127 +935,51 @@ function createQuotaUi(ctx) {
     let compactHtml = '';
     if (poolEntries.length > 0) {
       compactHtml = `<div class="quota-pool-grid">${poolEntries
-        .map(({ prim: s, sub5h }) => {
-          const rail5hHtml = sub5h ? renderPool5hRail(sub5h, mode) : '';
-          const drillBtnHtml = renderCycleDrillBtn(s.cycleWindowStart, s.cycleResetAt);
+        .map(({ pool, prim, sub5h }) => {
+          const pm = resolveTrackMetrics(prim, mode);
+          const sm = sub5h ? resolveTrackMetrics(sub5h, mode) : null;
+          const dotCls = pool === 'gemini' ? 'gemini' : 'p3';
 
-          if (s.cycleExpired) {
-            const expStatus =
-              s.cycleState === 'awaiting_activity'
-                ? t('quota.cycleAwaiting')
-                : t('quota.cycleExpiredNew', { usd: fmtUsd(s.cycleSpendUsd) });
-            const infSpanHtml =
-              s.cycleWindowStart != null && s.cycleResetAt != null
-                ? `<span class="quota-cycle-wrap"><span class="quota-cycle-span num mono">${esc(
-                    t('quota.cycleWindowInferred', {
-                      start: fmtTimeShort(s.cycleWindowStart),
-                      end: fmtTimeShort(s.cycleResetAt),
-                    })
-                  )}</span>${drillBtnHtml}</span>`
-                : '';
-            const prevRefHtml =
-              s.previousCycleEstimation?.estimatedPoolUsd != null
-                ? `<span class="quota-ref-note num mono">${esc(
-                    t('quota.prevCycleRef', { usd: fmtUsd(s.previousCycleEstimation.estimatedPoolUsd) })
-                  )}</span>`
-                : '';
-            return `
-              <div class="quota-pool-card">
-                <div class="quota-pool-top">
-                  <div class="quota-pool-top-left">
-                    <span class="pill accent">${esc(poolLabel(s.pool))} · ${esc(s.windowType)}</span>
-                    <span class="pill warn">${esc(t('quota.statusNewCycle'))}</span>
-                  </div>
-                  ${prevRefHtml}
-                </div>
-                <div class="quota-meta-row num mono">
-                  <span class="quota-spend-inline" style="color:var(--fg-2);font-weight:500">${esc(expStatus)}</span>
-                  ${infSpanHtml}
-                </div>
-                ${rail5hHtml}
-              </div>
-            `;
+          let alertPillHtml = '';
+          if (sub5h && sub5h.coupling?.limitingWindow === '5h' && sm && sm.effRem != null && sm.effRem <= 15) {
+            alertPillHtml = `<span class="pill ${sm.effRem <= 5 ? 'bad' : 'warn'} quota-alert-pill">${esc(t('quota.alert5hBound'))}</span>`;
+          } else if (prim.resetConflict || sub5h?.resetConflict) {
+            alertPillHtml = `<span class="pill warn quota-alert-pill">${esc(t('quota.alertResetConflict'))}</span>`;
+          } else if (
+            prim.windowType === '7d' &&
+            !prim.cycleExpired &&
+            prim.evenUsePaceRatio != null &&
+            Number(prim.evenUsePaceRatio) > 1.3
+          ) {
+            alertPillHtml = `<span class="pill bad quota-alert-pill">${esc(t('quota.alertOverpace'))}</span>`;
+          } else if (prim.cycleExpired && pm.noPct) {
+            alertPillHtml = `<span class="pill warn quota-alert-pill">${esc(t('quota.statusNewCycle'))}</span>`;
           }
 
-          const latest = s.latestAnchor;
-          const remPct = num(latest.remainingPct ?? latest.remaining_pct, 0);
-          const step = num(latest.precisionStep ?? latest.precision_step, 1);
-          const capAt = num(latest.capturedAt ?? latest.captured_at, 0);
-          const shownPct = mode === 'used' ? 100 - remPct : remPct;
-          const projRem = s.projectedRemainingPct;
-          const projShown = projRem != null ? (mode === 'used' ? 100 - num(projRem) : num(projRem)) : null;
-
-          let paceBadge = '';
-          if (s.evenUsePaceRatio != null && Number.isFinite(Number(s.evenUsePaceRatio))) {
-            const pr = Number(s.evenUsePaceRatio);
-            const cls = pr > 1.3 ? 'bad' : pr > 1.05 ? 'warn' : 'ok';
-            const lbl = pr > 1.3 ? t('quota.paceFastBad') : pr > 1.05 ? t('quota.paceFastWarn') : t('quota.paceOk');
-            paceBadge = `<span class="pill ${cls} num">${esc(t('quota.paceLabel', { ratio: pr.toFixed(2), lbl }))}</span>`;
-          }
-
-          const conflictBadge = s.resetConflict
-            ? `<span class="pill warn" title="${esc(t('quota.resetConflictHint'))}">${esc(t('quota.resetConflictBadge'))}</span>`
-            : '';
-          const bootBadge = s.estimation?.originBootstrap
-            ? `<span class="pill accent">${esc(t('quota.originBootBadge'))}</span>`
-            : '';
-          const bound7dBadge =
-            sub5h && s.coupling?.limitingWindow === '7d'
-              ? `<span class="pill warn">${esc(t('quota.rail7dBound'))}</span>`
-              : '';
-
-          const cycleSpanHtml =
-            s.cycleWindowStart != null && s.cycleResetAt != null
-              ? `<span class="quota-cycle-wrap"><span class="quota-cycle-span num mono">${esc(
-                  t(s.cycleInferred ? 'quota.cycleWindowInferred' : 'quota.cycleWindow', {
-                    start: fmtTimeShort(s.cycleWindowStart),
-                    end:
-                      s.cycleInferred &&
-                      s.cycleResetEarliest != null &&
-                      s.cycleResetLatest != null &&
-                      s.cycleResetLatest - s.cycleResetEarliest > 30 * 60 * 1000
-                        ? `${fmtTimeShort(s.cycleResetEarliest)}~${fmtTimeShort(s.cycleResetLatest)}`
-                        : fmtTimeShort(s.cycleResetAt),
-                  })
-                )}</span>${drillBtnHtml}</span>`
-              : '';
-
-          const hasCycleSpend = s.cycleSpendUsd != null && s.cycleWindowStart != null;
-          const tailUsd = num(s.spendSinceLastUsd, 0);
-          let spendText = '';
-          let spendTip = '';
-          if (hasCycleSpend) {
-            const cycUsd = num(s.cycleSpendUsd, 0);
-            const showTailSuffix = tailUsd >= 0.005 && Math.abs(tailUsd - cycUsd) >= 0.005;
-            spendText = showTailSuffix
-              ? `${t('quota.cycleTotalSpend', { usd: fmtUsd(cycUsd) })} (${t('quota.sinceAnchorShort', { usd: fmtUsd(tailUsd) })})`
-              : t('quota.cycleTotalSpend', { usd: fmtUsd(cycUsd) });
-            spendTip = t('quota.spendBreakdownTip', { cycle: fmtUsd(cycUsd), since: fmtUsd(tailUsd) });
-          } else {
-            spendText = t('quota.spentSince', { usd: fmtUsd(tailUsd) });
-          }
+          const isPinned = state.quotaPinnedPool === pool;
+          const infoBtnHtml = `<button type="button" class="quota-info-btn${isPinned ? ' active' : ''}" data-quota-info-pool="${esc(pool)}" data-stop-card aria-label="${esc(t('quota.infoBtnTitle'))}" aria-haspopup="dialog" aria-expanded="${isPinned ? 'true' : 'false'}">
+            <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.5"/>
+              <path d="M8 7.2v3.6M8 4.9v.1"/>
+            </svg>
+          </button>`;
 
           return `
             <div class="quota-pool-card">
-              <div class="quota-pool-top">
-                <div class="quota-pool-top-left">
-                  <span class="pill accent">${esc(poolLabel(s.pool))} · ${esc(s.windowType)}</span>
-                  ${bootBadge}
-                  ${bound7dBadge}
-                  ${conflictBadge}
+              <div class="quota-pool-head">
+                <div class="quota-pool-head-left">
+                  <span class="quota-pool-dot ${dotCls}" aria-hidden="true"></span>
+                  <span class="quota-pool-name">${esc(poolLabel(pool))}</span>
                 </div>
-                <span class="muted-note num" style="font-size:10.5px;flex:none">${fmtRelTime(capAt)}</span>
+                <div class="quota-pool-head-right">
+                  ${alertPillHtml}
+                  ${infoBtnHtml}
+                </div>
               </div>
-              <div class="quota-hero-row">
-                <span class="quota-pct num mono">${esc(mode === 'used' ? t('quota.used') : t('quota.remaining'))} ${fmtPctDirect(shownPct, step)}</span>
-                ${paceBadge}
-                ${projShown != null ? `<span class="quota-proj num mono">${esc(t('quota.projectedNow', { pct: fmtPctDirect(projShown, 0.1) }))}</span>` : ''}
+              <div class="quota-tracks">
+                ${renderQuotaTrack(prim, { primary: true, mode })}
+                ${sub5h ? renderQuotaTrack(sub5h, { primary: false, mode }) : ''}
               </div>
-              <div class="quota-meta-row num mono">
-                <span class="quota-spend-inline"${spendTip ? ` title="${esc(spendTip)}"` : ''}>${esc(spendText)}</span>
-                ${cycleSpanHtml}
-              </div>
-              ${rail5hHtml}
             </div>
           `;
         })
@@ -1837,6 +2255,7 @@ function createQuotaUi(ctx) {
     computeRecommendedAccounts,
     renderSwitchHintBanner,
     renderQuotaBudget,
+    buildQuotaDetailPopoverHtml,
     formatPromoLabel,
     formatCalibReason,
   };
