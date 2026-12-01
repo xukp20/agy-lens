@@ -980,8 +980,6 @@ export function evaluateAutoQuotaGate(cacheDb, pricingState, autoCfg, state, now
   const target = resolveTargetAccount(cacheDb, cfg, { atMs: nowMs });
   const latestAnchorMs = getLatestAnchorTimeForAccount(cacheDb, target.accountId);
   const lastSyncAt = getLastSyncAtForAccount(state, target.accountId);
-  const lastMismatchAt =
-    state?.lastMismatchAccountId === target.accountId ? Number(state?.lastMismatchAt || 0) : 0;
   const lastAttemptAt = Number(state?.lastAttemptAt || 0);
   const sinceMs = Math.max(latestAnchorMs, lastSyncAt) || Math.max(0, nowMs - 7 * 24 * 3600_000);
 
@@ -996,7 +994,7 @@ export function evaluateAutoQuotaGate(cacheDb, pricingState, autoCfg, state, now
   const backoffIntervalMs =
     failures > 0 ? Math.min(24 * 3600_000, baseIntervalMs * Math.pow(2, Math.min(4, failures))) : baseIntervalMs;
 
-  const refCooldownAt = failures > 0 ? lastAttemptAt : Math.max(lastSyncAt, lastMismatchAt, latestAnchorMs);
+  const refCooldownAt = failures > 0 ? lastAttemptAt : Math.max(lastSyncAt, latestAnchorMs);
   const nextAllowedAt = refCooldownAt > 0 ? refCooldownAt + backoffIntervalMs : 0;
   const cooldownRemainingMs = Math.max(0, nextAllowedAt - nowMs);
 
@@ -1023,104 +1021,6 @@ export function evaluateAutoQuotaGate(cacheDb, pricingState, autoCfg, state, now
   };
 }
 
-const RESET_SELF_MATCH_TOL_MS = 2 * 3600 * 1000;
-const RESET_OTHER_MATCH_TOL_MS = 15 * 60 * 1000;
-const SWITCH_HINT_MAX_AGE_MS = 7 * 86400 * 1000;
-
-/**
- * Detect whether a parsed `/usage` snapshot likely belongs to a different account
- * than the CLI switch timeline's current active account.
- * Strictly read-only: returns a gentle hint object or null; never writes switches.
- */
-export function detectAccountSwitchHint(
-  cacheDb,
-  pricingState,
-  { parsed, timelineAccountId = DEFAULT_ACCOUNT_ID, emailMatchedAccountId = '', nowMs = Date.now() } = {}
-) {
-  if (!cacheDb || !hasAccountSchema(cacheDb)) return null;
-  const accState = listAccountsState(cacheDb, nowMs);
-  if (!accState?.multiAccountActive || (accState.activeAccounts || []).length < 2) return null;
-  const activeIds = new Set(accState.activeAccounts.map((a) => a.id));
-
-  // Signal A: Authoritative email match confirms or disagrees with CLI switch timeline
-  if (emailMatchedAccountId) {
-    if (emailMatchedAccountId === timelineAccountId) return null;
-    if (activeIds.has(emailMatchedAccountId)) {
-      return {
-        detectedAt: nowMs,
-        reason: 'email_mismatch',
-        timelineAccountId,
-        suggestedAccountId: emailMatchedAccountId,
-        email: parsed?.email || '',
-        matchedPool: '',
-      };
-    }
-    return null;
-  }
-
-  // Signal B: Fine-precision (<=5m) 7d resetAt fingerprint disagrees with timeline account (>2h)
-  // and uniquely matches another active account (<=15m)
-  const buckets7d = (parsed?.buckets || []).filter(
-    (b) =>
-      b &&
-      b.windowType === '7d' &&
-      b.resetAt != null &&
-      Number.isFinite(Number(b.resetAt)) &&
-      b.resetPrecisionMs != null &&
-      Number(b.resetPrecisionMs) <= 5 * 60_000
-  );
-  if (buckets7d.length === 0) return null;
-
-  const allStatus = getQuotaStatus(cacheDb, pricingState, { windowType: '7d', accountId: 'all' }, nowMs);
-  const byAccount = Array.isArray(allStatus?.byAccount) ? allStatus.byAccount : [];
-  if (byAccount.length < 2) return null;
-
-  const timelineEntry = byAccount.find((e) => e.account?.id === timelineAccountId);
-  const candidateHits = new Map(); // accId -> { count, pool }
-
-  for (const b of buckets7d) {
-    const tSum = timelineEntry?.summaries?.find((s) => s.pool === b.pool && s.windowType === '7d');
-    if (
-      tSum &&
-      !tSum.cycleExpired &&
-      tSum.cycleResetAt != null &&
-      Math.abs(Number(b.resetAt) - Number(tSum.cycleResetAt)) <= RESET_SELF_MATCH_TOL_MS
-    ) {
-      // At least one 7d bucket still aligns with the current timeline account -> not a switch mismatch
-      return null;
-    }
-
-    const otherMatches = [];
-    for (const entry of byAccount) {
-      const aid = entry.account?.id;
-      if (!aid || aid === timelineAccountId || !activeIds.has(aid)) continue;
-      const oSum = entry.summaries?.find((s) => s.pool === b.pool && s.windowType === '7d');
-      if (!oSum || oSum.cycleExpired || oSum.cycleResetAt == null) continue;
-      if (Math.abs(Number(b.resetAt) - Number(oSum.cycleResetAt)) > RESET_OTHER_MATCH_TOL_MS) continue;
-      const latestRem = oSum.latestAnchor?.remainingPct;
-      if (latestRem != null && Number(b.remainingPct) > Number(latestRem) + 1.5) continue;
-      otherMatches.push(aid);
-    }
-    if (otherMatches.length === 1) {
-      const mid = otherMatches[0];
-      const prev = candidateHits.get(mid) || { count: 0, pool: b.pool };
-      prev.count += 1;
-      candidateHits.set(mid, prev);
-    }
-  }
-
-  if (candidateHits.size !== 1) return null;
-  const [[suggestedAccountId, info]] = [...candidateHits.entries()];
-  return {
-    detectedAt: nowMs,
-    reason: 'reset_fingerprint',
-    timelineAccountId,
-    suggestedAccountId,
-    email: parsed?.email || '',
-    matchedPool: info.pool,
-  };
-}
-
 /**
  * Persist parsed quota buckets into `quota_anchors` with high-precision protection and zero-delta dedup.
  */
@@ -1142,34 +1042,9 @@ export function applyParsedQuotaBuckets(
       accountId: target.accountId,
       matchedBy: target.matchedBy,
       skippedByNearSwitch: true,
-      switchHint: null,
       inserted: [],
       skipped: [{ reason: 'near_switch' }],
     };
-  }
-
-  let switchHint = null;
-  if (!forceAccountId && (target.matchedBy === 'timeline' || target.matchedBy === 'email')) {
-    const timelineCliId = hasAccountSchema(cacheDb)
-      ? resolveActiveAccountAt(cacheDb, { source: 'cli', atMs: nowMs }).accountId || DEFAULT_ACCOUNT_ID
-      : DEFAULT_ACCOUNT_ID;
-    switchHint = detectAccountSwitchHint(cacheDb, pricingState, {
-      parsed,
-      timelineAccountId: timelineCliId,
-      emailMatchedAccountId: target.matchedBy === 'email' ? target.accountId : '',
-      nowMs,
-    });
-    if (switchHint && switchHint.reason === 'reset_fingerprint') {
-      return {
-        ok: true,
-        accountId: target.accountId,
-        matchedBy: target.matchedBy,
-        skippedByMismatch: true,
-        switchHint,
-        inserted: [],
-        skipped: [{ reason: 'suspected_account_mismatch', suggestedAccountId: switchHint.suggestedAccountId }],
-      };
-    }
   }
 
   const allowedWindows = cfg.include5h ? new Set(['7d', '5h']) : new Set(['7d']);
@@ -1300,8 +1175,6 @@ export function applyParsedQuotaBuckets(
     accountId: target.accountId,
     matchedBy: target.matchedBy,
     skippedByNearSwitch: false,
-    skippedByMismatch: false,
-    switchHint,
     inserted,
     skipped,
   };
@@ -1374,45 +1247,13 @@ export function createAutoQuotaManager({
     return res;
   }
 
-  function resolveLiveSwitchHint(cacheDb, nowMs) {
-    const h = state.switchHint;
-    if (!h || typeof h !== 'object' || !h.suggestedAccountId) return null;
-    if (!hasAccountSchema(cacheDb)) return null;
-    if (nowMs - Number(h.detectedAt || 0) > SWITCH_HINT_MAX_AGE_MS) return null;
-    const accState = listAccountsState(cacheDb, nowMs);
-    if (!accState?.multiAccountActive) return null;
-    const activeIds = new Set((accState.activeAccounts || []).map((a) => a.id));
-    if (!activeIds.has(h.suggestedAccountId)) return null;
-    const curCliId = resolveActiveAccountAt(cacheDb, { source: 'cli', atMs: nowMs }).accountId || DEFAULT_ACCOUNT_ID;
-    if (curCliId === h.suggestedAccountId) return null;
-    return { ...h, timelineAccountId: curCliId };
-  }
-
-  function dismissSwitchHint() {
-    const prev = state.switchHint;
-    persistState({
-      switchHint: null,
-      dismissedSwitchHint:
-        prev && typeof prev === 'object'
-          ? {
-              timelineAccountId: prev.timelineAccountId || '',
-              suggestedAccountId: prev.suggestedAccountId || '',
-              dismissedAt: Date.now(),
-            }
-          : state.dismissedSwitchHint || null,
-    });
-    return { ok: true };
-  }
-
   async function getStatus(cacheDb, pricingState, autoCfg, { forceProbe = false } = {}) {
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
     const nowMs = Date.now();
     const cli = cfg.enabled || forceProbe ? await probe(cfg, { force: forceProbe }) : null;
     const gate = evaluateAutoQuotaGate(cacheDb, pricingState, cfg, state, nowMs);
-    const liveHint = resolveLiveSwitchHint(cacheDb, nowMs);
-    if (state.switchHint && !liveHint && !readOnly) {
-      persistState({ switchHint: null });
-    }
+    const normalizedStatus = state.lastStatus === 'mismatch' ? 'idle' : (state.lastStatus || 'idle');
+    const normalizedErrCode = state.lastErrorCode === 'suspected_account_mismatch' ? '' : (state.lastErrorCode || '');
     return {
       config: cfg,
       platform,
@@ -1423,14 +1264,13 @@ export function createAutoQuotaManager({
       lastAttemptAt: state.lastAttemptAt || null,
       lastSyncAt: state.lastSyncAt || null,
       lastSyncAtByAccount: buildLastSyncByAccountMap(state),
-      lastStatus: state.lastStatus || 'idle', // 'idle' | 'synced' | 'unchanged' | 'error'
-      lastErrorCode: state.lastErrorCode || '',
+      lastStatus: normalizedStatus, // 'idle' | 'synced' | 'unchanged' | 'error'
+      lastErrorCode: normalizedErrCode,
       lastError: state.lastError || '',
       consecutiveFailures: Number(state.consecutiveFailures || 0),
       lastSummary: Array.isArray(state.lastSummary) ? state.lastSummary : [],
       lastAccountId: state.lastAccountId || null,
       lastTrigger: state.lastTrigger || '',
-      switchHint: liveHint,
     };
   }
 
@@ -1500,39 +1340,6 @@ export function createAutoQuotaManager({
         };
       }
 
-      if (applied.skippedByMismatch) {
-        const dis = state.dismissedSwitchHint;
-        const suppressOnAuto =
-          trigger === 'auto' &&
-          dis &&
-          applied.switchHint &&
-          dis.timelineAccountId === applied.switchHint.timelineAccountId &&
-          dis.suggestedAccountId === applied.switchHint.suggestedAccountId &&
-          nowMs - Number(dis.dismissedAt || 0) < 24 * 3600_000;
-        persistState({
-          lastStatus: 'mismatch',
-          lastErrorCode: 'suspected_account_mismatch',
-          lastError: '',
-          lastMismatchAt: nowMs,
-          lastMismatchAccountId: applied.accountId || '',
-          switchHint: suppressOnAuto ? null : (applied.switchHint || null),
-          detectedCliPath: raw.cliPath || state.detectedCliPath || '',
-        });
-        return {
-          ok: true,
-          code: 'suspected_account_mismatch',
-          status: 'mismatch',
-          layer: parsed.layer,
-          accountId: applied.accountId,
-          matchedBy: applied.matchedBy,
-          switchHint: suppressOnAuto ? null : (applied.switchHint || null),
-          inserted: [],
-          skipped: applied.skipped,
-          summary: [],
-          syncedAt: null,
-        };
-      }
-
       const summary = parsed.buckets
         .filter((b) => (cfg.include5h ? true : b.windowType === '7d'))
         .map((b) => ({
@@ -1557,7 +1364,6 @@ export function createAutoQuotaManager({
         consecutiveFailures: 0,
         lastSummary: summary,
         lastAccountId: applied.accountId,
-        switchHint: applied.switchHint || null,
         detectedCliPath: raw.cliPath || state.detectedCliPath || '',
       });
 
@@ -1568,7 +1374,6 @@ export function createAutoQuotaManager({
         layer: parsed.layer,
         accountId: applied.accountId,
         matchedBy: applied.matchedBy,
-        switchHint: applied.switchHint || null,
         inserted: applied.inserted,
         skipped: applied.skipped,
         summary,
@@ -1602,20 +1407,10 @@ export function createAutoQuotaManager({
     }
     const nextLastAccountId = state.lastAccountId === src ? dst : state.lastAccountId;
     if (nextLastAccountId !== state.lastAccountId) changed = true;
-    let nextSwitchHint = state.switchHint;
-    if (nextSwitchHint && typeof nextSwitchHint === 'object') {
-      const nextSug = nextSwitchHint.suggestedAccountId === src ? dst : nextSwitchHint.suggestedAccountId;
-      const nextTl = nextSwitchHint.timelineAccountId === src ? dst : nextSwitchHint.timelineAccountId;
-      if (nextSug !== nextSwitchHint.suggestedAccountId || nextTl !== nextSwitchHint.timelineAccountId) {
-        nextSwitchHint = nextSug === nextTl ? null : { ...nextSwitchHint, suggestedAccountId: nextSug, timelineAccountId: nextTl };
-        changed = true;
-      }
-    }
     if (changed) {
       persistState({
         lastAccountId: nextLastAccountId,
         lastSyncAtByAccount: nextByAcc,
-        switchHint: nextSwitchHint ?? null,
       });
     }
   }
@@ -1635,7 +1430,6 @@ export function createAutoQuotaManager({
     probe,
     getStatus,
     syncNow,
-    dismissSwitchHint,
     migrateAccountId,
     maybeTriggerBackgroundSync,
   };

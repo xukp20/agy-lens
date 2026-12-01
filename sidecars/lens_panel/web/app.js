@@ -1893,7 +1893,6 @@
   });
   const {
     computeRecommendedAccounts,
-    renderSwitchHintBanner,
     renderQuotaBudget,
     buildQuotaDetailPopoverHtml,
     formatPromoLabel,
@@ -3446,38 +3445,6 @@
       if (action === 'toggle-older-anchors') {
         state.quotaOlderOpen = !state.quotaOlderOpen;
         renderGrid();
-        return;
-      }
-
-      if (action === 'apply-switch-hint') {
-        e.stopPropagation();
-        if (isReadOnlyMode()) return;
-        const targetAcc = String(actionEl.dataset.accountId || '').trim();
-        if (!targetAcc) return;
-        state.accFilterOpen = false;
-        state.updatePopoverOpen = false;
-        renderAccountFilterMenu();
-        renderUpdatePopover();
-        state.accSwitchForm.accountId = targetAcc;
-        state.accSwitchForm.source = 'cli';
-        state.accSwitchForm.timeMode = 'now';
-        state.accSwitchForm.note = '';
-        state.accSwitchForm.error = '';
-        state.accSwitchForm.preview = null;
-        state.accSwitchOpen = true;
-        renderAccountSwitchPopover();
-        return;
-      }
-
-      if (action === 'dismiss-switch-hint') {
-        e.stopPropagation();
-        if (state.autoQuota?.data) {
-          state.autoQuota.data = { ...state.autoQuota.data, switchHint: null };
-        }
-        renderGrid();
-        if (!isReadOnlyMode()) {
-          postJson('/api/auto-quota/dismiss-hint', {}).catch(() => {});
-        }
         return;
       }
 

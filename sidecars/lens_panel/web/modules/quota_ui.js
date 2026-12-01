@@ -772,38 +772,6 @@ function createQuotaUi(ctx) {
     };
   }
 
-  function renderSwitchHintBanner() {
-    if (!isMultiAccountActive()) return '';
-    const hint = state.autoQuota?.data?.switchHint;
-    if (!hint || !hint.suggestedAccountId) return '';
-    const liveCliId = state.accountsState?.activeBySource?.cli || 'default';
-    if (hint.suggestedAccountId === liveCliId) return '';
-    const sugName = getAccountDisplayName(hint.suggestedAccountId);
-    const curName = getAccountDisplayName(hint.timelineAccountId || liveCliId);
-    const msg =
-      hint.reason === 'email_mismatch'
-        ? t('accounts.switchHintEmail', { email: hint.email || 'CLI', suggested: sugName, current: curName })
-        : t('accounts.switchHintReset', {
-            pool: hint.matchedPool ? poolLabel(hint.matchedPool) : '7d',
-            suggested: sugName,
-            current: curName,
-          });
-    const ro = isReadOnlyMode();
-    return `
-      <div class="acc-switch-hint-bar" data-stop-card>
-        <span>${esc(msg)}</span>
-        <div class="acc-switch-hint-actions">
-          ${
-            !ro
-              ? `<button type="button" class="btn-sm primary" data-action="apply-switch-hint" data-account-id="${esc(hint.suggestedAccountId)}">${esc(t('accounts.switchHintApply', { acc: sugName }))}</button>
-                 <button type="button" class="btn-sm" data-action="dismiss-switch-hint">${esc(t('accounts.switchHintDismiss'))}</button>`
-              : ''
-          }
-        </div>
-      </div>
-    `;
-  }
-
   function renderQuotaBudget(expanded) {
     const mode = state.config.quotaDisplayMode === 'used' ? 'used' : 'remaining';
     const modeToggle = `
@@ -833,7 +801,6 @@ function createQuotaUi(ctx) {
       const cliAct = state.accountsState?.activeBySource?.cli;
       const deskAct = state.accountsState?.activeBySource?.desktop;
       const recInfo = computeRecommendedAccounts(qd.byAccount);
-      const switchHintHtml = renderSwitchHintBanner();
       const accCardsHtml = qd.byAccount
         .map((entry) => {
           const acc = entry.account || {};
@@ -910,7 +877,7 @@ function createQuotaUi(ctx) {
         })
         .join('');
 
-      let html = `${switchHintHtml}<div class="quota-acc-overview">${accCardsHtml}</div>`;
+      let html = `<div class="quota-acc-overview">${accCardsHtml}</div>`;
       if (expanded) {
         html += renderQuotaExpanded([], [], mode, { overviewOnly: true });
       }
@@ -988,7 +955,7 @@ function createQuotaUi(ctx) {
       compactHtml = `<div class="muted-note">${esc(t('quota.emptyDesc'))}</div>`;
     }
 
-    let html = renderSwitchHintBanner() + compactHtml;
+    let html = compactHtml;
     if (expanded) {
       html += renderQuotaExpanded(summaries, anchors, mode, { overviewOnly: false });
     }
@@ -2253,7 +2220,6 @@ function createQuotaUi(ctx) {
 
   return {
     computeRecommendedAccounts,
-    renderSwitchHintBanner,
     renderQuotaBudget,
     buildQuotaDetailPopoverHtml,
     formatPromoLabel,

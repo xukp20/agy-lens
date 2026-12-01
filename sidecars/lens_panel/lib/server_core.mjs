@@ -967,15 +967,6 @@ export function createLensRuntime({
 
     register(
       'POST',
-      '/api/auto-quota/dismiss-hint',
-      guardWrite(() => {
-        touchActivity();
-        return autoQuotaMgr.dismissSwitchHint();
-      })
-    );
-
-    register(
-      'POST',
       '/api/quota/anchors',
       guardWrite((data) => {
         try {

@@ -624,24 +624,17 @@ function createSettingsUi(ctx) {
       }
       const sr = res.syncResult || {};
       if (sr.ok) {
-        if (sr.code === 'suspected_account_mismatch' && sr.switchHint?.suggestedAccountId) {
-          aq.msg = t('accounts.syncSkippedMismatch', {
-            acc: getAccountDisplayName(sr.switchHint.suggestedAccountId)
-          });
-          aq.msgTone = 'warn';
+        const n = Array.isArray(sr.inserted) ? sr.inserted.length : 0;
+        if (isMultiAccountActive() && sr.accountId) {
+          const accName = getAccountDisplayName(sr.accountId);
+          aq.msg =
+            n > 0
+              ? t('autoQuota.syncOkInsertedAcc', { n, acc: accName })
+              : t('autoQuota.syncOkUnchangedAcc', { acc: accName });
         } else {
-          const n = Array.isArray(sr.inserted) ? sr.inserted.length : 0;
-          if (isMultiAccountActive() && sr.accountId) {
-            const accName = getAccountDisplayName(sr.accountId);
-            aq.msg =
-              n > 0
-                ? t('autoQuota.syncOkInsertedAcc', { n, acc: accName })
-                : t('autoQuota.syncOkUnchangedAcc', { acc: accName });
-          } else {
-            aq.msg = n > 0 ? t('autoQuota.syncOkInserted', { n }) : t('autoQuota.syncOkUnchanged');
-          }
-          aq.msgTone = 'ok';
+          aq.msg = n > 0 ? t('autoQuota.syncOkInserted', { n }) : t('autoQuota.syncOkUnchanged');
         }
+        aq.msgTone = 'ok';
       } else {
         aq.msg = formatAutoQuotaError(sr.code, sr.error);
         aq.msgTone = 'bad';
