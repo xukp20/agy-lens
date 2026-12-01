@@ -445,6 +445,7 @@ function emptyObservatory(spec = DEFAULT_SPEC, toMs = Date.now()) {
     matrix: [],
     scatterPoints: [],
     topAnomalies: [],
+    topWastedSessions: [],
     timeSeries: buildObservatoryTimeSeries([], { toMs, bucketKeys: spec.keys }),
     issueMarkdown: buildIssueMarkdown({ summary, matrix: [], topAnomalies: [], gapBuckets: spec.keys }),
   };
@@ -486,9 +487,12 @@ function queryConversationTurns(
       t.canonical_model_id, t.display_name, t.pool,
       t.uncached_in, t.cache_read, t.cache_create,
       t.thinking_out, t.visible_out, t.total_out,
-      t.provider_request_id
+      t.provider_request_id,
+      COALESCE(f.title, '') AS title,
+      COALESCE(f.workspace, '') AS workspace
       ${withAcc ? `, (${accSql.exprSql}) AS account_id` : ''}
     FROM turns t
+    LEFT JOIN indexed_files f ON f.conversation_id = t.conversation_id AND f.source = t.source
     ${withAcc ? accSql.joinSql : ''}
     WHERE t.source IN (${placeholders})
       AND t.completed_at_ms <= ?
@@ -538,6 +542,7 @@ export function analyzeTurnsForObservatory(
   let totalMissPenaltyUsd = 0;
 
   const modelStats = new Map();
+  const sessionWasteMap = new Map();
   const anomalyScatter = [];
   const normalScatter = [];
   const allAnomalies = [];
@@ -768,6 +773,49 @@ export function analyzeTurnsForObservatory(
         penaltyUsd,
       });
 
+      const convId = cur.conversation_id || '';
+      if (convId) {
+        let sw = sessionWasteMap.get(convId);
+        if (!sw) {
+          sw = {
+            conversationId: convId,
+            source: cur.source || 'cli',
+            title: cur.title || '',
+            workspace: cur.workspace || '',
+            primaryModel: modelId,
+            primaryDisplayName: displayName,
+            followUpTurns: 0,
+            hits: 0,
+            unexpectedFullMisses: 0,
+            boundaryCuts: 0,
+            bounceBacks: 0,
+            cacheReadSum: 0,
+            totalInSum: 0,
+            wastedTokens: 0,
+            missPenaltyUsd: 0,
+            lastTs: 0,
+            modelPenalty: new Map(),
+          };
+          sessionWasteMap.set(convId, sw);
+        }
+        sw.followUpTurns++;
+        if (kind === 'hit') sw.hits++;
+        if (kind === 'unexpected_full_miss') sw.unexpectedFullMisses++;
+        if (kind === 'boundary_cut') sw.boundaryCuts++;
+        if (bounceBack) sw.bounceBacks++;
+        sw.cacheReadSum += curCacheRead;
+        sw.totalInSum += curTotalIn;
+        sw.wastedTokens += wastedTokens;
+        sw.missPenaltyUsd += penaltyUsd;
+        if (!sw.title && cur.title) sw.title = cur.title;
+        if (!sw.workspace && cur.workspace) sw.workspace = cur.workspace;
+        if (curCompleted > sw.lastTs) sw.lastTs = curCompleted;
+        const mp = sw.modelPenalty.get(modelId) || { displayName, penalty: 0, turns: 0 };
+        mp.penalty += penaltyUsd;
+        mp.turns++;
+        sw.modelPenalty.set(modelId, mp);
+      }
+
       if (idleGapMs !== null) {
         const pt = {
           modelId,
@@ -794,6 +842,8 @@ export function analyzeTurnsForObservatory(
 
       if (kind === 'unexpected_full_miss' || kind === 'boundary_cut') {
         allAnomalies.push({
+          conversationId: convId,
+          title: cur.title || '',
           modelId,
           displayName,
           kind,
@@ -890,6 +940,48 @@ export function analyzeTurnsForObservatory(
     )
     .slice(0, MAX_TOP_ANOMALIES);
 
+  const topWastedSessions = [...sessionWasteMap.values()]
+    .filter((sw) => sw.missPenaltyUsd > 0 || sw.unexpectedFullMisses > 0 || sw.boundaryCuts > 0)
+    .map((sw) => {
+      let primaryModel = sw.primaryModel;
+      let primaryDisplayName = sw.primaryDisplayName;
+      let bestP = -1;
+      let bestT = -1;
+      for (const [mid, info] of sw.modelPenalty.entries()) {
+        if (info.penalty > bestP || (info.penalty === bestP && info.turns > bestT)) {
+          bestP = info.penalty;
+          bestT = info.turns;
+          primaryModel = mid;
+          primaryDisplayName = info.displayName;
+        }
+      }
+      return {
+        conversationId: sw.conversationId,
+        source: sw.source,
+        title: sw.title,
+        workspace: sw.workspace,
+        primaryModel,
+        primaryDisplayName,
+        followUpTurns: sw.followUpTurns,
+        hits: sw.hits,
+        unexpectedFullMisses: sw.unexpectedFullMisses,
+        boundaryCuts: sw.boundaryCuts,
+        bounceBacks: sw.bounceBacks,
+        weightedHitRatio: sw.totalInSum > 0 ? sw.cacheReadSum / sw.totalInSum : 0,
+        wastedTokens: sw.wastedTokens,
+        missPenaltyUsd: sw.missPenaltyUsd,
+        lastTs: sw.lastTs,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.missPenaltyUsd - a.missPenaltyUsd ||
+        b.wastedTokens - a.wastedTokens ||
+        b.unexpectedFullMisses - a.unexpectedFullMisses ||
+        b.lastTs - a.lastTs
+    )
+    .slice(0, 15);
+
   const summary = {
     followUpTurns,
     weightedFollowUpHitRatio:
@@ -913,6 +1005,7 @@ export function analyzeTurnsForObservatory(
     matrix,
     scatterPoints,
     topAnomalies,
+    topWastedSessions,
     timeSeries,
     issueMarkdown: buildIssueMarkdown({ summary, matrix, topAnomalies, gapBuckets: bucketKeys }),
   };

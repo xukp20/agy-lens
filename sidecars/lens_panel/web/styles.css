@@ -627,6 +627,32 @@ button { cursor: pointer; }
   gap: 8px; flex-wrap: wrap;
   font-size: var(--text-2xs); color: var(--fg-muted);
 }
+.model-item.session-clickable {
+  width: 100%; text-align: left; cursor: pointer; color: inherit;
+  border: 1px solid var(--line);
+  transition: border-color .12s, background .12s;
+}
+.model-item.session-clickable:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent-bg) 45%, var(--field));
+}
+.session-inspect-hint {
+  font-size: 9.5px; color: var(--accent); font-weight: 500; flex: none;
+}
+.pinned-session-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 5px 8px; margin-bottom: 6px; border-radius: var(--r-sm);
+  background: var(--accent-bg); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  font-size: 10.5px; color: var(--fg-2);
+}
+.obs-anomaly-row.session-clickable {
+  width: 100%; text-align: left; cursor: pointer; color: inherit;
+  transition: border-color .12s, background .12s;
+}
+.obs-anomaly-row.session-clickable:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent-bg) 40%, var(--field));
+}
 
 /* ------------------------------------------------------------------ */
 /* Module 5: Calendar Heatmap & Day Drill-down                         */

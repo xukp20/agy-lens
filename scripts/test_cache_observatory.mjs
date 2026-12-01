@@ -8,7 +8,8 @@ import {
   analyzeTurnsForObservatory,
   buildCompareMarkdown,
 } from '../sidecars/lens_panel/lib/cache_observatory.mjs';
-import { parseLocalDateRange, resolveTimeRange } from '../sidecars/lens_panel/lib/indexer.mjs';
+import { getAnalytics, openTelemetryCacheDb, parseLocalDateRange, resolveTimeRange } from '../sidecars/lens_panel/lib/indexer.mjs';
+import { loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
 import { createLensRuntime } from '../sidecars/lens_panel/lib/server_core.mjs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -316,6 +317,69 @@ test('legacy config migrates 90d defaultRange and [10,60,300,600,3600] breakpoin
     } finally {
       rt.close();
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('modelCost.topSessions and cacheObservatory.topWastedSessions rank conversations and keep issueMarkdown sanitized', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-top-sess-'));
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    const pricing = loadPricingState(dir);
+    const base = Date.parse('2020-05-01T10:00:00Z');
+
+    db.prepare(`
+      INSERT INTO indexed_files (db_path, conversation_id, source, db_mtime_ms, db_size, wal_mtime_ms, wal_size, workspace, title, last_activity_ms, indexed_at)
+      VALUES ('/tmp/a', ?, 'cli', ?, 100, 0, 0, '/proj/alpha', 'Secret Alpha Refactor', ?, ?),
+             ('/tmp/b', ?, 'desktop', ?, 100, 0, 0, '/proj/beta', 'Secret Beta Debug', ?, ?)
+    `).run('conv-alpha', base, base, base, 'conv-beta', base, base, base);
+
+    const ins = db.prepare(`
+      INSERT INTO turns (
+        conversation_id, step_idx, source, created_at_ms, completed_at_ms,
+        canonical_model_id, display_name, pool, uncached_in, cache_read, cache_create,
+        thinking_out, visible_out, total_out
+      ) VALUES (?, ?, ?, ?, ?, 'gemini-4-neon', 'Gemini 4 Neon', 'gemini', ?, ?, 0, 100, 200, 300)
+    `);
+    // conv-alpha: 2 turns, huge uncached 0% miss on step 2 (expensive + wasted!)
+    ins.run('conv-alpha', 1, 'cli', base, base + 1000, 10_000, 90_000);
+    ins.run('conv-alpha', 2, 'cli', base + 20_000, base + 25_000, 200_000, 0);
+    // conv-beta: 2 turns, clean cache hit (cheaper, no miss waste)
+    ins.run('conv-beta', 1, 'desktop', base + 30_000, base + 31_000, 5_000, 45_000);
+    ins.run('conv-beta', 2, 'desktop', base + 40_000, base + 41_000, 1_000, 50_000);
+
+    const analytics = getAnalytics(
+      db,
+      pricing,
+      {
+        range: 'custom',
+        from: String(base - 1000),
+        to: String(base + 60_000),
+        sources: ['cli', 'desktop'],
+        modules: new Set(['model-cost', 'cache-observatory']),
+      }
+    );
+
+    const topS = analytics.modelCost.topSessions;
+    assert.equal(topS.length, 2);
+    assert.equal(topS[0].conversationId, 'conv-alpha');
+    assert.equal(topS[0].title, 'Secret Alpha Refactor');
+    assert.equal(topS[0].peakContextTokens, 200_000);
+    assert.ok(topS[0].costUsd > topS[1].costUsd);
+
+    const wasted = analytics.cacheObservatory.topWastedSessions;
+    assert.equal(wasted.length, 1);
+    assert.equal(wasted[0].conversationId, 'conv-alpha');
+    assert.equal(wasted[0].title, 'Secret Alpha Refactor');
+    assert.equal(wasted[0].unexpectedFullMisses, 1);
+    assert.ok(wasted[0].missPenaltyUsd > 0);
+    assert.equal(analytics.cacheObservatory.topAnomalies[0].conversationId, 'conv-alpha');
+
+    // Privacy check: issueMarkdown must NEVER contain local conversation titles or IDs
+    assert.doesNotMatch(analytics.cacheObservatory.issueMarkdown, /Secret Alpha Refactor|conv-alpha/);
+
+    db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

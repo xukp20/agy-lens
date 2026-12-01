@@ -76,11 +76,11 @@
   }
 
   function resolveConversationId() {
-    if (window.sidecar && window.sidecar.conversationId) {
-      return String(window.sidecar.conversationId);
-    }
     if (state.selectedConversationId) {
       return String(state.selectedConversationId);
+    }
+    if (window.sidecar && window.sidecar.conversationId) {
+      return String(window.sidecar.conversationId);
     }
     try {
       return new URLSearchParams(window.location.search).get('conversationId') || '';
@@ -419,12 +419,17 @@
         unpricedPill: '未定价 {n}轮',
         emptyRange: '所选时间范围内无模型消费记录。',
         byModel: '按模型 ({n})',
+        bySession: '按会话 ({n})',
         byWorkspace: '按工作区 ({n})',
         sortCost: '成本',
         sortTokens: 'Tokens',
         sortTurns: '轮次',
         sortCache: 'Cache%',
         modelSub: '{turns} 轮 · {tok} tok · 缓存 {cache}',
+        sessionSub: '{turns} 轮 · 峰值 {peak} · 缓存 {cache}',
+        inspectSession: '定位分析 →',
+        pinnedSessionNote: '当前定位查看历史会话',
+        backToLiveSession: '回到当前会话',
         wsSub: '{turns} 轮 · {tok} tok'
       },
       cal: {
@@ -541,6 +546,11 @@
         bounceBadge: '回弹恢复',
         showAnomalies: '展开 Top 异常 ({n})',
         hideAnomalies: '收起 Top 异常 ({n})',
+        showWastedSessions: '浪费会话榜 ({n})',
+        hideWastedSessions: '收起浪费会话 ({n})',
+        wastedSessionSub: '{turns} 跟随 · 0%断崖 {misses} · 截断 {cuts} · 命中 {hit}',
+        noWastedSessions: '当前时间范围内无明显缓存失效浪费的会话。',
+        inspectSession: '定位会话 →',
         copyIssue: '复制脱敏 Issue 报告',
         noAnomalies: '当前时间范围内未检测到 0% 断崖或边界截断异常。',
         noScatterPoints: '当前筛选条件下暂无散点数据。',
@@ -1328,12 +1338,17 @@
         unpricedPill: 'Unpriced {n}t',
         emptyRange: 'No model spend in the selected range.',
         byModel: 'Models ({n})',
+        bySession: 'Sessions ({n})',
         byWorkspace: 'Workspaces ({n})',
         sortCost: 'Cost',
         sortTokens: 'Tokens',
         sortTurns: 'Turns',
         sortCache: 'Cache%',
         modelSub: '{turns} turns · {tok} tok · Cache {cache}',
+        sessionSub: '{turns}t · Peak {peak} · Cache {cache}',
+        inspectSession: 'Inspect →',
+        pinnedSessionNote: 'Inspecting selected session',
+        backToLiveSession: 'Back to live',
         wsSub: '{turns} turns · {tok} tok'
       },
       cal: {
@@ -1450,6 +1465,11 @@
         bounceBadge: 'Bounce-Back',
         showAnomalies: 'Show Top Anomalies ({n})',
         hideAnomalies: 'Hide Top Anomalies ({n})',
+        showWastedSessions: 'Wasted Sessions ({n})',
+        hideWastedSessions: 'Hide Wasted Sessions ({n})',
+        wastedSessionSub: '{turns} follow-ups · 0% miss {misses} · cuts {cuts} · hit {hit}',
+        noWastedSessions: 'No sessions with cache-miss waste detected in this range.',
+        inspectSession: 'Inspect →',
         copyIssue: 'Copy Issue Markdown',
         noAnomalies: 'No unexpected 0% misses or boundary cuts detected in this range.',
         noScatterPoints: 'No scatter points match the current model filter.',
@@ -2894,6 +2914,7 @@
     obsCompareCopyStatus: '', // '' | 'copied' | 'failed'
     obsCompareCopyTimer: null,
     obsAnomaliesOpen: false,
+    obsWastedSessionsOpen: false,
     obsMetricMenuOpen: false,
     obsGapMenuOpen: false,
     obsGapDraft: '',
@@ -4383,7 +4404,16 @@
       };
     }
     const s = state.session;
-    const sessionPickerHtml = renderSessionPickerHtml(s);
+    const pinnedSidecarBanner =
+      !isStandaloneMode() &&
+      state.selectedConversationId &&
+      (!window.sidecar?.conversationId || String(state.selectedConversationId) !== String(window.sidecar.conversationId))
+        ? `<div class="pinned-session-bar" data-stop-card>
+             <span>${esc(t('cost.pinnedSessionNote'))}</span>
+             <button type="button" class="btn-sm" data-action="clear-pinned-session">${esc(t('cost.backToLiveSession'))}</button>
+           </div>`
+        : '';
+    const sessionPickerHtml = pinnedSidecarBanner + renderSessionPickerHtml(s);
     if (!s || !s.found || !s.liveContext) {
       return {
         badges: `<span class="pill outline">${esc(t('ctx.noActive'))}</span>`,
@@ -4977,6 +5007,7 @@
 
     const models = Array.isArray(mc.models) ? [...mc.models] : [];
     const workspaces = Array.isArray(mc.workspaces) ? [...mc.workspaces] : [];
+    const topSessions = Array.isArray(mc.topSessions) ? [...mc.topSessions] : [];
     const totalUsd = num(mc.totalCostUsd, 0);
     const savedUsd = num(mc.cacheSavedUsd, 0);
 
@@ -5003,7 +5034,7 @@
       }
     `;
 
-    if (expanded && (models.length || workspaces.length)) {
+    if (expanded && (models.length || workspaces.length || topSessions.length)) {
       const sortKey = state.modelSort;
       models.sort((a, b) => {
         if (sortKey === 'turns') return num(b.turns, 0) - num(a.turns, 0);
@@ -5016,17 +5047,26 @@
         return num(b.costUsd, 0) - num(a.costUsd, 0);
       });
 
+      topSessions.sort((a, b) => {
+        if (sortKey === 'turns') return num(b.turns, 0) - num(a.turns, 0);
+        if (sortKey === 'tokens') return num(b.totalTokens, 0) - num(a.totalTokens, 0);
+        if (sortKey === 'cache') return num(b.cacheHitRatio, 0) - num(a.cacheHitRatio, 0);
+        return num(b.costUsd, 0) - num(a.costUsd, 0);
+      });
+
       workspaces.sort((a, b) => num(b.costUsd, 0) - num(a.costUsd, 0));
 
+      const showSort = state.modelView === 'models' || state.modelView === 'sessions';
       html += `
         <div class="card-expanded">
           <div class="toolbar-inline">
             <div class="seg">
               <button type="button" class="${state.modelView === 'models' ? 'active' : ''}" data-action="set-model-view" data-view="models">${esc(t('cost.byModel', { n: models.length }))}</button>
+              <button type="button" class="${state.modelView === 'sessions' ? 'active' : ''}" data-action="set-model-view" data-view="sessions">${esc(t('cost.bySession', { n: topSessions.length }))}</button>
               <button type="button" class="${state.modelView === 'workspaces' ? 'active' : ''}" data-action="set-model-view" data-view="workspaces">${esc(t('cost.byWorkspace', { n: workspaces.length }))}</button>
             </div>
             ${
-              state.modelView === 'models'
+              showSort
                 ? `<div class="sort-pills">
                     <button type="button" class="sort-btn ${sortKey === 'cost' ? 'active' : ''}" data-action="set-model-sort" data-sort="cost">${esc(t('cost.sortCost'))}</button>
                     <button type="button" class="sort-btn ${sortKey === 'tokens' ? 'active' : ''}" data-action="set-model-sort" data-sort="tokens">${esc(t('cost.sortTokens'))}</button>
@@ -5066,7 +5106,28 @@
                       `;
                     }).join('');
                   })()
-                : workspaces.map((w) => `
+                : state.modelView === 'sessions'
+                  ? topSessions.map((ss) => {
+                      const label = ss.title || (ss.workspace ? baseName(ss.workspace) : '') || String(ss.conversationId || '').slice(0, 8);
+                      const srcTag = ss.source === 'desktop' ? 'IDE' : 'CLI';
+                      const modelTag = ss.primaryModel ? shortModelName(ss.primaryModel) : '';
+                      return `
+                        <button type="button" class="model-item session-clickable" data-action="inspect-session" data-conv-id="${esc(ss.conversationId)}">
+                          <div class="model-item-top">
+                            <div class="model-item-name">
+                              <span class="pill outline" style="font-size:9px;flex:none">${srcTag}</span>
+                              <span class="truncate" title="${esc(label)}">${esc(label)}</span>
+                            </div>
+                            <span class="model-item-cost num mono">${fmtUsd(ss.costUsd)}</span>
+                          </div>
+                          <div class="model-item-sub num">
+                            <span>${esc(t('cost.sessionSub', { turns: num(ss.turns), peak: fmtTokens(ss.peakContextTokens), cache: fmtPct(ss.cacheHitRatio, 0) }))}${modelTag ? ` · ${esc(modelTag)}` : ''}</span>
+                            <span class="session-inspect-hint">${ss.lastTs ? `${fmtRelTime(ss.lastTs)} · ` : ''}${esc(t('cost.inspectSession'))}</span>
+                          </div>
+                        </button>
+                      `;
+                    }).join('')
+                  : workspaces.map((w) => `
                     <div class="model-item">
                       <div class="model-item-top">
                         <div class="model-item-name"><span class="truncate" title="${esc(w.workspace)}">${esc(baseName(w.workspace))}</span></div>
@@ -6153,6 +6214,7 @@
           : t('obs.copyIssue');
     const copyCls = state.obsCopyStatus === 'copied' ? 'ok' : '';
 
+    const wastedSessions = Array.isArray(co.topWastedSessions) ? co.topWastedSessions : [];
     let anomaliesHtml = '';
     if (state.obsAnomaliesOpen) {
       if (anomalies.length === 0) {
@@ -6168,6 +6230,9 @@
                 const reqRaw = String(a.providerRequestId || '');
                 const reqShort = reqRaw ? `${reqRaw.slice(0, 14)}${reqRaw.length > 14 ? '…' : ''}` : '—';
                 const seqStr = `${fmtPct(a.before?.hitRatio, 0)} → ${fmtPct(a.miss?.hitRatio, 0)} → ${a.after ? fmtPct(a.after.hitRatio, 0) : '—'}`;
+                const inspectLink = a.conversationId
+                  ? `<button type="button" class="quota-drill-btn" data-action="inspect-session" data-conv-id="${esc(a.conversationId)}">${esc(t('obs.inspectSession'))}</button>`
+                  : '';
                 return `
                   <div class="obs-anomaly-row">
                     <div class="obs-anomaly-top">
@@ -6182,8 +6247,43 @@
                       <span>${esc(t('obs.tipIdleGap'))} ${fmtDurationMs(a.idleGapMs)} / ${esc(t('obs.tipStartGap'))} ${fmtDurationMs(a.startGapMs)}</span>
                       <span class="mono" style="color:var(--fg-2)">${seqStr}</span>
                       <span class="mono truncate" title="${esc(reqRaw)}">${esc(reqShort)}</span>
+                      ${inspectLink}
                     </div>
                   </div>
+                `;
+              })
+              .join('')}
+          </div>
+        `;
+      }
+    }
+
+    let wastedSessionsHtml = '';
+    if (state.obsWastedSessionsOpen) {
+      if (wastedSessions.length === 0) {
+        wastedSessionsHtml = `<div class="muted-note">${esc(t('obs.noWastedSessions'))}</div>`;
+      } else {
+        wastedSessionsHtml = `
+          <div class="obs-anomaly-list">
+            ${wastedSessions
+              .map((ws) => {
+                const label = ws.title || (ws.workspace ? baseName(ws.workspace) : '') || String(ws.conversationId || '').slice(0, 8);
+                const srcTag = ws.source === 'desktop' ? 'IDE' : 'CLI';
+                const modelTag = ws.primaryModel ? shortModelName(ws.primaryModel) : '';
+                return `
+                  <button type="button" class="obs-anomaly-row session-clickable" data-action="inspect-session" data-conv-id="${esc(ws.conversationId)}">
+                    <div class="obs-anomaly-top">
+                      <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1">
+                        <span class="pill outline" style="font-size:9px;flex:none">${srcTag}</span>
+                        <strong class="truncate" style="font-size:11.5px" title="${esc(label)}">${esc(label)}</strong>
+                      </div>
+                      <span class="num mono" style="color:var(--bad);font-weight:600;flex:none">-${fmtUsd(ws.missPenaltyUsd)} <span class="muted-note" style="font-weight:400">(${fmtTokens(ws.wastedTokens)} tok)</span></span>
+                    </div>
+                    <div class="obs-anomaly-sub num muted-note">
+                      <span>${esc(t('obs.wastedSessionSub', { turns: num(ws.followUpTurns), misses: num(ws.unexpectedFullMisses), cuts: num(ws.boundaryCuts), hit: fmtPct(ws.weightedHitRatio, 0) }))}${modelTag ? ` · ${esc(modelTag)}` : ''}</span>
+                      <span class="session-inspect-hint">${esc(t('obs.inspectSession'))}</span>
+                    </div>
+                  </button>
                 `;
               })
               .join('')}
@@ -6198,11 +6298,15 @@
           <button type="button" class="btn-sm" data-action="toggle-obs-anomalies">
             ${esc(state.obsAnomaliesOpen ? t('obs.hideAnomalies', { n: anomalies.length }) : t('obs.showAnomalies', { n: anomalies.length }))}
           </button>
+          <button type="button" class="btn-sm" data-action="toggle-obs-wasted-sessions">
+            ${esc(state.obsWastedSessionsOpen ? t('obs.hideWastedSessions', { n: wastedSessions.length }) : t('obs.showWastedSessions', { n: wastedSessions.length }))}
+          </button>
           <button type="button" class="btn-sm ${copyCls}" data-action="copy-obs-issue" ${!co.issueMarkdown ? 'disabled' : ''}>
             ${esc(copyLabel)}
           </button>
         </div>
         ${anomaliesHtml}
+        ${wastedSessionsHtml}
       </div>
     `;
 
@@ -11710,6 +11814,49 @@
       if (action === 'toggle-obs-anomalies') {
         state.obsAnomaliesOpen = !state.obsAnomaliesOpen;
         renderGrid();
+        return;
+      }
+
+      if (action === 'toggle-obs-wasted-sessions') {
+        state.obsWastedSessionsOpen = !state.obsWastedSessionsOpen;
+        renderGrid();
+        return;
+      }
+
+      if (action === 'inspect-session') {
+        e.stopPropagation();
+        const cid = String(actionEl.dataset.convId || '').trim();
+        if (!cid) return;
+        state.selectedConversationId = cid;
+        state.sessionAccMenuOpen = false;
+        state.sessionSwitchPreview = null;
+        state.sessionAccError = '';
+        const usesLocalExpand = Boolean(state.query.expandAll || state.query.expandSet);
+        for (const modId of ['live-context', 'cache-diagnostics']) {
+          if (isModuleActiveForView(modId)) {
+            if (usesLocalExpand) state.localExpandedOverrides.set(modId, true);
+            else state.config.expanded[modId] = true;
+          }
+        }
+        renderGrid();
+        await refreshAll(true);
+        const targetCard = dom.modulesGrid.querySelector('[data-module="live-context"], [data-module="cache-diagnostics"]');
+        if (targetCard) {
+          targetCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } else {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+        return;
+      }
+
+      if (action === 'clear-pinned-session') {
+        e.stopPropagation();
+        state.selectedConversationId = '';
+        state.sessionAccMenuOpen = false;
+        state.sessionSwitchPreview = null;
+        state.sessionAccError = '';
+        renderGrid();
+        await refreshAll(true);
         return;
       }
 

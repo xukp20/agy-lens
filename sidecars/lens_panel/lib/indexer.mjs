@@ -1284,6 +1284,7 @@ export function getAnalytics(
 
   const modelMap = new Map();
   const wsMap = new Map();
+  const sessionMap = new Map();
 
   for (const t of turns) {
     const cost = calculateTurnCost(t, pricingState);
@@ -1353,6 +1354,44 @@ export function getAnalytics(
       w.turns++;
       w.totalTokens += tTokens;
       w.costUsd += cost.costUsd;
+
+      if (t.conversation_id) {
+        const sKey = t.conversation_id;
+        let s = sessionMap.get(sKey);
+        if (!s) {
+          s = {
+            conversationId: t.conversation_id,
+            source: t.source || 'cli',
+            title: t.title || '',
+            workspace: t.workspace || '',
+            turns: 0,
+            totalTokens: 0,
+            cacheRead: 0,
+            promptIn: 0,
+            peakContextTokens: 0,
+            costUsd: 0,
+            cacheSavedUsd: 0,
+            lastTs: 0,
+            modelCosts: new Map(),
+          };
+          sessionMap.set(sKey, s);
+        }
+        s.turns++;
+        s.totalTokens += tTokens;
+        s.cacheRead += t.cache_read;
+        const turnPromptIn = t.uncached_in + t.cache_read + t.cache_create;
+        s.promptIn += turnPromptIn;
+        if (turnPromptIn > s.peakContextTokens) s.peakContextTokens = turnPromptIn;
+        s.costUsd += cost.costUsd;
+        s.cacheSavedUsd += cost.cacheSavedUsd;
+        if (!s.title && t.title) s.title = t.title;
+        if (!s.workspace && t.workspace) s.workspace = t.workspace;
+        if (t.completed_at_ms > s.lastTs) s.lastTs = t.completed_at_ms;
+        const mcEntry = s.modelCosts.get(mKey) || { displayName: t.display_name || mKey, costUsd: 0, turns: 0 };
+        mcEntry.costUsd += cost.costUsd;
+        mcEntry.turns++;
+        s.modelCosts.set(mKey, mcEntry);
+      }
     }
   }
 
@@ -1409,6 +1448,38 @@ export function getAnalytics(
       .sort((a, b) => b.costUsd - a.costUsd || b.turns - a.turns);
 
     const workspaces = [...wsMap.values()].sort((a, b) => b.costUsd - a.costUsd || b.turns - a.turns);
+    const topSessions = [...sessionMap.values()]
+      .map((s) => {
+        let primaryModel = '';
+        let primaryDisplayName = '';
+        let bestCost = -1;
+        let bestTurns = -1;
+        for (const [mid, info] of s.modelCosts.entries()) {
+          if (info.costUsd > bestCost || (info.costUsd === bestCost && info.turns > bestTurns)) {
+            bestCost = info.costUsd;
+            bestTurns = info.turns;
+            primaryModel = mid;
+            primaryDisplayName = info.displayName;
+          }
+        }
+        return {
+          conversationId: s.conversationId,
+          source: s.source,
+          title: s.title,
+          workspace: s.workspace,
+          primaryModel,
+          primaryDisplayName,
+          turns: s.turns,
+          totalTokens: s.totalTokens,
+          peakContextTokens: s.peakContextTokens,
+          cacheHitRatio: s.promptIn > 0 ? s.cacheRead / s.promptIn : 0,
+          costUsd: s.costUsd,
+          cacheSavedUsd: s.cacheSavedUsd,
+          lastTs: s.lastTs,
+        };
+      })
+      .sort((a, b) => b.costUsd - a.costUsd || b.turns - a.turns)
+      .slice(0, 20);
 
     modelCost = {
       totalCostUsd,
@@ -1417,6 +1488,7 @@ export function getAnalytics(
       longContextTurns,
       models,
       workspaces,
+      topSessions,
     };
   }
 
