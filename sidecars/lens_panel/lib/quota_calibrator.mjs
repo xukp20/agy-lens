@@ -2231,3 +2231,36 @@ export function calibrateQuotaCycle({
     },
   };
 }
+
+/**
+ * Evaluate turns using a previously fitted calibration's active subset weights (M/C/O).
+ * Used to project 5h tail/cycle spend under the pool's calibrated 7d weights.
+ */
+export function evaluateCalibrationWeightedSpend(turns, pricingState, calibration) {
+  const useList = calibration?.promoAssumption === 'list_price';
+  const agg = aggregateTurnsByModel(turns || [], pricingState, useList);
+  const activeKey = calibration?.activeSubset || 'base';
+  const activeSub = calibration?.subsets?.[activeKey];
+  if (!activeSub || !activeSub.params) {
+    return { weightedUsd: agg.rawSpendUsd, rawUsd: agg.rawSpendUsd, usedWeights: false };
+  }
+  const modelWeights = new Map();
+  for (const m of activeSub.params.models || []) {
+    const w = Number(m?.value);
+    if (m?.canonicalId && Number.isFinite(w) && w > 0) {
+      modelWeights.set(m.canonicalId, w);
+    }
+  }
+  const alphaCache = Number.isFinite(Number(activeSub.params.cache?.value))
+    ? Number(activeSub.params.cache.value)
+    : 1.0;
+  const alphaOut = Number.isFinite(Number(activeSub.params.output?.value))
+    ? Number(activeSub.params.output.value)
+    : 1.0;
+  const weightedUsd = segmentTotalWeightedSpend(agg, alphaCache, alphaOut, modelWeights);
+  return {
+    weightedUsd,
+    rawUsd: agg.rawSpendUsd,
+    usedWeights: activeKey !== 'base',
+  };
+}

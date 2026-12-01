@@ -11,7 +11,7 @@
  *   conservative ambiguity-band handling (defaulting boundary anchors to the older cycle).
  */
 import { calculateTurnCost } from './pricing.mjs';
-import { calibrateQuotaCycle } from './quota_calibrator.mjs';
+import { calibrateQuotaCycle, evaluateCalibrationWeightedSpend } from './quota_calibrator.mjs';
 import {
   DEFAULT_ACCOUNT_ID,
   buildTurnAccountSql,
@@ -1723,6 +1723,391 @@ export function computeSummaryForPair(
   };
 }
 
+const PAIR_TOL_MS = 2 * MIN_MS;
+const MIN_5H_7D_RATIO = 0.01;
+const MAX_5H_7D_RATIO = 0.95;
+
+function buildAnchorCycleKeyMap(cycles) {
+  const map = new Map();
+  for (const c of cycles || []) {
+    if (!c?.key || !Array.isArray(c.anchorIds)) continue;
+    for (const id of c.anchorIds) {
+      map.set(id, c.key);
+    }
+  }
+  return map;
+}
+
+/**
+ * Compute the pricing-free 5h/7d pool size ratio r = P_5h / P_7d = Δu_7d / Δu_5h
+ * by pairing co-captured 5h and 7d anchors within identical (cycle5h, cycle7d) windows.
+ */
+export function compute5hTo7dRatio(
+  rows5h,
+  rows7d,
+  { cycles5h = [], cycles7d = [], manualRatio = null } = {}
+) {
+  const cleanManual =
+    manualRatio !== null &&
+    manualRatio !== undefined &&
+    Number.isFinite(Number(manualRatio)) &&
+    Number(manualRatio) >= MIN_5H_7D_RATIO &&
+    Number(manualRatio) <= 1.0
+      ? Math.round(Number(manualRatio) * 10000) / 10000
+      : null;
+
+  const list5 = Array.isArray(rows5h) ? rows5h : [];
+  const list7 = Array.isArray(rows7d) ? rows7d : [];
+  const cyc5Map = buildAnchorCycleKeyMap(cycles5h);
+  const cyc7Map = buildAnchorCycleKeyMap(cycles7d);
+
+  // Greedy nearest-timestamp 1-to-1 matching within PAIR_TOL_MS
+  const candidates = [];
+  for (let i = 0; i < list5.length; i++) {
+    const a5 = list5[i];
+    for (let j = 0; j < list7.length; j++) {
+      const a7 = list7[j];
+      const dt = Math.abs(Number(a5.captured_at) - Number(a7.captured_at));
+      if (dt <= PAIR_TOL_MS) {
+        candidates.push({ i, j, dt });
+      }
+    }
+  }
+  candidates.sort((a, b) => a.dt - b.dt);
+
+  const used5 = new Set();
+  const used7 = new Set();
+  const matched = [];
+  for (const c of candidates) {
+    if (used5.has(c.i) || used7.has(c.j)) continue;
+    used5.add(c.i);
+    used7.add(c.j);
+    const a5 = list5[c.i];
+    const a7 = list7[c.j];
+    const ck5 = cyc5Map.get(a5.id);
+    const ck7 = cyc7Map.get(a7.id);
+    if (!ck5 || !ck7) continue;
+    matched.push({
+      ts: Math.round((Number(a5.captured_at) + Number(a7.captured_at)) / 2),
+      ck5,
+      ck7,
+      rem5: Number(a5.remaining_pct),
+      rem7: Number(a7.remaining_pct),
+      step5: Number(a5.precision_step || 1),
+      step7: Number(a7.precision_step || 1),
+    });
+  }
+  matched.sort((a, b) => a.ts - b.ts);
+
+  // Group by identical (ck5, ck7), split on rebounds, and telescope first -> last per monotonic run.
+  const groups = new Map();
+  for (const pt of matched) {
+    const gKey = `${pt.ck5}||${pt.ck7}`;
+    if (!groups.has(gKey)) groups.set(gKey, []);
+    groups.get(gKey).push(pt);
+  }
+
+  const pairs = [];
+  let sumD5 = 0;
+  let sumD7 = 0;
+
+  for (const pts of groups.values()) {
+    if (pts.length < 2) continue;
+    // Split into monotonic runs if either window rebounded unexpectedly
+    const runs = [[pts[0]]];
+    for (let k = 1; k < pts.length; k++) {
+      const prev = pts[k - 1];
+      const cur = pts[k];
+      const reb5 = Math.max(2.0, 2 * Math.max(prev.step5, cur.step5));
+      const reb7 = Math.max(2.0, 2 * Math.max(prev.step7, cur.step7));
+      if (cur.rem5 > prev.rem5 + reb5 || cur.rem7 > prev.rem7 + reb7) {
+        runs.push([cur]);
+      } else {
+        runs[runs.length - 1].push(cur);
+      }
+    }
+
+    for (const run of runs) {
+      if (run.length < 2) continue;
+      const first = run[0];
+      const last = run[run.length - 1];
+      const d5 = (first.rem5 - last.rem5) / 100;
+      const d7 = (first.rem7 - last.rem7) / 100;
+      const q5 = Math.max(first.step5, last.step5) / 100;
+      const q7 = Math.max(first.step7, last.step7) / 100;
+      if (d5 < Math.max(2 * q5, 0.005) || d7 < Math.max(1.5 * q7, 0.001)) continue;
+      const r = d7 / d5;
+      if (!Number.isFinite(r) || r < MIN_5H_7D_RATIO || r > MAX_5H_7D_RATIO) continue;
+      pairs.push({
+        startAt: first.ts,
+        endAt: last.ts,
+        delta5hPct: Number((d5 * 100).toFixed(2)),
+        delta7dPct: Number((d7 * 100).toFixed(2)),
+        ratio: Math.round(r * 10000) / 10000,
+      });
+      sumD5 += d5;
+      sumD7 += d7;
+    }
+  }
+
+  let observedRatio = null;
+  if (pairs.length > 0 && sumD5 > 0 && sumD7 > 0) {
+    const pooled = sumD7 / sumD5;
+    if (Number.isFinite(pooled) && pooled >= MIN_5H_7D_RATIO && pooled <= MAX_5H_7D_RATIO) {
+      observedRatio = Math.round(pooled * 10000) / 10000;
+    }
+  }
+
+  let confidence = 'none';
+  if (observedRatio != null) {
+    if (pairs.length >= 2 && sumD5 >= 0.1) confidence = 'high';
+    else if (sumD5 >= 0.03) confidence = 'medium';
+    else confidence = 'low';
+  }
+
+  const ratio = cleanManual ?? observedRatio;
+  const source = cleanManual != null ? 'manual' : observedRatio != null ? 'observed' : 'none';
+
+  return {
+    ratio,
+    observedRatio,
+    manualRatio: cleanManual,
+    source,
+    pairCount: pairs.length,
+    sumDelta5hPct: Number((sumD5 * 100).toFixed(2)),
+    sumDelta7dPct: Number((sumD7 * 100).toFixed(2)),
+    confidence,
+    pairs,
+  };
+}
+
+/**
+ * Link a pool's 7d and 5h summaries using the cross-window ratio r = P_5h / P_7d,
+ * reusing 7d calibrated M/C/O weights to project 5h real-time remaining budget
+ * and identifying which window (5h vs 7d) is currently the binding constraint.
+ */
+export function linkPool5hAnd7d(
+  sum7d,
+  sum5h,
+  {
+    rows5h = [],
+    rows7d = [],
+    cacheDb = null,
+    pricingState = null,
+    turnsFn = null,
+    manualRatio = null,
+    accountId = 'all',
+    nowMs = Date.now(),
+  } = {}
+) {
+  if (!sum7d || !sum5h) return null;
+  const pool = sum7d.pool;
+  const rInfo = compute5hTo7dRatio(rows5h, rows7d, {
+    cycles5h: sum5h.cycles || [],
+    cycles7d: sum7d.cycles || [],
+    manualRatio,
+  });
+
+  const est7dEquiv = !sum7d.cycleExpired
+    ? sum7d.estimation?.estimatedPoolUsd ?? null
+    : sum7d.previousCycleEstimation?.estimatedPoolUsd ?? null;
+  const activeCalib7d =
+    !sum7d.cycleExpired && !sum7d.estimation?.originBootstrap
+      ? sum7d.estimation?.calibration || null
+      : null;
+  const activeSub7d = activeCalib7d?.subsets?.[activeCalib7d?.activeSubset || 'base'] || null;
+  const est7dAnchor =
+    activeSub7d?.anchorPoolUsd != null && activeSub7d.anchorPoolUsd > 0
+      ? activeSub7d.anchorPoolUsd
+      : est7dEquiv;
+
+  let effectiveRatio = rInfo.ratio;
+  let source = rInfo.source;
+  let independentRatio = null;
+  const est5hOwn = !sum5h.cycleExpired
+    ? sum5h.estimation?.estimatedPoolUsd ?? null
+    : sum5h.previousCycleEstimation?.estimatedPoolUsd ?? null;
+
+  if (est7dEquiv != null && est7dEquiv > 0 && est5hOwn != null && est5hOwn > 0) {
+    const ind = est5hOwn / est7dEquiv;
+    if (Number.isFinite(ind) && ind >= MIN_5H_7D_RATIO && ind <= MAX_5H_7D_RATIO) {
+      independentRatio = Math.round(ind * 10000) / 10000;
+      if (effectiveRatio == null) {
+        effectiveRatio = independentRatio;
+        source = 'independent';
+      }
+    }
+  }
+
+  const derived5hPoolUsd =
+    effectiveRatio != null && est7dEquiv != null && est7dEquiv > 0
+      ? Math.round(effectiveRatio * est7dEquiv * 100) / 100
+      : null;
+  const derived5hAnchorPoolUsd =
+    effectiveRatio != null && est7dAnchor != null && est7dAnchor > 0
+      ? effectiveRatio * est7dAnchor
+      : null;
+
+  const getTurns =
+    turnsFn ||
+    (cacheDb ? (p, s, e) => getPoolTurnsInInterval(cacheDb, p, s, e, accountId) : null);
+
+  let used7dWeights = false;
+
+  // Enhance 5h real-time projection using derived5hPoolUsd + 7d calibrated M/C/O weights
+  if (derived5hPoolUsd != null && derived5hAnchorPoolUsd != null && derived5hAnchorPoolUsd > 0) {
+    const has7dDerivedBasis = source === 'manual' || source === 'observed';
+    if (!sum5h.cycleExpired && sum5h.latestAnchor != null) {
+      const shouldAdopt =
+        source === 'manual' ||
+        (has7dDerivedBasis &&
+          (sum5h.estimation?.status !== 'ok' || Boolean(sum5h.estimation?.originBootstrap)));
+      if (shouldAdopt) {
+        const latestCap = Number(sum5h.latestAnchor.capturedAt ?? sum5h.latestAnchor.captured_at ?? 0);
+        const endMs =
+          sum5h.cycleResetHi != null && nowMs > sum5h.cycleResetHi ? sum5h.cycleResetHi : nowMs;
+        let tailWeighted = sum5h.spendSinceLastUsd || 0;
+        if (endMs > latestCap && getTurns && activeCalib7d) {
+          const tailTurns = getTurns(pool, latestCap, endMs) || [];
+          const evalRes = evaluateCalibrationWeightedSpend(tailTurns, pricingState, activeCalib7d);
+          tailWeighted = evalRes.weightedUsd;
+          used7dWeights = Boolean(evalRes.usedWeights);
+        }
+        const baseRem = Number(sum5h.latestAnchor.remainingPct ?? sum5h.latestAnchor.remaining_pct ?? 0);
+        const projRem = Math.max(
+          0,
+          Math.min(100, baseRem - (tailWeighted / derived5hAnchorPoolUsd) * 100)
+        );
+        const roundedProj = Math.round(projRem * 100) / 100;
+        sum5h.projectedRemainingPct = roundedProj;
+        if (!sum5h.estimation) sum5h.estimation = emptyEstimation();
+        sum5h.estimation.estimatedPoolUsd = derived5hPoolUsd;
+        sum5h.estimation.impliedRemainingUsd = derived5hPoolUsd * (roundedProj / 100);
+        sum5h.estimation.derivedFrom7d = true;
+        sum5h.estimation.originBootstrap = false;
+        const ci7Low = !sum7d.cycleExpired ? sum7d.estimation?.ciLowUsd : null;
+        const ci7High = !sum7d.cycleExpired ? sum7d.estimation?.ciHighUsd : null;
+        sum5h.estimation.ciLowUsd =
+          ci7Low != null && Number.isFinite(ci7Low) ? Math.round(effectiveRatio * ci7Low * 100) / 100 : null;
+        sum5h.estimation.ciHighUsd =
+          ci7High != null && Number.isFinite(ci7High) ? Math.round(effectiveRatio * ci7High * 100) / 100 : null;
+        sum5h.estimation.status =
+          !sum7d.cycleExpired &&
+          sum7d.estimation?.status === 'ok' &&
+          (source === 'manual' || rInfo.confidence !== 'low')
+            ? 'ok'
+            : 'low_confidence';
+
+        // Refresh 5h pace ratio using the newly projected remaining %
+        const winMs5h = WINDOW_DURATION_MS['5h'];
+        if (
+          sum5h.cycleResetAt != null &&
+          sum5h.cycleResetAt > nowMs &&
+          sum5h.cycleWindowStart != null
+        ) {
+          const remMs = sum5h.cycleResetAt - nowMs;
+          if (remMs <= winMs5h + HOUR_MS) {
+            const elapsedFrac = Math.max(0.01, Math.min(1, (nowMs - sum5h.cycleWindowStart) / winMs5h));
+            const usedFrac = Math.max(0, Math.min(1, (100 - roundedProj) / 100));
+            sum5h.evenUsePaceRatio = usedFrac / elapsedFrac;
+          }
+        }
+      }
+    } else if (
+      sum5h.cycleExpired &&
+      has7dDerivedBasis &&
+      sum5h.cycleSpendUsd > 0 &&
+      sum5h.cycleWindowStart != null
+    ) {
+      // Expired 5h cycle with new inferred spend: project from 100% start using 7d weights + ratio
+      let cycleWeighted = sum5h.cycleSpendUsd;
+      if (getTurns && activeCalib7d) {
+        const startBound = sum5h.cycleInferred ? sum5h.cycleWindowStart - 1 : sum5h.cycleWindowStart;
+        const winTurns = getTurns(pool, startBound, nowMs) || [];
+        const evalRes = evaluateCalibrationWeightedSpend(winTurns, pricingState, activeCalib7d);
+        cycleWeighted = evalRes.weightedUsd;
+        used7dWeights = Boolean(evalRes.usedWeights);
+      }
+      const projRem = Math.max(
+        0,
+        Math.min(100, 100 - (cycleWeighted / derived5hAnchorPoolUsd) * 100)
+      );
+      const roundedProj = Math.round(projRem * 100) / 100;
+      sum5h.projectedRemainingPct = roundedProj;
+      if (!sum5h.estimation) sum5h.estimation = emptyEstimation();
+      sum5h.estimation.estimatedPoolUsd = derived5hPoolUsd;
+      sum5h.estimation.impliedRemainingUsd = derived5hPoolUsd * (roundedProj / 100);
+      sum5h.estimation.derivedFrom7d = true;
+      sum5h.estimation.originBootstrap = false;
+      sum5h.estimation.ciLowUsd = null;
+      sum5h.estimation.ciHighUsd = null;
+      sum5h.estimation.status =
+        !sum7d.cycleExpired &&
+        sum7d.estimation?.status === 'ok' &&
+        (source === 'manual' || rInfo.confidence !== 'low')
+          ? 'ok'
+          : 'low_confidence';
+      const winMs5h = WINDOW_DURATION_MS['5h'];
+      if (
+        sum5h.cycleResetAt != null &&
+        sum5h.cycleResetAt > nowMs &&
+        sum5h.cycleWindowStart != null
+      ) {
+        const remMs = sum5h.cycleResetAt - nowMs;
+        if (remMs <= winMs5h + HOUR_MS) {
+          const elapsedFrac = Math.max(0.01, Math.min(1, (nowMs - sum5h.cycleWindowStart) / winMs5h));
+          const usedFrac = Math.max(0, Math.min(1, (100 - roundedProj) / 100));
+          sum5h.evenUsePaceRatio = usedFrac / elapsedFrac;
+        }
+      }
+    }
+  }
+
+  // Determine binding constraint (limitingWindow: '5h' | '7d' | 'balanced' | null)
+  let limitingWindow = null;
+  const has5hActive =
+    (!sum5h.cycleExpired && sum5h.latestAnchor != null) ||
+    (sum5h.cycleExpired && sum5h.projectedRemainingPct != null);
+  const has7dActive = !sum7d.cycleExpired && sum7d.latestAnchor != null;
+  if (has5hActive && has7dActive) {
+    const rem5hPct =
+      sum5h.projectedRemainingPct ?? sum5h.latestAnchor?.remainingPct ?? null;
+    const rem7dPct =
+      sum7d.projectedRemainingPct ?? sum7d.latestAnchor?.remainingPct ?? null;
+    const rem5hUsd = sum5h.estimation?.impliedRemainingUsd ?? null;
+    const rem7dUsd = sum7d.estimation?.impliedRemainingUsd ?? null;
+
+    if (rem5hUsd != null && rem7dUsd != null && (rem5hUsd > 0 || rem7dUsd > 0)) {
+      if (rem5hUsd < rem7dUsd * 0.85) limitingWindow = '5h';
+      else if (rem7dUsd < rem5hUsd * 0.85) limitingWindow = '7d';
+      else limitingWindow = 'balanced';
+    } else if (rem5hPct != null && rem7dPct != null) {
+      if (rem5hPct <= 30 && rem5hPct + 10 < rem7dPct) limitingWindow = '5h';
+      else if (rem7dPct <= 30 && rem7dPct + 10 < rem5hPct) limitingWindow = '7d';
+      else limitingWindow = 'balanced';
+    }
+  }
+
+  const coupling = {
+    ratio: effectiveRatio,
+    observedRatio: rInfo.observedRatio,
+    independentRatio,
+    manualRatio: rInfo.manualRatio,
+    source,
+    pairCount: rInfo.pairCount,
+    sumDelta5hPct: rInfo.sumDelta5hPct,
+    sumDelta7dPct: rInfo.sumDelta7dPct,
+    confidence: rInfo.confidence,
+    derived5hPoolUsd,
+    used7dWeights,
+    limitingWindow,
+  };
+
+  sum7d.coupling = coupling;
+  sum5h.coupling = coupling;
+  return coupling;
+}
+
 export function getQuotaStatus(
   cacheDb,
   pricingState,
@@ -1731,6 +2116,7 @@ export function getQuotaStatus(
     windowType = null,
     anchorModel = null,
     quotaAnchorsByPool = null,
+    quota5hRatioByPool = null,
     quotaCalibMode = 'auto',
     quotaManualFactors = null,
     forceSubset = null,
@@ -1789,6 +2175,11 @@ export function getQuotaStatus(
         quotaAnchorsByPool?.[`${targetAccountId}:${p}`] ||
         quotaAnchorsByPool?.[p] ||
         null;
+      const manualRatio =
+        quota5hRatioByPool?.[`${targetAccountId}:${p}`] ??
+        quota5hRatioByPool?.[p] ??
+        null;
+      const byWin = new Map();
       for (const w of windows) {
         const list = grouped.get(`${p}|${w}`) || [];
         const summary = computeSummaryForPair(cacheDb, pricingState, p, w, list, nowMs, {
@@ -1799,6 +2190,7 @@ export function getQuotaStatus(
           forceLevel,
           accountId: turnAccFilter,
         });
+        byWin.set(w, summary);
         summaries.push(summary);
         for (const a of summary.currentCycleAnchors || []) {
           if (a.id != null) formattedAnchorById.set(a.id, a);
@@ -1806,6 +2198,17 @@ export function getQuotaStatus(
         for (const a of summary.olderCycleAnchors || []) {
           if (a.id != null && !formattedAnchorById.has(a.id)) formattedAnchorById.set(a.id, a);
         }
+      }
+      if (byWin.has('7d') && byWin.has('5h')) {
+        linkPool5hAnd7d(byWin.get('7d'), byWin.get('5h'), {
+          rows5h: grouped.get(`${p}|5h`) || [],
+          rows7d: grouped.get(`${p}|7d`) || [],
+          cacheDb,
+          pricingState,
+          manualRatio,
+          accountId: turnAccFilter,
+          nowMs,
+        });
       }
     }
 

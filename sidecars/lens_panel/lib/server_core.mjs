@@ -96,6 +96,15 @@ function migrateRawDiskConfig(raw) {
     out.obsGapBreakpointsSec = [...DEFAULT_GAP_BREAKPOINTS_SEC];
   }
   out.obsGapBreakpointsVersion = 2;
+  if (
+    Number(out.autoQuotaInclude5hVersion || 0) < 2 &&
+    out.autoQuota &&
+    typeof out.autoQuota === 'object' &&
+    out.autoQuota.include5h === false
+  ) {
+    out.autoQuota = { ...out.autoQuota, include5h: true };
+  }
+  out.autoQuotaInclude5hVersion = 2;
   return out;
 }
 
@@ -147,12 +156,14 @@ export const DEFAULT_CONFIG = {
   quotaDisplayMode: 'remaining',
   tpsAggMode: 'weighted',
   quotaAnchorsByPool: {},
+  quota5hRatioByPool: {},
   quotaCalibMode: 'auto',
   quotaManualFactors: { M: false, C: false, O: false },
   obsMatrixPrimary: 'weightedHit',
   obsMatrixSubMetrics: ['keepRate', 'avgCost'],
   obsGapBreakpointsSec: [...DEFAULT_GAP_BREAKPOINTS_SEC],
   obsGapBreakpointsVersion: 2,
+  autoQuotaInclude5hVersion: 2,
   updateMode: 'auto',
   dismissedUpdateVersion: '',
   defaultRange: '7d',
@@ -178,6 +189,31 @@ function sanitizeQuotaAnchorsByPool(baseMap, patchMap) {
         delete out[k];
       } else if (typeof v === 'string' && v.trim()) {
         out[k] = v.trim();
+      }
+    }
+  }
+  return out;
+}
+
+function sanitizeQuota5hRatioByPool(baseMap, patchMap) {
+  const out = {};
+  const addValid = (k, v) => {
+    if (typeof v === 'boolean' || v === null || v === undefined || v === '') return;
+    const n = Number(v);
+    if (POOL_ANCHOR_KEY_RE.test(k) && Number.isFinite(n) && n >= 0.01 && n <= 1.0) {
+      out[k] = Math.round(n * 10000) / 10000;
+    }
+  };
+  if (baseMap && typeof baseMap === 'object') {
+    for (const [k, v] of Object.entries(baseMap)) addValid(k, v);
+  }
+  if (patchMap && typeof patchMap === 'object') {
+    for (const [k, v] of Object.entries(patchMap)) {
+      if (!POOL_ANCHOR_KEY_RE.test(k)) continue;
+      if (v === null || v === undefined || v === '') {
+        delete out[k];
+      } else {
+        addValid(k, v);
       }
     }
   }
@@ -295,6 +331,7 @@ export function deepMergeConfig(base, patch) {
         ? patch.tpsAggMode
         : base.tpsAggMode || 'weighted',
     quotaAnchorsByPool: sanitizeQuotaAnchorsByPool(base.quotaAnchorsByPool, patch.quotaAnchorsByPool),
+    quota5hRatioByPool: sanitizeQuota5hRatioByPool(base.quota5hRatioByPool, patch.quota5hRatioByPool),
     quotaCalibMode: calib.quotaCalibMode,
     quotaManualFactors: calib.quotaManualFactors,
     obsMatrixPrimary: obsMatrix.obsMatrixPrimary,
@@ -303,6 +340,7 @@ export function deepMergeConfig(base, patch) {
       ? sanitizeGapBreakpointsSec(patch.obsGapBreakpointsSec)
       : sanitizeGapBreakpointsSec(base.obsGapBreakpointsSec),
     obsGapBreakpointsVersion: 2,
+    autoQuotaInclude5hVersion: 2,
     updateMode:
       typeof patch.updateMode === 'string' && UPDATE_MODES.has(patch.updateMode)
         ? patch.updateMode
@@ -851,6 +889,7 @@ export function createLensRuntime({
             ? data.anchorModel.trim()
             : null,
         quotaAnchorsByPool: config.quotaAnchorsByPool || {},
+        quota5hRatioByPool: config.quota5hRatioByPool || {},
         quotaCalibMode: data?.quotaCalibMode || config.quotaCalibMode || 'auto',
         quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
         forceSubset: data?.forceSubset || null,
@@ -903,6 +942,7 @@ export function createLensRuntime({
           pool: null,
           windowType: null,
           quotaAnchorsByPool: config.quotaAnchorsByPool || {},
+          quota5hRatioByPool: config.quota5hRatioByPool || {},
           quotaCalibMode: config.quotaCalibMode || 'auto',
           quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
           accountId: viewAcc,
@@ -933,6 +973,7 @@ export function createLensRuntime({
               pool: null,
               windowType: null,
               quotaAnchorsByPool: config.quotaAnchorsByPool || {},
+              quota5hRatioByPool: config.quota5hRatioByPool || {},
               quotaCalibMode: config.quotaCalibMode || 'auto',
               quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
               accountId: viewAcc,
@@ -958,6 +999,7 @@ export function createLensRuntime({
             pool: null,
             windowType: null,
             quotaAnchorsByPool: config.quotaAnchorsByPool || {},
+            quota5hRatioByPool: config.quota5hRatioByPool || {},
             quotaCalibMode: config.quotaCalibMode || 'auto',
             quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
             accountId: viewAcc,
@@ -981,6 +1023,7 @@ export function createLensRuntime({
             pool: null,
             windowType: null,
             quotaAnchorsByPool: config.quotaAnchorsByPool || {},
+            quota5hRatioByPool: config.quota5hRatioByPool || {},
             quotaCalibMode: config.quotaCalibMode || 'auto',
             quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
             accountId: viewAcc,

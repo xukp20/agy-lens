@@ -50,21 +50,21 @@ function insertSyntheticTurn(db, { convId = 'conv-1', completedAtMs, inputTokens
   );
 }
 
-test('sanitizeAutoQuotaConfig clamps ranges and defaults to disabled', () => {
+test('sanitizeAutoQuotaConfig clamps ranges and defaults to disabled with include5h enabled', () => {
   const def = sanitizeAutoQuotaConfig();
   assert.equal(def.enabled, false);
   assert.equal(def.provider, 'agy_cli');
   assert.equal(def.intervalMinutes, 120);
   assert.equal(def.minTurns, 20);
   assert.equal(def.minSpendUsd, 3.0);
-  assert.equal(def.include5h, false);
+  assert.equal(def.include5h, true);
 
   const clamped = sanitizeAutoQuotaConfig(def, {
     enabled: true,
     intervalMinutes: 5,
     minTurns: -10,
     minSpendUsd: 25000,
-    include5h: true,
+    include5h: false,
     accountMode: 'fixed',
     accountId: 'acc_123',
   });
@@ -72,7 +72,7 @@ test('sanitizeAutoQuotaConfig clamps ranges and defaults to disabled', () => {
   assert.equal(clamped.intervalMinutes, 15);
   assert.equal(clamped.minTurns, 0);
   assert.equal(clamped.minSpendUsd, 10000);
-  assert.equal(clamped.include5h, true);
+  assert.equal(clamped.include5h, false);
   assert.equal(clamped.accountMode, 'fixed');
   assert.equal(clamped.accountId, 'acc_123');
 });
@@ -366,10 +366,25 @@ test('applyParsedQuotaBuckets records 7d only by default, protects precision, de
       ],
     };
 
-    // Default include5h=false inserts only 7d buckets
+    // Explicit include5h=false inserts only 7d buckets
     const res1 = applyParsedQuotaBuckets(db, pricing, { enabled: true, include5h: false }, parsed, { nowMs: t0 });
     assert.equal(res1.inserted.length, 2);
     assert.ok(res1.inserted.every((x) => x.windowType === '7d'));
+
+    // Default include5h=true records active 5h bucket but skips idle 100% 5h bucket without resetAt
+    const parsedWith5h = {
+      ok: true,
+      email: '',
+      buckets: [
+        ...parsed.buckets,
+        { pool: '3p', windowType: '5h', remainingPct: 100, precisionStep: 0.01, resetAt: null, resetPrecisionMs: null },
+      ],
+    };
+    const res5h = applyParsedQuotaBuckets(db, pricing, { enabled: true }, parsedWith5h, { nowMs: t0 + 500 });
+    assert.equal(res5h.inserted.length, 1);
+    assert.equal(res5h.inserted[0].pool, 'gemini');
+    assert.equal(res5h.inserted[0].windowType, '5h');
+    assert.ok(res5h.skipped.some((s) => s.pool === '3p' && s.windowType === '5h' && s.reason === 'idle_5h_full'));
 
     // Check anchorSource and manual reset priority at equal precision (1000ms)
     const status = getQuotaStatus(db, pricing, {}, t0 + 1000);

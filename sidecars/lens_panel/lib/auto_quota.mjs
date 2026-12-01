@@ -42,7 +42,7 @@ export const DEFAULT_AUTO_QUOTA_CONFIG = {
   intervalMinutes: 120,
   minTurns: 20,
   minSpendUsd: 3,
-  include5h: false,
+  include5h: true,
   accountMode: 'timeline', // 'timeline' | 'fixed'
   accountId: '',
 };
@@ -1059,6 +1059,21 @@ export function applyParsedQuotaBuckets(
 
   for (const bucket of parsed.buckets || []) {
     if (!allowedWindows.has(bucket.windowType)) continue;
+
+    // Guard 0: Skip unstarted 5h windows reporting 100% with no resetAt timestamp.
+    if (
+      bucket.windowType === '5h' &&
+      bucket.remainingPct >= 99.995 &&
+      bucket.resetAt == null
+    ) {
+      skipped.push({
+        pool: bucket.pool,
+        windowType: bucket.windowType,
+        remainingPct: bucket.remainingPct,
+        reason: 'idle_5h_full',
+      });
+      continue;
+    }
 
     const sum = summaryMap.get(`${bucket.pool}|${bucket.windowType}`) || null;
     const activeAnchors = Array.isArray(sum?.currentCycleAnchors) ? sum.currentCycleAnchors : [];

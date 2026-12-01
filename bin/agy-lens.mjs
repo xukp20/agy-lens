@@ -225,25 +225,33 @@ async function runStatus(argv) {
       accountId,
     });
     const quota = getQuotaStatus(runtime.cacheDb, pricingState, {
-      windowType: '7d',
+      windowType: null,
       quotaAnchorsByPool: cfg.quotaAnchorsByPool || {},
+      quota5hRatioByPool: cfg.quota5hRatioByPool || {},
       quotaCalibMode: cfg.quotaCalibMode || 'auto',
       quotaManualFactors: cfg.quotaManualFactors || { M: false, C: false, O: false },
       accountId,
     });
 
     const sumTurns = (mc) => (mc?.models || []).reduce((acc, m) => acc + Number(m.turns || 0), 0);
-    const mapQuotaSummaries = (sums) =>
-      sums.map((s) => ({
-        pool: s.pool,
-        cycleState: s.cycleState,
-        cycleExpired: s.cycleExpired,
-        cycleSpendUsd: s.cycleSpendUsd,
-        remainingPct: s.cycleExpired ? null : (s.projectedRemainingPct ?? s.latestAnchor?.remainingPct ?? null),
-        estimatedPoolUsd: s.cycleExpired
-          ? s.previousCycleEstimation?.estimatedPoolUsd ?? null
-          : s.estimation?.estimatedPoolUsd ?? null,
-      }));
+    const mapQuotaSummaries = (sums, win) =>
+      sums
+        .filter((s) => s.windowType === win)
+        .map((s) => ({
+          pool: s.pool,
+          windowType: s.windowType,
+          cycleState: s.cycleState,
+          cycleExpired: s.cycleExpired,
+          cycleSpendUsd: s.cycleSpendUsd,
+          cycleResetAt: s.cycleResetAt ?? null,
+          remainingPct: s.cycleExpired ? null : (s.projectedRemainingPct ?? s.latestAnchor?.remainingPct ?? null),
+          projectedRemainingPct: s.projectedRemainingPct ?? null,
+          estimatedPoolUsd: s.cycleExpired
+            ? (s.estimation?.derivedFrom7d ? s.estimation?.estimatedPoolUsd : s.previousCycleEstimation?.estimatedPoolUsd) ?? null
+            : s.estimation?.estimatedPoolUsd ?? null,
+          ratioTo7d: win === '5h' ? (s.coupling?.ratio ?? null) : undefined,
+          limitingWindow: s.coupling?.limitingWindow ?? null,
+        }));
 
     const payload = {
       version: runtime.runningVersion,
@@ -259,12 +267,14 @@ async function runStatus(argv) {
         cacheSavedUsd: week.modelCost?.cacheSavedUsd || 0,
         turns: sumTurns(week.modelCost),
       },
-      quota7d: mapQuotaSummaries(quota.summaries),
+      quota7d: mapQuotaSummaries(quota.summaries, '7d'),
+      quota5h: mapQuotaSummaries(quota.summaries, '5h'),
       quota7dByAccount: Array.isArray(quota.byAccount)
         ? quota.byAccount.map((entry) => ({
             accountId: entry.account.id,
             accountName: entry.account.name,
-            quota7d: mapQuotaSummaries(entry.summaries),
+            quota7d: mapQuotaSummaries(entry.summaries, '7d'),
+            quota5h: mapQuotaSummaries(entry.summaries, '5h'),
           }))
         : undefined,
     };
@@ -273,6 +283,50 @@ async function runStatus(argv) {
       process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
       return;
     }
+
+    const fmtClock = (ms) => {
+      if (!ms || !Number.isFinite(ms)) return '';
+      const d = new Date(ms);
+      const pad = (x) => String(x).padStart(2, '0');
+      return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    };
+    const fmtPool5hTail = (q5) => {
+      if (!q5 || q5.cycleState === 'no_data') return '';
+      const effPct = q5.remainingPct ?? q5.projectedRemainingPct;
+      const pctPart =
+        effPct != null
+          ? `${effPct.toFixed(1)}% left`
+          : q5.cycleState === 'awaiting_activity'
+            ? 'ready (100%)'
+            : q5.cycleExpired
+              ? `new cycle (${fmtUsd(q5.cycleSpendUsd)} spent)`
+              : '—';
+      const resetPart = q5.cycleResetAt ? ` reset ${fmtClock(q5.cycleResetAt)}` : '';
+      return ` | 5h: ${pctPart}${resetPart}`;
+    };
+    const printPoolLines = (q7List, q5List, indent) => {
+      const q5Map = new Map((q5List || []).map((x) => [x.pool, x]));
+      const poolsSeen = new Set();
+      for (const q of q7List || []) {
+        const q5 = q5Map.get(q.pool);
+        if (q.cycleState === 'no_data' && (!q5 || q5.cycleState === 'no_data')) continue;
+        poolsSeen.add(q.pool);
+        const pctStr = q.cycleState === 'no_data'
+          ? 'no 7d snapshot'
+          : q.remainingPct != null
+            ? `${q.remainingPct.toFixed(1)}% left`
+            : q.cycleExpired
+              ? 'new cycle (no snapshot)'
+              : '—';
+        const estStr = q.estimatedPoolUsd != null ? ` · est ~${fmtUsd(q.estimatedPoolUsd)}` : '';
+        const tail5h = fmtPool5hTail(q5);
+        process.stdout.write(`${indent}7d ${q.pool.padEnd(6)}: ${pctStr} · cycle spent ${fmtUsd(q.cycleSpendUsd)}${estStr}${tail5h}\n`);
+      }
+      for (const q5 of q5List || []) {
+        if (poolsSeen.has(q5.pool) || q5.cycleState === 'no_data') continue;
+        process.stdout.write(`${indent}5h ${q5.pool.padEnd(6)}: ${fmtPool5hTail(q5).replace(/^ \| 5h: /, '')}\n`);
+      }
+    };
 
     const accSuffix = accountId !== 'all' ? ` · account=${accountLabel}` : '';
     process.stdout.write(`AGY Lens v${payload.version} (${sources.join('+') || 'none'}${accSuffix})\n`);
@@ -284,22 +338,15 @@ async function runStatus(argv) {
     );
     if (Array.isArray(payload.quota7dByAccount)) {
       for (const accEntry of payload.quota7dByAccount) {
-        const activePools = accEntry.quota7d.filter((q) => q.cycleState !== 'no_data');
-        if (activePools.length === 0) continue;
+        const hasAny =
+          accEntry.quota7d.some((q) => q.cycleState !== 'no_data') ||
+          accEntry.quota5h.some((q) => q.cycleState !== 'no_data');
+        if (!hasAny) continue;
         process.stdout.write(`  [Account: ${accEntry.accountName}]\n`);
-        for (const q of activePools) {
-          const pctStr = q.remainingPct != null ? `${q.remainingPct.toFixed(1)}% left` : q.cycleExpired ? 'new cycle (no snapshot)' : '—';
-          const estStr = q.estimatedPoolUsd != null ? ` · est ~${fmtUsd(q.estimatedPoolUsd)}` : '';
-          process.stdout.write(`    7d ${q.pool.padEnd(6)}: ${pctStr} · cycle spent ${fmtUsd(q.cycleSpendUsd)}${estStr}\n`);
-        }
+        printPoolLines(accEntry.quota7d, accEntry.quota5h, '    ');
       }
     } else {
-      for (const q of payload.quota7d) {
-        if (q.cycleState === 'no_data') continue;
-        const pctStr = q.remainingPct != null ? `${q.remainingPct.toFixed(1)}% left` : q.cycleExpired ? 'new cycle (no snapshot)' : '—';
-        const estStr = q.estimatedPoolUsd != null ? ` · est ~${fmtUsd(q.estimatedPoolUsd)}` : '';
-        process.stdout.write(`  7d ${q.pool.padEnd(6)}: ${pctStr} · cycle spent ${fmtUsd(q.cycleSpendUsd)}${estStr}\n`);
-      }
+      printPoolLines(payload.quota7d, payload.quota5h, '  ');
     }
   } finally {
     runtime.close();

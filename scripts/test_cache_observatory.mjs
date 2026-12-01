@@ -303,6 +303,16 @@ test('legacy config migrates 90d defaultRange and [10,60,300,600,3600] breakpoin
       rt.saveConfig({ obsGapBreakpointsSec: [10, 60, 300, 600, 3600] });
       const reloaded = rt.loadConfig();
       assert.deepEqual(reloaded.obsGapBreakpointsSec, [10, 60, 300, 600, 3600]);
+
+      // Boolean values must be ignored in quota5hRatioByPool
+      rt.saveConfig({ quota5hRatioByPool: { gemini: true, '3p': 0.2 } });
+      const afterRatio = rt.loadConfig();
+      assert.equal(afterRatio.quota5hRatioByPool.gemini, undefined);
+      assert.equal(afterRatio.quota5hRatioByPool['3p'], 0.2);
+
+      // Explicit user turning include5h off stays false after v2 migration
+      rt.saveConfig({ autoQuota: { include5h: false } });
+      assert.equal(rt.loadConfig().autoQuota.include5h, false);
     } finally {
       rt.close();
     }

@@ -14,15 +14,17 @@ import vm from 'node:vm';
 import {
   addQuotaAnchor,
   buildCycleDescriptors,
+  compute5hTo7dRatio,
   computeSummaryForPair,
   deleteQuotaAnchor,
   getQuotaStatus,
+  linkPool5hAnd7d,
   segmentCycles,
   updateQuotaAnchor,
   WINDOW_DURATION_MS,
 } from '../sidecars/lens_panel/lib/quota.mjs';
-import { loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
-import { calibrateQuotaCycle, studentTCrit95 } from '../sidecars/lens_panel/lib/quota_calibrator.mjs';
+import { calculateTurnCost, loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
+import { calibrateQuotaCycle, evaluateCalibrationWeightedSpend, studentTCrit95 } from '../sidecars/lens_panel/lib/quota_calibrator.mjs';
 import { openTelemetryCacheDb } from '../sidecars/lens_panel/lib/indexer.mjs';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1020,6 +1022,121 @@ test('v1.11.2: official early reset within W/2 splits cleanly into disjoint cycl
   assert.equal(descsC[1].resetConflict, false);
   assert.deepEqual(descsC[0].anchors.map((a) => a.id), [201, 202]);
   assert.deepEqual(descsC[1].anchors.map((a) => a.id), [203, 204]);
+});
+
+test('5h/7d cross-window coupling computes pricing-free ratio, projects 5h via 7d weights, and detects limiting window', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-5h7d-'));
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    const pricing = loadPricingState(dir);
+    const t0 = Date.parse('2026-12-01T00:00:00Z');
+    const reset7d = t0 + W7D;
+
+    // Seed turns so 7d pool is cleanly calibrated at ~$100 ($1 per 1% of 7d)
+    // True 5h pool = $20 (ratio r = 0.20, so 1% of 7d = 5% of 5h).
+    const insertTurn = db.prepare(`
+      INSERT INTO turns (
+        conversation_id, step_idx, source, created_at_ms, completed_at_ms,
+        canonical_model_id, display_name, pool, uncached_in, cache_read, cache_create,
+        thinking_out, visible_out, total_out
+      ) VALUES (?, ?, 'cli', ?, ?, 'gemini-4-neon', 'Gemini 4 Neon', 'gemini', ?, 0, 0, 0, 0, 0)
+    `);
+    // Determine exact tokens needed for $1 on gemini-4-neon (uncached_in)
+    const per1M = calculateTurnCost(
+      { canonical_model_id: 'gemini-4-neon', uncached_in: 1_000_000, cache_read: 0, cache_create: 0, total_out: 0 },
+      pricing
+    ).costUsd;
+    const tokensPerDollar = Math.round(1_000_000 / (per1M || 2.0));
+
+    // Cycle 1 of 5h: [t0, t0 + 5h], spend $8 between t0+1h and t0+3h (7d drops 8%, 5h drops 40%)
+    const c1Start = t0 + 1 * HOUR;
+    const c1End = t0 + 3 * HOUR;
+    const c1Reset5h = t0 + 5 * HOUR;
+    insertTurn.run('conv-a', 1, c1Start + 10 * MIN, c1Start + 11 * MIN, 8 * tokensPerDollar);
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '7d', remainingPct: 100.0, capturedAt: c1Start, resetAt: reset7d }, c1Start);
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '5h', remainingPct: 100.0, capturedAt: c1Start + 2000, resetAt: c1Reset5h }, c1Start + 2000);
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '7d', remainingPct: 92.0, capturedAt: c1End, resetAt: reset7d }, c1End);
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '5h', remainingPct: 60.0, capturedAt: c1End + 1000, resetAt: c1Reset5h }, c1End + 1000);
+
+    // Cycle 2 of 5h (active): [t0 + 10h, t0 + 15h]
+    const c2Start = t0 + 10 * HOUR;
+    const c2Mid = t0 + 12 * HOUR;
+    const c2Reset5h = t0 + 15 * HOUR;
+    // Spend $6 between c2Start and c2Mid -> 7d drops 6% (92 -> 86), 5h drops 30% (100 -> 70)
+    insertTurn.run('conv-a', 2, c2Start + 10 * MIN, c2Start + 11 * MIN, 6 * tokensPerDollar);
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '7d', remainingPct: 92.0, capturedAt: c2Start, resetAt: reset7d }, c2Start);
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '5h', remainingPct: 100.0, capturedAt: c2Start + 1000, resetAt: c2Reset5h }, c2Start + 1000);
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '7d', remainingPct: 86.0, capturedAt: c2Mid, resetAt: reset7d }, c2Mid);
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '5h', remainingPct: 70.0, capturedAt: c2Mid + 500, resetAt: c2Reset5h }, c2Mid + 500);
+
+    // Cycle 3 of 5h (single anchor + tail spend): [t0 + 20h, t0 + 25h]
+    // Only 1 anchor at 90% (no own 5h differential segment yet), then $4 tail spend -> should project 5h to 70%!
+    const c3AnchorAt = t0 + 21 * HOUR;
+    const c3Reset5h = t0 + 25 * HOUR;
+    const nowC3 = t0 + 22 * HOUR;
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '5h', remainingPct: 90.0, capturedAt: c3AnchorAt, resetAt: c3Reset5h }, c3AnchorAt);
+    insertTurn.run('conv-a', 3, c3AnchorAt + 15 * MIN, c3AnchorAt + 16 * MIN, 4 * tokensPerDollar);
+
+    const status = getQuotaStatus(db, pricing, {}, nowC3);
+    const s7 = status.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    const s5 = status.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+
+    assert.ok(s7.coupling);
+    assert.ok(s5.coupling);
+    assert.equal(s5.coupling.source, 'observed');
+    assert.equal(s5.coupling.pairCount, 2);
+    assert.equal(s5.coupling.confidence, 'high');
+    assert.ok(Math.abs(s5.coupling.ratio - 0.2) < 0.002, `expected ratio ~0.20, got ${s5.coupling.ratio}`);
+    assert.ok(Math.abs(s5.coupling.derived5hPoolUsd - 20) < 0.5, `expected derived5hPoolUsd ~20, got ${s5.coupling.derived5hPoolUsd}`);
+    assert.equal(s5.estimation.derivedFrom7d, true);
+    assert.equal(s5.estimation.originBootstrap, false);
+    assert.ok(Math.abs(s5.projectedRemainingPct - 70) < 1.0, `expected projected 5h ~70%, got ${s5.projectedRemainingPct}`);
+    assert.equal(s5.coupling.limitingWindow, '5h', '5h ($14 left) should bind before 7d ($82 left)');
+
+    // Manual ratio override (0.25 -> $25 5h pool -> $4 tail = 16% -> 74% projected)
+    const statusManual = getQuotaStatus(db, pricing, { quota5hRatioByPool: { gemini: 0.25 } }, nowC3);
+    const s5m = statusManual.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5m.coupling.source, 'manual');
+    assert.equal(s5m.coupling.ratio, 0.25);
+    assert.equal(s5m.estimation.originBootstrap, false);
+    assert.ok(Math.abs(s5m.projectedRemainingPct - 74) < 1.0, `expected manual ratio proj ~74%, got ${s5m.projectedRemainingPct}`);
+
+    // Expired 5h cycle with new inferred spend ($5 -> 25% of $20 -> 75% projected!)
+    const nowC4 = t0 + 27 * HOUR;
+    insertTurn.run('conv-a', 4, t0 + 26 * HOUR, t0 + 26 * HOUR + 2 * MIN, 5 * tokensPerDollar);
+    const statusExpired5h = getQuotaStatus(db, pricing, {}, nowC4);
+    const s5exp = statusExpired5h.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5exp.cycleExpired, true);
+    assert.equal(s5exp.estimation.status, 'ok');
+    assert.equal(s5exp.estimation.originBootstrap, false);
+    assert.ok(Math.abs(s5exp.projectedRemainingPct - 75) < 1.5, `expected expired inferred 5h proj ~75%, got ${s5exp.projectedRemainingPct}`);
+
+    // Verify evaluateCalibrationWeightedSpend honors params.models[].value (M-factor weight)
+    const mockTurn = {
+      canonical_model_id: 'gemini-4-hydrogen',
+      uncached_in: 1_000_000,
+      cache_read: 0,
+      cache_create: 0,
+      total_out: 0,
+    };
+    const baseEval = evaluateCalibrationWeightedSpend([mockTurn], pricing, {
+      activeSubset: 'base',
+      promoAssumption: 'effective',
+      subsets: { base: { params: { models: [{ canonicalId: 'gemini-4-hydrogen', value: 1.0 }], cache: { value: 1.0 }, output: { value: 1.0 } } } },
+    });
+    const mEval = evaluateCalibrationWeightedSpend([mockTurn], pricing, {
+      activeSubset: 'M',
+      promoAssumption: 'effective',
+      subsets: { M: { params: { models: [{ canonicalId: 'gemini-4-hydrogen', value: 2.5 }], cache: { value: 1.0 }, output: { value: 1.0 } } } },
+    });
+    assert.equal(baseEval.usedWeights, false);
+    assert.equal(mEval.usedWeights, true);
+    assert.ok(Math.abs(mEval.weightedUsd - baseEval.rawUsd * 2.5) < 1e-6, 'M-factor params.models[].value must scale weightedUsd');
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 
