@@ -981,6 +981,14 @@
         quotaAllHint: '多账号额度严格隔离，不跨号合并计算。点击任一账号卡片进入该账号的完整校准与历史；也可直接在下方为指定账号记录快照。',
         quotaNoAnchors: '暂无额度快照',
         quotaDrillDown: '点击查看校准 →',
+        bestBothPill: '余量最充裕',
+        bestGeminiPill: 'Gemini 充裕',
+        best3pPill: '3P 充裕',
+        switchHintEmail: '检测到 CLI 登录账号（{email}）对应「{suggested}」，但当前切号记录仍为「{current}」。是否补记切号？',
+        switchHintReset: '检测到 /usage 返回的 {pool} 重置时间与「{suggested}」吻合（当前记录为「{current}」），已跳过误写。是否忘记切号？',
+        switchHintApply: '补记切号到 {acc}',
+        switchHintDismiss: '忽略',
+        syncSkippedMismatch: '疑似已切号到「{acc}」，已暂停写入以免串号，请确认上方切号提示。',
         quotaFormAccount: '所属账号',
         quotaNearSwitchWarn: '注意：此快照时间距切号点（{acc} · {time}）仅 {min} 分钟，请确认快照确实属于「{logged}」。',
         collapseBtn: '收起',
@@ -1900,6 +1908,14 @@
         quotaAllHint: 'Quotas are strictly isolated per account and never blended. Click any account card to open full calibration & anchor history, or log a snapshot below.',
         quotaNoAnchors: 'No quota snapshots yet',
         quotaDrillDown: 'Open calibration →',
+        bestBothPill: 'Best headroom',
+        bestGeminiPill: 'Best Gemini',
+        best3pPill: 'Best 3P',
+        switchHintEmail: 'CLI login ({email}) matches "{suggested}", while timeline is still on "{current}". Log a switch?',
+        switchHintReset: '/usage {pool} reset time matches "{suggested}" instead of "{current}" — skipped writing to avoid mix-up. Forgot to switch?',
+        switchHintApply: 'Log switch to {acc}',
+        switchHintDismiss: 'Dismiss',
+        syncSkippedMismatch: 'Looks like CLI switched to "{acc}" — skipped saving to prevent mix-up. Review the hint above.',
         quotaFormAccount: 'Account',
         quotaNearSwitchWarn: 'Heads-up: this snapshot is within {min} min of a switch ({acc} · {time}). Please confirm it belongs to "{logged}".',
         collapseBtn: 'Hide',
@@ -2962,6 +2978,7 @@
     analytics: null,
     analyticsError: null,
     quotaData: null,
+    quotaOverviewByAccount: null,
     quotaError: null,
 
     quotaForm: {
@@ -3284,7 +3301,9 @@
   async function refreshQuotaOnly() {
     try {
       const accQs = `?account=${encodeURIComponent(state.accountId || 'all')}`;
-      state.quotaData = await getJson(`/api/quota/anchors${accQs}`);
+      const qRes = await getJson(`/api/quota/anchors${accQs}`);
+      state.quotaData = qRes;
+      if (Array.isArray(qRes?.byAccount)) state.quotaOverviewByAccount = qRes.byAccount;
       state.quotaError = null;
     } catch (err) {
       state.quotaError = err.message;
@@ -3434,6 +3453,7 @@
           getJson(`/api/quota/anchors?account=${accParam}`)
             .then((d) => {
               state.quotaData = d;
+              if (Array.isArray(d?.byAccount)) state.quotaOverviewByAccount = d.byAccount;
               state.quotaError = null;
             })
             .catch((e) => {
@@ -4011,9 +4031,16 @@
     const st = state.accountsState;
     const activeAccounts = Array.isArray(st.activeAccounts) ? st.activeAccounts : [];
     const f = state.accSwitchForm;
+    const recInfo = computeRecommendedAccounts(state.quotaOverviewByAccount || state.quotaData?.byAccount);
     if (!f.accountId || !activeAccounts.some((a) => a.id === f.accountId)) {
       const cliCur = st.activeBySource?.cli;
-      const alt = activeAccounts.find((a) => a.id !== cliCur) || activeAccounts[0];
+      const bestNonCur =
+        [recInfo.bestGeminiId, recInfo.best3pId].find(
+          (id) => id && id !== cliCur && activeAccounts.some((a) => a.id === id)
+        ) || '';
+      const alt = (bestNonCur ? activeAccounts.find((a) => a.id === bestNonCur) : null) ||
+        activeAccounts.find((a) => a.id !== cliCur) ||
+        activeAccounts[0];
       f.accountId = alt ? alt.id : 'default';
     }
     if (f.timeMode === 'custom' && !f.customAt) {
@@ -4070,12 +4097,19 @@
             ${activeAccounts
               .map((a) => {
                 const selected = f.accountId === a.id;
+                const isRec = a.id === recInfo.bestGeminiId || a.id === recInfo.best3pId;
+                const gPct = recInfo.geminiRemByAcc.get(a.id);
+                const hrHtml =
+                  gPct != null
+                    ? `<span class="acc-target-headroom">G ${Math.round(gPct)}%</span>`
+                    : '';
                 const checkSvg = selected
                   ? '<svg class="icon" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>'
                   : '';
-                return `<button type="button" class="acc-target-chip ${selected ? 'active' : ''}" role="radio" aria-checked="${selected}" data-action="set-acc-sw-target" data-account-id="${esc(a.id)}">
+                return `<button type="button" class="acc-target-chip ${selected ? 'active' : ''} ${isRec ? 'recommended' : ''}" role="radio" aria-checked="${selected}" data-action="set-acc-sw-target" data-account-id="${esc(a.id)}">
                   <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
                   <span class="truncate">${esc(a.name)}</span>
+                  ${hrHtml}
                   ${checkSvg}
                 </button>`;
               })
@@ -7438,6 +7472,98 @@
     `;
   }
 
+  function computeRecommendedAccounts(byAccount) {
+    const geminiRemByAcc = new Map();
+    const empty = { bestGeminiId: '', best3pId: '', geminiRemByAcc };
+    if (!Array.isArray(byAccount) || byAccount.length < 2) return empty;
+
+    const scorePool = (pool) => {
+      const scored = [];
+      for (const entry of byAccount) {
+        const aid = entry?.account?.id;
+        if (!aid) continue;
+        const sums = Array.isArray(entry.summaries) ? entry.summaries : [];
+        const s7 = sums.find((s) => s.pool === pool && s.windowType === '7d' && s.latestAnchor != null);
+        const s5 = sums.find((s) => s.pool === pool && s.windowType === '5h' && s.latestAnchor != null);
+        if (!s7 && !s5) continue;
+
+        let rem7 = null;
+        if (s7) {
+          if (s7.cycleExpired) {
+            rem7 = s7.cycleState === 'awaiting_activity' ? 100 : (s7.projectedRemainingPct ?? null);
+          } else {
+            rem7 = s7.projectedRemainingPct ?? s7.latestAnchor?.remainingPct ?? null;
+          }
+        }
+        let rem5 = null;
+        if (s5) {
+          if (s5.cycleExpired) {
+            rem5 = s5.cycleState === 'awaiting_activity' ? 100 : (s5.projectedRemainingPct ?? null);
+          } else {
+            rem5 = s5.projectedRemainingPct ?? s5.latestAnchor?.remainingPct ?? null;
+          }
+        }
+        if (pool === 'gemini' && rem7 != null) geminiRemByAcc.set(aid, num(rem7, 0));
+
+        let score = null;
+        if (rem7 != null && rem5 != null) {
+          score = rem5 <= 10 ? Math.min(rem7, rem5 * 1.5) : 0.65 * rem7 + 0.35 * rem5;
+        } else if (rem7 != null) {
+          score = rem7;
+        } else if (rem5 != null) {
+          score = rem5 * 0.8;
+        }
+        if (score != null && Number.isFinite(score)) {
+          const usd = s7?.estimation?.impliedRemainingUsd ?? 0;
+          scored.push({ aid, score, usd: num(usd, 0) });
+        }
+      }
+      if (scored.length < 2) return '';
+      scored.sort((a, b) => b.score - a.score || b.usd - a.usd);
+      if (scored[0].score < 20) return '';
+      if (scored[0].score - scored[1].score < 3 && scored[0].usd < scored[1].usd * 1.15) return '';
+      return scored[0].aid;
+    };
+
+    return {
+      bestGeminiId: scorePool('gemini'),
+      best3pId: scorePool('3p'),
+      geminiRemByAcc,
+    };
+  }
+
+  function renderSwitchHintBanner() {
+    if (!isMultiAccountActive()) return '';
+    const hint = state.autoQuota?.data?.switchHint;
+    if (!hint || !hint.suggestedAccountId) return '';
+    const liveCliId = state.accountsState?.activeBySource?.cli || 'default';
+    if (hint.suggestedAccountId === liveCliId) return '';
+    const sugName = getAccountDisplayName(hint.suggestedAccountId);
+    const curName = getAccountDisplayName(hint.timelineAccountId || liveCliId);
+    const msg =
+      hint.reason === 'email_mismatch'
+        ? t('accounts.switchHintEmail', { email: hint.email || 'CLI', suggested: sugName, current: curName })
+        : t('accounts.switchHintReset', {
+            pool: hint.matchedPool ? poolLabel(hint.matchedPool) : '7d',
+            suggested: sugName,
+            current: curName,
+          });
+    const ro = isReadOnlyMode();
+    return `
+      <div class="acc-switch-hint-bar" data-stop-card>
+        <span>${esc(msg)}</span>
+        <div class="acc-switch-hint-actions">
+          ${
+            !ro
+              ? `<button type="button" class="btn-sm primary" data-action="apply-switch-hint" data-account-id="${esc(hint.suggestedAccountId)}">${esc(t('accounts.switchHintApply', { acc: sugName }))}</button>
+                 <button type="button" class="btn-sm" data-action="dismiss-switch-hint">${esc(t('accounts.switchHintDismiss'))}</button>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+  }
+
   function renderQuotaBudget(expanded) {
     const mode = state.config.quotaDisplayMode === 'used' ? 'used' : 'remaining';
     const modeToggle = `
@@ -7466,6 +7592,8 @@
     if (isAllMulti) {
       const cliAct = state.accountsState?.activeBySource?.cli;
       const deskAct = state.accountsState?.activeBySource?.desktop;
+      const recInfo = computeRecommendedAccounts(qd.byAccount);
+      const switchHintHtml = renderSwitchHintBanner();
       const accCardsHtml = qd.byAccount
         .map((entry) => {
           const acc = entry.account || {};
@@ -7484,6 +7612,16 @@
             if (cliAct === acc.id) actTags.push('CLI');
             if (deskAct === acc.id) actTags.push('IDE');
           }
+          const isBestG = recInfo.bestGeminiId === acc.id;
+          const isBest3 = recInfo.best3pId === acc.id;
+          const recBadgeHtml =
+            isBestG && isBest3
+              ? `<span class="pill ok" style="font-size:9px">${esc(t('accounts.bestBothPill'))}</span>`
+              : isBestG
+                ? `<span class="pill ok" style="font-size:9px">${esc(t('accounts.bestGeminiPill'))}</span>`
+                : isBest3
+                  ? `<span class="pill ok" style="font-size:9px">${esc(t('accounts.best3pPill'))}</span>`
+                  : '';
           const chipsHtml = poolPairs.length
             ? `<div class="quota-acc-chips">${poolPairs
                 .map(({ pool, s7, s5 }) => {
@@ -7530,7 +7668,10 @@
                   <span class="acc-dot" style="background:${safeColor(acc.color)}"></span>
                   <span class="truncate">${esc(acc.name || acc.id)}</span>
                 </span>
-                ${actTags.length ? `<span class="pill accent" style="font-size:9.5px">${esc(actTags.join(' '))}</span>` : `<span class="muted-note" style="font-size:10px">${esc(t('accounts.quotaDrillDown'))}</span>`}
+                <span style="display:inline-flex;align-items:center;gap:4px;flex:none">
+                  ${recBadgeHtml}
+                  ${actTags.length ? `<span class="pill accent" style="font-size:9.5px">${esc(actTags.join(' '))}</span>` : `<span class="muted-note" style="font-size:10px">${esc(t('accounts.quotaDrillDown'))}</span>`}
+                </span>
               </div>
               ${chipsHtml}
             </button>
@@ -7538,7 +7679,7 @@
         })
         .join('');
 
-      let html = `<div class="quota-acc-overview">${accCardsHtml}</div>`;
+      let html = `${switchHintHtml}<div class="quota-acc-overview">${accCardsHtml}</div>`;
       if (expanded) {
         html += renderQuotaExpanded([], [], mode, { overviewOnly: true });
       }
@@ -7692,7 +7833,7 @@
       compactHtml = `<div class="muted-note">${esc(t('quota.emptyDesc'))}</div>`;
     }
 
-    let html = compactHtml;
+    let html = renderSwitchHintBanner() + compactHtml;
     if (expanded) {
       html += renderQuotaExpanded(summaries, anchors, mode, { overviewOnly: false });
     }
@@ -10070,21 +10211,29 @@
       }
       if (res.quota) {
         state.quotaData = res.quota;
+        if (Array.isArray(res.quota.byAccount)) state.quotaOverviewByAccount = res.quota.byAccount;
         state.quotaError = null;
       }
       const sr = res.syncResult || {};
       if (sr.ok) {
-        const n = Array.isArray(sr.inserted) ? sr.inserted.length : 0;
-        if (isMultiAccountActive() && sr.accountId) {
-          const accName = getAccountDisplayName(sr.accountId);
-          aq.msg =
-            n > 0
-              ? t('autoQuota.syncOkInsertedAcc', { n, acc: accName })
-              : t('autoQuota.syncOkUnchangedAcc', { acc: accName });
+        if (sr.code === 'suspected_account_mismatch' && sr.switchHint?.suggestedAccountId) {
+          aq.msg = t('accounts.syncSkippedMismatch', {
+            acc: getAccountDisplayName(sr.switchHint.suggestedAccountId)
+          });
+          aq.msgTone = 'warn';
         } else {
-          aq.msg = n > 0 ? t('autoQuota.syncOkInserted', { n }) : t('autoQuota.syncOkUnchanged');
+          const n = Array.isArray(sr.inserted) ? sr.inserted.length : 0;
+          if (isMultiAccountActive() && sr.accountId) {
+            const accName = getAccountDisplayName(sr.accountId);
+            aq.msg =
+              n > 0
+                ? t('autoQuota.syncOkInsertedAcc', { n, acc: accName })
+                : t('autoQuota.syncOkUnchangedAcc', { acc: accName });
+          } else {
+            aq.msg = n > 0 ? t('autoQuota.syncOkInserted', { n }) : t('autoQuota.syncOkUnchanged');
+          }
+          aq.msgTone = 'ok';
         }
-        aq.msgTone = 'ok';
       } else {
         aq.msg = formatAutoQuotaError(sr.code, sr.error);
         aq.msgTone = 'bad';
@@ -11989,6 +12138,38 @@
       if (action === 'toggle-older-anchors') {
         state.quotaOlderOpen = !state.quotaOlderOpen;
         renderGrid();
+        return;
+      }
+
+      if (action === 'apply-switch-hint') {
+        e.stopPropagation();
+        if (isReadOnlyMode()) return;
+        const targetAcc = String(actionEl.dataset.accountId || '').trim();
+        if (!targetAcc) return;
+        state.accFilterOpen = false;
+        state.updatePopoverOpen = false;
+        renderAccountFilterMenu();
+        renderUpdatePopover();
+        state.accSwitchForm.accountId = targetAcc;
+        state.accSwitchForm.source = 'cli';
+        state.accSwitchForm.timeMode = 'now';
+        state.accSwitchForm.note = '';
+        state.accSwitchForm.error = '';
+        state.accSwitchForm.preview = null;
+        state.accSwitchOpen = true;
+        renderAccountSwitchPopover();
+        return;
+      }
+
+      if (action === 'dismiss-switch-hint') {
+        e.stopPropagation();
+        if (state.autoQuota?.data) {
+          state.autoQuota.data = { ...state.autoQuota.data, switchHint: null };
+        }
+        renderGrid();
+        if (!isReadOnlyMode()) {
+          postJson('/api/auto-quota/dismiss-hint', {}).catch(() => {});
+        }
         return;
       }
 

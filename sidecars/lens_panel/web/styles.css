@@ -1770,6 +1770,26 @@ button { cursor: pointer; }
 }
 .quota-hist-head-row .acc-switches-toggle { flex: 1 1 auto; }
 .quota-acc-chip-sub { font-size: 10px; color: var(--fg-muted); font-weight: 400; margin-left: 4px; }
+.acc-switch-hint-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 6px 8px; flex-wrap: wrap;
+  padding: 6px 8px; margin-bottom: 6px; border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  font-size: 11px; color: var(--fg-2); line-height: 1.4;
+}
+.acc-switch-hint-actions {
+  display: flex; align-items: center; gap: 5px; flex: none; margin-left: auto;
+}
+.acc-target-headroom {
+  font-size: 9.5px; color: var(--fg-muted); font-family: var(--font-mono); margin-left: 2px;
+}
+.acc-target-chip.recommended {
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+}
+.acc-target-chip.recommended .acc-target-headroom {
+  color: var(--ok); font-weight: 600;
+}
 .quota-cycle-exp {
   color: var(--warn);
   font-weight: 600;

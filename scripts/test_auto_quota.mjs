@@ -16,6 +16,7 @@ import {
   fetchAgyUsageRaw,
   parseAgyUsageOutput,
   evaluateAutoQuotaGate,
+  detectAccountSwitchHint,
   applyParsedQuotaBuckets,
   createAutoQuotaManager,
 } from '../sidecars/lens_panel/lib/auto_quota.mjs';
@@ -919,4 +920,107 @@ test('web/app.js defines all helper functions referenced by multi-account auto-q
   }
   const missing = [...helperCalls].filter((fn) => !definedFns.has(fn));
   assert.deepEqual(missing, [], `undefined helpers called in auto-quota UI: ${missing.join(', ')}`);
+});
+
+test('detectAccountSwitchHint catches reset_fingerprint mismatch, prevents wrong-account writes, supports dismiss & auto-clear', async () => {
+  const dir = makeTempDataDir();
+  try {
+    const now = Date.now();
+    const resetA = now + 2 * 86400_000;
+    const resetB = now + 5 * 86400_000;
+    const mockExec = async (_cmd, args) => {
+      if (args.includes('--version')) return { stdout: '1.6.0\n', stderr: '' };
+      // /usage returns Account B's reset time & remaining % while timeline is still on Account A (default)
+      return {
+        stdout: JSON.stringify({
+          status: 'SUCCESS',
+          num_turns: 0,
+          command: {
+            name: 'usage',
+            data: {
+              groups: [
+                {
+                  id: 'gemini',
+                  buckets: [
+                    { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.85, reset_time: new Date(resetB).toISOString() },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+        stderr: '',
+      };
+    };
+
+    const runtime = createLensRuntime({
+      dataDir: dir,
+      mode: 'standalone',
+      autoQuotaOptions: {
+        platform: 'linux',
+        env: { PATH: '/usr/local/bin' },
+        fileExistsFn: (p) => p === '/usr/local/bin/agy',
+        execFileFn: mockExec,
+      },
+    });
+    try {
+      const db = runtime.cacheDb;
+      const pricing = loadPricingState(dir);
+      const accB = createAccount(db, { name: 'Account B' }, now - 3600_000).account;
+
+      // Seed distinct active 7d cycles on default (Account A) and Account B
+      addQuotaAnchor(db, { accountId: 'default', pool: 'gemini', windowType: '7d', remainingPct: 12.0, capturedAt: now - 1800_000, resetAt: resetA, resetPrecisionMs: 1000 }, now - 1800_000);
+      addQuotaAnchor(db, { accountId: accB.id, pool: 'gemini', windowType: '7d', remainingPct: 90.0, capturedAt: now - 1800_000, resetAt: resetB, resetPrecisionMs: 1000 }, now - 1800_000);
+
+      runtime.saveConfig({ autoQuota: { enabled: true, accountMode: 'timeline' } });
+      const routes = new Map();
+      runtime.registerRoutes((method, p, handler) => routes.set(`${method} ${p}`, handler));
+
+      // Sync detects reset_fingerprint mismatch -> skips writing to default & surfaces switchHint
+      const syncRes = await routes.get('POST /api/auto-quota/sync')({ viewAccountId: 'all' });
+      assert.equal(syncRes.syncResult.code, 'suspected_account_mismatch');
+      assert.equal(syncRes.syncResult.inserted.length, 0);
+      assert.equal(syncRes.syncResult.switchHint.reason, 'reset_fingerprint');
+      assert.equal(syncRes.syncResult.switchHint.suggestedAccountId, accB.id);
+      assert.equal(syncRes.autoQuota.switchHint.suggestedAccountId, accB.id);
+
+      // Default account must NOT be polluted by Account B's 85% snapshot
+      const defStatus = getQuotaStatus(db, pricing, { accountId: 'default' }, now);
+      const defGem = defStatus.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+      assert.equal(defGem.latestAnchor.remainingPct, 12.0);
+
+      // Cooldown gate must block immediate background re-sync loop after mismatch
+      const stAfterMismatch = await routes.get('GET /api/auto-quota/status')({});
+      assert.equal(stAfterMismatch.gate.eligible, false);
+      assert.equal(stAfterMismatch.gate.reason, 'cooldown');
+
+      // Dismiss endpoint clears hint
+      const dim = await routes.get('POST /api/auto-quota/dismiss-hint')({});
+      assert.equal(dim.ok, true);
+      const stAfterDim = await routes.get('GET /api/auto-quota/status')({});
+      assert.equal(stAfterDim.switchHint, null);
+
+      // Read-only runtime must block POST /api/auto-quota/dismiss-hint with 403
+      const roRt = createLensRuntime({ dataDir: dir, mode: 'standalone', readOnly: true });
+      try {
+        const roRoutes = new Map();
+        roRt.registerRoutes((m, p, h) => roRoutes.set(`${m} ${p}`, h));
+        const blockedDim = await roRoutes.get('POST /api/auto-quota/dismiss-hint')({});
+        assert.equal(blockedDim.status, 403);
+      } finally {
+        roRt.close();
+      }
+
+      // Trigger mismatch again, then log switch to accB -> getStatus auto-clears hint!
+      await routes.get('POST /api/auto-quota/sync')({ viewAccountId: 'all' });
+      assert.equal((await routes.get('GET /api/auto-quota/status')({})).switchHint.suggestedAccountId, accB.id);
+      addAccountSwitch(db, { accountId: accB.id, source: 'cli', effectiveFromMs: now - 60_000 }, now);
+      const stAfterSwitch = await routes.get('GET /api/auto-quota/status')({});
+      assert.equal(stAfterSwitch.switchHint, null);
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
