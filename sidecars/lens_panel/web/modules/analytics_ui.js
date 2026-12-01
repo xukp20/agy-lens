@@ -845,6 +845,25 @@ function createAnalyticsUi(ctx) {
   // =========================================================================
   // 14. Rendering: Module 5 — Calendar Trends & Day Drill-down (1:1 .hm-svg)
   // =========================================================================
+  function pickCalVal(rec, metric) {
+    if (!rec) return 0;
+    if (metric === 'tokens') return num(rec.totalTokens, 0);
+    if (metric === 'turns') return num(rec.turns, 0);
+    return num(rec.costUsd, 0);
+  }
+
+  function fmtCalVal(v, metric, { compact = false, isAvg = false } = {}) {
+    const val = num(v, 0);
+    if (metric === 'tokens') return fmtTokens(val);
+    if (metric === 'turns') {
+      if (compact && val >= 10000) return `${(val / 1000).toFixed(1)}k`;
+      if (isAvg && val > 0 && val < 10) return `${val.toFixed(1)}${t('cal.turnsUnit')}`;
+      return `${Math.round(val).toLocaleString()}${t('cal.turnsUnit')}`;
+    }
+    if (compact && val >= 1000) return `$${(val / 1000).toFixed(2)}k`;
+    return fmtUsd(val);
+  }
+
   function renderCalendarTrends(expanded) {
     if (state.analyticsError) {
       return {
@@ -860,50 +879,181 @@ function createAnalyticsUi(ctx) {
       };
     }
 
+    const metric = ['cost', 'tokens', 'turns'].includes(state.calMetric) ? state.calMetric : 'cost';
+    const scope = ['today', 'week', '30d', 'all'].includes(state.calScope) ? state.calScope : 'today';
     const streak = num(ct.streakDays, 0);
-    const todayCost = num(ct.todayCostUsd, 0);
-    const avg7d = num(ct.avg7dCostUsd, 0);
-    const delta = ct.deltaVs7dPct;
-
-    const deltaHtml =
-      delta == null || !Number.isFinite(Number(delta))
-        ? `<span class="muted-note">${esc(t('cal.no7dBase'))}</span>`
-        : `<span class="pill num ${Number(delta) > 15 ? 'warn' : Number(delta) < 0 ? 'ok' : 'outline'}">${esc(t('cal.vs7d', { delta: `${Number(delta) >= 0 ? '+' : ''}${Number(delta).toFixed(1)}%` }))}</span>`;
-
     const daysArr = Array.isArray(ct.days) ? ct.days : [];
     const dayMap = new Map(daysArr.map((d) => [d.date, d]));
-    const sparkDays = [];
-    const now = new Date();
-    for (let i = 13; i >= 0; i--) {
-      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
-      const key = fmtLocalDateStr(d);
-      sparkDays.push(dayMap.get(key) || { date: key, costUsd: 0, tokens: 0, turns: 0 });
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const dateKeyBack = (daysBack) => {
+      const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - daysBack);
+      return fmtLocalDateStr(d);
+    };
+    const sumSpan = (fromBack, toBack) => {
+      let val = 0;
+      let activeDays = 0;
+      for (let i = fromBack; i >= toBack; i--) {
+        const rec = dayMap.get(dateKeyBack(i));
+        if (rec) {
+          val += pickCalVal(rec, metric);
+          if (num(rec.turns, 0) > 0) activeDays++;
+        }
+      }
+      return { val, activeDays };
+    };
+
+    const todayRec = dayMap.get(dateKeyBack(0));
+    const todayVal = pickCalVal(todayRec, metric);
+    const prev7 = sumSpan(7, 1);
+    const avg7 = prev7.val / 7;
+
+    // Calendar week: Monday (0) .. Sunday (6)
+    const monOffset = (today.getDay() + 6) % 7;
+    const weekElapsed = monOffset + 1;
+    const curWeek = sumSpan(monOffset, 0);
+    const prevWeekSame = sumSpan(monOffset + 7, 7);
+
+    const cur30 = sumSpan(29, 0);
+    const prev30 = sumSpan(59, 30);
+
+    let allVal = 0;
+    let allActiveDays = 0;
+    let firstActiveDate = '';
+    for (const d of daysArr) {
+      allVal += pickCalVal(d, metric);
+      if (num(d.turns, 0) > 0) {
+        allActiveDays++;
+        if (!firstActiveDate || d.date < firstActiveDate) firstActiveDate = d.date;
+      }
     }
-    const maxSpark = Math.max(0.001, ...sparkDays.map((d) => num(d.costUsd, 0)));
+
+    const fmtDeltaPill = (curV, baseV, labelKey, emptyKey) => {
+      if (baseV <= 0) {
+        return emptyKey ? `<span class="muted-note" style="font-size:10.5px">${esc(t(emptyKey))}</span>` : '';
+      }
+      const pct = ((curV - baseV) / baseV) * 100;
+      const cls = pct > 15 ? 'warn' : pct < 0 ? 'ok' : 'outline';
+      const deltaStr = `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
+      return `<span class="pill num ${cls}">${esc(t(labelKey, { delta: deltaStr }))}</span>`;
+    };
+
+    let scopeLabel = t('cal.scopeToday');
+    let scopeNote = dateKeyBack(0).slice(5);
+    let heroVal = todayVal;
+    let subText = `${t('cal.avg7dShort')} ${fmtCalVal(avg7, metric, { isAvg: true })}`;
+    let metaHtml = fmtDeltaPill(todayVal, avg7, 'cal.vs7d', 'cal.no7dBase');
+    let sparkHighlightCount = 1;
+
+    if (scope === 'week') {
+      scopeLabel = t('cal.scopeWeek');
+      scopeNote = t('cal.activeOf', { a: curWeek.activeDays, total: weekElapsed });
+      heroVal = curWeek.val;
+      subText = `${t('cal.dailyAvgShort')} ${fmtCalVal(curWeek.val / weekElapsed, metric, { isAvg: true })}`;
+      metaHtml = fmtDeltaPill(
+        curWeek.val,
+        prevWeekSame.val,
+        weekElapsed === 7 ? 'cal.vsPrevWeek' : 'cal.vsPrevWeekSame',
+        'cal.noWeekBase'
+      );
+      sparkHighlightCount = weekElapsed;
+    } else if (scope === '30d') {
+      scopeLabel = t('cal.scope30d');
+      scopeNote = t('cal.activeOf', { a: cur30.activeDays, total: 30 });
+      heroVal = cur30.val;
+      subText = `${t('cal.dailyAvgShort')} ${fmtCalVal(cur30.val / 30, metric, { isAvg: true })}`;
+      metaHtml = fmtDeltaPill(cur30.val, prev30.val, 'cal.vsPrev30d', 'cal.no30dBase');
+      sparkHighlightCount = 14;
+    } else if (scope === 'all') {
+      scopeLabel = t('cal.scopeAll');
+      scopeNote = firstActiveDate ? t('cal.sinceDays', { date: firstActiveDate, n: allActiveDays }) : t('cal.noActiveDays');
+      heroVal = allVal;
+      subText =
+        allActiveDays > 0
+          ? `${t('cal.activeAvgShort')} ${fmtCalVal(allVal / allActiveDays, metric, { isAvg: true })}`
+          : '';
+      metaHtml = '';
+      sparkHighlightCount = 14;
+    }
+
+    const sparkDays = [];
+    for (let i = 13; i >= 0; i--) {
+      const key = dateKeyBack(i);
+      sparkDays.push(dayMap.get(key) || { date: key, costUsd: 0, totalTokens: 0, turns: 0 });
+    }
+    const maxSpark = Math.max(0.001, ...sparkDays.map((d) => pickCalVal(d, metric)));
     const sparkSvg = `
       <svg class="cal-spark svg-chart" viewBox="0 0 132 30" aria-label="${esc(t('cal.sparkAria'))}">
         ${sparkDays
           .map((d, idx) => {
-            const val = num(d.costUsd, 0);
+            const val = pickCalVal(d, metric);
             const h = val > 0 ? Math.max(2.5, (val / maxSpark) * 26) : 1.5;
             const x = idx * 9.5 + 1;
             const y = 28 - h;
-            const fill = val > 0 ? 'var(--ch-cache)' : 'var(--hm-0)';
-            const tip = `${d.date}: ${fmtUsd(val)} (${num(d.turns)} ${t('common.turns')})`;
+            const inScope = idx >= 14 - sparkHighlightCount;
+            const fill =
+              val <= 0
+                ? 'var(--hm-0)'
+                : inScope
+                  ? 'var(--ch-cache)'
+                  : 'color-mix(in srgb, var(--ch-cache) 38%, transparent)';
+            const tip = `${d.date}\n${t('cal.tipCost')}: ${fmtUsd(d.costUsd)}\nTokens: ${fmtTokens(d.totalTokens)}\n${t('cal.tipTurns')}: ${num(d.turns)}`;
             return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="6.5" height="${h.toFixed(1)}" rx="1.5" fill="${fill}" data-tip="${esc(tip)}"/>`;
           })
           .join('')}
       </svg>
     `;
 
+    const metricToggleHtml = `
+      <div class="seg cal-metric-seg" data-stop-card>
+        <button type="button" class="${metric === 'cost' ? 'active' : ''}" data-action="set-cal-metric" data-metric="cost" data-stop-card>${esc(t('cal.metricCostShort'))}</button>
+        <button type="button" class="${metric === 'tokens' ? 'active' : ''}" data-action="set-cal-metric" data-metric="tokens" data-stop-card>${esc(t('cal.metricTokensShort'))}</button>
+        <button type="button" class="${metric === 'turns' ? 'active' : ''}" data-action="set-cal-metric" data-metric="turns" data-stop-card>${esc(t('cal.metricTurnsShort'))}</button>
+      </div>
+    `;
+
+    const horizons = [
+      { key: 'today', label: t('cal.scopeToday'), val: todayVal },
+      { key: 'week', label: t('cal.scopeWeek'), val: curWeek.val },
+      { key: '30d', label: t('cal.scope30d'), val: cur30.val },
+      { key: 'all', label: t('cal.scopeAll'), val: allVal },
+    ];
+    const horizonStripHtml = `
+      <div class="cal-horizon-strip" data-stop-card>
+        ${horizons
+          .map((h) => {
+            const active = scope === h.key;
+            const fullStr = fmtCalVal(h.val, metric);
+            const compactStr = fmtCalVal(h.val, metric, { compact: true });
+            return `<button type="button" class="cal-horizon-tile${active ? ' active' : ''}" data-action="set-cal-scope" data-scope="${h.key}" data-stop-card aria-pressed="${active}" title="${esc(`${h.label}: ${fullStr}`)}">
+              <span class="cal-horizon-k truncate">${esc(h.label)}</span>
+              <span class="cal-horizon-v num">${esc(compactStr)}</span>
+            </button>`;
+          })
+          .join('')}
+      </div>
+    `;
+
     let html = `
+      <div class="cal-top-bar">
+        <div class="cal-scope-title truncate">
+          <span>${esc(scopeLabel)}</span>
+          ${scopeNote ? `<span class="cal-scope-note num truncate">· ${esc(scopeNote)}</span>` : ''}
+        </div>
+        ${metricToggleHtml}
+      </div>
       <div class="cal-compact-row">
         <div class="cal-stats">
-          <div class="num mono" style="font-size:15px;font-weight:600">${esc(t('cal.todayPrefix'))} ${fmtUsd(todayCost)} <span class="muted-note" style="font-size:11px;font-weight:400">${esc(t('cal.avg7dPrefix'))} ${fmtUsd(avg7d)}</span></div>
-          <div>${deltaHtml}</div>
+          <div class="cal-hero-line num">
+            <span class="cal-hero-val">${esc(fmtCalVal(heroVal, metric))}</span>
+            ${subText ? `<span class="cal-hero-sub">${esc(subText)}</span>` : ''}
+          </div>
+          ${metaHtml ? `<div class="cal-delta-row">${metaHtml}</div>` : ''}
         </div>
         ${sparkSvg}
       </div>
+      ${horizonStripHtml}
     `;
 
     if (expanded) {
@@ -917,7 +1067,7 @@ function createAnalyticsUi(ctx) {
   }
 
   function renderCalendarExpanded(dayMap) {
-    const metric = state.calMetric;
+    const metric = ['cost', 'tokens', 'turns'].includes(state.calMetric) ? state.calMetric : 'cost';
     const totalDays = state.widePane ? 168 : 112;
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -1027,17 +1177,20 @@ function createAnalyticsUi(ctx) {
             </div>
             ${
               convs.length
-                ? `<div class="day-conv-list">${convs
-                    .map(
-                      (c) => `
-                  <div class="day-conv-row">
+                ? `<div class="day-conv-list">${[...convs]
+                    .sort((a, b) => pickCalVal(b, metric) - pickCalVal(a, metric))
+                    .map((c) => {
+                      const cVal = pickCalVal(c, metric);
+                      const clickable = Boolean(c.conversationId);
+                      return `
+                  <div class="day-conv-row${clickable ? ' is-clickable' : ''}"${clickable ? ` data-action="inspect-session" data-conv-id="${esc(c.conversationId)}" data-stop-card` : ''}>
                     <div style="min-width:0;flex:1">
                       <div class="truncate" style="font-weight:500" title="${esc(c.title || c.conversationId)}">${esc(c.title || c.conversationId?.slice(0, 8) || t('cal.unnamedSession'))}</div>
                       <div class="muted-note truncate">${esc(sourceLabel(c.source))} · ${esc(baseName(c.workspace))} · ${num(c.turns)} ${esc(t('common.turns'))}</div>
                     </div>
-                    <span class="num mono" style="font-weight:600;flex:none">${fmtUsd(c.costUsd)}</span>
-                  </div>`
-                    )
+                    <span class="num" style="font-weight:600;flex:none;color:var(--fg-2)">${esc(fmtCalVal(cVal, metric))}</span>
+                  </div>`;
+                    })
                     .join('')}</div>`
                 : `<div class="muted-note">${esc(t('cal.noConvsDay'))}</div>`
             }
@@ -1049,11 +1202,7 @@ function createAnalyticsUi(ctx) {
     return `
       <div class="card-expanded">
         <div class="toolbar-inline">
-          <div class="seg">
-            <button type="button" class="${metric === 'cost' ? 'active' : ''}" data-action="set-cal-metric" data-metric="cost">${esc(t('cal.metricCost'))}</button>
-            <button type="button" class="${metric === 'tokens' ? 'active' : ''}" data-action="set-cal-metric" data-metric="tokens">${esc(t('cal.metricTokens'))}</button>
-            <button type="button" class="${metric === 'turns' ? 'active' : ''}" data-action="set-cal-metric" data-metric="turns">${esc(t('cal.metricTurns'))}</button>
-          </div>
+          <span class="muted-note" style="font-size:10.5px">${esc(t('cal.drillHint'))}</span>
           <div class="hm-legend">
             <span>${esc(t('cal.less'))}</span>
             <span class="hm-swatch" style="background:var(--hm-0)"></span>
@@ -1071,7 +1220,6 @@ function createAnalyticsUi(ctx) {
             ${rects}
           </svg>
         </div>
-        <div class="muted-note" style="font-size:11px">${esc(t('cal.drillHint'))}</div>
         ${drillHtml}
       </div>
     `;

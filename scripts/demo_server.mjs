@@ -1082,11 +1082,10 @@ function buildAnalyticsResponse(query) {
 
   let calendarTrends = null;
   if (wantCal) {
-    const calFromMs = nowMs - 115 * 86400 * 1000;
     const calTurns = dataset.turns.filter(
       (t) =>
         srcSet.has(t.source) &&
-        t.completed_at_ms >= calFromMs &&
+        t.completed_at_ms > 0 &&
         t.completed_at_ms <= nowMs &&
         (!wsFilter || t.workspace === wsFilter)
     );

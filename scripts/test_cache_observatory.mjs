@@ -384,3 +384,48 @@ test('modelCost.topSessions and cacheObservatory.topWastedSessions rank conversa
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('calendarTrends aggregates full all-time history beyond 90 days for cumulative totals', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-cal-all-'));
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    const pricing = loadPricingState(dir);
+    const oldMs = Date.parse('2019-06-15T12:00:00Z');
+    const recentMs = Date.now() - 3600_000;
+
+    db.prepare(`
+      INSERT INTO indexed_files (db_path, conversation_id, source, db_mtime_ms, db_size, wal_mtime_ms, wal_size, workspace, title, last_activity_ms, indexed_at)
+      VALUES ('/tmp/old', 'conv-old', 'cli', ?, 100, 0, 0, '/proj/cal-hist-only', 'Old Turn', ?, ?),
+             ('/tmp/new', 'conv-new', 'cli', ?, 100, 0, 0, '/proj/cal-hist-only', 'New Turn', ?, ?)
+    `).run(oldMs, oldMs, oldMs, recentMs, recentMs, recentMs);
+
+    const ins = db.prepare(`
+      INSERT INTO turns (
+        conversation_id, step_idx, source, created_at_ms, completed_at_ms,
+        canonical_model_id, display_name, pool, uncached_in, cache_read, cache_create,
+        thinking_out, visible_out, total_out
+      ) VALUES (?, 1, 'cli', ?, ?, 'gemini-4-neon', 'Gemini 4 Neon', 'gemini', 100000, 50000, 0, 1000, 2000, 3000)
+    `);
+    ins.run('conv-old', oldMs, oldMs);
+    ins.run('conv-new', recentMs, recentMs);
+
+    const analytics = getAnalytics(db, pricing, {
+      range: 'today',
+      sources: ['cli'],
+      workspace: '/proj/cal-hist-only',
+      modules: new Set(['calendar-trends']),
+    });
+
+    const days = analytics.calendarTrends?.days || [];
+    assert.equal(days.length, 2, 'must include historical day older than 90d even when global range is today');
+    const oldDay = days.find((d) => d.date.startsWith('2019-06-'));
+    assert.ok(oldDay, 'expected 2019-06 historical day in calendarTrends.days');
+    assert.equal(oldDay.turns, 1);
+    assert.equal(oldDay.totalTokens, 153000);
+    assert.ok(oldDay.costUsd > 0);
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

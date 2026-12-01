@@ -1494,10 +1494,9 @@ export function getAnalytics(
 
   let calendarTrends = null;
   if (wantCal) {
-    const calFromMs = Math.min(rangeObj.fromMs || nowMs - 90 * 86400 * 1000, nowMs - 90 * 86400 * 1000);
     const calTurns = queryTurnsWithWorkspace(cacheDb, {
       sources: activeSources,
-      fromMs: Math.max(0, calFromMs),
+      fromMs: 0,
       toMs: nowMs,
       workspace,
       accountId: accFilter,
@@ -1552,7 +1551,8 @@ export function getAnalytics(
 
     let streakDays = 0;
     const startOffset = dayMap.has(todayKey) ? 0 : 1;
-    for (let i = startOffset; i < 365; i++) {
+    const maxStreakProbe = dayMap.size + 2;
+    for (let i = startOffset; i < maxStreakProbe; i++) {
       const k = localDateKey(nowMs - i * 86400 * 1000);
       if (dayMap.has(k) && dayMap.get(k).turns > 0) {
         streakDays++;

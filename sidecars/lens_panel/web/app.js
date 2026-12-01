@@ -314,6 +314,7 @@
     modelSort: 'cost', // 'cost' | 'turns' | 'tokens' | 'cache'
     modelView: 'models', // 'models' | 'workspaces'
     calMetric: 'cost', // 'cost' | 'tokens' | 'turns'
+    calScope: 'today', // 'today' | 'week' | '30d' | 'all'
     widePane: window.matchMedia('(min-width: 680px)').matches,
 
     ctxOpenCategories: new Set(),
@@ -2854,8 +2855,22 @@
       }
 
       if (action === 'set-cal-metric') {
-        state.calMetric = actionEl.dataset.metric;
-        renderGrid();
+        e.stopPropagation();
+        const m = actionEl.dataset.metric;
+        if (['cost', 'tokens', 'turns'].includes(m)) {
+          state.calMetric = m;
+          renderGrid();
+        }
+        return;
+      }
+
+      if (action === 'set-cal-scope') {
+        e.stopPropagation();
+        const sc = actionEl.dataset.scope;
+        if (['today', 'week', '30d', 'all'].includes(sc)) {
+          state.calScope = sc;
+          renderGrid();
+        }
         return;
       }
 
