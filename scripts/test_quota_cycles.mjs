@@ -13,16 +13,20 @@ import vm from 'node:vm';
 
 import {
   addQuotaAnchor,
+  addQuotaGlobalReset,
   buildCycleDescriptors,
   compute5hTo7dRatio,
   computeSummaryForPair,
   deleteQuotaAnchor,
+  deleteQuotaGlobalReset,
   getQuotaStatus,
   linkPool5hAnd7d,
+  listQuotaGlobalResets,
   segmentCycles,
   updateQuotaAnchor,
   WINDOW_DURATION_MS,
 } from '../sidecars/lens_panel/lib/quota.mjs';
+import { addAccountSwitch, createAccount, ensureAccountSchema } from '../sidecars/lens_panel/lib/accounts.mjs';
 import { calculateTurnCost, loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
 import { calibrateQuotaCycle, evaluateCalibrationWeightedSpend, studentTCrit95 } from '../sidecars/lens_panel/lib/quota_calibrator.mjs';
 import { openTelemetryCacheDb } from '../sidecars/lens_panel/lib/indexer.mjs';
@@ -1221,5 +1225,151 @@ test('limitingWindow converts 5h/7d to shared units when ratio is known without 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('global official resets handle immediate and retroactive boundaries across accounts, preserve calibration, and undo losslessly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-global-reset-'));
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    ensureAccountSchema(db);
+    const pricing = loadPricingState(dir);
+    const accB = createAccount(db, { name: 'Work B' }).account;
+    const accC = createAccount(db, { name: 'Alt C' }).account;
+
+    const base = Date.parse('2026-06-01T00:00:00Z');
+    const resetOrig = base + 7 * DAY;
+    const now = base + 4 * DAY;
+
+    // Account switches so turns route cleanly:
+    // [base, base+2d) -> default; [base+2d, base+3d) -> accB; [base+3d, +inf) -> accC
+    addAccountSwitch(db, { source: 'cli', accountId: 'default', effectiveFromMs: base - DAY });
+    addAccountSwitch(db, { source: 'cli', accountId: accB.id, effectiveFromMs: base + 2 * DAY });
+    addAccountSwitch(db, { source: 'cli', accountId: accC.id, effectiveFromMs: base + 3 * DAY });
+
+    const insTurn = db.prepare(`
+      INSERT INTO turns (
+        conversation_id, step_idx, source, created_at_ms, completed_at_ms,
+        canonical_model_id, display_name, pool, uncached_in, cache_read, cache_create,
+        thinking_out, visible_out, total_out
+      ) VALUES (?, ?, 'cli', ?, ?, 'gemini-4-neon', 'Gemini 4 Neon', 'gemini', ?, 0, 0, 0, 0, 0)
+    `);
+
+    // Pre-reset anchors + calibration turns on default (Gemini 7d + 3p 7d) and accB (Gemini 7d) and accC (Gemini 7d)
+    addQuotaAnchor(db, { accountId: 'default', pool: 'gemini', windowType: '7d', remainingPct: 80, capturedAt: base + 2 * HOUR, resetAt: resetOrig }, base + 2 * HOUR);
+    insTurn.run('c-def-1', 1, base + 4 * HOUR, base + 4 * HOUR, 10_000_000);
+    addQuotaAnchor(db, { accountId: 'default', pool: 'gemini', windowType: '7d', remainingPct: 40, capturedAt: base + 6 * HOUR, resetAt: resetOrig }, base + 6 * HOUR);
+    addQuotaAnchor(db, { accountId: 'default', pool: '3p', windowType: '7d', remainingPct: 60, capturedAt: base + 6 * HOUR, resetAt: resetOrig }, base + 6 * HOUR);
+
+    addQuotaAnchor(db, { accountId: accB.id, pool: 'gemini', windowType: '7d', remainingPct: 15, capturedAt: base + 2 * DAY + HOUR, resetAt: base + 9 * DAY }, base + 2 * DAY + HOUR);
+    addQuotaAnchor(db, { accountId: accC.id, pool: 'gemini', windowType: '7d', remainingPct: 30, capturedAt: base + 3 * DAY + HOUR, resetAt: base + 10 * DAY }, base + 3 * DAY + HOUR);
+
+    // 1. Immediate official global reset at `now` for Gemini pool only
+    const grNow = addQuotaGlobalReset(db, { resetAt: now, pools: ['gemini'], windows: ['7d', '5h'], note: 'Official maintenance reset' }, now);
+    assert.equal(listQuotaGlobalResets(db).length, 1);
+
+    const stNow = getQuotaStatus(db, pricing, { accountId: 'all' }, now);
+    assert.equal(stNow.globalResets.length, 1);
+
+    const defEntry = stNow.byAccount.find((e) => e.account.id === 'default');
+    const defGem7 = defEntry.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    const def3p7 = defEntry.summaries.find((s) => s.pool === '3p' && s.windowType === '7d');
+    assert.equal(defGem7.cycleExpired, true);
+    assert.equal(defGem7.cycleState, 'awaiting_activity', 'no post-reset turns -> awaiting_activity (timer paused)');
+    assert.equal(defGem7.cycleWindowStart, null);
+    assert.equal(defGem7.cycleResetAt, null);
+    assert.equal(defGem7.officialResetAt, now);
+    assert.ok(defGem7.previousCycleEstimation?.estimatedPoolUsd > 0, 'preserves pre-reset USD cap calibration');
+    assert.equal(def3p7.cycleExpired, false, '3p pool must remain untouched when reset targets gemini only');
+
+    const bEntry = stNow.byAccount.find((e) => e.account.id === accB.id);
+    const bGem7 = bEntry.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    assert.equal(bGem7.cycleExpired, true);
+    assert.equal(bGem7.cycleState, 'awaiting_activity');
+    assert.equal(bGem7.officialResetAt, now);
+
+    // 2. Delete official reset -> all accounts losslessly revert to active cycles
+    assert.equal(deleteQuotaGlobalReset(db, grNow.id), true);
+    const stReverted = getQuotaStatus(db, pricing, { accountId: 'all' }, now);
+    const defGemReverted = stReverted.byAccount.find((e) => e.account.id === 'default').summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    assert.equal(defGemReverted.cycleExpired, false);
+    assert.equal(defGemReverted.latestAnchor.remainingPct, 40);
+
+    // 3. Retroactive official reset at `tPast = base + 3d + 3h`:
+    //    - accC has a turn at tPast + 2h (no post-reset anchor yet) -> starts timer at tPast + 2h!
+    //    - default has NO turns after tPast -> stays awaiting_activity!
+    const tPast = base + 3 * DAY + 3 * HOUR;
+    const firstTurnC = tPast + 2 * HOUR;
+    insTurn.run('c-after-reset', 1, firstTurnC, firstTurnC, 5_000_000);
+    addQuotaGlobalReset(db, { resetAt: tPast, pools: ['gemini'], windows: ['7d', '5h'], note: 'Retroactive reset' }, now);
+
+    const stRetro = getQuotaStatus(db, pricing, { accountId: 'all' }, now);
+    const cGem7 = stRetro.byAccount.find((e) => e.account.id === accC.id).summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    assert.equal(cGem7.cycleExpired, true);
+    assert.equal(cGem7.cycleState, 'expired_inferred');
+    assert.equal(cGem7.cycleWindowStart, firstTurnC, 'timer starts strictly at first turn after official reset');
+    assert.equal(cGem7.cycleResetAt, firstTurnC + 7 * DAY);
+    assert.equal(cGem7.officialResetAt, tPast);
+    assert.ok(cGem7.cycleSpendUsd > 0);
+
+    // 4. Post-reset anchor logged on accC WITHOUT explicit resetAt -> Path B infers start from firstTurnC
+    addQuotaAnchor(db, { accountId: accC.id, pool: 'gemini', windowType: '7d', remainingPct: 88, capturedAt: firstTurnC + HOUR }, now);
+    const stPostAnchor = getQuotaStatus(db, pricing, { accountId: accC.id }, now);
+    const cGemPost = stPostAnchor.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    assert.equal(cGemPost.cycleExpired, false);
+    assert.equal(cGemPost.cycleInferred, true);
+    assert.equal(cGemPost.cycleWindowStart, firstTurnC);
+    assert.equal(cGemPost.cycleResetAt, firstTurnC + 7 * DAY);
+    assert.ok(cGemPost.preFirstAnchorSpendUsd > 0);
+    assert.equal(cGemPost.officialResetAt, tPast);
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('compute5hTo7dRatio uses order-preserving optimal matching for staggered manual anchors and prefers exact same-batch pairs', () => {
+  const base = Date.parse('2026-06-15T12:00:00Z');
+  const S = 1000;
+
+  // GPT exact repro: 5h at [0s: 100%, 150s: 80%], 7d at [-75s: 100%, 50s: 98%]
+  // Greedy nearest picks (0s <-> 50s) leaving (-75s, 150s) at 225s > 120s -> pairCount=0!
+  // Monotone optimal DP pairs (-75s <-> 0s, dt=75s) and (50s <-> 150s, dt=100s) -> ratio = 2/20 = 0.10!
+  const rows5h = [
+    { id: 1, captured_at: base, remaining_pct: 100, precision_step: 0.1, anchor_source: 'manual' },
+    { id: 2, captured_at: base + 150 * S, remaining_pct: 80, precision_step: 0.1, anchor_source: 'manual' },
+  ];
+  const rows7d = [
+    { id: 10, captured_at: base - 75 * S, remaining_pct: 100, precision_step: 0.1, anchor_source: 'manual' },
+    { id: 11, captured_at: base + 50 * S, remaining_pct: 98, precision_step: 0.1, anchor_source: 'manual' },
+  ];
+  const cycles5h = [{ key: 'c5', anchorIds: [1, 2] }];
+  const cycles7d = [{ key: 'c7', anchorIds: [10, 11] }];
+
+  const res = compute5hTo7dRatio(rows5h, rows7d, { cycles5h, cycles7d });
+  assert.equal(res.pairCount, 1, 'staggered manual anchors within 120s must yield 1 valid ratio segment');
+  assert.equal(res.ratio, 0.1, 'delta7d=2% / delta5h=20% must yield 0.10');
+  assert.equal(res.hasApproximatePairs, true, 'staggered (>5s) pairs must be flagged approximate');
+
+  // Same-batch exact capture priority + unassigned anchor must not steal matches
+  const batch5h = [
+    { id: 20, captured_at: base, remaining_pct: 99, precision_step: 0.1, anchor_source: 'manual' },
+    { id: 21, captured_at: base + 50 * S, remaining_pct: 100, precision_step: 0.01, anchor_source: 'auto_agy_cli' },
+    { id: 22, captured_at: base + 500 * S, remaining_pct: 80, precision_step: 0.01, anchor_source: 'auto_agy_cli' },
+    // Unassigned anchor (not in cycles5h) at exact 500s should be ignored
+    { id: 99, captured_at: base + 500 * S, remaining_pct: 10, precision_step: 0.01, anchor_source: 'auto_agy_cli' },
+  ];
+  const batch7d = [
+    { id: 31, captured_at: base + 50 * S, remaining_pct: 100, precision_step: 0.01, anchor_source: 'auto_agy_cli' },
+    { id: 32, captured_at: base + 500 * S, remaining_pct: 98, precision_step: 0.01, anchor_source: 'auto_agy_cli' },
+  ];
+  const resBatch = compute5hTo7dRatio(batch5h, batch7d, {
+    cycles5h: [{ key: 'c5b', anchorIds: [20, 21, 22] }],
+    cycles7d: [{ key: 'c7b', anchorIds: [31, 32] }],
+  });
+  assert.equal(resBatch.pairCount, 1);
+  assert.equal(resBatch.ratio, 0.1);
+  assert.equal(resBatch.hasApproximatePairs, false, 'exact same-batch pairs must win over staggered manual anchor');
+});
+
 
 

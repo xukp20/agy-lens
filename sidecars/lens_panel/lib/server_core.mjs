@@ -33,8 +33,11 @@ import {
 } from './pricing.mjs';
 import {
   addQuotaAnchor,
+  addQuotaGlobalReset,
   deleteQuotaAnchor,
+  deleteQuotaGlobalReset,
   getQuotaStatus,
+  listQuotaGlobalResets,
   updateQuotaAnchor,
 } from './quota.mjs';
 import {
@@ -1046,6 +1049,63 @@ export function createLensRuntime({
             quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
             accountId: viewAcc,
           });
+        } catch (err) {
+          return jsonError(400, err.message);
+        }
+      })
+    );
+
+    register('GET', '/api/quota/global-resets', () => {
+      touchActivity();
+      return { globalResets: listQuotaGlobalResets(cacheDb) };
+    });
+
+    const buildGlobalResetResponse = (extra, viewAccountId) => {
+      const config = loadConfig();
+      const pricingState = loadPricingState(resolvedDataDir);
+      const viewAcc = normalizeAccountIdFilter(viewAccountId);
+      const quotaOpts = {
+        pool: null,
+        windowType: null,
+        quotaAnchorsByPool: config.quotaAnchorsByPool || {},
+        quota5hRatioByPool: config.quota5hRatioByPool || {},
+        quotaCalibMode: config.quotaCalibMode || 'auto',
+        quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
+      };
+      const quota = getQuotaStatus(cacheDb, pricingState, { ...quotaOpts, accountId: viewAcc });
+      let quotaOverview = Array.isArray(quota.byAccount) ? quota.byAccount : null;
+      if (!quotaOverview && quota.multiAccountActive) {
+        const allQ = getQuotaStatus(cacheDb, pricingState, { ...quotaOpts, accountId: 'all' });
+        if (Array.isArray(allQ.byAccount)) quotaOverview = allQ.byAccount;
+      }
+      return {
+        ...extra,
+        globalResets: quota.globalResets || listQuotaGlobalResets(cacheDb),
+        quota,
+        quotaOverview,
+      };
+    };
+
+    register(
+      'POST',
+      '/api/quota/global-resets',
+      guardWrite((data) => {
+        try {
+          const reset = addQuotaGlobalReset(cacheDb, data || {});
+          return buildGlobalResetResponse({ ok: true, reset }, data?.viewAccountId);
+        } catch (err) {
+          return jsonError(400, err.message);
+        }
+      })
+    );
+
+    register(
+      'POST',
+      '/api/quota/global-resets/delete',
+      guardWrite((data) => {
+        try {
+          const deleted = deleteQuotaGlobalReset(cacheDb, data?.id);
+          return buildGlobalResetResponse({ ok: true, deleted }, data?.viewAccountId);
         } catch (err) {
           return jsonError(400, err.message);
         }

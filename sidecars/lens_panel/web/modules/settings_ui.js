@@ -342,6 +342,114 @@ function createSettingsUi(ctx) {
           `<button type="button" class="acc-swatch ${safeColor(selectedColor).toLowerCase() === hex ? 'active' : ''}" style="background:${hex}" data-action="${esc(actionName)}" data-color="${hex}" aria-label="${hex}" ${ro ? 'disabled' : ''}></button>`
       ).join('')}</div>`;
 
+    const fmtMiniResetTs = (ts) => {
+      if (!ts || !Number.isFinite(Number(ts))) return '';
+      const d = new Date(Number(ts));
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    };
+
+    const getSummariesForAcc = (accId) => {
+      const ov = Array.isArray(state.quotaOverviewByAccount)
+        ? state.quotaOverviewByAccount
+        : Array.isArray(state.quotaData?.byAccount)
+          ? state.quotaData.byAccount
+          : null;
+      if (ov) {
+        const hit = ov.find((e) => e?.account?.id === accId);
+        if (hit && Array.isArray(hit.summaries)) return hit.summaries;
+      }
+      if (
+        state.quotaData &&
+        Array.isArray(state.quotaData.summaries) &&
+        (!st.multiAccountActive || state.quotaData.accountId === accId || state.quotaData.primaryAccountId === accId)
+      ) {
+        return state.quotaData.summaries;
+      }
+      return [];
+    };
+
+    const resolveMini7dInfo = (s) => {
+      const mode = state.config.quotaDisplayMode === 'used' ? 'used' : 'remaining';
+      if (s.cycleExpired && s.cycleState === 'awaiting_activity') {
+        const shown = mode === 'used' ? 0 : 100;
+        return {
+          rem: 100,
+          shown,
+          health: 'ok',
+          isReset: true,
+          pctText: fmtPctDirect(shown, 1),
+          resetLbl: t('quota.statusReset'),
+          tipDetail: s.officialResetAt
+            ? t('quota.trackOfficialResetTip', { time: fmtTimeShort(s.officialResetAt) })
+            : t('quota.trackResetIdle'),
+        };
+      }
+      if (s.cycleExpired) {
+        const prevCap = num(s.previousCycleEstimation?.estimatedPoolUsd, 0);
+        const spent = num(s.cycleSpendUsd, 0);
+        const rem =
+          s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct))
+            ? Math.max(0, Math.min(100, Number(s.projectedRemainingPct)))
+            : prevCap > 0 && spent > 0
+              ? Math.max(0, Math.min(100, 100 - (spent / prevCap) * 100))
+              : null;
+        const shown = rem != null ? (mode === 'used' ? 100 - rem : rem) : null;
+        const health = rem == null ? 'muted' : rem <= 15 ? 'bad' : rem <= 35 ? 'warn' : 'ok';
+        const resetLbl = s.cycleResetAt ? fmtMiniResetTs(s.cycleResetAt) : t('quota.statusReset');
+        return {
+          rem,
+          shown,
+          health,
+          isReset: !s.cycleResetAt,
+          pctText: shown != null ? fmtPctDirect(shown, 1) : '—',
+          resetLbl,
+          tipDetail: s.cycleResetAt ? t('quota.resetAt', { time: fmtMiniResetTs(s.cycleResetAt) }) : t('quota.statusReset'),
+        };
+      }
+      const rawRem =
+        s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct))
+          ? Number(s.projectedRemainingPct)
+          : num(s.latestAnchor?.remainingPct, 0);
+      const rem = Math.max(0, Math.min(100, rawRem));
+      const shown = mode === 'used' ? 100 - rem : rem;
+      const health = rem <= 15 ? 'bad' : rem <= 35 ? 'warn' : 'ok';
+      const resetLbl = s.cycleResetAt ? fmtMiniResetTs(s.cycleResetAt) : '';
+      return {
+        rem,
+        shown,
+        health,
+        isReset: false,
+        pctText: fmtPctDirect(shown, 1),
+        resetLbl,
+        tipDetail: resetLbl ? t('quota.resetAt', { time: resetLbl }) : '',
+      };
+    };
+
+    const renderAccountMiniQuota = (accId, isArchived) => {
+      if (isArchived) return '';
+      const sums = getSummariesForAcc(accId);
+      const s7g = sums.find((s) => s.pool === 'gemini' && s.windowType === '7d' && s.latestAnchor != null) || null;
+      const s7p = sums.find((s) => s.pool === '3p' && s.windowType === '7d' && s.latestAnchor != null) || null;
+      const prim = s7g || s7p;
+      if (!prim) return '';
+      const info = resolveMini7dInfo(prim);
+      const barW = info.shown != null ? Math.max(0, Math.min(100, info.shown)) : 0;
+      const tipLines = [];
+      for (const s of [s7g, s7p].filter(Boolean)) {
+        const it = resolveMini7dInfo(s);
+        const modeLbl = state.config.quotaDisplayMode === 'used' ? t('quota.used') : t('quota.remaining');
+        tipLines.push(`${poolLabel(s.pool)} 7d · ${modeLbl} ${it.pctText}${it.tipDetail ? ` · ${it.tipDetail}` : ''}`);
+      }
+      return `
+        <span class="acc-mini-quota num" data-tip="${esc(tipLines.join('\n'))}" data-tip-anchor="1">
+          <span class="acc-mini-bar"><span class="acc-mini-fill ${info.health}" style="width:${barW.toFixed(1)}%"></span></span>
+          <span class="acc-mini-pct ${info.health}">${esc(info.pctText)}</span>
+          ${info.resetLbl ? `<span class="acc-mini-reset${info.isReset ? ' is-reset' : ''}">${esc(info.resetLbl)}</span>` : ''}
+        </span>
+      `;
+    };
+
     const accountRowsHtml = accounts
       .map((a) => {
         const isArchived = a.archivedAt !== null;
@@ -421,14 +529,16 @@ function createSettingsUi(ctx) {
              </form>`
           : '';
 
+        const miniQuotaHtml = renderAccountMiniQuota(a.id, isArchived);
         return `
           <div class="acc-list-row">
             <div class="acc-list-top">
               <div class="acc-list-name">
                 <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
-                <span class="truncate">${esc(a.name)}</span>
+                <span class="acc-list-title truncate">${esc(a.name)}</span>
                 ${a.isDefault ? `<span class="pill outline" style="font-size:9.5px">${esc(t('accounts.defaultTag'))}</span>` : ''}
                 ${isArchived ? `<span class="pill warn" style="font-size:9.5px">${esc(t('accounts.archivedTag'))}</span>` : ''}
+                ${miniQuotaHtml}
               </div>
               <div style="display:flex;gap:4px;flex:none">
                 <button type="button" class="btn-sm" data-action="toggle-acc-edit" data-id="${esc(a.id)}" ${ro || as.busy ? 'disabled' : ''}>${esc(isEditing ? t('common.cancel') : t('common.edit'))}</button>
@@ -626,6 +736,7 @@ function createSettingsUi(ctx) {
       if (res.quota) {
         state.quotaData = res.quota;
         if (Array.isArray(res.quota.byAccount)) state.quotaOverviewByAccount = res.quota.byAccount;
+        if (Array.isArray(res.quota.globalResets)) state.quotaGlobalResets = res.quota.globalResets;
         state.quotaError = null;
       }
       const sr = res.syncResult || {};
@@ -1030,8 +1141,127 @@ function createSettingsUi(ctx) {
             ${aq.disclosureOpen ? `<div class="aq-disclosure-body muted-note">${esc(t('autoQuota.disclosure'))}</div>` : ''}
           </div>
           ${bodyHtml}
+          ${renderSettingsGlobalResetsBlock()}
         </div>
       </section>
+    `;
+  }
+
+  function renderSettingsGlobalResetsBlock() {
+    const ro = isReadOnlyMode();
+    const gr = state.globalResetUi;
+    const resets = Array.isArray(state.quotaGlobalResets) ? state.quotaGlobalResets : [];
+
+    // Check whether a given official reset still has accounts awaiting their first post-reset turn
+    const allSummaryBags = Array.isArray(state.quotaOverviewByAccount)
+      ? state.quotaOverviewByAccount.map((e) => e?.summaries || [])
+      : Array.isArray(state.quotaData?.byAccount)
+        ? state.quotaData.byAccount.map((e) => e?.summaries || [])
+        : Array.isArray(state.quotaData?.summaries)
+          ? [state.quotaData.summaries]
+          : [];
+
+    function hasAwaitingForReset(r) {
+      for (const sums of allSummaryBags) {
+        for (const s of sums) {
+          if (
+            s.windowType === '7d' &&
+            r.pools.includes(s.pool) &&
+            s.officialResetAt === r.resetAt &&
+            s.cycleExpired &&
+            s.cycleState === 'awaiting_activity'
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    const formHtml =
+      !ro && gr.formOpen
+        ? `
+          <form class="acc-inline-box" data-action="submit-global-reset">
+            <strong style="font-size:11.5px">${esc(t('globalReset.formTitle'))}</strong>
+            <div class="field">
+              <label>${esc(t('globalReset.timeLabel'))}</label>
+              <div class="seg" style="align-self:flex-start">
+                <button type="button" class="${gr.timeMode !== 'custom' ? 'active' : ''}" data-action="set-gr-time-mode" data-mode="now">${esc(t('globalReset.timeNow'))}</button>
+                <button type="button" class="${gr.timeMode === 'custom' ? 'active' : ''}" data-action="set-gr-time-mode" data-mode="custom">${esc(t('globalReset.timeCustom'))}</button>
+              </div>
+              ${
+                gr.timeMode === 'custom'
+                  ? `<input type="datetime-local" name="customAt" value="${esc(gr.customAt)}" style="margin-top:4px" required>`
+                  : ''
+              }
+            </div>
+            <div class="field">
+              <label>${esc(t('globalReset.poolLabel'))}</label>
+              <div class="seg" style="align-self:flex-start">
+                <button type="button" class="${gr.pool === 'gemini' ? 'active' : ''}" data-action="set-gr-pool" data-pool="gemini">Gemini</button>
+                <button type="button" class="${gr.pool === '3p' ? 'active' : ''}" data-action="set-gr-pool" data-pool="3p">${esc(t('quota.pool3p'))}</button>
+                <button type="button" class="${gr.pool === 'all' ? 'active' : ''}" data-action="set-gr-pool" data-pool="all">${esc(t('globalReset.poolAll'))}</button>
+              </div>
+              <div class="muted-note" style="font-size:10.5px;line-height:1.4;margin-top:2px">${esc(t('globalReset.windowHint'))}</div>
+            </div>
+            <div class="field">
+              <label for="set-gr-note">${esc(t('globalReset.noteLabel'))}</label>
+              <input id="set-gr-note" type="text" name="note" maxlength="240" placeholder="${esc(t('globalReset.notePlaceholder'))}" value="${esc(gr.note)}">
+            </div>
+            ${gr.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(gr.error)}</div>` : ''}
+            <div style="display:flex;justify-content:flex-end;gap:6px">
+              <button type="button" class="btn-sm" data-action="toggle-global-reset-form">${esc(t('common.cancel'))}</button>
+              <button type="submit" class="btn-sm primary" ${gr.busy ? 'disabled' : ''}>${esc(gr.busy ? t('globalReset.submitting') : t('globalReset.submitBtn'))}</button>
+            </div>
+          </form>
+        `
+        : '';
+
+    const listHtml = gr.listOpen
+      ? resets.length > 0
+        ? `<div class="acc-switch-list">${resets
+            .map((r) => {
+              const poolTags = (Array.isArray(r.pools) ? r.pools : ['gemini'])
+                .map((p) => `<span class="pill outline" style="font-size:9.5px">${esc(poolLabel(p))}</span>`)
+                .join('');
+              const awaitingBadge = hasAwaitingForReset(r)
+                ? `<span class="pill ok" style="font-size:9.5px">${esc(t('globalReset.statusBadge'))}</span>`
+                : '';
+              return `
+                <div class="acc-switch-row">
+                  <div class="acc-switch-info">
+                    <div class="acc-switch-top num">
+                      <strong class="mono">${esc(fmtTimeShort(r.resetAt))}</strong>
+                      ${poolTags}
+                      ${awaitingBadge}
+                    </div>
+                    ${r.note ? `<div class="muted-note truncate" style="font-size:10.5px">${esc(r.note)}</div>` : ''}
+                  </div>
+                  <button type="button" class="btn-sm danger" data-action="delete-global-reset" data-id="${esc(r.id)}" ${ro || gr.busy ? 'disabled' : ''}>${esc(t('globalReset.deleteBtn'))}</button>
+                </div>
+              `;
+            })
+            .join('')}</div>`
+        : `<div class="muted-note" style="font-size:11px">${esc(t('globalReset.emptyList'))}</div>`
+      : '';
+
+    return `
+      <div class="gr-block">
+        <div class="acc-switches-head">
+          <div style="display:inline-flex;align-items:center;gap:4px;min-width:0">
+            <button type="button" class="acc-switches-toggle ${gr.listOpen ? 'open' : ''}" data-action="toggle-global-resets-list" aria-expanded="${gr.listOpen}">
+              <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+              <span>${esc(t('globalReset.title', { n: resets.length }))}</span>
+            </button>
+            ${helpTip(t('globalReset.help'))}
+          </div>
+          <button type="button" class="btn-sm" data-action="toggle-global-reset-form" ${ro ? 'disabled' : ''}>${esc(gr.formOpen ? t('common.cancel') : t('globalReset.recordBtn'))}</button>
+        </div>
+        ${gr.msg ? `<div class="muted-note" style="color:var(--ok);font-size:11px">${esc(gr.msg)}</div>` : ''}
+        ${!gr.formOpen && gr.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(gr.error)}</div>` : ''}
+        ${formHtml}
+        ${listHtml}
+      </div>
     `;
   }
 

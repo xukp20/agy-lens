@@ -335,6 +335,143 @@ export function deleteQuotaAnchor(cacheDb, id) {
   return info.changes > 0;
 }
 
+export function ensureGlobalResetsSchema(cacheDb) {
+  if (!cacheDb) return;
+  cacheDb.exec(`
+    CREATE TABLE IF NOT EXISTS quota_global_resets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      reset_at INTEGER NOT NULL,
+      pools TEXT NOT NULL DEFAULT 'gemini',
+      windows TEXT NOT NULL DEFAULT '7d,5h',
+      note TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_quota_global_resets_time
+      ON quota_global_resets(reset_at ASC, id ASC);
+  `);
+}
+
+function normalizeGlobalResetPools(raw, { strict = false } = {}) {
+  const arr = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\s,]+/).filter(Boolean)
+      : [];
+  const out = [];
+  for (const item of arr) {
+    const s = String(item || '').trim().toLowerCase();
+    if (s === 'all' || s === 'both') {
+      for (const p of VALID_POOLS) {
+        if (!out.includes(p)) out.push(p);
+      }
+      continue;
+    }
+    const p = normalizePool(s);
+    if (p && !out.includes(p)) out.push(p);
+    else if (strict && s) throw new Error(`Invalid pool "${item}" (expected gemini, 3p, or all)`);
+  }
+  if (strict && arr.length > 0 && out.length === 0) {
+    throw new Error('At least one valid pool is required');
+  }
+  return out.length > 0 ? out : ['gemini'];
+}
+
+function normalizeGlobalResetWindows(raw, { strict = false } = {}) {
+  const arr = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[\s,]+/).filter(Boolean)
+      : [];
+  const out = [];
+  for (const item of arr) {
+    const w = normalizeWindowType(item);
+    if (w && !out.includes(w)) out.push(w);
+    else if (strict && String(item || '').trim()) {
+      throw new Error(`Invalid window "${item}" (expected 5h or 7d)`);
+    }
+  }
+  if (strict && arr.length > 0 && out.length === 0) {
+    throw new Error('At least one valid window is required');
+  }
+  return out.length > 0 ? out : ['7d', '5h'];
+}
+
+function formatGlobalResetRow(row) {
+  return {
+    id: Number(row.id),
+    resetAt: Math.round(Number(row.reset_at)),
+    pools: normalizeGlobalResetPools(row.pools),
+    windows: normalizeGlobalResetWindows(row.windows),
+    note: row.note || '',
+    createdAt: Math.round(Number(row.created_at || 0)),
+  };
+}
+
+export function listQuotaGlobalResets(cacheDb) {
+  if (!cacheDb) return [];
+  try {
+    const exists = cacheDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'quota_global_resets'")
+      .get();
+    if (!exists) return [];
+    const rows = cacheDb
+      .prepare('SELECT * FROM quota_global_resets ORDER BY reset_at DESC, id DESC')
+      .all();
+    return rows.map(formatGlobalResetRow);
+  } catch {
+    return [];
+  }
+}
+
+export function addQuotaGlobalReset(cacheDb, payload = {}, nowMs = Date.now()) {
+  if (!cacheDb) throw new Error('Database is required');
+  ensureGlobalResetsSchema(cacheDb);
+
+  const rawResetAt =
+    payload?.resetAt !== undefined && payload?.resetAt !== null && payload?.resetAt !== ''
+      ? Number(payload.resetAt)
+      : nowMs;
+  if (!Number.isFinite(rawResetAt) || rawResetAt <= 0) {
+    throw new Error('Invalid resetAt timestamp');
+  }
+  const resetAt = Math.round(rawResetAt);
+  if (resetAt > nowMs + FUTURE_CAPTURE_TOL_MS) {
+    throw new Error('resetAt cannot be in the future');
+  }
+
+  const pools = normalizeGlobalResetPools(payload?.pools ?? payload?.pool ?? 'gemini', { strict: true });
+  const windows = normalizeGlobalResetWindows(payload?.windows ?? '7d,5h', { strict: true });
+  const note = typeof payload?.note === 'string' ? payload.note.trim().slice(0, 240) : '';
+  const createdAt = Math.round(nowMs);
+
+  const info = cacheDb
+    .prepare(
+      `INSERT INTO quota_global_resets (reset_at, pools, windows, note, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .run(resetAt, pools.join(','), windows.join(','), note, createdAt);
+
+  return {
+    id: Number(info.lastInsertRowid),
+    resetAt,
+    pools,
+    windows,
+    note,
+    createdAt,
+  };
+}
+
+export function deleteQuotaGlobalReset(cacheDb, id) {
+  if (!cacheDb) throw new Error('Database is required');
+  const numId = Number(id);
+  if (!Number.isInteger(numId) || numId <= 0) {
+    throw new Error('Invalid global reset id');
+  }
+  ensureGlobalResetsSchema(cacheDb);
+  const info = cacheDb.prepare('DELETE FROM quota_global_resets WHERE id = ?').run(numId);
+  return info.changes > 0;
+}
+
 function getReboundThreshold(a0, a1) {
   const s0 = Number(a0?.precision_step ?? a0?.precisionStep ?? 1) || 1;
   const s1 = Number(a1?.precision_step ?? a1?.precisionStep ?? 1) || 1;
@@ -765,6 +902,76 @@ export function segmentCycles(orderedAnchors, windowType = null) {
   return buildCycleDescriptors(orderedAnchors, windowType).map((c) => c.anchors);
 }
 
+/**
+ * Partition ordered anchors into disjoint epochs separated by official global reset boundaries,
+ * running `buildCycleDescriptors` independently per epoch and clamping boundary overlaps.
+ */
+function buildCycleDescriptorsWithResets(orderedAnchors, windowType = null, officialResetTimes = []) {
+  if (!orderedAnchors || orderedAnchors.length === 0) return [];
+  const cleanResets = [
+    ...new Set(
+      (Array.isArray(officialResetTimes) ? officialResetTimes : [])
+        .map((t) => Math.round(Number(t)))
+        .filter((t) => Number.isFinite(t) && t > 0)
+    ),
+  ].sort((a, b) => a - b);
+
+  if (cleanResets.length === 0) {
+    return buildCycleDescriptors(orderedAnchors, windowType);
+  }
+
+  const sorted = [...orderedAnchors].sort(
+    (a, b) => (a.captured_at - b.captured_at) || ((a.id || 0) - (b.id || 0))
+  );
+
+  const epochs = [];
+  let cursor = 0;
+  for (let i = 0; i <= cleanResets.length; i++) {
+    const startReset = i > 0 ? cleanResets[i - 1] : null;
+    const endReset = i < cleanResets.length ? cleanResets[i] : null;
+    const bucket = [];
+    while (cursor < sorted.length && (endReset == null || sorted[cursor].captured_at <= endReset)) {
+      bucket.push(sorted[cursor]);
+      cursor++;
+    }
+    if (bucket.length > 0) {
+      epochs.push({ startReset, endReset, anchors: bucket });
+    }
+  }
+
+  const descriptors = [];
+  for (const ep of epochs) {
+    const descs = buildCycleDescriptors(ep.anchors, windowType);
+    if (descs.length === 0) continue;
+    if (ep.startReset != null) {
+      const first = descs[0];
+      first.officialResetStartAt = ep.startReset;
+      if (first.startLo != null && first.startLo < ep.startReset) {
+        first.startLo = ep.startReset;
+        if (first.startHi != null && first.startHi < first.startLo) first.startHi = first.startLo;
+        if (first.startMs != null && first.startMs < ep.startReset) first.startMs = ep.startReset;
+      }
+    }
+    if (ep.endReset != null) {
+      for (const d of descs) {
+        const floorLo = d.startLo != null ? d.startLo : -Infinity;
+        if (d.resetLo != null && d.resetLo > ep.endReset) {
+          d.resetLo = Math.max(floorLo, ep.endReset);
+        }
+        if (d.resetHi != null && d.resetHi > ep.endReset) {
+          d.resetHi = Math.max(d.resetLo ?? floorLo, ep.endReset);
+        }
+        if (d.endMs != null && d.endMs > ep.endReset) {
+          d.endMs = Math.max(d.startMs ?? floorLo, ep.endReset);
+        }
+      }
+      descs[descs.length - 1].officialResetEndedAt = ep.endReset;
+    }
+    descriptors.push(...descs);
+  }
+  return descriptors;
+}
+
 function getPoolTurnsInInterval(cacheDb, pool, startExclusiveMs, endInclusiveMs, accountId = 'all') {
   if (!cacheDb || endInclusiveMs <= startExclusiveMs) return [];
   const accFilter = normalizeAccountIdFilter(accountId);
@@ -977,10 +1184,8 @@ function inferRolloverWindow(expiryBoundaryMs, windowMs, pool, pricingState, tur
       if (s != null) {
         inferredStart = s;
         inferredEnd = r;
-        const fixedK = Math.max(1, Math.floor((upperMs - expiryBoundaryMs) / windowMs) + 1);
-        const fixedEnd = expiryBoundaryMs + fixedK * windowMs;
-        inferredEndEarliest = Math.min(fixedEnd, r);
-        inferredEndLatest = Math.max(fixedEnd, r);
+        inferredEndEarliest = r;
+        inferredEndLatest = r;
         cycleState = 'expired_inferred';
         const activeTurns = postTurns.slice(idx);
         cycleSpendUsd = sumTurnsSpend(activeTurns, pricingState, mixMap);
@@ -1015,10 +1220,15 @@ function inferRolloverWindow(expiryBoundaryMs, windowMs, pool, pricingState, tur
 }
 
 function getNextCycleBoundaryMs(allDescriptors, index) {
+  const curDesc = allDescriptors[index];
   const nextDesc = allDescriptors[index + 1];
-  if (!nextDesc) return null;
-  if (nextDesc.startLo != null) return nextDesc.startLo;
-  return nextDesc.anchors?.[0]?.captured_at ?? null;
+  const curOfficialEnd = curDesc?.officialResetEndedAt ?? null;
+  let nextBound = null;
+  if (nextDesc) {
+    nextBound = nextDesc.startLo != null ? nextDesc.startLo : (nextDesc.anchors?.[0]?.captured_at ?? null);
+  }
+  if (curOfficialEnd != null && nextBound != null) return Math.min(curOfficialEnd, nextBound);
+  return curOfficialEnd ?? nextBound;
 }
 
 function makeCycleKey(pool, windowType, startMs, endMs, anchors) {
@@ -1070,11 +1280,18 @@ export function computeSummaryForPair(
   const quotaManualFactors = opts.quotaManualFactors || null;
   const forceSubset = opts.forceSubset || null;
   const forceLevel = opts.forceLevel || null;
+  const activeOfficialResets = [
+    ...new Set(
+      (Array.isArray(opts.officialResetTimes) ? opts.officialResetTimes : [])
+        .map((t) => Math.round(Number(t)))
+        .filter((t) => Number.isFinite(t) && t > 0 && t <= nowMs)
+    ),
+  ].sort((a, b) => a - b);
 
   const sumSpend =
     spendFn || ((p, s, e, m) => sumPoolSpendInInterval(cacheDb, pricingState, p, s, e, m, accountId));
   const windowMs = getWindowDurationMs(windowType);
-  const descriptors = buildCycleDescriptors(orderedAnchors, windowType);
+  const descriptors = buildCycleDescriptorsWithResets(orderedAnchors, windowType, activeOfficialResets);
 
   if (descriptors.length === 0) {
     return {
@@ -1092,6 +1309,7 @@ export function computeSummaryForPair(
       prevCycleWindowEnd: null,
       resetSource: '',
       resetConflict: false,
+      officialResetAt: null,
       cycleInferred: false,
       cycleExpired: false,
       cycleState: 'no_data',
@@ -1109,10 +1327,15 @@ export function computeSummaryForPair(
     };
   }
 
-  // Determine whether the latest recorded cycle has expired at nowMs.
+  // Determine whether the latest recorded cycle has expired at nowMs (naturally or via official reset).
   const latestDesc = descriptors[descriptors.length - 1];
   const latestRowInLatest = latestDesc.anchors[latestDesc.anchors.length - 1];
+  const trailingOfficialResetAt =
+    activeOfficialResets.length > 0 ? activeOfficialResets[activeOfficialResets.length - 1] : null;
+  const endedByOfficialReset =
+    trailingOfficialResetAt != null && trailingOfficialResetAt >= latestRowInLatest.captured_at;
   const isLatestExpired =
+    endedByOfficialReset ||
     (latestDesc.resetHi != null && nowMs > latestDesc.resetHi) ||
     (latestDesc.resetHi == null &&
       windowMs > 0 &&
@@ -1176,9 +1399,10 @@ export function computeSummaryForPair(
           }
         : null;
 
-    // First-turn-triggered chained inference after resetHi (works for both fixed & first-turn windows).
-    const expiryBoundaryMs =
-      latestDesc.resetHi ?? latestDesc.anchors[0].captured_at + windowMs;
+    // First-turn-triggered chained inference after reset boundary (natural expiry or official global reset).
+    const expiryBoundaryMs = endedByOfficialReset
+      ? trailingOfficialResetAt
+      : latestDesc.resetHi ?? latestDesc.anchors[0].captured_at + windowMs;
     const rollover = inferRolloverWindow(
       expiryBoundaryMs,
       windowMs,
@@ -1251,8 +1475,9 @@ export function computeSummaryForPair(
       multiWindowInferred,
       prevCycleWindowStart: latestDesc.startMs,
       prevCycleWindowEnd: latestDesc.endMs,
-      resetSource: '',
+      resetSource: endedByOfficialReset ? 'official' : '',
       resetConflict: false,
+      officialResetAt: endedByOfficialReset ? trailingOfficialResetAt : null,
       cycleInferred: true,
       cycleExpired: true,
       cycleState,
@@ -1289,13 +1514,19 @@ export function computeSummaryForPair(
   let cycleResetLatest = currentDesc.resetHi;
   let multiWindowInferred = false;
 
-  // B1 fix: if user logged a new anchor after the previous cycle expired WITHOUT entering a resetAt,
-  // synthesize an inferred cycle boundary from the previous cycle's resetHi so pre-anchor spend &
-  // 100% origin bootstrap are preserved rather than silently lost.
+  // B1 fix: if user logged a new anchor after the previous cycle expired (or an official reset occurred)
+  // WITHOUT entering a resetAt, synthesize an inferred cycle boundary from the reset boundary so
+  // pre-anchor spend & 100% origin bootstrap are preserved rather than silently lost.
   const prevDesc = olderDescs.length > 0 ? olderDescs[olderDescs.length - 1] : null;
-  if (cycleWindowStartHi == null && prevDesc?.resetHi != null && latestCycle[0].captured_at > prevDesc.resetHi) {
+  const prevBoundaryCandidates = [
+    prevDesc?.resetHi ?? null,
+    prevDesc?.officialResetEndedAt ?? null,
+    currentDesc.officialResetStartAt ?? null,
+  ].filter((v) => v != null && Number.isFinite(v));
+  const prevBoundaryMs = prevBoundaryCandidates.length > 0 ? Math.max(...prevBoundaryCandidates) : null;
+  if (cycleWindowStartHi == null && prevBoundaryMs != null && latestCycle[0].captured_at > prevBoundaryMs) {
     const inferred = inferRolloverWindow(
-      prevDesc.resetHi,
+      prevBoundaryMs,
       windowMs,
       pool,
       pricingState,
@@ -1303,18 +1534,21 @@ export function computeSummaryForPair(
       sumSpend,
       latestCycle[0].captured_at
     );
-    const inferredStart = inferred.inferredStart ?? prevDesc.resetHi;
-    const inferredEnd = inferred.inferredEnd ?? (windowMs > 0 ? inferredStart + windowMs : null);
-    cycleWindowStart = inferredStart;
-    cycleWindowStartLo = prevDesc.resetHi;
-    cycleWindowStartHi = inferredStart;
-    cycleResetAt = inferredEnd;
-    cycleResetLo = inferred.inferredEndEarliest ?? inferredEnd;
-    cycleResetHi = inferred.inferredEndLatest ?? inferredEnd;
-    cycleResetEarliest = inferred.inferredEndEarliest ?? inferredEnd;
-    cycleResetLatest = inferred.inferredEndLatest ?? inferredEnd;
-    multiWindowInferred = inferred.multiWindowInferred;
-    cycleInferred = true;
+    const hasActivityOrDrop = inferred.inferredStart != null || latestCycle[0].remaining_pct < 99.995;
+    if (hasActivityOrDrop) {
+      const inferredStart = inferred.inferredStart ?? prevBoundaryMs;
+      const inferredEnd = inferred.inferredEnd ?? (windowMs > 0 ? inferredStart + windowMs : null);
+      cycleWindowStart = inferredStart;
+      cycleWindowStartLo = prevBoundaryMs;
+      cycleWindowStartHi = inferredStart;
+      cycleResetAt = inferredEnd;
+      cycleResetLo = inferred.inferredEndEarliest ?? inferredEnd;
+      cycleResetHi = inferred.inferredEndLatest ?? inferredEnd;
+      cycleResetEarliest = inferred.inferredEndEarliest ?? inferredEnd;
+      cycleResetLatest = inferred.inferredEndLatest ?? inferredEnd;
+      multiWindowInferred = inferred.multiWindowInferred;
+      cycleInferred = true;
+    }
   }
 
   const prevCycleWindowStart =
@@ -1690,6 +1924,7 @@ export function computeSummaryForPair(
     prevCycleWindowEnd,
     resetSource: currentDesc.resetSource,
     resetConflict: currentDesc.resetConflict,
+    officialResetAt: currentDesc.officialResetStartAt ?? null,
     cycleInferred,
     cycleExpired: false,
     cycleState: 'active',
@@ -1724,8 +1959,116 @@ export function computeSummaryForPair(
 }
 
 const PAIR_TOL_MS = 2 * MIN_MS;
+const APPROX_PAIR_THRESHOLD_MS = 5 * SEC_MS;
 const MIN_5H_7D_RATIO = 0.01;
 const MAX_5H_7D_RATIO = 0.95;
+
+function matchOrderedAnchorsComponent(comp5, comp7) {
+  const m = comp5.length;
+  const n = comp7.length;
+  if (m === 0 || n === 0) return [];
+
+  // Fallback to O(m + n) monotone two-pointer if a synthetic component is huge
+  if (m * n > 4096) {
+    const out = [];
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      const t5 = Number(comp5[i].captured_at);
+      const t7 = Number(comp7[j].captured_at);
+      const dt = Math.abs(t5 - t7);
+      if (dt <= PAIR_TOL_MS) {
+        out.push({ a5: comp5[i], a7: comp7[j], dt });
+        i++;
+        j++;
+      } else if (t5 < t7) {
+        i++;
+      } else {
+        j++;
+      }
+    }
+    return out;
+  }
+
+  // Exact monotone DP maximizing (matchedCount, exactBatchCount, -totalDt)
+  const stride = n + 1;
+  const total = (m + 1) * stride;
+  const cnt = new Int32Array(total);
+  const ex = new Int32Array(total);
+  const cost = new Float64Array(total);
+  const choice = new Uint8Array(total); // 0=skip5, 1=skip7, 2=match
+
+  const isBetter = (c1, e1, d1, c2, e2, d2) => {
+    if (c1 !== c2) return c1 > c2;
+    if (e1 !== e2) return e1 > e2;
+    return d1 < d2;
+  };
+
+  for (let i = 1; i <= m; i++) {
+    const a5 = comp5[i - 1];
+    const t5 = Number(a5.captured_at);
+    const src5 = normalizeAnchorSource(a5.anchor_source ?? a5.anchorSource);
+    for (let j = 1; j <= n; j++) {
+      const a7 = comp7[j - 1];
+      const idx = i * stride + j;
+      const upIdx = (i - 1) * stride + j;
+      const leftIdx = i * stride + (j - 1);
+
+      let bestC = cnt[upIdx];
+      let bestE = ex[upIdx];
+      let bestD = cost[upIdx];
+      let bestCh = 0;
+
+      if (isBetter(cnt[leftIdx], ex[leftIdx], cost[leftIdx], bestC, bestE, bestD)) {
+        bestC = cnt[leftIdx];
+        bestE = ex[leftIdx];
+        bestD = cost[leftIdx];
+        bestCh = 1;
+      }
+
+      const dt = Math.abs(t5 - Number(a7.captured_at));
+      if (dt <= PAIR_TOL_MS) {
+        const diagIdx = (i - 1) * stride + (j - 1);
+        const src7 = normalizeAnchorSource(a7.anchor_source ?? a7.anchorSource);
+        const exactBonus = dt === 0 && src5 === src7 ? 1 : 0;
+        const mc = cnt[diagIdx] + 1;
+        const me = ex[diagIdx] + exactBonus;
+        const md = cost[diagIdx] + dt;
+        if (isBetter(mc, me, md, bestC, bestE, bestD)) {
+          bestC = mc;
+          bestE = me;
+          bestD = md;
+          bestCh = 2;
+        }
+      }
+
+      cnt[idx] = bestC;
+      ex[idx] = bestE;
+      cost[idx] = bestD;
+      choice[idx] = bestCh;
+    }
+  }
+
+  const out = [];
+  let i = m;
+  let j = n;
+  while (i > 0 && j > 0) {
+    const ch = choice[i * stride + j];
+    if (ch === 2) {
+      const a5 = comp5[i - 1];
+      const a7 = comp7[j - 1];
+      out.push({ a5, a7, dt: Math.abs(Number(a5.captured_at) - Number(a7.captured_at)) });
+      i--;
+      j--;
+    } else if (ch === 1) {
+      j--;
+    } else {
+      i--;
+    }
+  }
+  out.reverse();
+  return out;
+}
 
 function buildAnchorCycleKeyMap(cycles) {
   const map = new Map();
@@ -1761,42 +2104,60 @@ export function compute5hTo7dRatio(
   const cyc5Map = buildAnchorCycleKeyMap(cycles5h);
   const cyc7Map = buildAnchorCycleKeyMap(cycles7d);
 
-  // Greedy nearest-timestamp 1-to-1 matching within PAIR_TOL_MS
-  const candidates = [];
-  for (let i = 0; i < list5.length; i++) {
-    const a5 = list5[i];
-    for (let j = 0; j < list7.length; j++) {
-      const a7 = list7[j];
-      const dt = Math.abs(Number(a5.captured_at) - Number(a7.captured_at));
-      if (dt <= PAIR_TOL_MS) {
-        candidates.push({ i, j, dt });
+  // Filter strictly to cycle-assigned anchors, then split into connected time components (> PAIR_TOL_MS)
+  // and run exact order-preserving DP (max matches -> exact same-batch priority -> min total time gap).
+  const valid5 = list5
+    .filter((a) => cyc5Map.has(a.id))
+    .sort((a, b) => (Number(a.captured_at) - Number(b.captured_at)) || ((a.id || 0) - (b.id || 0)));
+  const valid7 = list7
+    .filter((a) => cyc7Map.has(a.id))
+    .sort((a, b) => (Number(a.captured_at) - Number(b.captured_at)) || ((a.id || 0) - (b.id || 0)));
+
+  const matched = [];
+  let i5 = 0;
+  let i7 = 0;
+  let comp5 = [];
+  let comp7 = [];
+  let prevTs = null;
+
+  const flushComponent = () => {
+    if (comp5.length > 0 && comp7.length > 0) {
+      const compMatches = matchOrderedAnchorsComponent(comp5, comp7);
+      for (const { a5, a7, dt } of compMatches) {
+        const ck5 = cyc5Map.get(a5.id);
+        const ck7 = cyc7Map.get(a7.id);
+        if (!ck5 || !ck7) continue;
+        matched.push({
+          ts: Math.round((Number(a5.captured_at) + Number(a7.captured_at)) / 2),
+          dt,
+          approximate: dt > APPROX_PAIR_THRESHOLD_MS,
+          ck5,
+          ck7,
+          rem5: Number(a5.remaining_pct),
+          rem7: Number(a7.remaining_pct),
+          step5: Number(a5.precision_step || 1),
+          step7: Number(a7.precision_step || 1),
+        });
       }
     }
-  }
-  candidates.sort((a, b) => a.dt - b.dt);
+    comp5 = [];
+    comp7 = [];
+  };
 
-  const used5 = new Set();
-  const used7 = new Set();
-  const matched = [];
-  for (const c of candidates) {
-    if (used5.has(c.i) || used7.has(c.j)) continue;
-    used5.add(c.i);
-    used7.add(c.j);
-    const a5 = list5[c.i];
-    const a7 = list7[c.j];
-    const ck5 = cyc5Map.get(a5.id);
-    const ck7 = cyc7Map.get(a7.id);
-    if (!ck5 || !ck7) continue;
-    matched.push({
-      ts: Math.round((Number(a5.captured_at) + Number(a7.captured_at)) / 2),
-      ck5,
-      ck7,
-      rem5: Number(a5.remaining_pct),
-      rem7: Number(a7.remaining_pct),
-      step5: Number(a5.precision_step || 1),
-      step7: Number(a7.precision_step || 1),
-    });
+  while (i5 < valid5.length || i7 < valid7.length) {
+    const take5 =
+      i7 >= valid7.length ||
+      (i5 < valid5.length && Number(valid5[i5].captured_at) <= Number(valid7[i7].captured_at));
+    const row = take5 ? valid5[i5++] : valid7[i7++];
+    const ts = Number(row.captured_at);
+    if (prevTs != null && ts - prevTs > PAIR_TOL_MS) {
+      flushComponent();
+    }
+    if (take5) comp5.push(row);
+    else comp7.push(row);
+    prevTs = ts;
   }
+  flushComponent();
   matched.sort((a, b) => a.ts - b.ts);
 
   // Group by identical (ck5, ck7), split on rebounds, and telescope first -> last per monotonic run.
@@ -1844,6 +2205,7 @@ export function compute5hTo7dRatio(
         delta5hPct: Number((d5 * 100).toFixed(2)),
         delta7dPct: Number((d7 * 100).toFixed(2)),
         ratio: Math.round(r * 10000) / 10000,
+        approximate: Boolean(first.approximate || last.approximate),
       });
       sumD5 += d5;
       sumD7 += d7;
@@ -1877,6 +2239,7 @@ export function compute5hTo7dRatio(
     sumDelta5hPct: Number((sumD5 * 100).toFixed(2)),
     sumDelta7dPct: Number((sumD7 * 100).toFixed(2)),
     confidence,
+    hasApproximatePairs: pairs.some((p) => p.approximate),
     pairs,
   };
 }
@@ -2130,6 +2493,7 @@ export function linkPool5hAnd7d(
     sumDelta5hPct: rInfo.sumDelta5hPct,
     sumDelta7dPct: rInfo.sumDelta7dPct,
     confidence: rInfo.confidence,
+    hasApproximatePairs: Boolean(rInfo.hasApproximatePairs),
     derived5hPoolUsd,
     used7dWeights,
     limitingWindow,
@@ -2164,8 +2528,20 @@ export function getQuotaStatus(
   const hasAccCol = qaCols.some((c) => c.name === 'account_id');
   const withAccounts = hasAccCol && hasAccountSchema(cacheDb);
   const accState = withAccounts ? listAccountsState(cacheDb, nowMs) : null;
+  const globalResets = listQuotaGlobalResets(cacheDb);
   const pools = filterPool ? [filterPool] : VALID_POOLS;
   const windows = filterWin ? [filterWin] : VALID_WINDOWS;
+
+  function matchingOfficialResetTimes(p, w) {
+    if (!globalResets || globalResets.length === 0) return [];
+    const out = [];
+    for (const gr of globalResets) {
+      if (gr.resetAt <= nowMs && gr.pools.includes(p) && gr.windows.includes(w)) {
+        out.push(gr.resetAt);
+      }
+    }
+    return out;
+  }
 
   function computeSingleAccount(targetAccountId, { filterTurnsByAccount = true } = {}) {
     let sql = 'SELECT * FROM quota_anchors';
@@ -2221,6 +2597,7 @@ export function getQuotaStatus(
           forceSubset,
           forceLevel,
           accountId: turnAccFilter,
+          officialResetTimes: matchingOfficialResetTimes(p, w),
         });
         byWin.set(w, summary);
         summaries.push(summary);
@@ -2261,6 +2638,7 @@ export function getQuotaStatus(
       multiAccountActive: false,
       anchors: res.anchors,
       summaries: res.summaries,
+      globalResets,
       byAccount: null,
     };
   }
@@ -2274,6 +2652,7 @@ export function getQuotaStatus(
       multiAccountActive: true,
       anchors: res.anchors,
       summaries: res.summaries,
+      globalResets,
       byAccount: null,
     };
   }
@@ -2306,6 +2685,7 @@ export function getQuotaStatus(
     multiAccountActive: true,
     anchors: primaryEntry.anchors,
     summaries: primaryEntry.summaries,
+    globalResets,
     byAccount,
   };
 }

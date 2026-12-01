@@ -136,6 +136,16 @@ export function openTelemetryCacheDb(dataDir) {
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_quota_pool_win ON quota_anchors(pool, window_type, captured_at);
+
+    CREATE TABLE IF NOT EXISTS quota_global_resets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      reset_at INTEGER NOT NULL,
+      pools TEXT NOT NULL DEFAULT 'gemini',
+      windows TEXT NOT NULL DEFAULT '7d,5h',
+      note TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_quota_global_resets_time ON quota_global_resets(reset_at ASC, id ASC);
   `);
 
   // Safe migration for pre-existing cache DBs missing provider_request_id.

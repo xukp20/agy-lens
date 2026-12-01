@@ -923,3 +923,36 @@ test('web/app.js & web/modules define all helper functions referenced by multi-a
   const missing = [...helperCalls].filter((fn) => !definedFns.has(fn) && fn !== 't');
   assert.deepEqual(missing, [], `undefined helpers called in auto-quota UI: ${missing.join(', ')}`);
 });
+
+test('applyParsedQuotaBuckets skips unstarted 7d 100% reading without resetAt when already awaiting_activity after official reset', async () => {
+  const { addQuotaGlobalReset } = await import('../sidecars/lens_panel/lib/quota.mjs');
+  const { ensureAccountSchema } = await import('../sidecars/lens_panel/lib/accounts.mjs');
+  const dir = makeTempDataDir();
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    ensureAccountSchema(db);
+    const pricing = loadPricingState(dir);
+    const base = Date.parse('2026-06-10T10:00:00Z');
+    const resetAt = base + 5 * 86400_000;
+    addQuotaAnchor(db, { pool: 'gemini', windowType: '7d', remainingPct: 45, capturedAt: base, resetAt }, base);
+    addQuotaGlobalReset(db, { resetAt: base + 3600_000, pools: ['gemini'], windows: ['7d', '5h'] }, base + 3600_000);
+
+    const res = applyParsedQuotaBuckets(
+      db,
+      pricing,
+      { enabled: true, include5h: true },
+      {
+        buckets: [
+          { pool: 'gemini', windowType: '7d', remainingPct: 100, precisionStep: 0.01, resetAt: null, resetPrecisionMs: null },
+        ],
+        email: '',
+      },
+      { nowMs: base + 7200_000, trigger: 'manual' }
+    );
+    assert.equal(res.inserted.length, 0, 'must not insert 100% 7d anchor without resetAt while awaiting first turn');
+    assert.ok(res.skipped.some((s) => s.reason === 'idle_7d_full'), 'must record idle_7d_full skip reason');
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

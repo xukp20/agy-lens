@@ -269,7 +269,7 @@ test('--read-only blocks all write endpoints uniformly, CLI status --json works,
     dataDir,
   });
   try {
-    for (const p of ['/api/config', '/api/quota/anchors', '/api/update/check', '/api/pricing/sync', '/api/index/rebuild']) {
+    for (const p of ['/api/config', '/api/quota/anchors', '/api/quota/global-resets', '/api/quota/global-resets/delete', '/api/update/check', '/api/pricing/sync', '/api/index/rebuild']) {
       const r = await rawHttp({
         port: srv.port,
         method: 'POST',

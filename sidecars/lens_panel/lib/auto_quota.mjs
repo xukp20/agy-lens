@@ -1076,6 +1076,25 @@ export function applyParsedQuotaBuckets(
     }
 
     const sum = summaryMap.get(`${bucket.pool}|${bucket.windowType}`) || null;
+
+    // Guard 0b: Skip unstarted 7d windows reporting 100% with no resetAt when already awaiting first activity
+    // (either after natural expiry or an official global reset), so we don't prematurely lock a cycle start.
+    if (
+      bucket.windowType === '7d' &&
+      bucket.remainingPct >= 99.995 &&
+      bucket.resetAt == null &&
+      sum?.cycleExpired &&
+      sum?.cycleState === 'awaiting_activity'
+    ) {
+      skipped.push({
+        pool: bucket.pool,
+        windowType: bucket.windowType,
+        remainingPct: bucket.remainingPct,
+        reason: 'idle_7d_full',
+      });
+      continue;
+    }
+
     const activeAnchors = Array.isArray(sum?.currentCycleAnchors) ? sum.currentCycleAnchors : [];
     const latest = !sum?.cycleExpired ? (sum?.latestAnchor || null) : null;
 

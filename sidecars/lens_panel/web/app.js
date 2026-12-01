@@ -387,7 +387,19 @@
     analyticsError: null,
     quotaData: null,
     quotaOverviewByAccount: null,
+    quotaGlobalResets: [],
     quotaError: null,
+    globalResetUi: {
+      listOpen: false,
+      formOpen: false,
+      timeMode: 'now', // 'now' | 'custom'
+      customAt: '',
+      pool: 'gemini', // 'gemini' | '3p' | 'all'
+      note: '',
+      busy: false,
+      error: '',
+      msg: ''
+    },
 
     quotaForm: {
       accountId: '',
@@ -722,6 +734,8 @@
       const qRes = await getJson(`/api/quota/anchors${accQs}`);
       state.quotaData = qRes;
       if (Array.isArray(qRes?.byAccount)) state.quotaOverviewByAccount = qRes.byAccount;
+      else if (!qRes?.multiAccountActive) state.quotaOverviewByAccount = null;
+      if (Array.isArray(qRes?.globalResets)) state.quotaGlobalResets = qRes.globalResets;
       state.quotaError = null;
     } catch (err) {
       state.quotaError = err.message;
@@ -872,6 +886,8 @@
             .then((d) => {
               state.quotaData = d;
               if (Array.isArray(d?.byAccount)) state.quotaOverviewByAccount = d.byAccount;
+              else if (!d?.multiAccountActive) state.quotaOverviewByAccount = null;
+              if (Array.isArray(d?.globalResets)) state.quotaGlobalResets = d.globalResets;
               state.quotaError = null;
             })
             .catch((e) => {
@@ -2034,6 +2050,8 @@
     }
     state.accSettings.error = '';
     state.accSettings.msg = '';
+    state.globalResetUi.error = '';
+    state.globalResetUi.msg = '';
     state.settingsOpen = true;
     dom.btnSettings.setAttribute('aria-expanded', 'true');
     dom.settingsBackdrop.classList.remove('hidden');
@@ -2042,13 +2060,32 @@
     dom.settingsDrawer.focus({ preventScroll: true });
     fetchUpdateStatus();
     if (state.config.autoQuota?.enabled) fetchAutoQuotaStatus();
+    if (isMultiAccountActive()) {
+      getJson('/api/quota/anchors?account=all')
+        .then((d) => {
+          if (Array.isArray(d?.byAccount)) state.quotaOverviewByAccount = d.byAccount;
+          else if (!d?.multiAccountActive) state.quotaOverviewByAccount = null;
+          if (Array.isArray(d?.globalResets)) state.quotaGlobalResets = d.globalResets;
+          renderSettingsIfNotEditing();
+        })
+        .catch(() => {});
+    } else {
+      getJson(`/api/quota/anchors?account=${encodeURIComponent(state.accountId || 'all')}`)
+        .then((d) => {
+          state.quotaData = d;
+          state.quotaOverviewByAccount = null;
+          if (Array.isArray(d?.globalResets)) state.quotaGlobalResets = d.globalResets;
+          renderSettingsIfNotEditing();
+        })
+        .catch(() => {});
+    }
     if (!state.pricing.data && !state.pricing.loading && !state.pricing.prefetching) {
       state.pricing.prefetching = true;
       getJson('/api/pricing')
         .then((d) => {
           if (!state.pricing.data) {
             state.pricing.data = d;
-            if (state.settingsOpen) renderSettings();
+            renderSettingsIfNotEditing();
           }
         })
         .catch(() => {})
@@ -3982,6 +4019,79 @@
       return;
     }
 
+    if (action === 'toggle-global-resets-list') {
+      e.stopPropagation();
+      state.globalResetUi.listOpen = !state.globalResetUi.listOpen;
+      renderSettings();
+      return;
+    }
+
+    if (action === 'toggle-global-reset-form') {
+      e.stopPropagation();
+      const gr = state.globalResetUi;
+      gr.formOpen = !gr.formOpen;
+      gr.error = '';
+      gr.msg = '';
+      if (gr.formOpen && gr.timeMode === 'custom' && !gr.customAt) {
+        gr.customAt = toDatetimeLocalValue(Date.now());
+      }
+      renderSettings();
+      return;
+    }
+
+    if (action === 'set-gr-time-mode') {
+      e.stopPropagation();
+      const gr = state.globalResetUi;
+      gr.timeMode = actionEl.dataset.mode === 'custom' ? 'custom' : 'now';
+      if (gr.timeMode === 'custom' && !gr.customAt) {
+        gr.customAt = toDatetimeLocalValue(Date.now());
+      }
+      gr.error = '';
+      renderSettings();
+      return;
+    }
+
+    if (action === 'set-gr-pool') {
+      e.stopPropagation();
+      const p = actionEl.dataset.pool;
+      state.globalResetUi.pool = p === '3p' || p === 'all' ? p : 'gemini';
+      renderSettings();
+      return;
+    }
+
+    if (action === 'delete-global-reset') {
+      e.stopPropagation();
+      if (isReadOnlyMode()) return;
+      const id = Number(actionEl.dataset.id);
+      if (!Number.isInteger(id) || id <= 0) return;
+      const gr = state.globalResetUi;
+      gr.busy = true;
+      gr.error = '';
+      gr.msg = '';
+      renderSettings();
+      try {
+        const res = await postJson('/api/quota/global-resets/delete', {
+          id,
+          viewAccountId: state.accountId || 'all'
+        });
+        if (Array.isArray(res.globalResets)) state.quotaGlobalResets = res.globalResets;
+        if (res.quota) {
+          state.quotaData = res.quota;
+          if (Array.isArray(res.quota.byAccount)) state.quotaOverviewByAccount = res.quota.byAccount;
+          state.quotaError = null;
+        }
+        if (Array.isArray(res.quotaOverview)) state.quotaOverviewByAccount = res.quotaOverview;
+        gr.msg = t('globalReset.deletedMsg');
+        renderGrid();
+      } catch (err) {
+        gr.error = err.message;
+      } finally {
+        gr.busy = false;
+        renderSettings();
+      }
+      return;
+    }
+
     if (action === 'pick-aq-provider') {
       e.stopPropagation();
       state.openDropdown = '';
@@ -4372,6 +4482,13 @@
     if (editForm) {
       if (tgt.name === 'name') as.editName = tgt.value;
       else if (tgt.name === 'note') as.editNote = tgt.value;
+      return;
+    }
+    const grForm = tgt.closest?.('form[data-action="submit-global-reset"]');
+    if (grForm) {
+      const gr = state.globalResetUi;
+      if (tgt.name === 'customAt') gr.customAt = tgt.value;
+      else if (tgt.name === 'note') gr.note = tgt.value;
     }
   });
 
@@ -4480,6 +4597,64 @@
     const form = e.target.closest('form[data-action]');
     if (!form) return;
     const formAction = form.dataset.action;
+
+    if (formAction === 'submit-global-reset') {
+      e.preventDefault();
+      if (isReadOnlyMode()) return;
+      const gr = state.globalResetUi;
+      if (gr.busy) return;
+      const fd = new FormData(form);
+      const note = String(fd.get('note') || gr.note || '').trim();
+      let resetAt;
+      if (gr.timeMode === 'custom') {
+        const raw = String(fd.get('customAt') || gr.customAt || '').trim();
+        const ts = Date.parse(raw);
+        if (!raw || !Number.isFinite(ts) || ts <= 0) {
+          gr.error = t('globalReset.invalidTime');
+          renderSettings();
+          return;
+        }
+        if (ts > Date.now() + 60_000) {
+          gr.error = t('globalReset.futureTime');
+          renderSettings();
+          return;
+        }
+        resetAt = Math.round(ts);
+      }
+      gr.busy = true;
+      gr.error = '';
+      gr.msg = '';
+      renderSettings();
+      try {
+        const res = await postJson('/api/quota/global-resets', {
+          resetAt,
+          pools: gr.pool === 'all' ? ['gemini', '3p'] : [gr.pool],
+          windows: ['7d', '5h'],
+          note,
+          viewAccountId: state.accountId || 'all'
+        });
+        if (Array.isArray(res.globalResets)) state.quotaGlobalResets = res.globalResets;
+        if (res.quota) {
+          state.quotaData = res.quota;
+          if (Array.isArray(res.quota.byAccount)) state.quotaOverviewByAccount = res.quota.byAccount;
+          state.quotaError = null;
+        }
+        if (Array.isArray(res.quotaOverview)) state.quotaOverviewByAccount = res.quotaOverview;
+        gr.formOpen = false;
+        gr.listOpen = true;
+        gr.note = '';
+        gr.timeMode = 'now';
+        gr.customAt = '';
+        gr.msg = t('globalReset.savedMsg');
+        renderGrid();
+      } catch (err) {
+        gr.error = err.message;
+      } finally {
+        gr.busy = false;
+        renderSettings();
+      }
+      return;
+    }
 
     if (formAction === 'create-account') {
       e.preventDefault();

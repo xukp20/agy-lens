@@ -233,17 +233,19 @@ function createQuotaUi(ctx) {
         };
       }
 
+      const isResetIdle = s.cycleState === 'awaiting_activity';
       const shownVal = mode === 'used' ? 100 - effRem : effRem;
       const healthCls = effRem <= 15 ? 'bad' : effRem <= 35 ? 'warn' : 'ok';
       return {
         isIdle5h: false,
         isExpired: true,
+        isResetIdle,
         noPct: false,
         effRem,
         anchorRem: null,
-        step: 0.1,
-        isEstimated: true,
-        isFullHatched: true,
+        step: isResetIdle ? 1 : 0.1,
+        isEstimated: !isResetIdle,
+        isFullHatched: !isResetIdle,
         usedPrevRef,
         driftPp: 0,
         solidWidth: shownVal,
@@ -337,6 +339,12 @@ function createQuotaUi(ctx) {
     if (m.isExpired) {
       if (m.noPct) {
         lines.push(t('quota.trackTipNoRef', { usd: fmtUsd(m.cycleSpend) }));
+      } else if (s.cycleState === 'awaiting_activity') {
+        lines.push(
+          s.officialResetAt
+            ? t('quota.trackOfficialResetTip', { time: fmtTimeShort(s.officialResetAt) })
+            : t('quota.cycleAwaiting')
+        );
       } else if (m.usedPrevRef) {
         lines.push(t('quota.trackTipInferred'));
       } else if (s.estimation?.derivedFrom7d) {
@@ -346,8 +354,6 @@ function createQuotaUi(ctx) {
             src: resolveEstimationSourceLabel(s, false),
           })
         );
-      } else if (s.cycleState === 'awaiting_activity') {
-        lines.push(t('quota.cycleAwaiting'));
       }
     } else if (s.latestAnchor) {
       const capAt = num(s.latestAnchor.capturedAt ?? s.latestAnchor.captured_at, 0);
@@ -505,6 +511,14 @@ function createQuotaUi(ctx) {
         rows.push({
           k: t('quota.popRowCurrent'),
           v: t('quota.trackNewCycleNoRef'),
+        });
+      } else if (m.isResetIdle) {
+        rows.push({
+          k: t('quota.popRowCurrent'),
+          v: `${modeLbl} ${m.pctDisplay}`,
+          sub: s.officialResetAt
+            ? t('quota.trackOfficialResetTip', { time: fmtTimeShort(s.officialResetAt) })
+            : t('quota.trackResetIdle'),
         });
       } else {
         const tag = m.usedPrevRef
@@ -755,7 +769,15 @@ function createQuotaUi(ctx) {
         let rem7 = null;
         if (s7) {
           if (s7.cycleExpired) {
-            rem7 = s7.cycleState === 'awaiting_activity' ? 100 : (s7.projectedRemainingPct ?? null);
+            if (s7.cycleState === 'awaiting_activity') {
+              rem7 = 100;
+            } else if (s7.projectedRemainingPct != null) {
+              rem7 = s7.projectedRemainingPct;
+            } else {
+              const prevCap = num(s7.previousCycleEstimation?.estimatedPoolUsd, 0);
+              const spent = num(s7.cycleSpendUsd, 0);
+              rem7 = prevCap > 0 && spent > 0 ? clamp(100 - (spent / prevCap) * 100, 0, 100) : null;
+            }
           } else {
             rem7 = s7.projectedRemainingPct ?? s7.latestAnchor?.remainingPct ?? null;
           }
@@ -948,7 +970,10 @@ function createQuotaUi(ctx) {
                     tipLines.push(`5h · ${p5Str}${c5Str}`);
                   }
                   const tipAttr = tipLines.length ? ` data-tip="${esc(tipLines.join('\n'))}" data-tip-anchor="1"` : '';
-                  const resetStr = pm.isIdle5h ? '' : fmtResetEndShort(prim);
+                  const resetStr = pm.isIdle5h
+                    ? ''
+                    : fmtResetEndShort(prim) ||
+                      (pm.isExpired && prim.cycleState === 'awaiting_activity' ? t('quota.statusReset') : '');
 
                   return `
                     <div class="quota-acc-track"${tipAttr}>
