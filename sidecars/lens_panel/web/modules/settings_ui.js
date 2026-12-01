@@ -55,6 +55,8 @@ function createSettingsUi(ctx) {
     const prevBodyScrollTop = dom.settingsBody.scrollTop;
     const prevPricingScrollEl = dom.settingsBody.querySelector('[data-pricing-scroll]');
     const prevPricingScrollTop = prevPricingScrollEl ? prevPricingScrollEl.scrollTop : 0;
+    const prevAccScrollEl = dom.settingsBody.querySelector('[data-acc-list-scroll]');
+    const prevAccScrollTop = prevAccScrollEl ? prevAccScrollEl.scrollTop : 0;
     const ro = isReadOnlyMode();
 
     const lang = getLang();
@@ -313,6 +315,10 @@ function createSettingsUi(ctx) {
       const nextPricingScrollEl = dom.settingsBody.querySelector('[data-pricing-scroll]');
       if (nextPricingScrollEl) nextPricingScrollEl.scrollTop = prevPricingScrollTop;
     }
+    if (prevAccScrollTop > 0) {
+      const nextAccScrollEl = dom.settingsBody.querySelector('[data-acc-list-scroll]');
+      if (nextAccScrollEl) nextAccScrollEl.scrollTop = prevAccScrollTop;
+    }
   }
 
   function renderSettingsAccountsSection() {
@@ -495,7 +501,7 @@ function createSettingsUi(ctx) {
         </div>
         <div class="set-card">
           ${!st.multiAccountActive ? `<div class="muted-note" style="font-size:11px;line-height:1.45">${esc(t('accounts.singleHint'))}</div>` : ''}
-          <div>${accountRowsHtml}</div>
+          <div class="acc-list-scroll${as.editingId || as.mergingId ? ' is-editing' : ''}" data-acc-list-scroll>${accountRowsHtml}</div>
           ${
             !ro
               ? as.addOpen

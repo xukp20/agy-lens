@@ -801,7 +801,39 @@ function createQuotaUi(ctx) {
       const cliAct = state.accountsState?.activeBySource?.cli;
       const deskAct = state.accountsState?.activeBySource?.desktop;
       const recInfo = computeRecommendedAccounts(qd.byAccount);
-      const accCardsHtml = qd.byAccount
+
+      const lastSwitchByAcc = new Map();
+      for (const sw of state.accountsState?.switches || []) {
+        const aid = sw?.accountId;
+        const ts = num(sw?.effectiveFromMs, 0);
+        if (aid && ts > (lastSwitchByAcc.get(aid) || 0)) {
+          lastSwitchByAcc.set(aid, ts);
+        }
+      }
+
+      const sortedByAccount = qd.byAccount
+        .map((entry, idx) => {
+          const aid = entry?.account?.id || '';
+          const isActive = aid && (cliAct === aid || deskAct === aid) ? 1 : 0;
+          const sums = Array.isArray(entry?.summaries) ? entry.summaries : [];
+          let lastAnchorAt = 0;
+          for (const s of sums) {
+            const cap = num(s?.latestAnchor?.capturedAt ?? s?.latestAnchor?.captured_at, 0);
+            if (cap > lastAnchorAt) lastAnchorAt = cap;
+          }
+          const recency = Math.max(lastSwitchByAcc.get(aid) || 0, lastAnchorAt);
+          return { entry, idx, isActive, recency };
+        })
+        .sort((a, b) => b.isActive - a.isActive || b.recency - a.recency || a.idx - b.idx)
+        .map((x) => x.entry);
+
+      const fmtMiniUsd = (v) => {
+        const n = num(v, 0);
+        if (n >= 1000) return `$${(n / 1000).toFixed(1)}k`;
+        return fmtUsd(n);
+      };
+
+      const accCardsHtml = sortedByAccount
         .map((entry) => {
           const acc = entry.account || {};
           const accAllSums = Array.isArray(entry.summaries) ? entry.summaries : [];
@@ -813,6 +845,7 @@ function createQuotaUi(ctx) {
             }))
             .filter((x) => x.s7 || x.s5);
 
+          const isActiveAcc = cliAct === acc.id || deskAct === acc.id;
           const actTags = [];
           if (cliAct === acc.id && deskAct === acc.id) actTags.push('CLI+IDE');
           else {
@@ -823,55 +856,107 @@ function createQuotaUi(ctx) {
           const isBest3 = recInfo.best3pId === acc.id;
           const recBadgeHtml =
             isBestG && isBest3
-              ? `<span class="pill ok" style="font-size:9px">${esc(t('accounts.bestBothPill'))}</span>`
+              ? `<span class="pill ok" style="font-size:9px;height:16px;padding:0 5px">${esc(t('accounts.bestBothPill'))}</span>`
               : isBestG
-                ? `<span class="pill ok" style="font-size:9px">${esc(t('accounts.bestGeminiPill'))}</span>`
+                ? `<span class="pill ok" style="font-size:9px;height:16px;padding:0 5px">${esc(t('accounts.bestGeminiPill'))}</span>`
                 : isBest3
-                  ? `<span class="pill ok" style="font-size:9px">${esc(t('accounts.best3pPill'))}</span>`
+                  ? `<span class="pill ok" style="font-size:9px;height:16px;padding:0 5px">${esc(t('accounts.best3pPill'))}</span>`
                   : '';
-          const chipsHtml = poolPairs.length
-            ? `<div class="quota-acc-chips">${poolPairs
+
+          const tracksHtml = poolPairs.length
+            ? `<div class="quota-acc-tracks">${poolPairs
                 .map(({ pool, s7, s5 }) => {
                   const prim = s7 || s5;
-                  const fmtChipVal = (s) => {
-                    if (!s) return '';
-                    const m = resolveTrackMetrics(s, mode);
-                    if (m.noPct) return t('quota.statusNewCycle');
-                    return `${m.isEstimated ? '~' : ''}${m.pctDisplay}`;
-                  };
-                  const sub5hHtml =
-                    s7 && s5
-                      ? `<span class="quota-acc-chip-sub">5h ${esc(fmtChipVal(s5))}</span>`
-                      : '';
                   const pm = resolveTrackMetrics(prim, mode);
-                  if (pm.noPct) {
-                    return `<div class="quota-acc-chip num">
-                      <span>${esc(poolLabel(pool))} · ${esc(prim.windowType)}</span>
-                      <span><span class="pill warn" style="font-size:10px">${esc(t('quota.statusNewCycle'))}</span>${sub5hHtml}</span>
-                    </div>`;
+                  const dotCls = pool === 'gemini' ? 'gemini' : 'p3';
+                  const shortPool = pool === 'gemini' ? 'Gemini' : t('quota.pool3p');
+                  const winSuffix = prim.windowType === '5h' ? `<span class="quota-acc-win-tag">5h</span>` : '';
+
+                  const pctToneCls =
+                    pm.isIdle5h || pm.noPct
+                      ? 'muted'
+                      : pm.healthCls === 'bad'
+                        ? 'bad'
+                        : pm.healthCls === 'warn'
+                          ? 'warn'
+                          : '';
+                  const pctHtml = pm.noPct
+                    ? `<span class="quota-acc-pct muted">${esc(t('quota.statusNewCycle'))}</span>`
+                    : `<span class="quota-acc-pct ${pctToneCls} num">${esc(pm.pctDisplay)}</span>`;
+
+                  const spendHtml =
+                    pm.estCapUsd != null
+                      ? `<span class="quota-acc-spend num"><span class="quota-spend-used">${esc(fmtMiniUsd(pm.cycleSpend))}</span><span class="quota-spend-cap"> / ${esc(fmtMiniUsd(pm.estCapUsd))}</span></span>`
+                      : !pm.isIdle5h && pm.cycleSpend > 0
+                        ? `<span class="quota-acc-spend num"><span class="quota-spend-used">${esc(fmtMiniUsd(pm.cycleSpend))}</span></span>`
+                        : '';
+
+                  const hasDriftSeg = pm.driftWidth > 0;
+                  const fillCls = `quota-bar-fill ${pm.healthCls}${pm.isFullHatched ? ' is-hatched' : ''}${hasDriftSeg ? ' has-drift' : ''}`;
+                  const driftCls = `quota-bar-drift ${pm.healthCls}${pm.solidWidth <= 0.01 ? ' is-solo' : ''}`;
+                  const driftHtml = hasDriftSeg
+                    ? `<div class="${driftCls}" style="left:${pm.driftStart.toFixed(2)}%;width:${pm.driftWidth.toFixed(2)}%"></div>`
+                    : '';
+                  const paceTickHtml =
+                    pm.paceTickPct != null
+                      ? `<span class="quota-pace-tick" style="left:${pm.paceTickPct.toFixed(2)}%" aria-hidden="true"></span>`
+                      : '';
+
+                  const tipLines = [];
+                  const baseTip = buildTrackHoverTip(prim, pm, mode);
+                  if (baseTip) tipLines.push(baseTip);
+                  if (s7 && s5) {
+                    const m5 = resolveTrackMetrics(s5, mode);
+                    const modeLbl = mode === 'used' ? t('quota.used') : t('quota.remaining');
+                    const p5Str = m5.noPct
+                      ? t('quota.statusNewCycle')
+                      : `${modeLbl} ${m5.pctDisplay}`;
+                    const c5Str =
+                      m5.estCapUsd != null
+                        ? ` · ${fmtUsd(m5.cycleSpend)} / ~${fmtUsd(m5.estCapUsd)}`
+                        : '';
+                    tipLines.push(`5h · ${p5Str}${c5Str}`);
                   }
-                  const estUsd = pm.estCapUsd;
-                  return `<div class="quota-acc-chip num mono">
-                    <span>${esc(poolLabel(pool))} · ${esc(prim.windowType)}</span>
-                    <span><strong>${esc(fmtChipVal(prim))}</strong>${estUsd != null ? ` · ~${fmtUsd(estUsd)}` : ''}${sub5hHtml}</span>
-                  </div>`;
+                  const tipAttr = tipLines.length ? ` data-tip="${esc(tipLines.join('\n'))}" data-tip-anchor="1"` : '';
+
+                  return `
+                    <div class="quota-acc-track"${tipAttr}>
+                      <div class="quota-acc-track-row">
+                        <div class="quota-acc-track-left">
+                          <span class="quota-acc-pool-lbl">
+                            <span class="quota-pool-dot ${dotCls}" aria-hidden="true"></span>
+                            <span>${esc(shortPool)}</span>${winSuffix}
+                          </span>
+                          ${pctHtml}
+                        </div>
+                        ${spendHtml}
+                      </div>
+                      <div class="quota-bar-track is-mini">
+                        <div class="quota-bar-clip">
+                          <div class="${fillCls}" style="width:${pm.solidWidth.toFixed(2)}%"></div>
+                          ${driftHtml}
+                        </div>
+                        ${paceTickHtml}
+                      </div>
+                    </div>
+                  `;
                 })
                 .join('')}</div>`
             : `<div class="muted-note" style="font-size:11px">${esc(t('accounts.quotaNoAnchors'))}</div>`;
 
           return `
-            <button type="button" class="quota-acc-card" data-action="select-account" data-account-id="${esc(acc.id)}" data-stop-card>
+            <button type="button" class="quota-acc-card${isActiveAcc ? ' is-active' : ''}" data-action="select-account" data-account-id="${esc(acc.id)}" data-stop-card>
               <div class="quota-acc-card-head">
                 <span class="quota-acc-card-name">
                   <span class="acc-dot" style="background:${safeColor(acc.color)}"></span>
                   <span class="truncate">${esc(acc.name || acc.id)}</span>
                 </span>
-                <span style="display:inline-flex;align-items:center;gap:4px;flex:none">
+                <span class="quota-acc-card-badges">
                   ${recBadgeHtml}
-                  ${actTags.length ? `<span class="pill accent" style="font-size:9.5px">${esc(actTags.join(' '))}</span>` : `<span class="muted-note" style="font-size:10px">${esc(t('accounts.quotaDrillDown'))}</span>`}
+                  ${actTags.length ? `<span class="pill accent" style="font-size:9px;height:16px;padding:0 5px">${esc(actTags.join(' '))}</span>` : ''}
                 </span>
               </div>
-              ${chipsHtml}
+              ${tracksHtml}
             </button>
           `;
         })
