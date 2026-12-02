@@ -13,6 +13,10 @@
   "bin": {
     "agy-lens": "./bin/agy-lens.mjs"
   },
+  "scripts": {
+    "test": "node --test scripts/test_*.mjs",
+    "sync:sidecar": "node scripts/sync_local_sidecar.mjs"
+  },
   "files": [
     "bin/",
     "sidecars/",

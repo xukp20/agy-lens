@@ -432,11 +432,62 @@
     settingsOpen: false,
     refreshing: false,
     lastUpdatedAt: 0,
+    lastHealthCheckAt: 0,
+    staleAssetsSig: '',
     globalError: '',
     refreshTimer: null,
     freshnessTimer: null,
     pinnedHelpEl: null
   };
+
+  const LOADED_ASSET_SIG =
+    typeof window.__AGY_LENS_ASSET_SIG__ === 'string' ? window.__AGY_LENS_ASSET_SIG__ : '';
+  const LAST_AUTO_RELOAD_SIG_KEY = 'agyLensLastAutoReloadSig';
+
+  function hasOpenInteractiveOverlay() {
+    const activeTag = document.activeElement?.tagName;
+    const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+    return Boolean(
+      isTyping ||
+        state.settingsOpen ||
+        state.accSwitchOpen ||
+        state.accFilterOpen ||
+        state.quotaFormOpen ||
+        state.quotaEditingAnchorId != null ||
+        state.quotaEditingRatioPool ||
+        state.obsPinnedCell ||
+        state.quotaPinnedPool ||
+        state.update?.popoverOpen ||
+        state.sessionAccMenuOpen ||
+        state.globalResetUi?.formOpen
+    );
+  }
+
+  function handleServerAssetSig(nextSig, { forceAutoReload = false, allowAutoReload = false } = {}) {
+    if (!LOADED_ASSET_SIG || !nextSig || nextSig === LOADED_ASSET_SIG) {
+      return false;
+    }
+    state.staleAssetsSig = nextSig;
+    const canAuto = forceAutoReload || (allowAutoReload && !hasOpenInteractiveOverlay());
+    if (canAuto) {
+      let lastSig = '';
+      try {
+        lastSig = window.sessionStorage?.getItem(LAST_AUTO_RELOAD_SIG_KEY) || '';
+      } catch {
+        // ignore storage errors in restricted webviews
+      }
+      if (forceAutoReload || lastSig !== nextSig) {
+        try {
+          window.sessionStorage?.setItem(LAST_AUTO_RELOAD_SIG_KEY, nextSig);
+        } catch {
+          // ignore
+        }
+        window.location.reload();
+        return true;
+      }
+    }
+    return false;
+  }
 
   // =========================================================================
   // 7. DOM References & Logo Fallback
@@ -793,6 +844,19 @@
     dom.btnRefresh.classList.add('spinning');
 
     try {
+      // Check live web-asset signature on manual refresh so stale Webviews auto-reload immediately.
+      if (manual) {
+        try {
+          const h = await getJson('/api/health');
+          state.lastHealthCheckAt = Date.now();
+          if (h?.assetSig && handleServerAssetSig(h.assetSig, { forceAutoReload: true })) {
+            return;
+          }
+        } catch {
+          // continue normal refresh
+        }
+      }
+
       // Self-heal config if initial boot /api/config hit a transient sidecar restart window.
       if (!state.configLoaded) {
         try {
@@ -925,6 +989,19 @@
             .finally(() => {
               state.pricing.prefetching = false;
             })
+        );
+      }
+
+      if (!manual && Date.now() - state.lastHealthCheckAt > 20000) {
+        tasks.push(
+          getJson('/api/health')
+            .then((h) => {
+              state.lastHealthCheckAt = Date.now();
+              if (h?.assetSig) {
+                handleServerAssetSig(h.assetSig, { allowAutoReload: true });
+              }
+            })
+            .catch(() => {})
         );
       }
 
@@ -1745,6 +1822,12 @@
           <button type="button" class="btn-sm primary" data-action="reload-page">${esc(t('update.reloadBtn'))}</button>
         `;
         dom.updateBanner.classList.remove('hidden');
+      } else if (state.staleAssetsSig && LOADED_ASSET_SIG && state.staleAssetsSig !== LOADED_ASSET_SIG) {
+        dom.updateBanner.innerHTML = `
+          <span class="update-banner-text">${esc(t('update.assetsUpdatedBanner'))}</span>
+          <button type="button" class="btn-sm primary" data-action="reload-page">${esc(t('update.reloadBtn'))}</button>
+        `;
+        dom.updateBanner.classList.remove('hidden');
       } else if (u && u.justUpdated && u.justUpdated.to) {
         dom.updateBanner.innerHTML = `
           <span class="update-banner-text">${esc(t('update.justUpdatedBanner', { to: u.justUpdated.to, from: u.justUpdated.from || '?' }))}</span>
@@ -2253,7 +2336,13 @@
     });
   }
 
-  dom.btnRefresh.addEventListener('click', () => refreshAll(true));
+  dom.btnRefresh.addEventListener('click', (e) => {
+    if (e.shiftKey) {
+      window.location.reload();
+      return;
+    }
+    refreshAll(true);
+  });
   if (dom.btnThemeToggle) {
     dom.btnThemeToggle.addEventListener('click', () => {
       if (typeof window.__AGY_LENS_SET_THEME__ !== 'function') return;

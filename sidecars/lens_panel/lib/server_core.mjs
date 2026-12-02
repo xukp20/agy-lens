@@ -3,7 +3,8 @@
  * Powers both the Antigravity Desktop Sidecar (`main.mjs`) and the Headless
  * Standalone Web Server (`standalone.mjs`).
  */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -83,6 +84,34 @@ export const WEB_MODULE_FILES = [
   'analytics_ui.js',
   'settings_ui.js',
 ];
+
+/**
+ * Compute a lightweight fingerprint over web UI assets (mtime + size).
+ * Enables live stale-UI detection & cache-busting even across same-version dev syncs.
+ */
+export function computeWebAssetSignature(webDir = DEFAULT_WEB_DIR) {
+  const hash = createHash('sha256');
+  const files = ['index.html', 'styles.css', 'app.js', ...WEB_MODULE_FILES.map((f) => join('modules', f))];
+  for (const rel of files) {
+    const full = join(webDir, rel);
+    try {
+      const st = statSync(full);
+      hash.update(`${rel}:${Math.trunc(st.mtimeMs)}:${st.size};`);
+    } catch {
+      hash.update(`${rel}:missing;`);
+    }
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
+export function injectAssetCacheBust(html, assetSig) {
+  if (!assetSig || typeof html !== 'string') return html;
+  const v = encodeURIComponent(assetSig);
+  return html.replace(
+    /((?:href|src)=")(\.\/(?:styles\.css|app\.js|modules\/[a-z0-9_]+\.js))(")/g,
+    `$1$2?v=${v}$3`
+  );
+}
 
 const UPDATE_MODES = new Set(['auto', 'notify', 'off']);
 const VALID_DEFAULT_RANGES = new Set(['today', '5h', '7d', '30d', 'all']);
@@ -506,6 +535,8 @@ export function createLensRuntime({
     const pricingState = loadPricingState(resolvedDataDir);
     return {
       version: runningVersion,
+      assetSig: computeWebAssetSignature(webDir),
+      serverPid: process.pid,
       runtime: {
         mode: isStandalone ? 'standalone' : 'sidecar',
         readOnly: Boolean(readOnly),
@@ -581,7 +612,22 @@ export function createLensRuntime({
       return handler(data, ctx);
     };
 
-    register('GET', '/', () => serveStaticFile('index.html', 'text/html; charset=utf-8'));
+    register('GET', '/', () => {
+      const fullPath = join(webDir, 'index.html');
+      if (!existsSync(fullPath)) {
+        return httpResponse('', {
+          status: 404,
+          contentType: 'text/html; charset=utf-8',
+          headers: { 'Cache-Control': 'no-store' },
+        });
+      }
+      const html = injectAssetCacheBust(readFileSync(fullPath, 'utf-8'), computeWebAssetSignature(webDir));
+      return httpResponse(html, {
+        status: 200,
+        contentType: 'text/html; charset=utf-8',
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    });
     register('GET', '/styles.css', () => serveStaticFile('styles.css', 'text/css; charset=utf-8'));
     register('GET', '/app.js', () => {
       const filePath = join(webDir, 'app.js');
@@ -589,7 +635,8 @@ export function createLensRuntime({
         return httpResponse('Not found: app.js', { status: 404, contentType: 'text/plain; charset=utf-8' });
       }
       const diskVer = getRunningVersion(pluginRoot);
-      const body = `window.__AGY_LENS_DISK_VERSION__=${JSON.stringify(diskVer)};\n${readFileSync(filePath, 'utf-8')}`;
+      const assetSig = computeWebAssetSignature(webDir);
+      const body = `window.__AGY_LENS_DISK_VERSION__=${JSON.stringify(diskVer)};window.__AGY_LENS_ASSET_SIG__=${JSON.stringify(assetSig)};window.__AGY_LENS_SERVER_PID__=${JSON.stringify(process.pid)};\n${readFileSync(filePath, 'utf-8')}`;
       return httpResponse(body, {
         status: 200,
         contentType: 'application/javascript; charset=utf-8',
@@ -616,6 +663,7 @@ export function createLensRuntime({
       ok: true,
       version: runningVersion,
       diskVersion: getRunningVersion(pluginRoot),
+      assetSig: computeWebAssetSignature(webDir),
       mode: isStandalone ? 'standalone' : 'sidecar',
       readOnly: Boolean(readOnly),
       pid: process.pid,

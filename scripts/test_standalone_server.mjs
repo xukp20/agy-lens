@@ -437,6 +437,8 @@ registerHooks({
     assert.equal(js.status, 200);
     assert.match(js.headers['content-type'] || '', /application\/javascript/);
     assert.match(js.text, /window\.__AGY_LENS_DISK_VERSION__=/);
+    assert.match(js.text, /window\.__AGY_LENS_ASSET_SIG__="[0-9a-f]{12}"/);
+    assert.match(js.text, /window\.__AGY_LENS_SERVER_PID__=\d+/);
 
     const logo = await rawHttp({ port, path: '/logo.svg' });
     assert.equal(logo.status, 200);
@@ -444,6 +446,18 @@ registerHooks({
     const health = await rawHttp({ port, path: '/api/health' });
     assert.equal(health.status, 200);
     assert.equal(health.json.mode, 'sidecar');
+    assert.match(String(health.json.assetSig || ''), /^[0-9a-f]{12}$/);
+
+    // Index HTML rewrites local CSS/JS URLs with ?v=<assetSig> and cache-busted assets still resolve 200
+    const rootHtml = await rawHttp({ port, path: '/' });
+    assert.equal(rootHtml.status, 200);
+    assert.ok(rootHtml.text.includes(`./styles.css?v=${health.json.assetSig}`), 'index.html must cache-bust styles.css');
+    assert.ok(rootHtml.text.includes(`./app.js?v=${health.json.assetSig}`), 'index.html must cache-bust app.js');
+    assert.ok(rootHtml.text.includes(`./modules/i18n.js?v=${health.json.assetSig}`), 'index.html must cache-bust modules');
+    const bustedCss = await rawHttp({ port, path: `/styles.css?v=${health.json.assetSig}` });
+    assert.equal(bustedCss.status, 200);
+    const bustedMod = await rawHttp({ port, path: `/modules/i18n.js?v=${health.json.assetSig}` });
+    assert.equal(bustedMod.status, 200);
 
     const badSession = await rawHttp({ port, path: '/api/session?conversationId=../../etc/passwd' });
     assert.equal(badSession.status, 400);
