@@ -113,7 +113,7 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-html { background: var(--bg); }
+html { background: var(--bg); scrollbar-gutter: stable; }
 body {
   margin: 0;
   font-family: var(--font-ui);
@@ -769,10 +769,7 @@ button { cursor: pointer; }
   gap: 6px;
 }
 .obs-kpi-grid .kpi-tile {
-  padding: 7px 6px;
-}
-.card.span-wide .obs-kpi-grid .kpi-tile {
-  padding: 7px 8px;
+  padding: 7px 7px;
 }
 
 .obs-section { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -1749,8 +1746,10 @@ button { cursor: pointer; }
 .quota-pool-grid {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px;
 }
-.card.span-wide .quota-pool-grid {
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+@media (min-width: 680px) {
+  .card.span-wide .quota-pool-grid {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
 }
 .quota-pool-card {
   padding: 7px 9px; border-radius: var(--r-md);
@@ -3400,10 +3399,7 @@ button { cursor: pointer; }
   gap: 6px;
 }
 .req-kpi-grid .kpi-tile {
-  padding: 7px 6px;
-}
-.card.span-wide .req-kpi-grid .kpi-tile {
-  padding: 7px 8px;
+  padding: 7px 7px;
 }
 @media (max-width: 300px) {
   .req-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
