@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>本地优先、严格只读的 Antigravity Desktop &amp; CLI 遥测观察面板（Sidecar 插件）。</strong><br />
-  聚焦实时上下文构成、Prompt Cache 诊断、跨会话缓存观测台、7 天额度对齐、API 等价成本统计与请求速度分析，零外部运行时依赖。
+  聚焦实时上下文构成、40 轮 Prompt Cache 诊断、跨会话缓存观测台、7d/5h 双窗口额度对齐与官方重置、全历史 API 等价成本统计与请求测速，零外部运行时依赖。
 </p>
 
 <p align="center">
@@ -37,9 +37,9 @@
 
 ## 核心能力一览
 
-### 1. 实时上下文、缓存诊断与 Token 流向
+### 1. 实时上下文、Prompt Cache 诊断与 Token 流向
 
-拆解当前会话的 7 类上下文构成（`System`、`Subagents`、`Skills`、`Plugins`、`Rules`、`Tools`、`Chat Messages`），展示 `55% / 80%` 自动压缩标线、单轮与累计缓存命中节省，以及 4 桶 Token 流向（`未缓存`、`缓存读`、`思考`、`输出`）。
+拆解当前会话的 7 类上下文构成（`System`、`Subagents`、`Skills`、`Plugins`、`Rules`、`Tools`、`Chat Messages`），展示 `55% / 80%` 自动压缩标线、**近 40 轮 Prompt Cache 堆叠柱图**（含左侧 Y 轴 `avg` 均线与紧凑步号刻度）、累计缓存节省，以及 4 桶 Token 流向（`未缓存`、`缓存读`、`思考`、`输出`）。
 
 - 详细说明：[实时上下文与缓存说明](docs/zh-CN/live-context.md)
 
@@ -49,37 +49,37 @@
   <img src="assets/screenshots/zh-CN/cache-observatory.png" alt="全局缓存观测台分解说明图" width="100%" />
 </p>
 
-- **`Model × Idle-Gap` 矩阵与对数散点图**：按闲置时长观察不同模型的缓存命中规律，支持自由搭配主/副指标、点击固定单元格详情、时段趋势与区间对比。
-- **异常分类与脱敏导出**：自动区分换模/压缩边界截断与意外 `0%` 未命中及瞬态回弹，支持一键复制脱敏 Issue Markdown。
+- **`Model × Idle-Gap` 矩阵与多切片散点图**：闲置分桶从 `1m` 起步，顶部 1 排 4 列紧凑 KPI，支持自由搭配主/副指标、点击固定单元格详情、**对数散点图多时段切片翻页**、时段趋势与区间对比。
+- **缓存浪费榜与脱敏导出**：自动区分换模/压缩边界截断与意外 `0%` 未命中及瞬态回弹，新增 **Top Wasted Sessions 缓存浪费榜**一键直达会话，并支持一键复制脱敏 Issue Markdown。
 - 详细说明：[全局缓存观测台说明](docs/zh-CN/cache-observatory.md)
 
-### 3. 额度对齐与周期总额校准
+### 3. 额度对齐（`7d` + `5h` 双轨）、官方重置与校准
 
 <p align="center">
   <img src="assets/screenshots/zh-CN/quota-budget.png" alt="额度对齐与周期校准分解说明图" width="100%" />
 </p>
 
-- **双池独立 `7d` 周期与 `M / C / O` 校准**：**Gemini**（含 Argon）与 **Third-Party** 独立追踪周周期，支持精度区间收敛、官方提前重置切分、单锚点起点估算与模型/缓存/输出三因子校准。
-- **可选自动额度对齐（默认关闭）**：开启后通过官方 `agy -p "/usage" --output-format json` 获取高精度剩余额度（`0` 模型消耗、`0` 空会话），受冷却间隔（`≥ 2h`）、新增轮次（`≥ 20`）与新增费用（`≥ $3.00`）三条件严格门控，与手动记录和平共存。
+- **紧凑 `7d` + `5h` 双轨卡片与容量联动**：**Gemini**（含 Argon）与 **Third-Party** 各自同卡展示 `7d` 主轨与 `5h` 副轨进度条及点击 `i` 详情预测气泡；自动从历史锚点推导 `P_5h / P_7d` 容量比（支持手动覆写并按统一尺度判定先触及 `5h` 还是 `7d` 瓶颈），搭配 `M / C / O` 三因子校准实验室。
+- **可选自动同步与官方全局重置**：开启自动额度对齐后调用官方 `agy -p "/usage" --output-format json`（`0` 模型消耗、`0` 空会话，默认同步 `5h + 7d`，受三条件严格门控）；支持在设置中记录**官方全局重置**（此刻或历史补录，自动进入待首轮触发计时的「已重置」状态且支持无损撤销），多账号下提供 MRU 总览与余量推荐。
 - 详细说明：[额度对齐与周期校准说明](docs/zh-CN/quota-alignment.md)
 
-### 4. API 等价成本、16 周热力图与请求速度
+### 4. 全历史累计日历、Top Sessions 与请求测速
 
 <p align="center">
-  <img src="assets/screenshots/zh-CN/cost-calendar.png" alt="成本统计、16 周热力图与请求速度总览" width="100%" />
+  <img src="assets/screenshots/zh-CN/cost-calendar.png" alt="全历史累计日历、Top Sessions 与请求速度总览" width="100%" />
 </p>
 
-- **长上下文计费与日历热力图**：纯官方 API 等价成本折算（内置离线单价表，支持可选远程同步与本地覆写），附带可下钻的 16 周每日热力图。
-- **按需请求日志与速度统计**：SQL 分页单行请求流水，支持模型/来源/未命中/慢请求筛选、`TTFT`、纯生成与端到端 `TPS`，以及 **`Token 加权` | `逐条 P50`** 速度对比。
+- **全历史 4 格累计日历与会话榜**：纯官方 API 等价成本折算（内置离线单价表，支持可选远程同步与本地覆写），使用日历新增 **`今日 / 本周 / 近 30 天 / 累计`** 4 格快捷汇总并与 `等价 $ / Tokens / 轮次` 及 16 周热力图全联动；新增 **Top Sessions 排行榜**（按花费 / 轮次 / Tokens / Cache% 排序，一键钉住下钻）与分钟级自定义时间范围。
+- **按需请求日志与速度统计**：与全局缓存统一的 1 排 4 列无边框 KPI 瓦片 + 底部轻量最新请求行，SQL 分页单行流水支持模型/来源/未命中/慢请求筛选、`TTFT`、纯生成 & 端到端 `TPS` 及 **`Token 加权` | `逐条 P50`** 速度汇总。
 - 详细说明：[成本、热力图与请求速度说明](docs/zh-CN/cost-and-speed.md)
 
-### 5. 设置、多账号分账与防变砖更新
+### 5. 设置、多账号迷你额度条与防变砖更新
 
 <p align="center">
-  <img src="assets/screenshots/zh-CN/settings-drawer.png" alt="设置抽屉、安全边界与部署说明图" width="100%" />
+  <img src="assets/screenshots/zh-CN/settings-drawer.png" alt="设置抽屉、多账号与部署说明图" width="100%" />
 </p>
 
-- **纯本地手动多账号（单账号默认静默）**：单账号时界面零多余控件；添加第 2 个账号后解锁切号时间轴（`全部` / `CLI` / `Desktop`）、影响预览与严格按账号隔离的额度校准。
+- **纯本地手动多账号（单账号默认静默）**：单账号时界面零多余控件；添加第 2 个账号后解锁切号时间轴（`全部` / `CLI` / `Desktop`）、影响预览、**设置页账号列表内嵌对齐的迷你 `7d` 进度条与重置时间**，以及严格按账号隔离的额度校准。
 - **面板内自动更新与独立部署**：`boot.mjs` 冷启动预下载与烟雾测试，启动异常自动回滚；同时支持 `agy-lens serve --read-only` 与 SSH 端口转发独立访问。
 - 详细说明：[设置、多账号与部署说明](docs/zh-CN/settings-and-deploy.md)
 

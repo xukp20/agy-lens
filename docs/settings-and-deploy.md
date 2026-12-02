@@ -19,7 +19,8 @@ AGY Lens never reads OAuth tokens or host logs to guess accounts.
   - Scope switches to `All`, `CLI only`, or `Desktop only`.
   - Backfill historical switch timestamps with **Preview Impact** before saving.
   - Override individual conversations or start a switch from a conversation's first turn directly on the Live Context card.
-- **Strict Isolation**: Analytics, `5h`/`7d` quota cycles, anchor calibrations, and Cache Observatory boundary guards are strictly isolated per account and preserved across index rebuilds.
+- **At-a-Glance Headroom & Inline `7d` Bars**: In `All Accounts` view, the Quota card renders a compact MRU multi-account overview with headroom recommendations; inside **Settings → Accounts**, every account row displays an aligned **mini `7d` progress bar + reset timestamp** (or `Reset` when idle) alongside compact icon buttons for Edit, Archive/Restore, and Merge.
+- **Strict Isolation**: Analytics, `5h`/`7d` quota cycles, anchor calibrations, official global resets, and Cache Observatory boundary guards are strictly isolated per account and preserved across index rebuilds.
 
 ## 2. In-Panel Auto-Update & Crash-Safe Rollback
 

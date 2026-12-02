@@ -23,7 +23,7 @@ Measures real prefix-cache effectiveness turn by turn within the selected conver
   - **Last Turn Hit %**: `cache_read / (cache_read + uncached_in)` for the latest turn.
   - **Session Cumulative Hit %**: Weighted cache reuse across the full conversation.
   - **Estimated Cache Saved**: Pure API-equivalent savings compared to sending every input token uncached.
-- **15-Turn Stacked Composition Bar**: Distinguishes `Cache Read`, `Uncached`, `Cold` (initial turn / cold prefix), and `Drop` (sudden cache hit drop) at a glance.
+- **40-Turn Stacked Composition Bar**: Expands the per-turn trajectory up to the latest 40 turns with a left Y-axis `avg` reference line and compact step ticks, distinguishing `Cache Read`, `Uncached`, `Cold` (initial turn / cold prefix), and `Drop` (sudden cache hit drop) at a glance.
 
 ## 3. Input/Output & Token Flow (Module #3)
 

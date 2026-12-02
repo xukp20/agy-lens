@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Local-first, strictly read-only telemetry sidecar for Antigravity Desktop &amp; CLI.</strong><br />
-  Live context breakdown, prompt cache diagnostics, cross-session cache observatory, weekly quota alignment, API-equivalent cost analytics, and request speed — built with zero npm dependencies.
+  Live context breakdown, 40-turn prompt cache diagnostics, cross-session cache observatory, 7d/5h dual-window quota alignment &amp; official resets, all-time API-equivalent cost analytics, and request speed — built with zero npm dependencies.
 </p>
 
 <p align="center">
@@ -37,9 +37,9 @@
 
 ## Core Capabilities
 
-### 1. Live Context, Prompt Cache & Token Flow
+### 1. Live Context, Prompt Cache Diagnostics & Token Flow
 
-Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`, `Skills`, `Plugins`, `Rules`, `Tools`, `Chat Messages`), auto-compact `55% / 80%` markers, per-turn cache hit & savings, and 4-bucket token flow (`Uncached`, `Cache Read`, `Thinking`, `Visible`).
+Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`, `Skills`, `Plugins`, `Rules`, `Tools`, `Chat Messages`), auto-compact `55% / 80%` markers, a **40-turn stacked prompt-cache bar chart** with left Y-axis `avg` reference line and compact step ticks, and 4-bucket token flow (`Uncached`, `Cache Read`, `Thinking`, `Visible`).
 
 - Deep dive: [Live Context & Cache Guide](docs/live-context.md)
 
@@ -49,28 +49,28 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
   <img src="assets/screenshots/cache-observatory.png" alt="Global Cache Observatory annotated view" width="100%" />
 </p>
 
-- **`Model × Idle-Gap` Matrix & Log Scatter**: Pinpoint cache decay across idle intervals with customizable primary/sub-metrics, pinned cell details, time-series trends, and period comparisons.
-- **Anomaly Triage & Sanitized Export**: Separates model switches and compaction from unexpected `0%` misses and bounce-backs, with one-click anonymized `Copy Issue Markdown`.
+- **`Model × Idle-Gap` Matrix & Multi-Slice Scatter**: Starts buckets at `1m`, with a single-row 4-column KPI strip, customizable primary/sub-metrics, pinned cell details, **multi-slice log-scale scatter navigation**, time-series trends, and period comparisons.
+- **Top Wasted Sessions & Sanitized Export**: Separates model switches and compaction from unexpected `0%` misses and bounce-backs, ranks **Top Wasted Sessions** with one-click session drill-down, and exports anonymized `Copy Issue Markdown`.
 - Deep dive: [Cache Observatory Guide](docs/cache-observatory.md)
 
-### 3. Quota Alignment & Cycle Budget Calibration
+### 3. Quota Alignment (`7d` + `5h`), Official Resets & Calibration
 
 <p align="center">
   <img src="assets/screenshots/quota-budget.png" alt="Quota Alignment and Cycle Budget annotated view" width="100%" />
 </p>
 
-- **Independent `7d` Cycles & `M / C / O` Lab**: Tracks **Gemini** (including Argon) and **Third-Party** pools independently, with precision-aware cycle splitting, early-reset support, single-anchor bootstrap, and orthogonal `Model / Cache / Output` weight calibration.
-- **Opt-In Auto Quota Alignment (Default OFF)**: Optionally invokes official local `agy -p "/usage" --output-format json` (`0` model tokens, `0` new conversation DBs) behind a strict 3-condition AND gate (`cooldown >= 2h`, `>= 20 turns`, `>= $3.00` spend), coexisting cleanly with manual anchors.
+- **Compact `7d` + `5h` Dual-Track Cards & Coupling**: Tracks **Gemini** (including Argon) and **Third-Party** pools independently with embedded `7d` + `5h` progress bars, rich forecast popovers (`i`), automatic `P_5h / P_7d` ratio coupling (plus manual override and unit-aligned bottleneck detection), and orthogonal `M / C / O` weight calibration.
+- **Opt-In Auto Quota Alignment & Official Global Resets**: Optionally invokes official local `agy -p "/usage" --output-format json` (`0` model tokens, `0` empty DBs; defaults to syncing `5h + 7d` behind a strict 3-condition AND gate). Also supports logging **Official Global Resets** (now or retroactive, with first-turn-triggered rollover and lossless undo) plus a multi-account MRU overview with headroom recommendations.
 - Deep dive: [Quota Alignment Guide](docs/quota-alignment.md)
 
-### 4. API-Equivalent Cost, 16-Week Heatmap & Request Speed
+### 4. All-Time Cost Calendar, Top Sessions & Request Speed
 
 <p align="center">
-  <img src="assets/screenshots/cost-calendar.png" alt="Cost Analytics, 16-Week Heatmap, and Request Speed" width="100%" />
+  <img src="assets/screenshots/cost-calendar.png" alt="All-Time Cost Calendar, Top Sessions, and Request Speed" width="100%" />
 </p>
 
-- **Long-Context Pricing & Calendar Heatmap**: Pure API-equivalent cost accounting with built-in defaults, optional remote sync, local overrides, and a clickable 16-week daily heatmap.
-- **On-Demand Request Log & Speed**: SQL-paginated single-row feed with model/source/miss/slow filters, `TTFT`, Decode & End-to-End `TPS`, and **`Token-Weighted` | `Per-Req P50`** speed summaries.
+- **All-Time 4-Horizon Calendar & Top Sessions**: Pure API-equivalent cost accounting with built-in defaults, optional remote sync, local overrides, a **`Today / Week / 30d / All-Time`** horizon strip linked across `API $ / Tokens / Turns` and the 16-week heatmap, **Top Sessions** rankings (sortable by cost, turns, tokens, or cache %) with one-click session pinning, and minute-level custom time ranges.
+- **On-Demand Request Log & Speed**: Unified 4-column KPI strip with a lightweight latest-request footer, SQL-paginated single-row feed with model/source/miss/slow filters, `TTFT`, Decode & End-to-End `TPS`, and **`Token-Weighted` | `Per-Req P50`** speed summaries.
 - Deep dive: [Cost & Request Speed Guide](docs/cost-and-speed.md)
 
 ### 5. Settings, Stealth Multi-Account & Crash-Safe Updates
@@ -79,7 +79,7 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
   <img src="assets/screenshots/settings-drawer.png" alt="Settings Drawer, Safety Boundaries, and Deployment" width="100%" />
 </p>
 
-- **Zero-Clutter Multi-Account**: Hidden in single-account mode; adding a 2nd account unlocks purely local switch timelines (`All` / `CLI` / `Desktop`), impact previews, and strict per-account quota isolation.
+- **Zero-Clutter Multi-Account with Inline `7d` Bars**: Hidden in single-account mode; adding a 2nd account unlocks purely local switch timelines (`All` / `CLI` / `Desktop`), impact previews, aligned **mini `7d` quota bars & reset timestamps** right beside every account row in Settings, and strict per-account quota isolation.
 - **In-Panel Auto-Update & Standalone Web**: `boot.mjs` stages & smoke-tests releases with automatic rollback after startup failures; also runs headless via `agy-lens serve --read-only` or SSH port forwarding.
 - Deep dive: [Settings, Multi-Account & Deployment Guide](docs/settings-and-deploy.md)
 
