@@ -807,7 +807,7 @@ function createAnalyticsUi(ctx) {
                         <button type="button" class="model-item session-clickable" data-action="inspect-session" data-conv-id="${esc(ss.conversationId)}">
                           <div class="model-item-top">
                             <div class="model-item-name">
-                              <span class="pill outline" style="font-size:9px;flex:none">${srcTag}</span>
+                              <span class="pill xs outline" style="flex:none">${srcTag}</span>
                               <span class="truncate" title="${esc(label)}">${esc(label)}</span>
                             </div>
                             <span class="model-item-cost num mono">${fmtUsd(ss.costUsd)}</span>
@@ -1296,7 +1296,7 @@ function createAnalyticsUi(ctx) {
             <div class="req-latest-strip num">
               <span class="muted-note" style="flex:none">${esc(t('reqSpeed.latestPrefix'))}</span>
               <span class="truncate" style="font-weight:500;flex:1 1 50px">${esc(shortModelName(latest.canonicalModelId))}</span>
-              <span class="pill ${hitCls}" style="font-size:9.5px;height:15px;padding:0 4px;flex:none">${hitPct}%</span>
+              <span class="pill xs ${hitCls}" style="flex:none">${hitPct}%</span>
               <span class="muted-note mono" style="flex:none">${fmtLatencyMs(latest.ttftMs)}</span>
               <span class="mono" style="font-weight:600;flex:none">${fmtTps(latest.decodeTps)}/${fmtTps(latest.e2eTps)}</span>
               <span class="mono" style="margin-left:auto;flex:none">${fmtUsd(latest.costUsd, 3)}</span>
@@ -1305,35 +1305,35 @@ function createAnalyticsUi(ctx) {
         })()
       : '';
 
+    const ttftSubFull = t('reqSpeed.kpiTtftSub', {
+      p50: fmtLatencyMs(avg.p50TtftMs),
+      avg: fmtLatencyMs(avg.avgTtftMs),
+    });
+    const ttftAvgPart = ttftSubFull.split('·')[1]?.trim() || fmtLatencyMs(avg.avgTtftMs);
+    const tpsTip = `${t('reqSpeed.kpiTps')} (${aggMode === 'p50' ? t('reqSpeed.aggP50') : t('reqSpeed.aggWeighted')}): ${fmtTps(tps.decode)} / ${fmtTps(tps.e2e)} t/s`;
+    const costTip = `${t('reqSpeed.kpiOutCost')}: ${fmtUsd(tot.costUsd)} · ${t('reqSpeed.kpiOutSub', { out: fmtTokens(tot.totalOut), avgCost: fmtUsd(avg.avgCostUsd, 3) })}`;
+
     let html = `
       <div class="req-kpi-grid">
-        <div class="req-kpi-tile">
-          <div class="req-kpi-head"><span>${esc(t('reqSpeed.kpiRequests'))}</span></div>
-          <div class="req-kpi-line num mono">
-            <strong>${num(tot.requests).toLocaleString()}</strong>
-            <span class="req-kpi-sub">· ${esc(t('reqSpeed.hitShort'))} ${fmtPct(tot.hitRatio)}</span>
-          </div>
+        <div class="kpi-tile" title="${esc(`${t('reqSpeed.kpiRequests')}: ${num(tot.requests).toLocaleString()} · ${t('reqSpeed.hitShort')} ${fmtPct(tot.hitRatio)}`)}">
+          <span class="kpi-label">${esc(t('reqSpeed.kpiRequests'))}</span>
+          <span class="kpi-val num mono">${num(tot.requests).toLocaleString()}</span>
+          <span class="kpi-sub num">${esc(t('reqSpeed.hitShort'))} ${fmtPct(tot.hitRatio)}</span>
         </div>
-        <div class="req-kpi-tile">
-          <div class="req-kpi-head"><span>${esc(t('reqSpeed.kpiTtft'))}</span><span class="muted-note">P50</span></div>
-          <div class="req-kpi-line num mono">
-            <strong>${fmtLatencyMs(avg.p50TtftMs ?? avg.avgTtftMs)}</strong>
-            <span class="req-kpi-sub">· ${esc(t('reqSpeed.kpiTtftSub', { p50: fmtLatencyMs(avg.p50TtftMs), avg: fmtLatencyMs(avg.avgTtftMs) }).split('·')[1]?.trim() || fmtLatencyMs(avg.avgTtftMs))}</span>
-          </div>
+        <div class="kpi-tile" title="${esc(`${t('reqSpeed.kpiTtft')}: ${ttftSubFull}`)}">
+          <span class="kpi-label">${esc(t('reqSpeed.kpiTtft'))}</span>
+          <span class="kpi-val num mono">${fmtLatencyMs(avg.p50TtftMs ?? avg.avgTtftMs)}</span>
+          <span class="kpi-sub num">${esc(ttftAvgPart)}</span>
         </div>
-        <div class="req-kpi-tile">
-          <div class="req-kpi-head"><span title="${esc(t('reqSpeed.kpiTps'))}">${esc(t('reqSpeed.kpiTps'))}</span><span class="muted-note" title="${esc(aggMode === 'p50' ? t('reqSpeed.aggP50') : t('reqSpeed.aggWeighted'))}">${esc(aggMode === 'p50' ? 'P50' : t('reqSpeed.aggWeightedShort'))}</span></div>
-          <div class="req-kpi-line num mono">
-            <strong>${fmtTps(tps.decode)}</strong>
-            <span class="req-kpi-sub">/ ${fmtTps(tps.e2e)} t/s</span>
-          </div>
+        <div class="kpi-tile" title="${esc(tpsTip)}">
+          <span class="kpi-label">${esc(t('reqSpeed.kpiTps'))}</span>
+          <span class="kpi-val num mono">${tps.decode != null ? fmtTps(tps.decode) : '—'}</span>
+          <span class="kpi-sub num">${esc(t('reqSpeed.e2eShort'))} ${fmtTps(tps.e2e)} t/s</span>
         </div>
-        <div class="req-kpi-tile">
-          <div class="req-kpi-head"><span>${esc(t('reqSpeed.kpiOutCost'))}</span><span class="muted-note mono">${fmtTokens(tot.totalOut)}</span></div>
-          <div class="req-kpi-line num mono">
-            <strong>${fmtUsd(tot.costUsd)}</strong>
-            <span class="req-kpi-sub">· ${fmtUsd(avg.avgCostUsd, 3)}/req</span>
-          </div>
+        <div class="kpi-tile" title="${esc(costTip)}">
+          <span class="kpi-label">${esc(t('reqSpeed.kpiOutCost'))}</span>
+          <span class="kpi-val num mono">${fmtUsd(tot.costUsd)}</span>
+          <span class="kpi-sub num">${fmtTokens(tot.totalOut)} · ${fmtUsd(avg.avgCostUsd, 2)}</span>
         </div>
       </div>
       ${latestHtml}
@@ -1491,8 +1491,8 @@ function createAnalyticsUi(ctx) {
         const detailHtml = isOpen
           ? `<div class="req-detail-box num">
                <div class="req-detail-line">
-                 <span class="pill outline" style="font-size:9px;height:15px;padding:0 4px">${srcTag}</span>
-                 ${it.longContext ? '<span class="pill warn" style="font-size:9px;height:15px;padding:0 4px">&gt;200k</span>' : ''}
+                 <span class="pill xs outline">${srcTag}</span>
+                 ${it.longContext ? '<span class="pill xs warn">&gt;200k</span>' : ''}
                  <span class="muted-note">${esc(t('reqSpeed.detailSession'))}:</span>
                  <span class="truncate">${esc(it.title || it.conversationId.slice(0, 8))}</span>
                  <span class="muted-note mono">#${it.stepIdx}</span>

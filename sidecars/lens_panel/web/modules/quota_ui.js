@@ -908,11 +908,11 @@ function createQuotaUi(ctx) {
           const isBest3 = recInfo.best3pId === acc.id;
           const recBadgeHtml =
             isBestG && isBest3
-              ? `<span class="pill ok" style="font-size:9px;height:16px;padding:0 5px">${esc(t('accounts.bestBothPill'))}</span>`
+              ? `<span class="pill xs ok">${esc(t('accounts.bestBothPill'))}</span>`
               : isBestG
-                ? `<span class="pill ok" style="font-size:9px;height:16px;padding:0 5px">${esc(t('accounts.bestGeminiPill'))}</span>`
+                ? `<span class="pill xs ok">${esc(t('accounts.bestGeminiPill'))}</span>`
                 : isBest3
-                  ? `<span class="pill ok" style="font-size:9px;height:16px;padding:0 5px">${esc(t('accounts.best3pPill'))}</span>`
+                  ? `<span class="pill xs ok">${esc(t('accounts.best3pPill'))}</span>`
                   : '';
 
           const tracksHtml = poolPairs.length
@@ -1010,7 +1010,7 @@ function createQuotaUi(ctx) {
                 </span>
                 <span class="quota-acc-card-badges">
                   ${recBadgeHtml}
-                  ${actTags.length ? `<span class="pill accent" style="font-size:9px;height:16px;padding:0 5px">${esc(actTags.join(' '))}</span>` : ''}
+                  ${actTags.length ? `<span class="pill xs accent">${esc(actTags.join(' '))}</span>` : ''}
                 </span>
               </div>
               ${tracksHtml}
@@ -1067,7 +1067,7 @@ function createQuotaUi(ctx) {
 
           const isPinned = state.quotaPinnedPool === pool;
           const infoBtnHtml = `<button type="button" class="quota-info-btn${isPinned ? ' active' : ''}" data-quota-info-pool="${esc(pool)}" data-stop-card aria-label="${esc(t('quota.infoBtnTitle'))}" aria-haspopup="dialog" aria-expanded="${isPinned ? 'true' : 'false'}">
-            <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+            <svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
               <circle cx="8" cy="8" r="6.5"/>
               <path d="M8 7.2v3.6M8 4.9v.1"/>
             </svg>

@@ -914,7 +914,7 @@ function createObservatoryUi(ctx) {
                   <button type="button" class="obs-anomaly-row session-clickable" data-action="inspect-session" data-conv-id="${esc(ws.conversationId)}">
                     <div class="obs-anomaly-top">
                       <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1">
-                        <span class="pill outline" style="font-size:9px;flex:none">${srcTag}</span>
+                        <span class="pill xs outline" style="flex:none">${srcTag}</span>
                         <strong class="truncate" style="font-size:11.5px" title="${esc(label)}">${esc(label)}</strong>
                       </div>
                       <span class="num mono" style="color:var(--bad);font-weight:600;flex:none">-${fmtUsd(ws.missPenaltyUsd)} <span class="muted-note" style="font-weight:400">(${fmtTokens(ws.wastedTokens)} tok)</span></span>

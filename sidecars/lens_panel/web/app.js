@@ -1389,8 +1389,8 @@
             <span class="truncate" ${isArchived ? 'style="opacity:0.7"' : ''}>${esc(name)}</span>
           </span>
           <span class="acc-menu-item-right">
-            ${tags.map((tg) => `<span class="pill outline" style="font-size:9px;height:15px;padding:0 4px">${esc(tg)}</span>`).join('')}
-            ${isArchived ? `<span class="pill warn" style="font-size:9px;height:15px;padding:0 4px">${esc(t('accounts.archivedTag'))}</span>` : ''}
+            ${tags.map((tg) => `<span class="pill xs outline">${esc(tg)}</span>`).join('')}
+            ${isArchived ? `<span class="pill xs warn">${esc(t('accounts.archivedTag'))}</span>` : ''}
             ${isSelected ? checkSvg : ''}
           </span>
         </button>

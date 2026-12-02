@@ -121,12 +121,12 @@ function createSettingsUi(ctx) {
                 <div class="model-item-top">
                   <div class="model-item-name">
                     <span class="mono truncate">${esc(m.canonicalId)}</span>
-                    <span class="pill ${m.source === 'override' ? 'accent' : 'outline'}">${esc(pricingSourceLabel(m.source))}</span>
-                    ${m.promoLabel ? `<span class="pill warn promo-pill" data-tip="${esc(formatPromoLabel(m.promoLabel))}">${esc(t('settings.promoBadge'))}</span>` : ''}
+                    <span class="pill xs ${m.source === 'override' ? 'accent' : 'outline'}">${esc(pricingSourceLabel(m.source))}</span>
+                    ${m.promoLabel ? `<span class="pill xs warn promo-pill" data-tip="${esc(formatPromoLabel(m.promoLabel))}">${esc(t('settings.promoBadge'))}</span>` : ''}
                   </div>
                   <div style="display:flex;gap:4px">
-                    <button type="button" class="btn-sm" data-action="toggle-edit-price" data-id="${esc(m.canonicalId)}" ${ro ? 'disabled' : ''}>${esc(isEditing ? t('common.cancel') : t('common.edit'))}</button>
-                    ${m.source === 'override' ? `<button type="button" class="btn-sm danger" data-action="reset-price-override" data-id="${esc(m.canonicalId)}" ${ro ? 'disabled' : ''}>${esc(t('settings.restoreDefault'))}</button>` : ''}
+                    <button type="button" class="btn-xs" data-action="toggle-edit-price" data-id="${esc(m.canonicalId)}" ${ro ? 'disabled' : ''}>${esc(isEditing ? t('common.cancel') : t('common.edit'))}</button>
+                    ${m.source === 'override' ? `<button type="button" class="btn-xs danger" data-action="reset-price-override" data-id="${esc(m.canonicalId)}" ${ro ? 'disabled' : ''}>${esc(t('settings.restoreDefault'))}</button>` : ''}
                   </div>
                 </div>
                 <div class="muted-note num mono" style="font-size:11px">
@@ -298,12 +298,16 @@ function createSettingsUi(ctx) {
             <button type="button" class="btn-sm" data-action="sync-pricing" ${pr.syncing || ro ? 'disabled' : ''}>${esc(pr.syncing ? t('settings.syncing') : t('settings.syncBtn'))}</button>
           </div>
           ${pr.syncMsg ? `<div class="muted-note">${esc(pr.syncMsg)}</div>` : ''}
-          <div style="border-top:1px solid var(--line);padding-top:8px">
-            <button type="button" class="btn-sm" style="width:100%" data-action="toggle-pricing-list">
-              ${esc(pr.expanded ? t('settings.collapsePricing') : t('settings.expandPricing'))}${pr.expanded && Array.isArray(pr.data?.models) ? ` (${pr.data.models.length})` : ''}
+          <div class="set-fold-block">
+            <button type="button" class="set-fold-toggle is-full ${pr.expanded ? 'open' : ''}" data-action="toggle-pricing-list" aria-expanded="${pr.expanded}">
+              <span class="set-fold-toggle-left">
+                <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                <span>${esc(pr.expanded ? t('settings.collapsePricing') : t('settings.expandPricing'))}</span>
+              </span>
+              ${Array.isArray(pr.data?.models) ? `<span class="set-fold-summary num">${pr.data.models.length}</span>` : ''}
             </button>
+            ${pricingModelsHtml}
           </div>
-          ${pricingModelsHtml}
         </div>
       </section>
 
@@ -549,8 +553,8 @@ function createSettingsUi(ctx) {
               <div class="acc-list-name">
                 <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
                 <span class="acc-list-title truncate" title="${esc(a.name)}">${esc(a.name)}</span>
-                ${a.isDefault ? `<span class="pill outline" style="font-size:9.5px">${esc(t('accounts.defaultTag'))}</span>` : ''}
-                ${isArchived ? `<span class="pill warn" style="font-size:9.5px">${esc(t('accounts.archivedTag'))}</span>` : ''}
+                ${a.isDefault ? `<span class="pill xs outline">${esc(t('accounts.defaultTag'))}</span>` : ''}
+                ${isArchived ? `<span class="pill xs warn">${esc(t('accounts.archivedTag'))}</span>` : ''}
               </div>
               ${miniQuotaHtml}
               <div class="acc-row-actions">
@@ -574,13 +578,13 @@ function createSettingsUi(ctx) {
     const switchesSectionHtml =
       st.multiAccountActive || switches.length > 0
         ? `
-          <div style="border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:6px">
-            <div class="acc-switches-head">
-              <button type="button" class="acc-switches-toggle ${as.switchesOpen ? 'open' : ''}" data-action="toggle-acc-switches" aria-expanded="${as.switchesOpen}">
+          <div class="set-fold-block">
+            <div class="set-fold-head">
+              <button type="button" class="set-fold-toggle ${as.switchesOpen ? 'open' : ''}" data-action="toggle-acc-switches" aria-expanded="${as.switchesOpen}">
                 <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
                 <span>${esc(t('accounts.switchesTitle', { n: switches.length }))}</span>
               </button>
-              <button type="button" class="btn-sm" data-action="open-acc-switch-from-settings" ${ro ? 'disabled' : ''}>${esc(t('accounts.backfillBtn'))}</button>
+              <button type="button" class="btn-xs" data-action="open-acc-switch-from-settings" ${ro ? 'disabled' : ''}>${esc(t('accounts.backfillBtn'))}</button>
             </div>
             ${
               as.switchesOpen
@@ -596,12 +600,12 @@ function createSettingsUi(ctx) {
                               <div class="acc-switch-top num">
                                 <span class="acc-dot" style="background:${safeColor(acc?.color)}"></span>
                                 <strong>${esc(getAccountDisplayName(sw.accountId))}</strong>
-                                <span class="pill outline" style="font-size:9.5px">${srcLbl}</span>
+                                <span class="pill xs outline">${srcLbl}</span>
                                 <span class="muted-note mono">${esc(fmtTimeShort(sw.effectiveFromMs))}</span>
                               </div>
                               ${sw.note ? `<div class="muted-note truncate" style="font-size:10.5px">${esc(sw.note)}</div>` : ''}
                             </div>
-                            <button type="button" class="btn-sm danger" data-action="delete-acc-switch" data-id="${esc(sw.id)}" ${ro || as.busy ? 'disabled' : ''}>${esc(t('accounts.deleteSwitch'))}</button>
+                            <button type="button" class="btn-xs danger" data-action="delete-acc-switch" data-id="${esc(sw.id)}" ${ro || as.busy ? 'disabled' : ''}>${esc(t('accounts.deleteSwitch'))}</button>
                           </div>
                         `;
                       })
@@ -1118,13 +1122,13 @@ function createSettingsUi(ctx) {
       bodyHtml = `
         ${cliStatusHtml}
         ${gateLineHtml}
-        <div class="aq-adv-box">
-          <button type="button" class="aq-disclosure-toggle aq-adv-toggle ${advOpen ? 'open' : ''}" data-action="toggle-aq-advanced" aria-expanded="${advOpen}">
-            <span class="aq-adv-toggle-left">
+        <div class="set-fold-block aq-adv-box">
+          <button type="button" class="set-fold-toggle is-full ${advOpen ? 'open' : ''}" data-action="toggle-aq-advanced" aria-expanded="${advOpen}">
+            <span class="set-fold-toggle-left">
               <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
               <span>${esc(t('autoQuota.advancedTitle'))}</span>
             </span>
-            ${!advOpen ? `<span class="aq-adv-summary num truncate">${esc(advSummary)}</span>` : ''}
+            ${!advOpen ? `<span class="set-fold-summary num truncate">${esc(advSummary)}</span>` : ''}
           </button>
           ${advancedFieldsHtml}
         </div>
@@ -1235,10 +1239,10 @@ function createSettingsUi(ctx) {
         ? `<div class="acc-switch-list">${resets
             .map((r) => {
               const poolTags = (Array.isArray(r.pools) ? r.pools : ['gemini'])
-                .map((p) => `<span class="pill outline" style="font-size:9.5px">${esc(poolLabel(p))}</span>`)
+                .map((p) => `<span class="pill xs outline">${esc(poolLabel(p))}</span>`)
                 .join('');
               const awaitingBadge = hasAwaitingForReset(r)
-                ? `<span class="pill ok" style="font-size:9.5px">${esc(t('globalReset.statusBadge'))}</span>`
+                ? `<span class="pill xs ok">${esc(t('globalReset.statusBadge'))}</span>`
                 : '';
               return `
                 <div class="acc-switch-row">
@@ -1250,7 +1254,7 @@ function createSettingsUi(ctx) {
                     </div>
                     ${r.note ? `<div class="muted-note truncate" style="font-size:10.5px">${esc(r.note)}</div>` : ''}
                   </div>
-                  <button type="button" class="btn-sm danger" data-action="delete-global-reset" data-id="${esc(r.id)}" ${ro || gr.busy ? 'disabled' : ''}>${esc(t('globalReset.deleteBtn'))}</button>
+                  <button type="button" class="btn-xs danger" data-action="delete-global-reset" data-id="${esc(r.id)}" ${ro || gr.busy ? 'disabled' : ''}>${esc(t('globalReset.deleteBtn'))}</button>
                 </div>
               `;
             })
@@ -1259,16 +1263,16 @@ function createSettingsUi(ctx) {
       : '';
 
     return `
-      <div class="gr-block">
-        <div class="acc-switches-head">
-          <div style="display:inline-flex;align-items:center;gap:4px;min-width:0">
-            <button type="button" class="acc-switches-toggle ${gr.listOpen ? 'open' : ''}" data-action="toggle-global-resets-list" aria-expanded="${gr.listOpen}">
+      <div class="set-fold-block gr-block">
+        <div class="set-fold-head">
+          <div class="set-fold-head-left">
+            <button type="button" class="set-fold-toggle ${gr.listOpen ? 'open' : ''}" data-action="toggle-global-resets-list" aria-expanded="${gr.listOpen}">
               <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
               <span>${esc(t('globalReset.title', { n: resets.length }))}</span>
             </button>
             ${helpTip(t('globalReset.help'))}
           </div>
-          <button type="button" class="btn-sm" data-action="toggle-global-reset-form" ${ro ? 'disabled' : ''}>${esc(gr.formOpen ? t('common.cancel') : t('globalReset.recordBtn'))}</button>
+          <button type="button" class="btn-xs" data-action="toggle-global-reset-form" ${ro ? 'disabled' : ''}>${esc(gr.formOpen ? t('common.cancel') : t('globalReset.recordBtn'))}</button>
         </div>
         ${gr.msg ? `<div class="muted-note" style="color:var(--ok);font-size:11px">${esc(gr.msg)}</div>` : ''}
         ${!gr.formOpen && gr.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(gr.error)}</div>` : ''}
@@ -1316,7 +1320,7 @@ function createSettingsUi(ctx) {
             <span class="muted-note num" style="font-size:11px">
               ${
                 u && u.hasUpdate
-                  ? `<strong style="color:var(--accent)">v${esc(u.latestVersion)}</strong>${u.manualOnly ? ` <span class="pill outline" style="font-size:9.5px">${esc(t('update.manualOnlyBadge'))}</span>` : ''} · ${esc(t('update.lastChecked', { time: u.lastCheckedAt ? fmtTimeShort(u.lastCheckedAt) : t('update.neverChecked') }))}`
+                  ? `<strong style="color:var(--accent)">v${esc(u.latestVersion)}</strong>${u.manualOnly ? ` <span class="pill xs outline">${esc(t('update.manualOnlyBadge'))}</span>` : ''} · ${esc(t('update.lastChecked', { time: u.lastCheckedAt ? fmtTimeShort(u.lastCheckedAt) : t('update.neverChecked') }))}`
                   : `${esc(t('update.upToDate'))} · ${esc(t('update.lastChecked', { time: u?.lastCheckedAt ? fmtTimeShort(u.lastCheckedAt) : t('update.neverChecked') }))}`
               }
             </span>
