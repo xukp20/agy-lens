@@ -172,7 +172,6 @@ function createQuotaUi(ctx) {
         anchorRem: null,
         step: 1,
         isEstimated: false,
-        isFullHatched: false,
         usedPrevRef: false,
         driftPp: 0,
         solidWidth: shownVal,
@@ -219,7 +218,6 @@ function createQuotaUi(ctx) {
           anchorRem: null,
           step: 1,
           isEstimated: true,
-          isFullHatched: false,
           usedPrevRef: false,
           driftPp: 0,
           solidWidth: 0,
@@ -245,7 +243,6 @@ function createQuotaUi(ctx) {
         anchorRem: null,
         step: isResetIdle ? 1 : 0.1,
         isEstimated: !isResetIdle,
-        isFullHatched: !isResetIdle,
         usedPrevRef,
         driftPp: 0,
         solidWidth: shownVal,
@@ -317,7 +314,6 @@ function createQuotaUi(ctx) {
       anchorRem,
       step,
       isEstimated: hasDrift,
-      isFullHatched: false,
       usedPrevRef: false,
       driftPp,
       solidWidth,
@@ -438,7 +434,7 @@ function createQuotaUi(ctx) {
           : '';
 
     const hasDriftSeg = m.driftWidth > 0;
-    const fillCls = `quota-bar-fill ${m.healthCls}${m.isFullHatched ? ' is-hatched' : ''}${hasDriftSeg ? ' has-drift' : ''}`;
+    const fillCls = `quota-bar-fill ${m.healthCls}${hasDriftSeg ? ' has-drift' : ''}`;
     const driftCls = `quota-bar-drift ${m.healthCls}${m.solidWidth <= 0.01 ? ' is-solo' : ''}`;
     const driftHtml = hasDriftSeg
       ? `<div class="${driftCls}" style="left:${m.driftStart.toFixed(2)}%;width:${m.driftWidth.toFixed(2)}%"></div>`
@@ -944,7 +940,7 @@ function createQuotaUi(ctx) {
                         : '';
 
                   const hasDriftSeg = pm.driftWidth > 0;
-                  const fillCls = `quota-bar-fill ${pm.healthCls}${pm.isFullHatched ? ' is-hatched' : ''}${hasDriftSeg ? ' has-drift' : ''}`;
+                  const fillCls = `quota-bar-fill ${pm.healthCls}${hasDriftSeg ? ' has-drift' : ''}`;
                   const driftCls = `quota-bar-drift ${pm.healthCls}${pm.solidWidth <= 0.01 ? ' is-solo' : ''}`;
                   const driftHtml = hasDriftSeg
                     ? `<div class="${driftCls}" style="left:${pm.driftStart.toFixed(2)}%;width:${pm.driftWidth.toFixed(2)}%"></div>`
