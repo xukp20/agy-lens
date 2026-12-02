@@ -429,6 +429,35 @@ function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
     return null;
   }
 
+  function resolveAutoFollowAccountOnSwitch(prevSt, nextSt, currentViewId, switchScope = null) {
+    if (!prevSt || !prevSt.multiAccountActive || !nextSt || !nextSt.multiAccountActive) {
+      return null;
+    }
+    if (!currentViewId || currentViewId === 'all') {
+      return null;
+    }
+    const prevCli = prevSt.activeBySource?.cli || 'default';
+    const prevDesk = prevSt.activeBySource?.desktop || 'default';
+    const nextCli = nextSt.activeBySource?.cli || 'default';
+    const nextDesk = nextSt.activeBySource?.desktop || 'default';
+    const existsInNext = (id) =>
+      Boolean(id) && Array.isArray(nextSt.accounts) && nextSt.accounts.some((a) => a.id === id);
+
+    if (switchScope === 'cli') {
+      return currentViewId === prevCli && nextCli !== prevCli && existsInNext(nextCli) ? nextCli : null;
+    }
+    if (switchScope === 'desktop') {
+      return currentViewId === prevDesk && nextDesk !== prevDesk && existsInNext(nextDesk) ? nextDesk : null;
+    }
+    if (currentViewId === prevCli && nextCli !== prevCli && existsInNext(nextCli)) {
+      return nextCli;
+    }
+    if (currentViewId === prevDesk && nextDesk !== prevDesk && existsInNext(nextDesk)) {
+      return nextDesk;
+    }
+    return null;
+  }
+
   function reconcileSelectedAccount() {
     const st = state.accountsState;
     if (!st || !st.multiAccountActive) {
@@ -741,6 +770,7 @@ function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
     getDefaultQuotaFormAccountId,
     getAutoQuotaTargetAccountId,
     getAutoQuotaLastSyncAtForTarget,
+    resolveAutoFollowAccountOnSwitch,
     reconcileSelectedAccount,
     fmtLocalDateStr,
     baseName,

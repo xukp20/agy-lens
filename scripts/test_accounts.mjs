@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 import { startStandaloneServer } from '../sidecars/lens_panel/standalone.mjs';
 
@@ -432,4 +433,45 @@ test('pickUnusedAccountColor & createAccount choose unused colors, archived fall
     db.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('resolveAutoFollowAccountOnSwitch follows old active account to new active without disturbing all/other views', () => {
+  const fmtPath = join(dirname(fileURLToPath(import.meta.url)), '../sidecars/lens_panel/web/modules/format.js');
+  const sandbox = { window: {} };
+  vm.runInNewContext(readFileSync(fmtPath, 'utf8'), sandbox);
+  const helpers = sandbox.window.__AGY_LENS_MODULES__.format.createFormatHelpers({
+    state: { accountsState: null, accountId: 'all', config: {}, quotaForm: {} },
+    DEFAULT_CONFIG: { autoQuota: {} },
+    t: (k) => k,
+    getLang: () => 'en',
+  });
+  const fn = helpers.resolveAutoFollowAccountOnSwitch;
+  const accounts = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+  const mkState = (cli, desktop, multi = true) => ({
+    multiAccountActive: multi,
+    accounts,
+    activeBySource: { cli, desktop },
+  });
+
+  // 1. Unified A -> B while viewing A => auto-follows to B
+  assert.equal(fn(mkState('a', 'a'), mkState('b', 'b'), 'a', 'all'), 'b');
+  assert.equal(fn(mkState('a', 'a'), mkState('b', 'b'), 'a', null), 'b');
+
+  // 2. Viewing 'all' or unrelated account C => stays put
+  assert.equal(fn(mkState('a', 'a'), mkState('b', 'b'), 'all', 'all'), null);
+  assert.equal(fn(mkState('a', 'a'), mkState('b', 'b'), 'c', 'all'), null);
+
+  // 3. Retroactive historical switch where active did not change => stays put
+  assert.equal(fn(mkState('a', 'a'), mkState('a', 'a'), 'a', 'all'), null);
+
+  // 4. Split-mode scoped switch
+  assert.equal(fn(mkState('a', 'b'), mkState('c', 'b'), 'a', 'cli'), 'c');
+  assert.equal(fn(mkState('a', 'b'), mkState('c', 'b'), 'b', 'cli'), null);
+  assert.equal(fn(mkState('a', 'b'), mkState('a', 'c'), 'b', 'desktop'), 'c');
+
+  // 5. External desktop-only switch from unified A -> (cli=A, desktop=B) while viewing A
+  assert.equal(fn(mkState('a', 'a'), mkState('a', 'b'), 'a', null), 'b');
+
+  // 6. Single-account mode guard
+  assert.equal(fn(mkState('a', 'a', false), mkState('b', 'b', true), 'a', 'all'), null);
 });

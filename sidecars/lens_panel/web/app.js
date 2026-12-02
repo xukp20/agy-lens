@@ -829,8 +829,11 @@
         tasks.push(
           getJson('/api/accounts')
             .then((d) => {
-              state.accountsState = d;
-              reconcileSelectedAccount();
+              const followedId = updateAccountsState(d);
+              if (followedId) {
+                state.pendingManualRefresh = true;
+                void saveConfigPatch({ defaultAccountId: followedId });
+              }
             })
             .catch(() => {})
         );
@@ -1276,6 +1279,53 @@
     renderUpdateUI();
   }
 
+  function setAccountFilterLocal(nextAcc) {
+    state.userChangedAccount = true;
+    state.accountId = nextAcc;
+    if (state.config) {
+      state.config.defaultAccountId = nextAcc;
+    }
+    if (nextAcc !== 'all') {
+      state.quotaForm.accountId = nextAcc;
+    }
+    if (isStandaloneMode()) {
+      state.selectedConversationId = '';
+    }
+    state.sessionAccMenuOpen = false;
+    state.sessionSwitchPreview = null;
+    state.sessionAccError = '';
+    state.selectedDay = null;
+    state.quotaFormOpen = null;
+    state.quotaNearSwitchWarn = null;
+    state.reqSpeed.model = 'all';
+    state.reqSpeed.page = 1;
+    state.reqSpeed.expandedKey = '';
+  }
+
+  async function applyAccountFilter(nextAcc, { persist = true, refresh = true } = {}) {
+    if (!nextAcc || nextAcc === state.accountId) return false;
+    setAccountFilterLocal(nextAcc);
+    renderHeader();
+    if (persist) {
+      await saveConfigPatch({ defaultAccountId: nextAcc });
+    }
+    if (refresh) {
+      await refreshAll(true);
+    }
+    return true;
+  }
+
+  function updateAccountsState(nextSt, { switchScope = null } = {}) {
+    const prevSt = state.accountsState;
+    const followId = resolveAutoFollowAccountOnSwitch(prevSt, nextSt, state.accountId, switchScope);
+    state.accountsState = nextSt;
+    if (followId && followId !== state.accountId) {
+      setAccountFilterLocal(followId);
+    }
+    reconcileSelectedAccount();
+    return followId;
+  }
+
   function renderAccountBar() {
     if (!dom.accountBar) return;
     const multi = isMultiAccountActive();
@@ -1321,10 +1371,47 @@
       const deskId = st.activeBySource?.desktop || 'default';
       const cliName = getAccountDisplayName(cliId);
       const deskName = getAccountDisplayName(deskId);
-      dom.accountActiveSummary.textContent =
-        cliId === deskId
-          ? t('accounts.activeBoth', { name: cliName })
-          : t('accounts.activeSplit', { cli: cliName, desktop: deskName });
+      const jumpSvg =
+        '<svg class="icon acc-jump-ico" width="9" height="9" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4"/></svg>';
+      if (cliId === deskId) {
+        const label = t('accounts.activeBoth', { name: cliName });
+        if (state.accountId === cliId) {
+          dom.accountActiveSummary.innerHTML = `<span class="truncate">${esc(label)}</span>`;
+        } else {
+          const cliAcc = getAccountById(cliId);
+          const tip = t('accounts.jumpActiveTitle', { name: cliName });
+          dom.accountActiveSummary.innerHTML = `
+            <button type="button" class="acc-active-jump" data-action="jump-active-account" data-account-id="${esc(cliId)}" title="${esc(tip)}" aria-label="${esc(tip)}">
+              <span class="acc-dot" style="background:${safeColor(cliAcc?.color)}" aria-hidden="true"></span>
+              <span class="truncate">${esc(label)}</span>
+              ${jumpSvg}
+            </button>
+          `;
+        }
+      } else {
+        const renderSplitPart = (prefix, id, name) => {
+          const text = `${prefix}: ${name}`;
+          if (state.accountId === id) {
+            return `<span class="truncate">${esc(text)}</span>`;
+          }
+          const acc = getAccountById(id);
+          const tip = t('accounts.jumpActiveTitle', { name });
+          return `
+            <button type="button" class="acc-active-jump compact" data-action="jump-active-account" data-account-id="${esc(id)}" title="${esc(tip)}" aria-label="${esc(tip)}">
+              <span class="acc-dot" style="background:${safeColor(acc?.color)}" aria-hidden="true"></span>
+              <span class="truncate">${esc(text)}</span>
+              ${jumpSvg}
+            </button>
+          `;
+        };
+        dom.accountActiveSummary.innerHTML = `
+          <span class="acc-active-split">
+            ${renderSplitPart('CLI', cliId, cliName)}
+            <span class="acc-active-sep" aria-hidden="true">·</span>
+            ${renderSplitPart('IDE', deskId, deskName)}
+          </span>
+        `;
+      }
     }
     if (dom.btnAccountSwitch) {
       dom.btnAccountSwitch.textContent = t('accounts.switchBtn');
@@ -1854,6 +1941,7 @@
     getDefaultQuotaFormAccountId,
     getAutoQuotaTargetAccountId,
     getAutoQuotaLastSyncAtForTarget,
+    resolveAutoFollowAccountOnSwitch,
     reconcileSelectedAccount,
     fmtLocalDateStr,
     baseName,
@@ -2214,28 +2302,29 @@
         const nextAcc = actionEl.dataset.accountId || 'all';
         state.accFilterOpen = false;
         renderAccountFilterMenu();
-        if (nextAcc === state.accountId) return;
-        state.userChangedAccount = true;
-        state.accountId = nextAcc;
-        if (nextAcc !== 'all') {
-          state.quotaForm.accountId = nextAcc;
-        }
-        if (isStandaloneMode()) {
-          state.selectedConversationId = '';
-        }
-        state.sessionAccMenuOpen = false;
-        state.sessionSwitchPreview = null;
-        state.sessionAccError = '';
-        state.selectedDay = null;
-        state.quotaFormOpen = null;
-        state.quotaNearSwitchWarn = null;
-        state.reqSpeed.model = 'all';
-        state.reqSpeed.page = 1;
-        state.reqSpeed.expandedKey = '';
-        renderHeader();
-        await saveConfigPatch({ defaultAccountId: nextAcc });
-        await refreshAll(true);
+        await applyAccountFilter(nextAcc);
       }
+    });
+  }
+
+  if (dom.accountActiveSummary) {
+    dom.accountActiveSummary.addEventListener('click', async (e) => {
+      const btn = e.target.closest?.('[data-action="jump-active-account"]');
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      hideTooltip();
+      const targetAcc = btn.dataset.accountId || '';
+      if (!targetAcc) return;
+      if (state.accFilterOpen) {
+        state.accFilterOpen = false;
+        renderAccountFilterMenu();
+      }
+      if (state.accSwitchOpen) {
+        state.accSwitchOpen = false;
+        renderAccountSwitchPopover();
+      }
+      await applyAccountFilter(targetAcc);
     });
   }
 
@@ -2388,15 +2477,18 @@
           effectiveFromMs: resolved.ms,
           note: f.note.trim()
         });
+        let autoFollowedId = null;
         if (res.state) {
-          state.accountsState = res.state;
-          reconcileSelectedAccount();
+          autoFollowedId = updateAccountsState(res.state, { switchScope: f.source });
         }
         f.note = '';
         f.preview = null;
         f.timeMode = 'now';
         state.accSwitchOpen = false;
         renderAll();
+        if (autoFollowedId) {
+          await saveConfigPatch({ defaultAccountId: autoFollowedId });
+        }
         await refreshAll(true);
       } catch (err) {
         f.error = err.message;
@@ -2805,12 +2897,15 @@
             source: src,
             effectiveFromMs: firstMs
           });
+          let autoFollowedId = null;
           if (res.state) {
-            state.accountsState = res.state;
-            reconcileSelectedAccount();
+            autoFollowedId = updateAccountsState(res.state, { switchScope: src });
           }
           state.sessionAccMenuOpen = false;
           state.sessionSwitchPreview = null;
+          if (autoFollowedId) {
+            await saveConfigPatch({ defaultAccountId: autoFollowedId });
+          }
           await refreshAll(true);
         } catch (err) {
           state.sessionAccError = err.message;
@@ -2825,22 +2920,7 @@
         e.stopPropagation();
         hideTooltip();
         const accId = actionEl.dataset.accountId || 'all';
-        state.userChangedAccount = true;
-        state.accountId = accId;
-        if (accId !== 'all') state.quotaForm.accountId = accId;
-        if (isStandaloneMode()) state.selectedConversationId = '';
-        state.sessionAccMenuOpen = false;
-        state.sessionSwitchPreview = null;
-        state.sessionAccError = '';
-        state.selectedDay = null;
-        state.quotaFormOpen = null;
-        state.quotaNearSwitchWarn = null;
-        state.reqSpeed.model = 'all';
-        state.reqSpeed.page = 1;
-        state.reqSpeed.expandedKey = '';
-        renderHeader();
-        await saveConfigPatch({ defaultAccountId: accId });
-        await refreshAll(true);
+        await applyAccountFilter(accId);
         return;
       }
 
@@ -4452,11 +4532,14 @@
       renderSettings();
       try {
         const res = await postJson('/api/accounts/switch/delete', { id });
+        let autoFollowedId = null;
         if (res.state) {
-          state.accountsState = res.state;
-          reconcileSelectedAccount();
+          autoFollowedId = updateAccountsState(res.state);
         }
         renderAll();
+        if (autoFollowedId) {
+          await saveConfigPatch({ defaultAccountId: autoFollowedId });
+        }
         await refreshAll(true);
       } catch (err) {
         as.error = err.message;

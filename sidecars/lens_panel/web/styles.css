@@ -2925,9 +2925,68 @@ button { cursor: pointer; }
   background: conic-gradient(#4f86f7 0 90deg, #34a853 90deg 180deg, #fbbc04 180deg 270deg, #ea4335 270deg 360deg);
 }
 .account-active-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 10.5px;
   color: var(--fg-muted);
   min-width: 0;
+  max-width: 100%;
+}
+.acc-active-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border-c));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+  color: var(--fg);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  min-width: 0;
+  max-width: 100%;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+.acc-active-jump.compact {
+  padding: 0 6px;
+}
+.acc-active-jump:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  color: var(--accent);
+}
+.acc-active-jump .acc-dot {
+  width: 6px;
+  height: 6px;
+}
+.acc-active-jump .acc-jump-ico {
+  flex: none;
+  opacity: 0.72;
+  transition: transform 0.12s ease, opacity 0.12s ease;
+}
+.acc-active-jump:hover .acc-jump-ico {
+  opacity: 1;
+  transform: translateX(1px);
+}
+.acc-active-split {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.acc-active-split > span,
+.acc-active-split > .acc-active-jump {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.acc-active-sep {
+  flex: none !important;
+  color: var(--fg-faint);
 }
 .acc-switch-btn {
   display: inline-flex;
