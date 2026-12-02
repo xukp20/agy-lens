@@ -8,7 +8,7 @@ import {
   analyzeTurnsForObservatory,
   buildCompareMarkdown,
 } from '../sidecars/lens_panel/lib/cache_observatory.mjs';
-import { getAnalytics, listRecentConversations, openTelemetryCacheDb, parseLocalDateRange, resolveTimeRange } from '../sidecars/lens_panel/lib/indexer.mjs';
+import { buildSessionCacheTurnRows, getAnalytics, listRecentConversations, openTelemetryCacheDb, parseLocalDateRange, resolveTimeRange } from '../sidecars/lens_panel/lib/indexer.mjs';
 import { addAccountSwitch, createAccount, ensureAccountSchema, mergeAccount } from '../sidecars/lens_panel/lib/accounts.mjs';
 import { queryRequestsPage } from '../sidecars/lens_panel/lib/request_speed.mjs';
 import { loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
@@ -671,4 +671,101 @@ test('topSessions returns union of Top-20 across sort keys, include5h:false is p
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('buildSessionCacheTurnRows distinguishes initial cold vs mid-session miss and tracks idle gap & causes', () => {
+  const base = 1_775_000_000_000;
+  const turns = [
+    {
+      step_idx: 1,
+      created_at_ms: base,
+      completed_at_ms: base + 4_000,
+      canonical_model_id: 'gemini-4-neon',
+      display_name: 'Gemini 4 Neon',
+      cache_read: 0,
+      uncached_in: 30_000,
+      cache_create: 0,
+    },
+    {
+      step_idx: 2,
+      created_at_ms: base + 29_000, // 25s idle after prev completed
+      completed_at_ms: base + 35_000,
+      canonical_model_id: 'gemini-4-neon',
+      display_name: 'Gemini 4 Neon',
+      cache_read: 90_000,
+      uncached_in: 10_000,
+      cache_create: 0,
+    },
+    {
+      step_idx: 3,
+      created_at_ms: base + 55_000, // 20s idle
+      completed_at_ms: base + 60_000,
+      canonical_model_id: 'gemini-4-neon',
+      display_name: 'Gemini 4 Neon',
+      cache_read: 20_000,
+      uncached_in: 30_000, // 50k < 100k * 0.65 => compacted; hitRatio 0.4 < 0.9 - 0.25 => drop
+      cache_create: 0,
+    },
+    {
+      step_idx: 4,
+      created_at_ms: base + 60_000 + 720_000, // 12m idle
+      completed_at_ms: base + 60_000 + 728_000,
+      canonical_model_id: 'claude-opus-5-5',
+      display_name: 'Claude Opus 5.5',
+      cache_read: 0,
+      uncached_in: 60_000,
+      cache_create: 5_000,
+    },
+  ];
+  const costs = [{ costUsd: 0.05 }, { costUsd: 0.03 }, { costUsd: 0.08 }, { costUsd: 0.32 }];
+
+  const rows = buildSessionCacheTurnRows(turns, costs);
+  assert.equal(rows.length, 4);
+
+  // Turn 1: initial cold start
+  assert.equal(rows[0].firstTurn, true);
+  assert.equal(rows[0].cold, true);
+  assert.equal(rows[0].drop, false);
+  assert.equal(rows[0].idleGapMs, null);
+  assert.equal(rows[0].prevHitRatio, null);
+  assert.equal(rows[0].modelSwitched, false);
+  assert.equal(rows[0].compacted, false);
+  assert.equal(rows[0].costUsd, 0.05);
+
+  // Turn 2: normal cache hit
+  assert.equal(rows[1].firstTurn, false);
+  assert.equal(rows[1].cold, false);
+  assert.equal(rows[1].drop, false);
+  assert.equal(rows[1].idleGapMs, 25_000);
+  assert.equal(rows[1].prevHitRatio, 0);
+  assert.equal(rows[1].hitRatio, 0.9);
+  assert.equal(rows[1].modelSwitched, false);
+  assert.equal(rows[1].compacted, false);
+
+  // Turn 3: partial drop with compaction
+  assert.equal(rows[2].firstTurn, false);
+  assert.equal(rows[2].cold, false);
+  assert.equal(rows[2].drop, true);
+  assert.equal(rows[2].idleGapMs, 20_000);
+  assert.equal(rows[2].prevHitRatio, 0.9);
+  assert.equal(rows[2].compacted, true);
+  assert.equal(rows[2].modelSwitched, false);
+
+  // Turn 4: mid-session full miss with 12m idle + model switch
+  assert.equal(rows[3].firstTurn, false);
+  assert.equal(rows[3].cold, true);
+  assert.equal(rows[3].drop, false);
+  assert.equal(rows[3].idleGapMs, 720_000);
+  assert.equal(rows[3].prevHitRatio, 0.4);
+  assert.equal(rows[3].modelSwitched, true);
+  assert.equal(rows[3].modelName, 'Claude Opus 5.5');
+  assert.equal(rows[3].cacheCreate, 5_000);
+  assert.equal(rows[3].costUsd, 0.32);
+
+  // Edge cases: empty array and omitted turnCosts
+  assert.deepEqual(buildSessionCacheTurnRows([]), []);
+  const single = buildSessionCacheTurnRows([turns[0]]);
+  assert.equal(single.length, 1);
+  assert.equal(single[0].firstTurn, true);
+  assert.equal(single[0].costUsd, null);
 });

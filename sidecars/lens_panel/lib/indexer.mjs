@@ -901,6 +901,72 @@ function readLatestBreakdown(dbPath) {
 }
 
 /**
+ * Build per-turn Prompt Cache diagnostic rows from ordered session turns.
+ * Shared by live session snapshots and the standalone demo server.
+ */
+export function buildSessionCacheTurnRows(turns, turnCosts = null) {
+  const rows = [];
+  if (!Array.isArray(turns) || turns.length === 0) return rows;
+
+  let prevHitRatio = null;
+  let prevDenom = 0;
+
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i];
+    const prev = i > 0 ? turns[i - 1] : null;
+    const cacheRead = Math.max(0, Number(t.cache_read || 0));
+    const uncachedIn = Math.max(0, Number(t.uncached_in || 0));
+    const cacheCreate = Math.max(0, Number(t.cache_create || 0));
+    const denom = cacheRead + uncachedIn + cacheCreate;
+    const hitRatio = denom > 0 ? cacheRead / denom : 0;
+    const firstTurn = i === 0;
+    const cold = cacheRead === 0;
+    const drop = Boolean(
+      !cold && prevHitRatio !== null && prevHitRatio >= 0.4 && hitRatio < prevHitRatio - 0.25
+    );
+
+    const curStart = Number(t.created_at_ms || 0);
+    const prevEnd = prev ? Number(prev.completed_at_ms || 0) : 0;
+    const idleGapMs =
+      prev && curStart > 0 && prevEnd > 0 ? Math.max(0, curStart - prevEnd) : null;
+
+    const modelSwitched = Boolean(
+      prev &&
+        prev.canonical_model_id &&
+        t.canonical_model_id &&
+        prev.canonical_model_id !== t.canonical_model_id
+    );
+    const compacted = Boolean(prev && prevDenom > 20000 && denom < prevDenom * 0.65);
+
+    const costObj = Array.isArray(turnCosts) ? turnCosts[i] : null;
+    const costUsd = costObj && Number.isFinite(costObj.costUsd) ? costObj.costUsd : null;
+
+    rows.push({
+      stepIdx: t.step_idx,
+      completedAt: t.completed_at_ms || t.created_at_ms || 0,
+      cacheRead,
+      uncachedIn,
+      cacheCreate,
+      hitRatio,
+      prevHitRatio: prev ? prevHitRatio : null,
+      firstTurn,
+      cold,
+      drop,
+      idleGapMs,
+      modelSwitched,
+      compacted,
+      modelName: t.display_name || t.canonical_model_id || '',
+      costUsd,
+    });
+
+    prevHitRatio = hitRatio;
+    prevDenom = denom;
+  }
+
+  return rows;
+}
+
+/**
  * Module-gated single-conversation telemetry for `GET /api/session`.
  * Never scans all conversation DBs.
  */
@@ -1019,11 +1085,11 @@ export function getSessionSnapshot(
     let genSum = 0;
     let genCnt = 0;
 
-    const turnCacheRows = [];
-    let prevHitRatio = null;
+    const turnCosts = [];
 
     for (const t of turns) {
       const cost = calculateTurnCost(t, pricingState);
+      turnCosts.push(cost);
       totalUncachedIn += t.uncached_in;
       totalCacheRead += t.cache_read;
       totalCacheCreate += t.cache_create;
@@ -1042,27 +1108,10 @@ export function getSessionSnapshot(
         genSum += t.gen_ms;
         genCnt++;
       }
-
-      const denom = t.cache_read + t.uncached_in + t.cache_create;
-      const hitRatio = denom > 0 ? t.cache_read / denom : 0;
-      const cold = t.cache_read === 0;
-      const drop = Boolean(
-        !cold && prevHitRatio !== null && prevHitRatio >= 0.4 && hitRatio < prevHitRatio - 0.25
-      );
-      prevHitRatio = hitRatio;
-
-      turnCacheRows.push({
-        stepIdx: t.step_idx,
-        completedAt: t.completed_at_ms || t.created_at_ms || 0,
-        cacheRead: t.cache_read,
-        uncachedIn: t.uncached_in,
-        hitRatio,
-        cold,
-        drop,
-      });
     }
 
     if (wantCache) {
+      const turnCacheRows = buildSessionCacheTurnRows(turns, turnCosts);
       const last = turnCacheRows.length > 0 ? turnCacheRows[turnCacheRows.length - 1] : null;
       const sessDenom = totalCacheRead + totalUncachedIn + totalCacheCreate;
       cacheDiagnostics = {
@@ -1072,8 +1121,10 @@ export function getSessionSnapshot(
               cacheRead: last.cacheRead,
               uncachedIn: last.uncachedIn,
               cold: last.cold,
+              firstTurn: last.firstTurn,
+              drop: last.drop,
             }
-          : { hitRatio: 0, cacheRead: 0, uncachedIn: 0, cold: true },
+          : { hitRatio: 0, cacheRead: 0, uncachedIn: 0, cold: true, firstTurn: true, drop: false },
         session: {
           hitRatio: sessDenom > 0 ? totalCacheRead / sessDenom : 0,
           totalCacheRead,

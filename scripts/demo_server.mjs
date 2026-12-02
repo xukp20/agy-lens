@@ -29,6 +29,7 @@ import {
   VALID_WINDOWS,
 } from '../sidecars/lens_panel/lib/quota.mjs';
 import {
+  buildSessionCacheTurnRows,
   localDateKey,
   parseLocalDateRange,
   resolveTimeRange,
@@ -847,11 +848,11 @@ function buildSessionResponse(query) {
   let longContextTurns = 0;
   let ttftSum = 0;
   let genSum = 0;
-  const turnRows = [];
-  let prevHit = null;
+  const turnCosts = [];
 
   for (const t of convTurns) {
     const c = calculateTurnCost(t, pricingState);
+    turnCosts.push(c);
     uncachedIn += t.uncached_in;
     cacheRead += t.cache_read;
     thinkingOut += t.thinking_out;
@@ -862,23 +863,9 @@ function buildSessionResponse(query) {
     if (c.longContext) longContextTurns++;
     ttftSum += t.ttft_ms;
     genSum += t.gen_ms;
-
-    const denom = t.cache_read + t.uncached_in;
-    const hitRatio = denom > 0 ? t.cache_read / denom : 0;
-    const cold = t.cache_read === 0;
-    const drop = Boolean(!cold && prevHit !== null && prevHit >= 0.4 && hitRatio < prevHit - 0.25);
-    prevHit = hitRatio;
-    turnRows.push({
-      stepIdx: t.step_idx,
-      completedAt: t.completed_at_ms,
-      cacheRead: t.cache_read,
-      uncachedIn: t.uncached_in,
-      hitRatio,
-      cold,
-      drop,
-    });
   }
 
+  const turnRows = buildSessionCacheTurnRows(convTurns, turnCosts);
   const lastRow = turnRows[turnRows.length - 1];
   const sessDenom = cacheRead + uncachedIn;
 
@@ -897,6 +884,8 @@ function buildSessionResponse(query) {
             cacheRead: lastRow.cacheRead,
             uncachedIn: lastRow.uncachedIn,
             cold: lastRow.cold,
+            firstTurn: lastRow.firstTurn,
+            drop: lastRow.drop,
           },
           session: {
             hitRatio: sessDenom > 0 ? cacheRead / sessDenom : 0,

@@ -346,11 +346,16 @@ function createAnalyticsUi(ctx) {
     const last = cd.lastTurn || {};
     const sess = cd.session || {};
     const isCold = Boolean(last.cold);
+    const isFirstTurn = last.firstTurn !== undefined
+      ? Boolean(last.firstTurn)
+      : (Array.isArray(cd.turns) && cd.turns.length <= 1);
     const lastHitRatio = num(last.hitRatio, 0);
     const sessHitRatio = num(sess.hitRatio, 0);
 
     const statusBadge = isCold
-      ? `<span class="pill warn">${esc(t('cache.coldBadge'))}</span>`
+      ? isFirstTurn
+        ? `<span class="pill warn">${esc(t('cache.coldBadge'))}</span>`
+        : `<span class="pill bad">${esc(t('cache.coldMissBadge'))}</span>`
       : lastHitRatio >= 0.75
         ? `<span class="pill ok num">${esc(t('cache.hitBadge', { pct: fmtPct(lastHitRatio, 0) }))}</span>`
         : `<span class="pill warn num">${esc(t('cache.hitBadge', { pct: fmtPct(lastHitRatio, 0) }))}</span>`;
@@ -511,8 +516,59 @@ function createAnalyticsUi(ctx) {
         const yCr = baseY - crH;
         const yUi = yCr - uiH;
         const yTop = baseY - totH;
-        const tag = tItem.cold ? t('cache.tipCold') : tItem.drop ? t('cache.tipDrop') : '';
-        const tip = `Step #${tItem.stepIdx ?? i + 1}${tag}\n${t('cache.tipHit')}: ${fmtPct(tItem.hitRatio, 1)}\nCache Read: ${fmtTokens(cr)}\nUncached In: ${fmtTokens(ui)}`;
+        const isFirst = Boolean(tItem.firstTurn);
+        const tag = tItem.cold
+          ? isFirst
+            ? t('cache.tipColdFirst')
+            : t('cache.tipColdMiss')
+          : tItem.drop
+            ? t('cache.tipDrop')
+            : '';
+        const timeSuffix = tItem.completedAt ? ` · ${fmtTimeShort(tItem.completedAt)}` : '';
+        const tipLines = [`Step #${tItem.stepIdx ?? i + 1}${tag}${timeSuffix}`];
+
+        const metaParts = [];
+        if (isFirst) {
+          metaParts.push(t('cache.tipFirstTurn'));
+        } else if (tItem.idleGapMs != null && Number.isFinite(Number(tItem.idleGapMs))) {
+          metaParts.push(`${t('cache.tipIdleGap')}: ${fmtDurationMs(tItem.idleGapMs)}`);
+        }
+        if (tItem.costUsd != null && Number(tItem.costUsd) > 0) {
+          metaParts.push(`${t('cache.tipCost')}: ${fmtUsd(tItem.costUsd)}`);
+        }
+        if (metaParts.length > 0) {
+          tipLines.push(metaParts.join(' · '));
+        }
+
+        const showPrevHit =
+          !isFirst &&
+          tItem.prevHitRatio != null &&
+          Number.isFinite(Number(tItem.prevHitRatio)) &&
+          (tItem.drop || tItem.cold || Math.abs(num(tItem.hitRatio, 0) - num(tItem.prevHitRatio, 0)) >= 0.15);
+        const prevHitSuffix = showPrevHit
+          ? ` (${t('cache.tipPrevHit', { pct: fmtPct(tItem.prevHitRatio, 1) })})`
+          : '';
+        tipLines.push(`${t('cache.tipHit')}: ${fmtPct(tItem.hitRatio, 1)}${prevHitSuffix}`);
+
+        const tokParts = [`Cache Read: ${fmtTokens(cr)}`, `Uncached: ${fmtTokens(ui)}`];
+        if (num(tItem.cacheCreate, 0) > 0) {
+          tokParts.push(`Write: ${fmtTokens(tItem.cacheCreate)}`);
+        }
+        tipLines.push(tokParts.join(' · '));
+
+        const causes = [];
+        if (tItem.modelSwitched) {
+          const modelLabel = tItem.modelName || '—';
+          causes.push(t('cache.tipCauseModelSwitch', { model: modelLabel }));
+        }
+        if (tItem.compacted) {
+          causes.push(t('cache.tipCauseCompacted'));
+        }
+        if (causes.length > 0) {
+          tipLines.push(`${t('cache.tipCause')}: ${causes.join(' · ')}`);
+        }
+
+        const tip = tipLines.join('\n');
         const clipId = `cache-bar-clip-${i}`;
         if (totH > 0) {
           clipDefs.push(
@@ -536,11 +592,11 @@ function createAnalyticsUi(ctx) {
               totH > 0
                 ? `<g clip-path="url(#${clipId})">
                     ${crH > 0 ? `<rect x="${x.toFixed(1)}" y="${yCr.toFixed(1)}" width="${barW.toFixed(1)}" height="${crH.toFixed(1)}" fill="var(--ch-cache)"/>` : ''}
-                    ${uiH > 0 ? `<rect x="${x.toFixed(1)}" y="${yUi.toFixed(1)}" width="${barW.toFixed(1)}" height="${uiH.toFixed(1)}" fill="${tItem.drop ? 'var(--bad)' : tItem.cold ? 'var(--warn)' : 'var(--ch-uncached)'}"/>` : ''}
+                    ${uiH > 0 ? `<rect x="${x.toFixed(1)}" y="${yUi.toFixed(1)}" width="${barW.toFixed(1)}" height="${uiH.toFixed(1)}" fill="${tItem.cold ? 'var(--bad)' : tItem.drop ? 'var(--warn)' : 'var(--ch-uncached)'}"/>` : ''}
                    </g>`
                 : ''
             }
-            ${(tItem.cold || tItem.drop) && tot > 0 ? `<circle cx="${cx.toFixed(1)}" cy="${Math.max(padT + 2.5, yUi - 4).toFixed(1)}" r="2" fill="${tItem.drop ? 'var(--bad)' : 'var(--warn)'}"/>` : ''}
+            ${(tItem.cold || tItem.drop) && tot > 0 ? `<circle cx="${cx.toFixed(1)}" cy="${Math.max(padT + 2.5, yUi - 4).toFixed(1)}" r="2" fill="${tItem.cold ? 'var(--bad)' : 'var(--warn)'}"/>` : ''}
             ${xTickSvg}
           </g>
         `;
@@ -554,8 +610,8 @@ function createAnalyticsUi(ctx) {
           <div class="legend-inline">
             <span class="legend-item"><span class="legend-swatch" style="background:var(--ch-cache)"></span>${esc(t('cache.legendCacheRead'))}</span>
             <span class="legend-item"><span class="legend-swatch" style="background:var(--ch-uncached)"></span>${esc(t('cache.legendUncached'))}</span>
-            <span class="legend-item"><span class="legend-swatch" style="background:var(--warn)"></span>${esc(t('cache.legendCold'))}</span>
-            <span class="legend-item"><span class="legend-swatch" style="background:var(--bad)"></span>${esc(t('cache.legendDrop'))}</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--warn)"></span>${esc(t('cache.legendDrop'))}</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:var(--bad)"></span>${esc(t('cache.legendCold'))}</span>
           </div>
         </div>
         <div class="cache-chart-box">
