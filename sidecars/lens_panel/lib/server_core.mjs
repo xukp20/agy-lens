@@ -74,8 +74,16 @@ import {
 import {
   DEFAULT_AUTO_QUOTA_CONFIG,
   createAutoQuotaManager,
+  getLatestIdentitySnapshot,
+  getStatuslineBridgeSnippet,
+  listAutoQuotaProviders,
   sanitizeAutoQuotaConfig,
 } from './auto_quota.mjs';
+import {
+  getPendingProposal,
+  loadDetectorState,
+  resolvePendingProposal,
+} from './switch_detector.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(__dirname, '..', '..', '..');
@@ -858,6 +866,63 @@ export function createLensRuntime({
       })
     );
 
+    register('GET', '/api/accounts/switch-proposals', () => {
+      touchActivity();
+      const detState = loadDetectorState(resolvedDataDir);
+      return {
+        proposal: getPendingProposal(resolvedDataDir),
+        notice: detState.lastAutoSwitchNotice || null,
+        latestIdentity: getLatestIdentitySnapshot(resolvedDataDir),
+        detectorState: detState.state,
+      };
+    });
+
+    register(
+      'POST',
+      '/api/accounts/switch-proposals/confirm',
+      guardWrite((data) => {
+        touchActivity();
+        try {
+          return resolvePendingProposal(cacheDb, resolvedDataDir, {
+            ...(data && typeof data === 'object' ? data : {}),
+            decision: 'confirm',
+          });
+        } catch (err) {
+          return jsonError(400, err.message);
+        }
+      })
+    );
+
+    register(
+      'POST',
+      '/api/accounts/switch-proposals/dismiss',
+      guardWrite((data) => {
+        touchActivity();
+        try {
+          return resolvePendingProposal(cacheDb, resolvedDataDir, {
+            ...(data && typeof data === 'object' ? data : {}),
+            decision: 'dismiss',
+          });
+        } catch (err) {
+          return jsonError(400, err.message);
+        }
+      })
+    );
+
+    register(
+      'POST',
+      '/api/accounts/detect',
+      guardWrite(async (data) => {
+        touchActivity();
+        const config = loadConfig();
+        const sources = enabledSourcesList(config, null);
+        runIncrementalIndex(cacheDb, { sources });
+        const pricingState = loadPricingState(resolvedDataDir);
+        const forceProbe = data?.force !== false;
+        return autoQuotaMgr.detectAccountSwitch(cacheDb, pricingState, config.autoQuota, { forceProbe });
+      })
+    );
+
     register('GET', '/api/sessions/recent', (data) => {
       touchActivity();
       const config = loadConfig();
@@ -1020,6 +1085,15 @@ export function createLensRuntime({
       const pricingState = loadPricingState(resolvedDataDir);
       const forceProbe = data?.forceProbe === '1' || data?.forceProbe === 'true';
       return autoQuotaMgr.getStatus(cacheDb, pricingState, config.autoQuota, { forceProbe });
+    });
+
+    register('GET', '/api/quota/auto/providers', () => {
+      touchActivity();
+      const plat = autoQuotaOptions?.platform || process.platform;
+      return {
+        providers: listAutoQuotaProviders({ platform: plat }),
+        bridgeSnippet: getStatuslineBridgeSnippet(resolvedDataDir, { platform: plat }),
+      };
     });
 
     register(

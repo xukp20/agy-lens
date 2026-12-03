@@ -40,6 +40,7 @@ import {
 } from './accounts.mjs';
 import { calculateTurnCost, writeJsonAtomic } from './pricing.mjs';
 import { addQuotaAnchor, getQuotaStatus } from './quota.mjs';
+import { evaluateAccountSwitchDetection } from './switch_detector.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -1428,6 +1429,8 @@ export function createAutoQuotaManager({
   homeDir = os.homedir(),
   execFileFn = execFileAsync,
   fileExistsFn = isExecutableFile,
+  ptyRunnerFn = null,
+  allowOnDemandProbe = true,
 } = {}) {
   const statePath = path.join(dataDir, STATE_FILENAME);
   let state = readStateFile(statePath);
@@ -1545,10 +1548,83 @@ export function createAutoQuotaManager({
         return { ok: false, code: parsed.code, error: parsed.error };
       }
 
+      const explicitManualAcc = trigger === 'manual' ? accountId : '';
+      let detection = null;
+      let detectedForceAcc = explicitManualAcc;
+
+      if (!explicitManualAcc && cfg.accountMode !== 'fixed') {
+        const identitySnap = !parsed.email ? getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs) : null;
+        let email = parsed.email || identitySnap?.email || '';
+        let planTier = identitySnap?.plan_tier || '';
+
+        detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
+          dataDir,
+          buckets: parsed.buckets,
+          email,
+          planTier,
+          readOnly,
+          nowMs,
+        });
+
+        const hasPtyRunner =
+          Boolean(ptyRunnerFn) ||
+          Boolean(resolvePosixHelperBinary('python3', env, fileExistsFn)) ||
+          Boolean(resolvePosixHelperBinary('script', env, fileExistsFn));
+
+        if (detection.shouldProbeIdentity && !email && allowOnDemandProbe && platform !== 'win32' && hasPtyRunner) {
+          const probeRes = await probeIdentityOnDemand({
+            dataDir,
+            reason: detection.action === 'idle_uncertain' ? 'idle_uncertain' : 's2_anomaly',
+            cliPath: cfg.cliPath,
+            env,
+            platform,
+            homeDir,
+            fileExistsFn,
+            execFileFn,
+            ptyRunnerFn,
+          });
+          if (probeRes.ok && (probeRes.email || probeRes.plan_tier)) {
+            email = probeRes.email || '';
+            planTier = probeRes.plan_tier || '';
+            detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
+              dataDir,
+              buckets: parsed.buckets,
+              email,
+              planTier,
+              readOnly,
+              nowMs,
+            });
+          }
+        }
+
+        if (detection.pauseAnchorWrite) {
+          const pauseCode = detection.action === 'idle_uncertain' ? 'idle_uncertain' : 'pending_switch';
+          return {
+            ok: true,
+            code: pauseCode,
+            status: pauseCode,
+            pauseAnchorWrite: true,
+            layer: parsed.layer,
+            accountId: detection.accountId,
+            matchedBy: detection.step1?.origin || 'detector',
+            proposal: detection.proposal || null,
+            detection,
+            inserted: [],
+            skipped: [{ reason: pauseCode }],
+            summary: [],
+            syncedAt: null,
+          };
+        }
+
+        if (detection.level === 'A' && detection.accountId) {
+          detectedForceAcc = detection.accountId;
+        }
+      }
+
       const applied = applyParsedQuotaBuckets(cacheDb, pricingState, cfg, parsed, {
         nowMs,
         trigger,
-        forceAccountId: trigger === 'manual' ? accountId : '',
+        forceAccountId: detectedForceAcc,
       });
 
       if (applied.skippedByNearSwitch) {
@@ -1599,11 +1675,12 @@ export function createAutoQuotaManager({
         status,
         layer: parsed.layer,
         accountId: applied.accountId,
-        matchedBy: applied.matchedBy,
+        matchedBy: detection?.level === 'A' ? 'auto_email' : applied.matchedBy,
         inserted: applied.inserted,
         skipped: applied.skipped,
         summary,
         syncedAt: nowMs,
+        ...(detection ? { detection, switchNotice: detection.notice || null } : {}),
       };
     })();
 
@@ -1615,6 +1692,80 @@ export function createAutoQuotaManager({
         inFlight = null;
       }
     }
+  }
+
+  /**
+   * On-demand 3-step account switch detection (for manual "Detect Account" modal & diagnostics).
+   */
+  async function detectAccountSwitch(cacheDb, pricingState, autoCfg, { forceProbe = true } = {}) {
+    const cfg = sanitizeAutoQuotaConfig(autoCfg);
+    const nowMs = Date.now();
+
+    const usageRaw = await fetchAgyUsageRaw({
+      cliPath: cfg.cliPath,
+      env,
+      platform,
+      homeDir,
+      fileExistsFn,
+      execFileFn,
+    });
+    const usageParsed = usageRaw.ok
+      ? parseAgyUsageOutput(usageRaw.stdout, usageRaw.stderr, nowMs)
+      : { ok: false, buckets: [], email: '' };
+
+    const hasPtyRunner =
+      Boolean(ptyRunnerFn) ||
+      Boolean(resolvePosixHelperBinary('python3', env, fileExistsFn)) ||
+      Boolean(resolvePosixHelperBinary('script', env, fileExistsFn));
+
+    let probeRes = null;
+    if (allowOnDemandProbe && platform !== 'win32' && hasPtyRunner) {
+      probeRes = await probeIdentityOnDemand({
+        dataDir,
+        force: forceProbe,
+        reason: 'manual_detect',
+        cliPath: cfg.cliPath,
+        env,
+        platform,
+        homeDir,
+        fileExistsFn,
+        execFileFn,
+        ptyRunnerFn,
+      });
+    }
+
+    const latestSnap = getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs);
+    const email = usageParsed.email || probeRes?.email || latestSnap?.email || '';
+    const planTier = probeRes?.plan_tier || latestSnap?.plan_tier || '';
+    const buckets = usageParsed.ok && usageParsed.buckets.length > 0
+      ? usageParsed.buckets
+      : Array.isArray(probeRes?.quota)
+        ? probeRes.quota
+        : Array.isArray(latestSnap?.quota)
+          ? latestSnap.quota
+          : [];
+
+    const detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
+      dataDir,
+      buckets,
+      email,
+      planTier,
+      readOnly,
+      nowMs,
+    });
+
+    return {
+      ok: true,
+      detection,
+      identitySnapshot: probeRes?.snapshot || latestSnap || null,
+      buckets,
+      usageOk: Boolean(usageParsed.ok),
+      probeOk: Boolean(probeRes?.ok),
+      probeCode: probeRes?.code || (platform === 'win32' ? 'unsupported_platform' : null),
+      proposal: detection.proposal || null,
+      notice: detection.notice || null,
+      state: listAccountsState(cacheDb, nowMs),
+    };
   }
 
   function migrateAccountId(fromId, toId) {
@@ -1656,6 +1807,7 @@ export function createAutoQuotaManager({
     probe,
     getStatus,
     syncNow,
+    detectAccountSwitch,
     migrateAccountId,
     maybeTriggerBackgroundSync,
   };
