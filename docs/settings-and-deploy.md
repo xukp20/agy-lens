@@ -60,18 +60,27 @@ Antigravity Local Sources (Strictly Read-Only)
                          ▼  WAL-aware incremental mtime/size indexer
 Local AGY Lens Data Dir (~/.gemini/antigravity/sidecar_data/agy-lens/lens_panel/data/)
   ├── telemetry_cache.db          (turns, accounts, switch intervals, quota_anchors)
-  ├── settings.json               (UI prefs, module order, opt-in autoQuota config)
+  ├── settings.json               (module order, quota fusion, opt-in autoQuota config)
+  ├── ui_state.json               (server-side UI prefs: viewMode, themeMode, miniModules, thresholds)
+  ├── companion_server.json       (active 127.0.0.1 Companion Pop-out port discovery file)
   ├── pricing_overrides.json      (user model pricing overrides)
   ├── auto_quota_state.json       (opt-in CLI probe/sync state & backoff)
   └── update_state.json           (in-panel updater metadata & rollback backups)
 ```
 
 - Plugin code and user data are physically separated; updating or reinstalling the plugin never touches your telemetry cache, account timeline, or quota anchors.
-- Optional **Auto Quota Alignment** (`enabled: false` by default) defaults routine polling to `agy usage --json` (with `-p "/usage"` fallback), pairs with an on-demand Linux/macOS PTY `statusLine` identity probe and a strictly read-only passive `cli_identity.json` bridge (never auto-modifies `~/.gemini/antigravity-cli/settings.json`).
+- Optional **Auto Quota Alignment** (`enabled: false` by default) defaults routine polling to `agy usage --json` (with `-p "/usage"` fallback), pairs with an on-demand Linux/macOS PTY `statusLine` identity & quota probe and a strictly read-only passive `cli_identity.json` bridge (never auto-modifies `~/.gemini/antigravity-cli/settings.json`).
 
-## Mini Mode, UI State Persistence & 127.0.0.1 Companion Pop-Out (`v1.15.0`)
+## 5. Mini Mode, Manual Theme Toggle, UI Persistence & 127.0.0.1 Companion Pop-Out (`v1.15.0`)
 
-- **Server-Side UI Preference Persistence (`ui_state.json`)**: `GET/PATCH /api/ui-state` persists global UI preferences (`viewMode`, `autoMiniEnabled`, `autoMiniBelowPx`, `miniModules`, `activeTab`, `analyticsRange`, `selectedAccountFilter`, `collapsedSections`) so reopening a squeezed side panel immediately restores your view — while **never persisting `conversationId`**, ensuring active session auto-follow across conversation switches.
-- **Customizable Narrow-Screen Mini Mode**: Trigger via the header toggle, `?mode=mini`, or automatic collapse below `320px`. Supports toggling 7 compact widgets (`accountHeader`, 36px clockwise `liveContextRing`, dual `7d`/`5h` `quotaDualBars`, `recent5hHealth`, `recent5hUsage`, `recent5hSpeed`, `todaySpend`) with rich hover tooltips and inline switch-proposal alerts.
-- **Loopback Companion Pop-Out Server**: Optional `127.0.0.1:<port>` HTTP server (`readOnly: true` by default, Host DNS-rebinding & Origin CSRF checks, shares the active Sidecar SQLite instance) with atomic `companion_server.json` discovery file and auto-detected remote Linux `ssh -N -L` tunnel copy helper.
+<p align="center">
+  <img src="../assets/screenshots/mini-mode.png" alt="AGY Lens Mini Mode Dark and Light Themes with Customize and Companion Pop-Out" width="100%" />
+</p>
+
+- **Server-Side UI Preference Persistence (`ui_state.json`)**: `GET/PATCH /api/ui-state` persists global UI preferences (`viewMode`, `themeMode`, `autoMiniEnabled`, `autoMiniBelowPx`, `autoExpandEnabled`, `autoExpandAbovePx`, `miniModules`, `miniStatsScope`, `activeTab`, `analyticsRange`, `selectedAccountFilter`, `collapsedSections`) so reopening a squeezed side panel restores your view immediately — while **never persisting `conversationId`**, ensuring active session auto-follow across conversation switches.
+- **Bi-Directional Auto-Adaptive Mini Mode (`< 300px` / `≥ 320px`)**: Trigger manually via the header toggle, `?mode=mini`, or let it auto-collapse below `300px` and auto-restore at `≥ 320px` (both thresholds independently toggleable inside **Customize Mini Mode**). Shares an exact 1:1 aligned 5-button top-right action bar with Standard Mode (`[Theme] [Mini/Expand] [Pop-out] [Refresh] [Settings/Customize]`), including an always-visible 3-state **Auto / Light / Dark** theme toggle.
+- **8 Toggleable High-Density Widgets**:
+  - `accountHeader`, 36px clockwise `liveContextRing`, **68px stacked SVG `cacheChart`** matching Standard Prompt Cache colors (`Cache Read` / `Uncached` / `Drop` / `Cold`) with compact `max` and average hit %, equal-height color-coded `7d`/`5h` `quotaDualBars` (`Gemini` & `3P`), and a unified **Usage Stats** card (`recent5hHealth`, `recent5hUsage`, `recent5hSpeed`, `todaySpend`) featuring a persistent **`Session / 5h / Today`** scope switcher (`Cache | Cuts | Reqs | Spend`, 3-token trio, and `TTFT | TPS` + complementary window).
+- **Loopback Companion Pop-Out Server**: Optional `127.0.0.1:<port>` HTTP server (`readOnly: true` by default, Host DNS-rebinding & Origin CSRF checks, shares the active Sidecar SQLite instance with zero data copy) with atomic `companion_server.json` discovery and auto-detected remote Linux `ssh -N -L` tunnel copy helper.
+- **Fast Session Switching & Clean Auto-Respawn**: Uses parallel frontend boot, indexed SQL CTE session listing, short-TTL read caches invalidated on writes/index updates, and proper `SIGTERM` re-raise after graceful SQLite flush so Antigravity's supervisor auto-respawns the sidecar cleanly.
 - **v1.16 MCP Global Readiness**: `boot.mjs` and `updater.mjs` pre-allow `mcp_config.json` and `mcp/`, and frontend requests route through the pluggable `api_client.js` transport seam.

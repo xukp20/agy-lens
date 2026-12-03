@@ -59,8 +59,8 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
   <img src="assets/screenshots/quota-budget.png" alt="Quota Alignment and Cycle Budget annotated view" width="100%" />
 </p>
 
-- **Compact `7d` + `5h` Dual-Track Cards & Hierarchical Fusion**: Tracks **Gemini** (including Argon) and **Third-Party** pools independently with embedded `7d` + `5h` progress bars, rich forecast popovers (`i`), orthogonal `M / C / O` weight calibration, and an optional **Collapsed Hierarchical Log-Space Estimator** combining single-cycle measurements (`L0`), time-decayed same-account history (`L1`), one-way `7d ↔ 5h` marginal linking, opt-in same-tier cross-account pooling (`L2`, off by default), and editable/syncable tier benchmark priors (`L3`) with approximate source attribution bars.
-- **Adaptive Read-Only Auto Quota & Smart Switch Detection**: Defaults background polling to official `agy usage --json` (`0` model tokens, clean exit, dual-condition 1970 idle-reset guard, `-p "/usage"` fallback), pairs with an **on-demand Linux/macOS PTY `statusLine` identity probe** + strictly read-only passive bridge (`cli_identity.json`, never mutates user `settings.json`), and drives a **3-step account switch detector** (`IDLE_UNCERTAIN` global-reset immunity, local-clock `5h/7d` first-turn inference with 30m cap, CLI-only A-level auto-apply with lossless undo, and B/C confirmation proposals).
+- **Compact `7d` + `5h` Dual-Track Cards & Hierarchical Smart Fusion**: Tracks **Gemini** (including Argon) and **Third-Party** pools independently with embedded `7d` + `5h` progress bars, inline `5h/7d` capacity ratio, rich forecast popovers (`i`), orthogonal `Model / Cache / Output` weight calibration, and **Hierarchical Log-Space Fusion** (enabled by default) combining single-cycle measurements (`L0`), time-decayed same-account history (`L1`), one-way `7d ↔ 5h` marginal linking, opt-in same-tier cross-account pooling (`L2`, off by default), and editable/syncable tier benchmark weak priors (`L3`) with approximate source attribution bars.
+- **Adaptive Read-Only Auto Quota & Smart Switch Detection**: Defaults background polling to official `agy usage --json` (`0` model tokens, clean exit, dual-condition 1970 idle-reset guard, `-p "/usage"` fallback), pairs with an **on-demand Linux/macOS PTY `statusLine` identity & quota probe** (capturing email + 4 quota buckets reliably to auto-bind accounts) + strictly read-only passive bridge (`cli_identity.json`, never mutates user `settings.json`), and drives a **3-step account switch detector** (`IDLE_UNCERTAIN` global-reset immunity, local-clock `5h/7d` first-turn inference with 30m cap, CLI-only A-level auto-apply with lossless undo, and B/C confirmation proposals).
 - Deep dive: [Quota Alignment Guide](docs/quota-alignment.md)
 
 ### 4. All-Time Cost Calendar, Top Sessions & Request Speed
@@ -73,13 +73,23 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
 - **On-Demand Request Log & Speed**: Unified 4-column KPI strip with a lightweight latest-request footer, SQL-paginated single-row feed with model/source/miss/slow filters, `TTFT`, Decode & End-to-End `TPS`, and **`Token-Weighted` | `Per-Req P50`** speed summaries.
 - Deep dive: [Cost & Request Speed Guide](docs/cost-and-speed.md)
 
-### 5. Settings, Stealth Multi-Account & Crash-Safe Updates
+### 5. Customizable Mini Mode, Manual Theme Toggle & 127.0.0.1 Companion Pop-Out
+
+<p align="center">
+  <img src="assets/screenshots/mini-mode.png" alt="AGY Lens Mini Mode Dark and Light Themes with Customize and Companion Pop-Out" width="100%" />
+</p>
+
+- **Auto-Adaptive Mini Mode (`< 300px` / `≥ 320px`)**: Automatically collapses into a dense monitoring strip when squeezed below `300px` and restores full mode when widened to `≥ 320px` (both thresholds independently toggleable & persisted server-side in `ui_state.json`, alongside a 1:1 aligned 5-button top-right action bar with an always-visible 3-state **Auto / Light / Dark** theme toggle).
+- **8 Toggleable High-Density Widgets**: Includes a 36px clockwise Live Context ring, a **68px stacked SVG Prompt Cache Diagnostics chart** matching Standard Prompt Cache colors (`Cache Read` / `Uncached` / `Drop` / `Cold`), equal-height `7d`/`5h` dual quota bars (`Gemini` & `3P`), and a unified **Usage Stats** card with a persistent **`Session / 5h / Today`** scope switcher (`Cache | Cuts | Reqs | Spend`, 3-token trio, and `TTFT | TPS` + complementary window).
+- **127.0.0.1 Companion Pop-Out & Fast Session Switching**: Built-in loopback pop-out server (`readOnly: true` by default, sharing the active Sidecar SQLite instance with zero copy and one-click `ssh -N -L` tunnel helper), plus parallelized boot, indexed SQL CTE queries, short-TTL read caches, and clean SIGTERM auto-respawn.
+
+### 6. Settings, Stealth Multi-Account & Crash-Safe Updates
 
 <p align="center">
   <img src="assets/screenshots/settings-drawer.png" alt="Settings Drawer, Safety Boundaries, and Deployment" width="100%" />
 </p>
 
-- **Multi-Account Tiers, Customizable Mini Mode & Pop-Out Companion**: Accounts support plan tiers (`Pro`, `Ultra 5×`, `Ultra 20×`, `Trial`, `Free`, `Custom`), unique lowercase email binding, and auto-prefill on creation. Server-side UI preference persistence (`ui_state.json`) restores view preferences without locking `conversationId`; narrow panes (`< 320px`) or `?mode=mini` collapse into a customizable **Mini Mode** strip (36px clockwise SVG context ring, dual `7d`/`5h` bars, recent 5h cache/usage/speed capsules), paired with an optional loopback `127.0.0.1` **Companion Pop-out** server and one-click SSH `-L` tunnel helper.
+- **Multi-Account Tiers & Zero-Clutter Attribution**: Accounts support plan tiers (`Pro`, `Ultra 5×`, `Ultra 20×`, `Trial`, `Free`, `Custom`), unique lowercase email binding, auto-prefill on creation, and compact single-row inline `7d` quota bars in Settings. Server-side UI preference persistence (`ui_state.json`) restores view preferences without locking `conversationId`.
 - **In-Panel Auto-Update & Standalone Web**: `boot.mjs` stages & smoke-tests releases with automatic rollback after startup failures; also runs headless via `agy-lens serve --read-only` or SSH port forwarding.
 - Deep dive: [Settings, Multi-Account & Deployment Guide](docs/settings-and-deploy.md)
 
