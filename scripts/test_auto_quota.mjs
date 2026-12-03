@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openTelemetryCacheDb } from '../sidecars/lens_panel/lib/indexer.mjs';
@@ -20,6 +20,12 @@ import {
   evaluateAutoQuotaGate,
   applyParsedQuotaBuckets,
   createAutoQuotaManager,
+  parseStatuslineIdentityPayload,
+  readStatuslineBridgeSnapshot,
+  getStatuslineBridgeSnippet,
+  buildScriptPtyCommandArgs,
+  probeIdentityOnDemand,
+  getLatestIdentitySnapshot,
 } from '../sidecars/lens_panel/lib/auto_quota.mjs';
 
 function makeTempDataDir() {
@@ -1074,4 +1080,193 @@ test('C1: listAutoQuotaProviders exposes provider metadata, capabilities, and pl
   const probeWin = winProviders.find((p) => p.id === 'agy_cli_statusline_probe');
   assert.equal(probeWin.available, false);
   assert.match(probeWin.platformSupport.windowsNote, /TODO\(windows-conpty\)/);
+});
+
+test('C3: parseStatuslineIdentityPayload validates conversation_id==="" and maps plan_tier & quota', () => {
+  const nowMs = Date.parse('2026-12-03T09:00:00Z');
+  const validPayload = JSON.stringify({
+    conversation_id: '',
+    email: '  Alice@Example.COM ',
+    plan_tier: 'Google AI Ultra (5x)',
+    quota: {
+      'gemini-weekly': { remaining_fraction: 0.65, reset_time: '2026-12-08T07:39:18Z', reset_in_seconds: 420000 },
+      'gemini-5h': { remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z', reset_in_seconds: 0 },
+    },
+  });
+  const okRes = parseStatuslineIdentityPayload(validPayload, nowMs, { requireEmptyConversationId: true });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.email, 'alice@example.com');
+  assert.equal(okRes.plan_tier, 'Google AI Ultra (5x)');
+  assert.equal(okRes.tier, 'ultra_5x');
+  assert.equal(okRes.quota.length, 2);
+  assert.equal(isIdleFullBucket(okRes.quota.find((b) => b.windowType === '5h')), true);
+
+  // Reject non-empty conversation_id in isolated probe
+  const nonEmptyConv = JSON.stringify({
+    conversation_id: 'conv-1234',
+    email: 'alice@example.com',
+    plan_tier: 'Google AI Pro',
+  });
+  const badRes = parseStatuslineIdentityPayload(nonEmptyConv, nowMs, { requireEmptyConversationId: true });
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.code, 'invalid_conversation_id');
+
+  // Bridge mode allows non-empty conversation_id from interactive CLI sessions
+  const bridgeRes = parseStatuslineIdentityPayload(nonEmptyConv, nowMs, { requireEmptyConversationId: false });
+  assert.equal(bridgeRes.ok, true);
+  assert.equal(bridgeRes.tier, 'pro');
+});
+
+test('C3: probeIdentityOnDemand enforces 60s TTL cache, single-flight lock contention, stale lock recovery, and backoff recovery', async () => {
+  const dir = makeTempDataDir();
+  try {
+    let fakeNow = Date.parse('2026-12-03T10:00:00Z');
+    let ptyCalls = 0;
+    let shouldFail = false;
+
+    const ptyRunner = async () => {
+      ptyCalls += 1;
+      await new Promise((r) => setTimeout(r, 20));
+      if (shouldFail) {
+        return { ok: false, code: 'timeout', error: 'simulated probe timeout' };
+      }
+      return {
+        ok: true,
+        stdout: JSON.stringify({
+          conversation_id: '',
+          email: 'probe@example.com',
+          plan_tier: 'Google AI Pro',
+          quota: {
+            'gemini-weekly': { remaining_fraction: 0.72, reset_in_seconds: 300000 },
+          },
+        }),
+      };
+    };
+
+    const baseOpts = {
+      dataDir: dir,
+      cliPath: '/usr/local/bin/agy',
+      platform: 'linux',
+      fileExistsFn: () => true,
+      nowFn: () => fakeNow,
+      lockWaitMs: 0,
+      ptyRunnerFn: ptyRunner,
+    };
+
+    // 1. Concurrent same-process calls collapse into single PTY execution
+    const [r1, r2] = await Promise.all([
+      probeIdentityOnDemand({ ...baseOpts, reason: 'manual' }),
+      probeIdentityOnDemand({ ...baseOpts, reason: 's2_anomaly' }),
+    ]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(ptyCalls, 1);
+    assert.equal(r1.email, 'probe@example.com');
+    assert.equal(r1.tier, 'pro');
+
+    // 2. Within 60s TTL -> hits cache without running PTY
+    fakeNow += 30_000;
+    const rCached = await probeIdentityOnDemand(baseOpts);
+    assert.equal(rCached.ok, true);
+    assert.equal(rCached.cached, true);
+    assert.equal(ptyCalls, 1);
+
+    // 3. force=true bypasses 60s cache
+    const rForced = await probeIdentityOnDemand({ ...baseOpts, force: true });
+    assert.equal(rForced.ok, true);
+    assert.equal(rForced.cached, false);
+    assert.equal(ptyCalls, 2);
+
+    // 4. Cross-process active lock blocks probe; stale lock recovers automatically
+    fakeNow += 70_000;
+    const lockFile = path.join(dir, 'statusline_probe.lock');
+    writeFileSync(lockFile, JSON.stringify({ pid: process.pid, createdAt: fakeNow - 1000 }));
+    const rLocked = await probeIdentityOnDemand(baseOpts);
+    assert.equal(rLocked.ok, false);
+    assert.equal(rLocked.code, 'probe_in_progress');
+
+    // Stale lock (> 30s old) gets reclaimed automatically
+    writeFileSync(lockFile, JSON.stringify({ pid: 999999, createdAt: fakeNow - 60_000 }));
+    const rReclaimed = await probeIdentityOnDemand(baseOpts);
+    assert.equal(rReclaimed.ok, true);
+    assert.equal(ptyCalls, 3);
+
+    // 5. Exponential failure backoff & automatic recovery on next success
+    fakeNow += 70_000;
+    shouldFail = true;
+    const f1 = await probeIdentityOnDemand(baseOpts);
+    assert.equal(f1.ok, false);
+    assert.equal(f1.consecutiveFailures, 1);
+    const rBackoff = await probeIdentityOnDemand(baseOpts);
+    assert.equal(rBackoff.ok, false);
+    assert.equal(rBackoff.code, 'backoff');
+    assert.ok(rBackoff.retryAfterMs > 0);
+
+    // After backoff expires, probe succeeds and resets failure counter to 0
+    fakeNow = f1.backoffUntil + 1000;
+    shouldFail = false;
+    const recovered = await probeIdentityOnDemand(baseOpts);
+    assert.equal(recovered.ok, true);
+    assert.equal(ptyCalls, 5);
+    const stateJson = JSON.parse(readFileSync(path.join(dir, 'statusline_probe_state.json'), 'utf8'));
+    assert.equal(stateJson.consecutiveFailures, 0);
+    assert.equal(stateJson.backoffUntil, 0);
+
+    // 6. Windows unavailable fallback + GNU/BSD script args
+    const winRes = await probeIdentityOnDemand({ ...baseOpts, platform: 'win32' });
+    assert.equal(winRes.ok, false);
+    assert.equal(winRes.code, 'unsupported_platform');
+    assert.equal(winRes.unavailable, true);
+    assert.match(winRes.error, /TODO\(windows-conpty\)/);
+
+    const gnuArgs = buildScriptPtyCommandArgs({ cliPath: '/usr/bin/agy', settingsJson: '{}', isGnu: true });
+    assert.ok(gnuArgs.includes('-c'));
+    const bsdArgs = buildScriptPtyCommandArgs({ cliPath: '/opt/homebrew/bin/agy', settingsJson: '{}', isGnu: false });
+    assert.deepEqual(bsdArgs, ['-q', '/dev/null', '/opt/homebrew/bin/agy', '--settings', '{}']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C3: readStatuslineBridgeSnapshot, getStatuslineBridgeSnippet, and getLatestIdentitySnapshot', () => {
+  const dir = makeTempDataDir();
+  try {
+    const nowMs = Date.parse('2026-12-03T11:00:00Z');
+    assert.equal(readStatuslineBridgeSnapshot(dir, { nowMs }).code, 'missing');
+    assert.equal(getLatestIdentitySnapshot(dir, 600_000, nowMs), null);
+
+    // Bridge snippet references dataDir/cli_identity.json without touching ~/.gemini/antigravity-cli/settings.json
+    const snippet = getStatuslineBridgeSnippet(dir, { platform: 'linux' });
+    assert.ok(snippet.targetFile.endsWith('cli_identity.json'));
+    assert.ok(snippet.command.includes('cli_identity.json'));
+    assert.ok(snippet.settingsSnippet.includes('statusLine'));
+
+    // Fresh bridge file
+    const bridgePath = path.join(dir, 'cli_identity.json');
+    writeFileSync(
+      bridgePath,
+      JSON.stringify({
+        conversation_id: 'active-conv-1',
+        email: 'bridge@example.com',
+        plan_tier: 'Google AI Ultra (20x)',
+        capturedAt: nowMs - 120_000,
+      })
+    );
+    const fresh = readStatuslineBridgeSnapshot(dir, { maxAgeMs: 600_000, nowMs });
+    assert.equal(fresh.ok, true);
+    assert.equal(fresh.snapshot.email, 'bridge@example.com');
+    assert.equal(fresh.snapshot.tier, 'ultra_20x');
+
+    const latest = getLatestIdentitySnapshot(dir, 600_000, nowMs);
+    assert.equal(latest.email, 'bridge@example.com');
+    assert.equal(latest.source, 'agy_cli_statusline_bridge');
+
+    // Stale bridge file (> 10 min)
+    const stale = readStatuslineBridgeSnapshot(dir, { maxAgeMs: 60_000, nowMs });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.code, 'stale');
+    assert.equal(getLatestIdentitySnapshot(dir, 60_000, nowMs), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

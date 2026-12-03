@@ -11,8 +11,20 @@
  * - Activity-gated (cooldown AND minTurns AND minSpendUsd) + high-precision cycle protection.
  */
 
-import { execFile } from 'node:child_process';
-import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -22,6 +34,8 @@ import {
   buildTurnAccountSql,
   hasAccountSchema,
   listAccountsState,
+  mapPlanTierString,
+  normalizeExternalEmail,
   resolveActiveAccountAt,
 } from './accounts.mjs';
 import { calculateTurnCost, writeJsonAtomic } from './pricing.mjs';
@@ -30,7 +44,23 @@ import { addQuotaAnchor, getQuotaStatus } from './quota.mjs';
 const execFileAsync = promisify(execFile);
 
 const STATE_FILENAME = 'auto_quota_state.json';
-const VALID_PROVIDERS = new Set(['agy_cli', 'agy_cli_usage']);
+const CLI_IDENTITY_FILENAME = 'cli_identity.json';
+const PROBE_CACHE_FILENAME = 'statusline_probe_cache.json';
+const PROBE_STATE_FILENAME = 'statusline_probe_state.json';
+const PROBE_LOCK_FILENAME = 'statusline_probe.lock';
+const PROBE_CACHE_TTL_MS = 60_000;
+const PROBE_TIMEOUT_MS = 15_000;
+const PROBE_SIGKILL_GRACE_MS = 2_000;
+const PROBE_LOCK_STALE_MS = 30_000;
+const PROBE_BACKOFF_BASE_MS = 30_000;
+const PROBE_BACKOFF_MAX_MS = 30 * 60_000;
+const BRIDGE_DEFAULT_MAX_AGE_MS = 10 * 60_000;
+const VALID_PROVIDERS = new Set([
+  'agy_cli',
+  'agy_cli_usage',
+  'agy_cli_statusline_probe',
+  'agy_cli_statusline_bridge',
+]);
 const VALID_ACCOUNT_MODES = new Set(['timeline', 'fixed']);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const VERSION_RE = /\b(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)\b/;
@@ -1629,4 +1659,702 @@ export function createAutoQuotaManager({
     migrateAccountId,
     maybeTriggerBackgroundSync,
   };
+}
+
+// =========================================================================
+// On-Demand StatusLine PTY Identity Probe & Read-Only Bridge Reader (C3)
+// =========================================================================
+
+const probeInFlightByDir = new Map();
+
+/**
+ * Parse a statusLine JSON payload (`statusLine` hook stdin or `cli_identity.json`).
+ * Validates `conversation_id === ""` when `requireEmptyConversationId` is true (isolated probe).
+ */
+export function parseStatuslineIdentityPayload(
+  rawInput,
+  nowMs = Date.now(),
+  { requireEmptyConversationId = true } = {}
+) {
+  let obj = null;
+  if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+    obj = rawInput;
+  } else if (typeof rawInput === 'string') {
+    obj = extractJsonObject(rawInput);
+  }
+  if (!obj) {
+    return {
+      ok: false,
+      code: 'parse_error',
+      error: 'Invalid or empty statusLine JSON payload',
+    };
+  }
+
+  const convId = typeof obj.conversation_id === 'string' ? obj.conversation_id.trim() : '';
+  if (requireEmptyConversationId && convId !== '') {
+    return {
+      ok: false,
+      code: 'invalid_conversation_id',
+      error: `Expected empty conversation_id in isolated probe, got "${convId}"`,
+    };
+  }
+
+  const rawEmail = extractEmailFromObject(obj) || normalizeExternalEmail(obj.email);
+  const email = EMAIL_RE.test(rawEmail) ? rawEmail : '';
+  const planTierRaw = String(obj.plan_tier ?? obj.planTier ?? '').trim();
+  const tier = mapPlanTierString(planTierRaw);
+
+  const capturedAtRaw = Number(obj.capturedAt ?? obj.captured_at);
+  const capturedAt =
+    Number.isFinite(capturedAtRaw) && capturedAtRaw > EPOCH_IDLE_CUTOFF_MS
+      ? Math.round(capturedAtRaw)
+      : Math.round(nowMs);
+
+  // Extract quota buckets using the shared 3-layer parser (respecting 1970 dual-condition guard & localResetAt)
+  let quota = [];
+  if (obj.quota || obj.groups || obj.buckets || obj.command) {
+    const parsedQuota = parseAgyUsageOutput(JSON.stringify(obj), '', capturedAt);
+    if (parsedQuota.ok) {
+      quota = parsedQuota.buckets;
+    }
+  }
+
+  if (!email && !planTierRaw && quota.length === 0) {
+    return {
+      ok: false,
+      code: 'parse_error',
+      error: 'statusLine JSON payload contained no identity or quota fields',
+    };
+  }
+
+  return {
+    ok: true,
+    code: 'ok',
+    email,
+    plan_tier: planTierRaw,
+    planTier: planTierRaw,
+    tier,
+    quota,
+    buckets: quota,
+    conversation_id: convId,
+    capturedAt,
+  };
+}
+
+/**
+ * Strictly read-only reader for user-configured `dataDir/cli_identity.json`.
+ * Never reads or modifies `~/.gemini/antigravity-cli/settings.json`.
+ */
+export function readStatuslineBridgeSnapshot(
+  dataDir,
+  { maxAgeMs = BRIDGE_DEFAULT_MAX_AGE_MS, nowMs = Date.now() } = {}
+) {
+  if (!dataDir) {
+    return { ok: false, code: 'missing', snapshot: null, ageMs: null };
+  }
+  const filePath = path.join(dataDir, CLI_IDENTITY_FILENAME);
+  if (!existsSync(filePath)) {
+    return { ok: false, code: 'missing', snapshot: null, ageMs: null };
+  }
+  let rawText = '';
+  let fileMtimeMs = 0;
+  try {
+    rawText = readFileSync(filePath, 'utf8');
+    fileMtimeMs = statSync(filePath).mtimeMs || 0;
+  } catch (err) {
+    return { ok: false, code: 'read_error', error: err?.message || 'Failed reading cli_identity.json', snapshot: null };
+  }
+
+  const parsed = parseStatuslineIdentityPayload(rawText, fileMtimeMs || nowMs, {
+    requireEmptyConversationId: false,
+  });
+  if (!parsed.ok) {
+    return { ok: false, code: parsed.code || 'parse_error', error: parsed.error, snapshot: null };
+  }
+
+  const ageMs = nowMs - parsed.capturedAt;
+  if (ageMs > maxAgeMs || ageMs < -60_000) {
+    return {
+      ok: false,
+      code: 'stale',
+      ageMs,
+      snapshot: parsed,
+    };
+  }
+
+  return {
+    ok: true,
+    code: 'ok',
+    source: 'agy_cli_statusline_bridge',
+    ageMs,
+    snapshot: { ...parsed, source: 'agy_cli_statusline_bridge' },
+  };
+}
+
+/**
+ * Generate a copyable manual wrapper command + `settings.json` snippet for users
+ * who want to opt into the passive read-only `cli_identity.json` bridge.
+ */
+export function getStatuslineBridgeSnippet(dataDir, { platform = process.platform } = {}) {
+  const resolvedDir = dataDir || path.join(os.homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-lens', 'lens_panel', 'data');
+  const targetFile = path.join(resolvedDir, CLI_IDENTITY_FILENAME);
+  const inlineJs = `let s='';process.stdin.on('data',c=>s+=c).on('end',()=>{try{const fs=require('fs'),d=JSON.parse(s);d.capturedAt=Date.now();const t=${JSON.stringify(targetFile)}+'.tmp.'+process.pid;fs.mkdirSync(${JSON.stringify(resolvedDir)},{recursive:true});fs.writeFileSync(t,JSON.stringify(d));fs.renameSync(t,${JSON.stringify(targetFile)})}catch{}})`;
+  const command = `node -e ${JSON.stringify(inlineJs)}`;
+  const settingsSnippet = JSON.stringify(
+    {
+      statusLine: {
+        type: 'command',
+        command,
+        enabled: true,
+      },
+    },
+    null,
+    2
+  );
+  return {
+    platform,
+    targetFile,
+    settingsPathHint: path.join('~', '.gemini', 'antigravity-cli', 'settings.json'),
+    command,
+    settingsSnippet,
+    instructions:
+      'Optional manual bridge: paste the statusLine block into your AGY CLI settings.json. AGY Lens never writes to your CLI settings.',
+  };
+}
+
+function shellEscapePosix(arg) {
+  return `'${String(arg).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Build POSIX `script` command arguments supporting both GNU util-linux (`-c`)
+ * and macOS/BSD (`script -q /dev/null <cmd> <args...>`).
+ */
+export function buildScriptPtyCommandArgs({ cliPath, settingsJson, platform = process.platform, isGnu = null } = {}) {
+  const useGnu = typeof isGnu === 'boolean' ? isGnu : platform === 'linux';
+  if (useGnu) {
+    const cmdLine = `${shellEscapePosix(cliPath)} --settings ${shellEscapePosix(settingsJson)}`;
+    return ['-q', '-f', '-c', cmdLine, '/dev/null'];
+  }
+  return ['-q', '/dev/null', cliPath, '--settings', settingsJson];
+}
+
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function tryAcquireProbeLock(lockPath, nowMs) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      mkdirSync(path.dirname(lockPath), { recursive: true });
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: nowMs }), {
+        flag: 'wx',
+        mode: 0o600,
+      });
+      return () => {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // ignore
+        }
+      };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return null;
+      const owner = readStateFile(lockPath);
+      const createdAt = Number(owner?.createdAt || 0);
+      const staleByAge = !createdAt || nowMs - createdAt > PROBE_LOCK_STALE_MS;
+      const deadOwner = Number.isInteger(Number(owner?.pid)) && Number(owner.pid) > 0 && !isPidAlive(owner.pid);
+      if (staleByAge || deadOwner) {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          return null;
+        }
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+function resolvePosixHelperBinary(name, env = process.env, fileExistsFn = isExecutableFile) {
+  const pathEnv = env?.PATH || '';
+  for (const dir of pathEnv.split(':')) {
+    const clean = dir.trim();
+    if (!clean) continue;
+    const candidate = path.posix.join(clean, name);
+    if (fileExistsFn(candidate, 'linux')) return candidate;
+  }
+  for (const fallback of [`/usr/bin/${name}`, `/bin/${name}`, `/usr/local/bin/${name}`, `/opt/homebrew/bin/${name}`]) {
+    if (fileExistsFn(fallback, 'linux')) return fallback;
+  }
+  return '';
+}
+
+async function detectGnuScript(scriptBin, env, execFileFn) {
+  try {
+    const res = await execFileFn(scriptBin, ['--version'], { timeout: 2000, env, encoding: 'utf8' });
+    const out = `${res?.stdout || ''}\n${res?.stderr || ''}`.toLowerCase();
+    return out.includes('util-linux');
+  } catch {
+    return process.platform === 'linux';
+  }
+}
+
+function terminateProcessGroup(pid, signal) {
+  if (!pid || pid <= 0) return;
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // ignore ESRCH
+    }
+  }
+}
+
+async function runPosixPtyStatusline({
+  cliPath,
+  env = process.env,
+  platform = process.platform,
+  timeoutMs = PROBE_TIMEOUT_MS,
+  fileExistsFn = isExecutableFile,
+  execFileFn = execFileAsync,
+} = {}) {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'agy-lens-sl-'));
+  try {
+    chmodSync(tmpDir, 0o700);
+    const outFile = path.join(tmpDir, 'statusline.json');
+    const tmpOut = path.join(tmpDir, 'statusline.json.tmp');
+    const hookFile = path.join(tmpDir, 'hook.sh');
+    writeFileSync(
+      hookFile,
+      `#!/bin/sh\ncat > ${shellEscapePosix(tmpOut)} && mv ${shellEscapePosix(tmpOut)} ${shellEscapePosix(outFile)}\n`,
+      { mode: 0o700 }
+    );
+    chmodSync(hookFile, 0o700);
+
+    const settingsJson = JSON.stringify({
+      statusLine: {
+        type: 'command',
+        command: hookFile,
+        enabled: true,
+      },
+    });
+
+    const pythonBin = resolvePosixHelperBinary('python3', env, fileExistsFn);
+    let spawnCmd = '';
+    let spawnArgs = [];
+
+    if (pythonBin) {
+      const pyScript = [
+        'import os, pty, select, subprocess, sys, time',
+        'out_file = sys.argv[1]',
+        'cmd = sys.argv[2:]',
+        'master, slave = pty.openpty()',
+        'proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)',
+        'os.close(slave)',
+        'deadline = time.monotonic() + float(os.environ.get("AGY_PROBE_TIMEOUT_S", "14.5"))',
+        'while time.monotonic() < deadline:',
+        '  if os.path.exists(out_file) and os.path.getsize(out_file) > 2:',
+        '    break',
+        '  if proc.poll() is not None:',
+        '    break',
+        '  r, _, _ = select.select([master], [], [], 0.08)',
+        '  if r:',
+        '    try:',
+        '      os.read(master, 4096)',
+        '    except OSError:',
+        '      break',
+        'try:',
+        '  proc.terminate()',
+        'except Exception:',
+        '  pass',
+        'try:',
+        '  os.close(master)',
+        'except Exception:',
+        '  pass',
+      ].join('\n');
+      spawnCmd = pythonBin;
+      spawnArgs = ['-c', pyScript, outFile, cliPath, '--settings', settingsJson];
+    } else {
+      const scriptBin = resolvePosixHelperBinary('script', env, fileExistsFn);
+      if (!scriptBin) {
+        return { ok: false, code: 'no_pty_helper', error: 'Neither python3 nor script PTY helper is available' };
+      }
+      const isGnu = await detectGnuScript(scriptBin, env, execFileFn);
+      spawnCmd = scriptBin;
+      spawnArgs = buildScriptPtyCommandArgs({ cliPath, settingsJson, platform, isGnu });
+    }
+
+    const childEnv = { ...env, AGY_PROBE_TIMEOUT_S: String(Math.max(1, (timeoutMs - 500) / 1000)) };
+    const child = spawn(spawnCmd, spawnArgs, {
+      cwd: tmpDir,
+      env: childEnv,
+      detached: true,
+      stdio: 'ignore',
+    });
+
+    let capturedRaw = '';
+    let timedOut = false;
+    let exited = false;
+
+    const exitPromise = new Promise((resolveExit) => {
+      child.once('exit', () => {
+        exited = true;
+        resolveExit();
+      });
+      child.once('error', () => {
+        exited = true;
+        resolveExit();
+      });
+    });
+
+    let killTimer = null;
+    const stopChildGroup = () => {
+      if (!child.pid) return;
+      terminateProcessGroup(child.pid, 'SIGTERM');
+      if (!killTimer && !exited) {
+        killTimer = setTimeout(() => {
+          if (!exited) terminateProcessGroup(child.pid, 'SIGKILL');
+        }, PROBE_SIGKILL_GRACE_MS);
+        killTimer.unref?.();
+      }
+    };
+
+    const deadlineAt = Date.now() + timeoutMs;
+    while (Date.now() < deadlineAt) {
+      if (existsSync(outFile)) {
+        try {
+          const text = readFileSync(outFile, 'utf8').trim();
+          if (text && extractJsonObject(text)) {
+            capturedRaw = text;
+            break;
+          }
+        } catch {
+          // Wait for complete atomic write
+        }
+      }
+      if (exited) break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    if (!capturedRaw && Date.now() >= deadlineAt) {
+      timedOut = true;
+    }
+
+    stopChildGroup();
+    await Promise.race([exitPromise, new Promise((r) => setTimeout(r, PROBE_SIGKILL_GRACE_MS + 300))]);
+    if (killTimer) clearTimeout(killTimer);
+
+    if (!capturedRaw && existsSync(outFile)) {
+      try {
+        capturedRaw = readFileSync(outFile, 'utf8').trim();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!capturedRaw) {
+      return {
+        ok: false,
+        code: timedOut ? 'timeout' : 'probe_empty',
+        error: timedOut
+          ? `statusLine PTY probe timed out after ${timeoutMs}ms`
+          : 'statusLine PTY probe exited without capturing identity JSON',
+      };
+    }
+
+    return { ok: true, stdout: capturedRaw };
+  } finally {
+    try {
+      rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup errors
+    }
+  }
+}
+
+/**
+ * On-demand isolated POSIX PTY statusLine probe (`agy_cli_statusline_probe`).
+ * Guardrails:
+ * - Never modifies `~/.gemini/antigravity-cli/settings.json`
+ * - Writes zero user input to PTY
+ * - Cross-process single-flight lock + 60s TTL result cache + 15s hard timeout
+ * - Detached process group SIGTERM -> 2s SIGKILL cleanup + temp dir removal
+ * - Failure exponential backoff with automatic recovery on next successful probe
+ * - Graceful unavailability on Windows (TODO(windows-conpty))
+ */
+export async function probeIdentityOnDemand({
+  dataDir,
+  force = false,
+  reason = 'manual',
+  cliPath = '',
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  timeoutMs = PROBE_TIMEOUT_MS,
+  lockWaitMs = 300,
+  nowFn = () => Date.now(),
+  fileExistsFn = isExecutableFile,
+  execFileFn = execFileAsync,
+  ptyRunnerFn = null,
+} = {}) {
+  const nowMs = nowFn();
+
+  // TODO(windows-conpty): implement Windows ConPTY transport for statusLine identity probe.
+  if (platform === 'win32') {
+    return {
+      ok: false,
+      code: 'unsupported_platform',
+      unavailable: true,
+      reason,
+      error: 'On-demand statusLine PTY probe is not yet supported on Windows (TODO(windows-conpty))',
+      snapshot: null,
+    };
+  }
+
+  if (!dataDir) {
+    return { ok: false, code: 'missing_data_dir', error: 'dataDir is required for identity probe', snapshot: null };
+  }
+
+  const cachePath = path.join(dataDir, PROBE_CACHE_FILENAME);
+  const probeStatePath = path.join(dataDir, PROBE_STATE_FILENAME);
+  const lockPath = path.join(dataDir, PROBE_LOCK_FILENAME);
+
+  const readValidCache = (refNowMs) => {
+    const cached = readStateFile(cachePath);
+    if (
+      cached &&
+      typeof cached === 'object' &&
+      Number.isFinite(Number(cached.capturedAt)) &&
+      refNowMs - Number(cached.capturedAt) < PROBE_CACHE_TTL_MS &&
+      refNowMs - Number(cached.capturedAt) >= -60_000
+    ) {
+      return cached;
+    }
+    return null;
+  };
+
+  if (!force) {
+    const cached = readValidCache(nowMs);
+    if (cached) {
+      return {
+        ok: true,
+        code: 'cached',
+        cached: true,
+        source: 'agy_cli_statusline_probe',
+        reason,
+        snapshot: cached,
+        ...cached,
+      };
+    }
+
+    const probeState = readStateFile(probeStatePath);
+    const backoffUntil = Number(probeState?.backoffUntil || 0);
+    if (backoffUntil > nowMs) {
+      return {
+        ok: false,
+        code: 'backoff',
+        reason,
+        retryAfterMs: backoffUntil - nowMs,
+        backoffUntil,
+        consecutiveFailures: Number(probeState?.consecutiveFailures || 0),
+        error: probeState?.lastError || 'statusLine identity probe is in failure backoff',
+        snapshot: null,
+      };
+    }
+  }
+
+  const dirKey = path.resolve(dataDir);
+  if (probeInFlightByDir.has(dirKey)) {
+    return probeInFlightByDir.get(dirKey);
+  }
+
+  const runPromise = (async () => {
+    let releaseLock = tryAcquireProbeLock(lockPath, nowFn());
+    if (!releaseLock && lockWaitMs > 0) {
+      const waitEnd = nowFn() + lockWaitMs;
+      while (nowFn() < waitEnd) {
+        await new Promise((r) => setTimeout(r, 50));
+        if (!force) {
+          const fresh = readValidCache(nowFn());
+          if (fresh) {
+            return {
+              ok: true,
+              code: 'cached',
+              cached: true,
+              source: 'agy_cli_statusline_probe',
+              reason,
+              snapshot: fresh,
+              ...fresh,
+            };
+          }
+        }
+        releaseLock = tryAcquireProbeLock(lockPath, nowFn());
+        if (releaseLock) break;
+      }
+    }
+
+    if (!releaseLock) {
+      return {
+        ok: false,
+        code: 'probe_in_progress',
+        reason,
+        error: 'Identity probe already in progress in another process',
+        snapshot: null,
+      };
+    }
+
+    const recordFailure = (code, message) => {
+      const failNow = nowFn();
+      const prev = readStateFile(probeStatePath);
+      const consecutiveFailures = Number(prev?.consecutiveFailures || 0) + 1;
+      const delayMs = Math.min(
+        PROBE_BACKOFF_MAX_MS,
+        PROBE_BACKOFF_BASE_MS * Math.pow(2, Math.min(5, consecutiveFailures - 1))
+      );
+      const backoffUntil = failNow + delayMs;
+      try {
+        writeJsonAtomic(
+          probeStatePath,
+          {
+            consecutiveFailures,
+            lastFailureAt: failNow,
+            backoffUntil,
+            lastErrorCode: code,
+            lastError: message,
+          },
+          true
+        );
+      } catch {
+        // ignore state write error
+      }
+      return {
+        ok: false,
+        code,
+        reason,
+        consecutiveFailures,
+        backoffUntil,
+        retryAfterMs: delayMs,
+        error: message,
+        snapshot: null,
+      };
+    };
+
+    try {
+      const resolvedCli = resolveAgyCliPath({ cliPath, env, platform, homeDir, fileExistsFn });
+      if (!resolvedCli) {
+        return recordFailure('not_installed', 'agy CLI not found');
+      }
+
+      const runner = ptyRunnerFn || runPosixPtyStatusline;
+      const raw = await runner({
+        cliPath: resolvedCli,
+        env,
+        platform,
+        timeoutMs,
+        fileExistsFn,
+        execFileFn,
+      });
+
+      if (!raw || !raw.ok) {
+        return recordFailure(raw?.code || 'probe_failed', raw?.error || 'statusLine PTY probe failed');
+      }
+
+      const captureNow = nowFn();
+      const parsed = parseStatuslineIdentityPayload(raw.payload ?? raw.stdout, captureNow, {
+        requireEmptyConversationId: true,
+      });
+      if (!parsed.ok) {
+        return recordFailure(parsed.code || 'parse_error', parsed.error || 'Failed to parse statusLine probe output');
+      }
+
+      const snapshot = {
+        ...parsed,
+        source: 'agy_cli_statusline_probe',
+        reason,
+      };
+      try {
+        writeJsonAtomic(cachePath, snapshot, true);
+        writeJsonAtomic(
+          probeStatePath,
+          {
+            consecutiveFailures: 0,
+            lastFailureAt: null,
+            backoffUntil: 0,
+            lastErrorCode: '',
+            lastError: '',
+            lastSuccessAt: captureNow,
+          },
+          true
+        );
+      } catch {
+        // ignore cache write errors
+      }
+
+      return {
+        ok: true,
+        code: 'ok',
+        cached: false,
+        source: 'agy_cli_statusline_probe',
+        reason,
+        snapshot,
+        ...snapshot,
+      };
+    } finally {
+      releaseLock();
+    }
+  })();
+
+  probeInFlightByDir.set(dirKey, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (probeInFlightByDir.get(dirKey) === runPromise) {
+      probeInFlightByDir.delete(dirKey);
+    }
+  }
+}
+
+/**
+ * Return the freshest identity snapshot across the on-demand probe cache and
+ * the strictly read-only passive `cli_identity.json` bridge within `maxAgeMs`.
+ */
+export function getLatestIdentitySnapshot(
+  dataDir,
+  maxAgeMs = BRIDGE_DEFAULT_MAX_AGE_MS,
+  nowMs = Date.now()
+) {
+  if (!dataDir) return null;
+  const candidates = [];
+
+  const cachedProbe = readStateFile(path.join(dataDir, PROBE_CACHE_FILENAME));
+  if (
+    cachedProbe &&
+    typeof cachedProbe === 'object' &&
+    Number.isFinite(Number(cachedProbe.capturedAt)) &&
+    nowMs - Number(cachedProbe.capturedAt) <= maxAgeMs &&
+    nowMs - Number(cachedProbe.capturedAt) >= -60_000
+  ) {
+    candidates.push({ ...cachedProbe, source: cachedProbe.source || 'agy_cli_statusline_probe' });
+  }
+
+  const bridge = readStatuslineBridgeSnapshot(dataDir, { maxAgeMs, nowMs });
+  if (bridge.ok && bridge.snapshot) {
+    candidates.push(bridge.snapshot);
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => Number(b.capturedAt || 0) - Number(a.capturedAt || 0));
+  return candidates[0];
 }
