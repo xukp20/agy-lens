@@ -1,0 +1,152 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-03",
+  "pricingVersion": "2026-12-03",
+  "sourceNote": "Community-calibrated cold-start weak priors (API-equivalent USD, Dec 2026 pricing basis). Missing/unverified entries are strictly null.",
+  "tiers": {
+    "free": {
+      "gemini": {
+        "7d": null,
+        "5h": null,
+        "ratio7dTo5h": null
+      },
+      "3p": {
+        "7d": null,
+        "5h": null,
+        "ratio7dTo5h": null
+      }
+    },
+    "pro_trial": {
+      "gemini": {
+        "7d": null,
+        "5h": null,
+        "ratio7dTo5h": null
+      },
+      "3p": {
+        "7d": null,
+        "5h": null,
+        "ratio7dTo5h": null
+      }
+    },
+    "pro": {
+      "gemini": {
+        "7d": {
+          "usd": 92,
+          "rangeUsd": [80, 115],
+          "logSd": 0.45
+        },
+        "5h": {
+          "usd": 24,
+          "rangeUsd": [20, 30],
+          "logSd": 0.48
+        },
+        "ratio7dTo5h": {
+          "value": 3.6,
+          "range": [3.0, 4.2],
+          "logSd": 0.28
+        }
+      },
+      "3p": {
+        "7d": {
+          "usd": 6,
+          "rangeUsd": [4, 10],
+          "logSd": 0.55
+        },
+        "5h": {
+          "usd": 3,
+          "rangeUsd": [2, 5],
+          "logSd": 0.55
+        },
+        "ratio7dTo5h": {
+          "value": 2.0,
+          "range": [1.8, 2.5],
+          "logSd": 0.3
+        }
+      }
+    },
+    "ultra_5x": {
+      "gemini": {
+        "7d": {
+          "usd": 280,
+          "rangeUsd": [150, 450],
+          "logSd": 0.55
+        },
+        "5h": {
+          "usd": 70,
+          "rangeUsd": [35, 125],
+          "logSd": 0.58
+        },
+        "ratio7dTo5h": {
+          "value": 3.8,
+          "range": [3.0, 4.5],
+          "logSd": 0.3
+        }
+      },
+      "3p": {
+        "7d": {
+          "usd": 25,
+          "rangeUsd": [15, 40],
+          "logSd": 0.6
+        },
+        "5h": {
+          "usd": 12,
+          "rangeUsd": [6, 20],
+          "logSd": 0.6
+        },
+        "ratio7dTo5h": {
+          "value": 2.2,
+          "range": [1.8, 3.0],
+          "logSd": 0.32
+        }
+      }
+    },
+    "ultra_20x": {
+      "gemini": {
+        "7d": {
+          "usd": 1300,
+          "rangeUsd": [1000, 1600],
+          "logSd": 0.45
+        },
+        "5h": {
+          "usd": 350,
+          "rangeUsd": [250, 450],
+          "logSd": 0.48
+        },
+        "ratio7dTo5h": {
+          "value": 3.7,
+          "range": [3.0, 4.4],
+          "logSd": 0.28
+        }
+      },
+      "3p": {
+        "7d": null,
+        "5h": null,
+        "ratio7dTo5h": null
+      }
+    },
+    "unknown": {
+      "gemini": {
+        "7d": null,
+        "5h": null,
+        "ratio7dTo5h": null
+      },
+      "3p": {
+        "7d": null,
+        "5h": null,
+        "ratio7dTo5h": null
+      }
+    },
+    "custom": {
+      "gemini": {
+        "7d": null,
+        "5h": null,
+        "ratio7dTo5h": null
+      },
+      "3p": {
+        "7d": null,
+        "5h": null,
+        "ratio7dTo5h": null
+      }
+    }
+  }
+}

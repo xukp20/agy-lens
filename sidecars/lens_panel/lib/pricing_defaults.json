@@ -1,5 +1,7 @@
 {
   "schemaVersion": 1,
+  "version": "2026-12-03",
+  "updatedAt": "2026-12-03",
   "currency": "USD",
   "unit": "per_1m_tokens",
   "defaultAnchors": {

@@ -42,6 +42,12 @@ import {
   updateQuotaAnchor,
 } from './quota.mjs';
 import {
+  getEffectiveTierPriors,
+  resetTierPriorOverrides,
+  saveTierPriorOverrides,
+  syncTierPriorsFromGitHub,
+} from './quota_priors.mjs';
+import {
   addAccountSwitch,
   createAccount,
   deleteAccountSwitch,
@@ -471,6 +477,7 @@ export function createLensRuntime({
   onActivity = null,
   onRestartRequested = null,
   autoQuotaOptions = null,
+  priorsSyncFetch = null,
 } = {}) {
   const isStandalone = mode === 'standalone';
   const resolvedDataDir = dataDir ? resolve(dataDir) : resolveDataDir();
@@ -1276,6 +1283,46 @@ export function createLensRuntime({
         } catch (err) {
           return jsonError(400, err.message);
         }
+      })
+    );
+
+    register('GET', '/api/quota/priors', () => {
+      touchActivity();
+      return getEffectiveTierPriors(resolvedDataDir);
+    });
+
+    register(
+      'POST',
+      '/api/quota/priors/overrides',
+      guardWrite((data) => {
+        touchActivity();
+        try {
+          const payload =
+            data && typeof data === 'object' && 'overrides' in data ? data.overrides : data;
+          return saveTierPriorOverrides(resolvedDataDir, payload || {});
+        } catch (err) {
+          return jsonError(400, err.message);
+        }
+      })
+    );
+
+    const handleResetPriorsOverrides = guardWrite(() => {
+      touchActivity();
+      try {
+        return resetTierPriorOverrides(resolvedDataDir);
+      } catch (err) {
+        return jsonError(400, err.message);
+      }
+    });
+    register('DELETE', '/api/quota/priors/overrides', handleResetPriorsOverrides);
+    register('POST', '/api/quota/priors/reset', handleResetPriorsOverrides);
+
+    register(
+      'POST',
+      '/api/quota/priors/sync',
+      guardWrite(async () => {
+        touchActivity();
+        return syncTierPriorsFromGitHub(resolvedDataDir, { fetchFn: priorsSyncFetch });
       })
     );
 
