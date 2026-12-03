@@ -52,25 +52,25 @@ test('C6: bundled priors match exact community defaults, keep unverified pools s
   assert.equal(bundled.schemaVersion, 1);
   assert.equal(bundled.pricingVersion, currentVer);
 
-  assert.equal(bundled.tiers.pro.gemini['7d'].usd, 92);
-  assert.deepEqual(bundled.tiers.pro.gemini['7d'].rangeUsd, [80, 115]);
+  assert.equal(bundled.tiers.pro.gemini['7d'].usd, 100);
+  assert.deepEqual(bundled.tiers.pro.gemini['7d'].rangeUsd, [80, 120]);
   assert.equal(bundled.tiers.pro.gemini['7d'].logSd, 0.45);
-  assert.equal(bundled.tiers.pro.gemini['5h'].usd, 24);
-  assert.equal(bundled.tiers.pro.gemini.ratio7dTo5h.value, 3.6);
-  assert.equal(bundled.tiers.pro['3p']['7d'].usd, 6);
-  assert.equal(bundled.tiers.pro['3p']['5h'].usd, 3);
+  assert.equal(bundled.tiers.pro.gemini['5h'].usd, 25);
+  assert.equal(bundled.tiers.pro.gemini.ratio7dTo5h.value, 4.0);
+  assert.equal(bundled.tiers.pro['3p']['7d'].usd, 5);
+  assert.equal(bundled.tiers.pro['3p']['5h'].usd, 2.5);
   assert.equal(bundled.tiers.pro['3p'].ratio7dTo5h.value, 2.0);
 
-  assert.equal(bundled.tiers.ultra_5x.gemini['7d'].usd, 280);
-  assert.equal(bundled.tiers.ultra_5x.gemini['5h'].usd, 70);
+  assert.equal(bundled.tiers.ultra_5x.gemini['7d'].usd, 600);
+  assert.equal(bundled.tiers.ultra_5x.gemini['5h'].usd, 150);
   assert.equal(bundled.tiers.ultra_5x['3p']['7d'].usd, 25);
-  assert.equal(bundled.tiers.ultra_5x['3p']['5h'].usd, 12);
+  assert.equal(bundled.tiers.ultra_5x['3p']['5h'].usd, 12.5);
 
-  assert.equal(bundled.tiers.ultra_20x.gemini['7d'].usd, 1300);
-  assert.equal(bundled.tiers.ultra_20x.gemini['5h'].usd, 350);
-  assert.equal(bundled.tiers.ultra_20x['3p']['7d'], null);
-  assert.equal(bundled.tiers.ultra_20x['3p']['5h'], null);
-  assert.equal(bundled.tiers.ultra_20x['3p'].ratio7dTo5h, null);
+  assert.equal(bundled.tiers.ultra_20x.gemini['7d'].usd, 2400);
+  assert.equal(bundled.tiers.ultra_20x.gemini['5h'].usd, 600);
+  assert.equal(bundled.tiers.ultra_20x['3p']['7d'].usd, 50);
+  assert.equal(bundled.tiers.ultra_20x['3p']['5h'].usd, 25);
+  assert.equal(bundled.tiers.ultra_20x['3p'].ratio7dTo5h.value, 2.0);
 
   for (const nullTier of ['free', 'pro_trial', 'unknown', 'custom']) {
     for (const pool of ['gemini', '3p']) {
@@ -114,7 +114,7 @@ test('C6: precedence user overrides > valid remote cache > bundled defaults and 
     assert.equal(syncRes.priors.pricingMismatch, true);
     assert.equal(syncRes.priors.tiers.pro.gemini['7d'].usd, 104);
     assert.equal(syncRes.priors.tiers.pro.gemini['5h'].usd, 27);
-    assert.equal(syncRes.priors.tiers.ultra_20x['3p']['7d'], null);
+    assert.equal(syncRes.priors.tiers.ultra_20x['3p']['7d'].usd, 50);
 
     // Override only pro.gemini.7d -> overrides remote, while pro.gemini.5h stays remote (27)
     const afterOv = saveTierPriorOverrides(dir, {
@@ -141,7 +141,7 @@ test('C6: precedence user overrides > valid remote cache > bundled defaults and 
     writeFileSync(getRemoteTierPriorsPath(dir), '{corrupt-json', 'utf-8');
     const afterCorrupt = getEffectiveTierPriors(dir);
     assert.equal(afterCorrupt.source, 'bundled');
-    assert.equal(afterCorrupt.tiers.pro.gemini['7d'].usd, 92);
+    assert.equal(afterCorrupt.tiers.pro.gemini['7d'].usd, 100);
     assert.equal(afterCorrupt.pricingMismatch, false);
 
     // No stray .tmp.* files left
@@ -284,7 +284,7 @@ test('C6: HTTP routes /api/quota/priors* handle GET, overrides, DELETE/reset, sy
   try {
     const getRes = await rawHttp({ port: srvRw.port, path: '/api/quota/priors' });
     assert.equal(getRes.status, 200);
-    assert.equal(getRes.json.tiers.pro.gemini['7d'].usd, 92);
+    assert.equal(getRes.json.tiers.pro.gemini['7d'].usd, 100);
 
     const postOv = await rawHttp({
       port: srvRw.port,
@@ -313,7 +313,7 @@ test('C6: HTTP routes /api/quota/priors* handle GET, overrides, DELETE/reset, sy
     });
     assert.equal(delOv.status, 200);
     assert.equal(delOv.json.hasOverrides, false);
-    assert.equal(delOv.json.tiers.pro.gemini['7d'].usd, 92);
+    assert.equal(delOv.json.tiers.pro.gemini['7d'].usd, 100);
 
     // Sync via registered runtime route with mocked fetch
     let syncHandler = null;

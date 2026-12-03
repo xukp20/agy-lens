@@ -594,7 +594,8 @@ test('C9 UI: WEB_MODULE_FILES, cache-bust, ZH/EN i18n parity, CSP, api_client & 
     assert.ok(html.includes('84.0k') || html.includes('84k'));
     assert.ok(html.includes('200.0k') || html.includes('200k'));
     assert.ok(html.includes('Hit 91%'));
-    assert.ok(html.includes('✂ 0'));
+    assert.ok(html.includes('截断 0') || html.includes('Cuts 0'));
+    assert.equal(html.includes('✂'), false, 'mini_ui must not use jarring scissor emoji');
 
     // Dual bars + bottleneck + tooltips (and zero double native title+data-tip overlap!)
     assert.ok(html.includes('data-pool="gemini"'));
@@ -622,13 +623,23 @@ test('C9 UI: WEB_MODULE_FILES, cache-bust, ZH/EN i18n parity, CSP, api_client & 
     const localDesktopLinux = detectRemoteHostInfo({ env: { DISPLAY: ':0' }, platform: 'linux', hostnameOverride: 'workstation' });
     assert.equal(localDesktopLinux.isRemoteHost, false);
 
-    // Capsules
-    assert.ok(html.includes('5h: Hit 86% · ✂ 1'));
+    // Harmonized unified stats card (5h cache/cuts, usage+tokens, speed, today)
+    assert.ok(html.includes('mini-stats-card'));
+    assert.ok(html.includes('86%'));
     assert.ok(html.includes('38'));
     assert.ok(html.includes('$4.20'));
-    assert.ok(html.includes('TTFT 1.80s'));
+    assert.ok(html.includes('1.80s'));
     assert.ok(html.includes('64.2 t/s'));
     assert.ok(html.includes('$12.40'));
+
+    // Rail Mode temporarily disabled while host sidebar enforces minimum width
+    state.uiState.viewMode = 'rail';
+    assert.equal(miniUi.isRailLayout(), false);
+    const railFallbackHtml = miniUi.renderMiniShell();
+    assert.ok(railFallbackHtml.includes('mini-shell-inner'));
+    assert.ok(!railFallbackHtml.includes('mini-shell-inner is-rail'));
+    assert.ok(railFallbackHtml.includes('mini-q-name'));
+    state.uiState.viewMode = 'mini';
 
     // Customize popover checkboxes for all 7 modules
     for (const modId of VALID_MINI_MODULES) {

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   getAnalytics,
   getDayDetail,
+  getDbIndexRevision,
   getIndexStatus,
   getMiniSummary,
   getSessionSnapshot,
@@ -120,7 +121,17 @@ export const WEB_MODULE_FILES = [
  * Compute a lightweight fingerprint over web UI assets (mtime + size).
  * Enables live stale-UI detection & cache-busting even across same-version dev syncs.
  */
-export function computeWebAssetSignature(webDir = DEFAULT_WEB_DIR) {
+const assetSigCacheByDir = new Map();
+const ASSET_SIG_CACHE_TTL_MS = 2500;
+
+export function computeWebAssetSignature(webDir = DEFAULT_WEB_DIR, { bypassCache = false } = {}) {
+  const now = Date.now();
+  if (!bypassCache) {
+    const cached = assetSigCacheByDir.get(webDir);
+    if (cached && now - cached.at < ASSET_SIG_CACHE_TTL_MS) {
+      return cached.sig;
+    }
+  }
   const hash = createHash('sha256');
   const files = ['index.html', 'styles.css', 'app.js', ...WEB_MODULE_FILES.map((f) => join('modules', f))];
   for (const rel of files) {
@@ -132,7 +143,9 @@ export function computeWebAssetSignature(webDir = DEFAULT_WEB_DIR) {
       hash.update(`${rel}:missing;`);
     }
   }
-  return hash.digest('hex').slice(0, 12);
+  const sig = hash.digest('hex').slice(0, 12);
+  assetSigCacheByDir.set(webDir, { at: now, sig });
+  return sig;
 }
 
 export function injectAssetCacheBust(html, assetSig) {
@@ -645,11 +658,42 @@ export function createLensRuntime({
   }
 
   function registerRoutes(register) {
+    let mutationRev = 0;
+    const readCache = new Map();
+    const READ_CACHE_TTL_MS = 5000;
+    const READ_CACHE_MAX_ENTRIES = 16;
+
+    const invalidateReadCache = () => {
+      mutationRev += 1;
+      readCache.clear();
+    };
+
+    const getCachedRead = (cacheKey, computeFn) => {
+      const now = Date.now();
+      const hit = readCache.get(cacheKey);
+      if (hit && hit.mutationRev === mutationRev && now - hit.at < READ_CACHE_TTL_MS) {
+        return hit.value;
+      }
+      const value = computeFn();
+      if (readCache.size >= READ_CACHE_MAX_ENTRIES) {
+        const oldestKey = readCache.keys().next().value;
+        if (oldestKey !== undefined) readCache.delete(oldestKey);
+      }
+      readCache.set(cacheKey, { at: Date.now(), mutationRev, value });
+      return value;
+    };
+
     const guardWrite = (handler) => (data, ctx) => {
       if (readOnly) {
         return jsonError(403, 'Read-only mode: write operations are disabled');
       }
-      return handler(data, ctx);
+      invalidateReadCache();
+      const res = handler(data, ctx);
+      if (res && typeof res.then === 'function') {
+        return res.finally(() => invalidateReadCache());
+      }
+      invalidateReadCache();
+      return res;
     };
 
     register('GET', '/', () => {
@@ -981,16 +1025,22 @@ export function createLensRuntime({
       const sources = enabledSourcesList(config, data?.sources);
       const modules = parseModulesSet(data?.modules);
       const accountId = normalizeAccountIdFilter(data?.account);
-      return getAnalytics(cacheDb, pricingState, {
-        range,
-        from: fromParam,
-        to: toParam,
-        sources,
-        modules,
-        workspace: typeof data?.workspace === 'string' ? data.workspace : '',
-        gapBreakpointsSec: config.obsGapBreakpointsSec,
-        accountId,
-      });
+      const workspace = typeof data?.workspace === 'string' ? data.workspace : '';
+      runIncrementalIndex(cacheDb, { sources });
+      const idxRev = getDbIndexRevision(cacheDb);
+      const cacheKey = `analytics|${idxRev}|${range}|${fromParam || ''}|${toParam || ''}|${sources.join(',')}|${[...modules].sort().join(',')}|${accountId}|${workspace}|${JSON.stringify(config.obsGapBreakpointsSec || [])}|${pricingState?.remote?.fetchedAt || 0}|${Object.keys(pricingState?.overrides || {}).length}`;
+      return getCachedRead(cacheKey, () =>
+        getAnalytics(cacheDb, pricingState, {
+          range,
+          from: fromParam,
+          to: toParam,
+          sources,
+          modules,
+          workspace,
+          gapBreakpointsSec: config.obsGapBreakpointsSec,
+          accountId,
+        })
+      );
     });
 
     register('GET', '/api/day', (data) => {
@@ -1088,22 +1138,32 @@ export function createLensRuntime({
       const pricingState = loadPricingState(resolvedDataDir);
       autoQuotaMgr.maybeTriggerBackgroundSync(cacheDb, pricingState, config.autoQuota);
       const accountId = normalizeAccountIdFilter(data?.account);
-      return getQuotaStatus(cacheDb, pricingState, {
-        pool: data?.pool || null,
-        windowType: data?.window || data?.windowType || null,
-        anchorModel:
-          typeof data?.anchorModel === 'string' && data.anchorModel.trim()
-            ? data.anchorModel.trim()
-            : null,
-        quotaAnchorsByPool: config.quotaAnchorsByPool || {},
-        quota5hRatioByPool: config.quota5hRatioByPool || {},
-        quotaCalibMode: data?.quotaCalibMode || config.quotaCalibMode || 'auto',
-        quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
-        forceSubset: data?.forceSubset || null,
-        forceLevel: data?.forceLevel || null,
-        accountId,
-        dataDir: resolvedDataDir,
-      });
+      const idxRev = getDbIndexRevision(cacheDb);
+      const poolParam = data?.pool || null;
+      const winParam = data?.window || data?.windowType || null;
+      const anchorModelParam =
+        typeof data?.anchorModel === 'string' && data.anchorModel.trim()
+          ? data.anchorModel.trim()
+          : null;
+      const calibMode = data?.quotaCalibMode || config.quotaCalibMode || 'auto';
+      const forceSubset = data?.forceSubset || null;
+      const forceLevel = data?.forceLevel || null;
+      const cacheKey = `quota|${idxRev}|${accountId}|${poolParam || ''}|${winParam || ''}|${anchorModelParam || ''}|${calibMode}|${forceSubset || ''}|${forceLevel || ''}|${JSON.stringify(config.quotaAnchorsByPool || {})}|${JSON.stringify(config.quota5hRatioByPool || {})}|${JSON.stringify(config.quotaManualFactors || {})}|${pricingState?.remote?.fetchedAt || 0}|${Object.keys(pricingState?.overrides || {}).length}`;
+      return getCachedRead(cacheKey, () =>
+        getQuotaStatus(cacheDb, pricingState, {
+          pool: poolParam,
+          windowType: winParam,
+          anchorModel: anchorModelParam,
+          quotaAnchorsByPool: config.quotaAnchorsByPool || {},
+          quota5hRatioByPool: config.quota5hRatioByPool || {},
+          quotaCalibMode: calibMode,
+          quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
+          forceSubset,
+          forceLevel,
+          accountId,
+          dataDir: resolvedDataDir,
+        })
+      );
     });
 
     register('GET', '/api/auto-quota/status', async (data) => {
@@ -1472,7 +1532,14 @@ export function createLensRuntime({
       const pricingState = loadPricingState(resolvedDataDir);
       const sources = enabledSourcesList(config, data?.sources);
       const accountId = normalizeAccountIdFilter(data?.account);
-      return getMiniSummary(cacheDb, pricingState, { sources, accountId });
+      const rawCid = typeof data?.conversationId === 'string' ? data.conversationId.trim() : '';
+      const fallbackCid = String(getDefaultConversationId() || '').trim();
+      const conversationId = isValidConversationId(rawCid)
+        ? rawCid
+        : isValidConversationId(fallbackCid)
+          ? fallbackCid
+          : '';
+      return getMiniSummary(cacheDb, pricingState, { sources, accountId, conversationId });
     });
 
     register('GET', '/api/companion-web', () => {

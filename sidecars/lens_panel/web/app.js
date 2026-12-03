@@ -161,7 +161,10 @@
       if (qHide === '1' || qHide === 'true') out.hideHeader = true;
 
       const qMode = (sp.get('mode') || '').trim().toLowerCase();
-      if (qMode === 'mini' || qMode === 'standard') out.mode = qMode;
+      if (qMode === 'mini' || qMode === 'rail' || qMode === 'standard') out.mode = qMode;
+
+      const qPrev = (sp.get('previewBanners') || sp.get('previewAlerts') || '').trim().toLowerCase();
+      if (qPrev === '1' || qPrev === 'true') out.previewBanners = true;
     } catch (_) {}
     return out;
   }
@@ -471,7 +474,7 @@
       saving: false,
       error: '',
       data: {
-        mode: 'legacy',
+        mode: 'hierarchical',
         useHistory: true,
         useCrossWindow: true,
         useCrossAccount: false,
@@ -507,14 +510,22 @@
 
     uiState: {
       viewMode: 'standard',
+      themeMode: 'auto',
+      miniStatsScope: '5h',
       autoMiniEnabled: true,
-      autoMiniBelowPx: 320,
-      miniModules: ['accountHeader', 'liveContextRing', 'quotaDualBars', 'recent5hHealth'],
+      autoMiniBelowPx: 300,
+      autoExpandEnabled: true,
+      autoExpandAbovePx: 320,
+      autoRailBelowPx: 210,
+      miniModules: ['accountHeader', 'liveContextRing', 'cacheChart', 'quotaDualBars', 'recent5hHealth'],
       activeTab: 'overview',
       analyticsRange: '7d',
       selectedAccountFilter: 'all',
       collapsedSections: {}
     },
+    autoCollapsedActive: false,
+    hostTheme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
+    applyingThemeInternal: false,
     uiStateLoaded: false,
     uiStatePersistTimer: null,
     uiStatePendingPatch: null,
@@ -948,10 +959,8 @@
       dom.readonlyPill.classList.toggle('hidden', !state.runtime.readOnly);
     }
     if (dom.btnThemeToggle) {
-      const canTheme =
-        (isStandaloneMode() || Boolean(window.__AGY_LENS_COMPANION__)) &&
-        typeof window.__AGY_LENS_SET_THEME__ === 'function';
-      dom.btnThemeToggle.classList.toggle('hidden', !canTheme);
+      dom.btnThemeToggle.classList.remove('hidden');
+      updateThemeToggleBtn();
     }
   }
 
@@ -977,6 +986,7 @@
   const VALID_MINI_MODS_SET = new Set([
     'accountHeader',
     'liveContextRing',
+    'cacheChart',
     'quotaDualBars',
     'recent5hHealth',
     'recent5hUsage',
@@ -986,21 +996,41 @@
 
   function normalizeUiStatePayload(raw) {
     const cur = state.uiState || {};
+    const validViewMode = (v) => (v === 'mini' || v === 'rail' || v === 'standard' ? v : null);
+    const validThemeMode = (v) => (v === 'auto' || v === 'light' || v === 'dark' ? v : null);
+    const validMiniScope = (v) => (v === 'session' || v === '5h' || v === 'today' ? v : null);
     const out = {
-      viewMode: raw?.viewMode === 'mini' ? 'mini' : raw?.viewMode === 'standard' ? 'standard' : (cur.viewMode === 'mini' ? 'mini' : 'standard'),
+      viewMode: validViewMode(raw?.viewMode) || validViewMode(cur.viewMode) || 'standard',
+      themeMode: validThemeMode(raw?.themeMode) || validThemeMode(cur.themeMode) || 'auto',
+      miniStatsScope: validMiniScope(raw?.miniStatsScope) || validMiniScope(cur.miniStatsScope) || '5h',
       autoMiniEnabled: typeof raw?.autoMiniEnabled === 'boolean' ? raw.autoMiniEnabled : Boolean(cur.autoMiniEnabled ?? true),
       autoMiniBelowPx: (() => {
         const n = Number(raw?.autoMiniBelowPx);
         if (raw?.autoMiniBelowPx !== null && raw?.autoMiniBelowPx !== undefined && typeof raw?.autoMiniBelowPx !== 'boolean' && Number.isFinite(n)) {
           return Math.max(200, Math.min(480, Math.round(n)));
         }
-        return Math.max(200, Math.min(480, Math.round(Number(cur.autoMiniBelowPx ?? 320))));
+        return Math.max(200, Math.min(480, Math.round(Number(cur.autoMiniBelowPx ?? 300))));
+      })(),
+      autoExpandEnabled: typeof raw?.autoExpandEnabled === 'boolean' ? raw.autoExpandEnabled : Boolean(cur.autoExpandEnabled ?? true),
+      autoExpandAbovePx: (() => {
+        const n = Number(raw?.autoExpandAbovePx);
+        if (raw?.autoExpandAbovePx !== null && raw?.autoExpandAbovePx !== undefined && typeof raw?.autoExpandAbovePx !== 'boolean' && Number.isFinite(n)) {
+          return Math.max(240, Math.min(800, Math.round(n)));
+        }
+        return Math.max(240, Math.min(800, Math.round(Number(cur.autoExpandAbovePx ?? 320))));
+      })(),
+      autoRailBelowPx: (() => {
+        const n = Number(raw?.autoRailBelowPx);
+        if (raw?.autoRailBelowPx !== null && raw?.autoRailBelowPx !== undefined && typeof raw?.autoRailBelowPx !== 'boolean' && Number.isFinite(n)) {
+          return Math.max(140, Math.min(260, Math.round(n)));
+        }
+        return Math.max(140, Math.min(260, Math.round(Number(cur.autoRailBelowPx ?? 210))));
       })(),
       miniModules: Array.isArray(raw?.miniModules)
         ? [...new Set(raw.miniModules.filter((m) => typeof m === 'string' && VALID_MINI_MODS_SET.has(m)))]
         : Array.isArray(cur.miniModules)
           ? [...cur.miniModules]
-          : ['accountHeader', 'liveContextRing', 'quotaDualBars', 'recent5hHealth'],
+          : ['accountHeader', 'liveContextRing', 'cacheChart', 'quotaDualBars', 'recent5hHealth'],
       activeTab: typeof raw?.activeTab === 'string' && raw.activeTab.trim() ? raw.activeTab.trim() : (cur.activeTab || 'overview'),
       analyticsRange: typeof raw?.analyticsRange === 'string' && raw.analyticsRange.trim() ? raw.analyticsRange.trim() : (cur.analyticsRange || '7d'),
       selectedAccountFilter: typeof raw?.selectedAccountFilter === 'string' && raw.selectedAccountFilter.trim() ? raw.selectedAccountFilter.trim() : (cur.selectedAccountFilter || 'all'),
@@ -1017,6 +1047,7 @@
     const ui = normalizeUiStatePayload(raw);
     state.uiState = ui;
     state.uiStateLoaded = true;
+    applyThemeMode(ui.themeMode || 'auto');
 
     if (ui.activeTab === 'requests' || ui.activeTab === 'speed') {
       state.reqSpeed.tab = ui.activeTab;
@@ -1097,13 +1128,92 @@
     }, 300);
   }
 
+  function updateThemeToggleBtn() {
+    if (!dom.btnThemeToggle) return;
+    const mode = state.uiState?.themeMode || 'auto';
+    const modeLbl =
+      mode === 'light'
+        ? t('companion.themeLight')
+        : mode === 'dark'
+          ? t('companion.themeDark')
+          : t('companion.themeAuto');
+    const tip = t('companion.themeToggleTip', { mode: modeLbl });
+    dom.btnThemeToggle.title = tip;
+    dom.btnThemeToggle.setAttribute('aria-label', tip);
+    dom.btnThemeToggle.classList.toggle('active', mode !== 'auto');
+    if (mode === 'light') {
+      dom.btnThemeToggle.innerHTML =
+        '<svg class="icon" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+    } else if (mode === 'dark') {
+      dom.btnThemeToggle.innerHTML =
+        '<svg class="icon" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+    } else {
+      dom.btnThemeToggle.innerHTML =
+        '<svg class="icon" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor" stroke="none"/></svg>';
+    }
+  }
+
+  function applyThemeMode(mode) {
+    const clean = mode === 'light' || mode === 'dark' ? mode : 'auto';
+    const root = document.documentElement;
+    state.applyingThemeInternal = true;
+    try {
+      if (clean === 'auto') {
+        delete root.dataset.themeOverride;
+        if (typeof window.__AGY_LENS_SET_THEME__ === 'function') {
+          let osDark = false;
+          try {
+            osDark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          } catch (_) {}
+          try {
+            window.localStorage.removeItem('agy-lens-theme');
+          } catch (_) {}
+          window.__AGY_LENS_SET_THEME__(osDark ? 'dark' : 'light');
+        } else {
+          root.dataset.theme = state.hostTheme || 'light';
+        }
+      } else {
+        root.dataset.themeOverride = clean;
+        root.dataset.theme = clean;
+        if (typeof window.__AGY_LENS_SET_THEME__ === 'function') {
+          window.__AGY_LENS_SET_THEME__(clean);
+        }
+      }
+    } finally {
+      state.applyingThemeInternal = false;
+    }
+    updateThemeToggleBtn();
+  }
+
+  // Track host Antigravity theme changes when user is in Auto mode.
+  if (typeof MutationObserver === 'function') {
+    const themeObs = new MutationObserver(() => {
+      if (state.applyingThemeInternal) return;
+      const cur = document.documentElement.dataset.theme;
+      if (cur === 'dark' || cur === 'light') {
+        state.hostTheme = cur;
+        const mode = state.uiState?.themeMode || 'auto';
+        if (mode === 'light' || mode === 'dark') {
+          if (cur !== mode) {
+            state.applyingThemeInternal = true;
+            document.documentElement.dataset.theme = mode;
+            state.applyingThemeInternal = false;
+          }
+        }
+      }
+    });
+    themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  }
+
   function isMiniModeActive() {
-    if (state.query.mode === 'mini' && !state.miniOverrideExit) return true;
+    if ((state.query.mode === 'mini' || state.query.mode === 'rail') && !state.miniOverrideExit) return true;
     if (state.query.mode === 'standard') return false;
-    if (state.uiState?.viewMode === 'mini') return true;
+    if (state.uiState?.viewMode === 'mini' || state.uiState?.viewMode === 'rail') return true;
+    if (state.autoCollapsedActive && !state.narrowForcedStandard) return true;
     const autoOn = Boolean(state.uiState?.autoMiniEnabled ?? true);
-    const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 320))));
+    const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 300))));
     if (autoOn && state.viewportWidth > 0 && state.viewportWidth < threshold && !state.narrowForcedStandard) {
+      state.autoCollapsedActive = true;
       return true;
     }
     return false;
@@ -1111,7 +1221,8 @@
 
   function syncViewModeLayout() {
     const isMini = isMiniModeActive();
-    document.documentElement.dataset.viewMode = isMini ? 'mini' : 'standard';
+    const isRail = isMini && Boolean(miniUiRef?.isRailLayout?.());
+    document.documentElement.dataset.viewMode = isRail ? 'rail' : isMini ? 'mini' : 'standard';
     if (dom.stickyHeader) {
       dom.stickyHeader.classList.toggle('hidden', isMini || Boolean(state.query.hideHeader));
     }
@@ -1136,25 +1247,33 @@
 
   function toggleMiniMode(targetMode = null) {
     const curMini = isMiniModeActive();
-    const nextMini = targetMode === 'mini' ? true : targetMode === 'standard' ? false : !curMini;
-    const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 320))));
+    const nextMode =
+      targetMode === 'rail' || targetMode === 'mini' || targetMode === 'standard'
+        ? targetMode
+        : curMini
+          ? 'standard'
+          : 'mini';
+    const nextMini = nextMode !== 'standard';
+    const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 300))));
     const isNarrow = state.viewportWidth > 0 && state.viewportWidth < threshold;
 
     if (nextMini) {
       state.miniOverrideExit = false;
       state.narrowForcedStandard = false;
+      state.autoCollapsedActive = false;
       state.miniCustomizeOpen = false;
       schedulePersistUiState({ viewMode: 'mini' });
     } else {
-      if (state.query.mode === 'mini') {
+      if (state.query.mode === 'mini' || state.query.mode === 'rail') {
         state.miniOverrideExit = true;
       }
       state.narrowForcedStandard = isNarrow;
+      state.autoCollapsedActive = false;
       state.miniCustomizeOpen = false;
       schedulePersistUiState({ viewMode: 'standard' });
     }
     renderAll();
-    if (nextMini) {
+    if (nextMini || !state.analytics) {
       void refreshAll(true);
     }
   }
@@ -1277,25 +1396,25 @@
             <span class="switch-track"></span>
           </label>
         </div>
-        <div class="acc-inline-grid">
-          <div class="field">
-            <label for="popout-port-input">${esc(t('companion.portLabel'))}</label>
-            <input id="popout-port-input" type="number" min="1024" max="65535" step="1" value="${esc(po.portDraft)}" ${ro || po.saving ? 'disabled' : ''}>
+        <div class="set-mod-row">
+          <div class="set-mod-meta">
+            <span class="set-mod-name">${esc(t('companion.readOnlyLabel'))}</span>
+            <span class="set-mod-desc">${esc(t('companion.readOnlyDesc'))}</span>
           </div>
-          <div class="field" style="justify-content:flex-end">
-            <label class="mini-cust-row" style="padding-top:16px">
-              <input id="popout-ro-check" type="checkbox" data-action="popout-toggle-ro" ${po.readOnlyDraft ? 'checked' : ''} ${ro || po.saving ? 'disabled' : ''}>
-              <span class="mini-cust-lbl">${esc(t('companion.readOnlyLabel'))}</span>
-            </label>
+          <label class="switch">
+            <input id="popout-ro-check" type="checkbox" data-action="popout-toggle-ro" ${po.readOnlyDraft ? 'checked' : ''} ${ro || po.saving ? 'disabled' : ''}>
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="set-mod-row companion-port-row">
+          <div class="set-mod-meta">
+            <label for="popout-port-input" class="set-mod-name">${esc(t('companion.portLabel'))}</label>
+          </div>
+          <div class="companion-port-controls">
+            <input id="popout-port-input" class="companion-port-input num mono" type="number" min="1024" max="65535" step="1" value="${esc(po.portDraft)}" ${ro || po.saving ? 'disabled' : ''}>
+            ${!ro ? `<button type="button" class="btn-sm primary" data-action="popout-apply-settings" ${po.saving ? 'disabled' : ''}>${esc(t('companion.applyBtn'))}</button>` : ''}
           </div>
         </div>
-        ${
-          !ro
-            ? `<div style="display:flex;justify-content:flex-end">
-                 <button type="button" class="btn-sm" data-action="popout-apply-settings" ${po.saving ? 'disabled' : ''}>${esc(t('companion.applyBtn'))}</button>
-               </div>`
-            : ''
-        }
         <div class="field">
           <label>${esc(t('companion.miniUrlLabel'))}</label>
           ${
@@ -1317,11 +1436,12 @@
               <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
               <span>${esc(t('companion.remoteAccordionTitle'))}</span>
             </span>
-            ${isRemote ? `<span class="pill xs accent">${esc(t('companion.remoteDetectedBadge', { host: d.hostname || 'remote' }))}</span>` : ''}
+            ${isRemote ? `<span class="pill xs accent popout-remote-pill">${esc(t('companion.remoteShortBadge'))}</span>` : ''}
           </button>
           ${
             showSsh
               ? `<div style="display:flex;flex-direction:column;gap:5px;padding-top:4px">
+                   ${isRemote && d.hostname ? `<div class="popout-remote-host mono">${esc(t('companion.remoteHostLine', { host: d.hostname }))}</div>` : ''}
                    <div class="muted-note" style="font-size:10.5px">${esc(t('companion.sshHint'))}</div>
                    <pre class="popout-ssh-pre mono">${esc(sshCmd)}</pre>
                    <div style="display:flex;justify-content:flex-end">
@@ -1400,7 +1520,7 @@
     }
   }
 
-  async function refreshAll(manual = false) {
+  async function refreshAll(manual = false, { isBoot = false } = {}) {
     if (state.refreshing) {
       if (manual) state.pendingManualRefresh = true;
       return;
@@ -1413,8 +1533,8 @@
     dom.btnRefresh.classList.add('spinning');
 
     try {
-      // Check live web-asset signature on manual refresh so stale Webviews auto-reload immediately.
-      if (manual) {
+      // Check live web-asset signature without adding a blocking serial round-trip on boot.
+      if (manual && !isBoot) {
         try {
           const h = await getJson('/api/health');
           state.lastHealthCheckAt = Date.now();
@@ -1426,30 +1546,35 @@
         }
       }
 
-      // Self-heal config if initial boot /api/config hit a transient sidecar restart window.
-      if (!state.configLoaded) {
-        try {
-          const cfgRes = await getJson('/api/config');
-          normalizeConfigPayload(cfgRes);
-          state.configLoaded = true;
-          if (!state.userChangedRange) {
-            state.rangeKey = state.config.defaultRange || '7d';
-          }
-        } catch {
-          // keep current fallback; will retry on next refresh
+      // Self-heal config & accounts in parallel if initial boot hit a transient restart window.
+      let fetchedAccounts = Boolean(state.accountsState && isBoot);
+      if (!state.configLoaded || !state.accountsState) {
+        const initJobs = [];
+        if (!state.configLoaded) {
+          initJobs.push(
+            getJson('/api/config')
+              .then((cfgRes) => {
+                normalizeConfigPayload(cfgRes);
+                state.configLoaded = true;
+                if (!state.userChangedRange) {
+                  state.rangeKey = state.config.defaultRange || '7d';
+                }
+              })
+              .catch(() => {})
+          );
         }
-      }
-
-      // Refresh accounts state first when not yet loaded so subsequent requests use valid accountId.
-      let fetchedAccounts = false;
-      if (!state.accountsState) {
-        try {
-          state.accountsState = await getJson('/api/accounts');
-          reconcileSelectedAccount();
-          fetchedAccounts = true;
-        } catch {
-          // keep fallback
+        if (!state.accountsState) {
+          initJobs.push(
+            getJson('/api/accounts')
+              .then((accRes) => {
+                state.accountsState = accRes;
+                reconcileSelectedAccount();
+                fetchedAccounts = true;
+              })
+              .catch(() => {})
+          );
         }
+        if (initJobs.length) await Promise.all(initJobs);
       }
 
       const accParam = encodeURIComponent(state.accountId || 'all');
@@ -1462,9 +1587,14 @@
       const analyticsMods = inMini ? [] : getNeededAnalyticsModules();
       const needQuota = inMini || isModuleActiveForView('quota-budget');
       const tasks = [];
+      const bgTasks = [];
+      const pushSecondary = (p) => {
+        if (isBoot) bgTasks.push(p);
+        else tasks.push(p);
+      };
 
       if (!fetchedAccounts) {
-        tasks.push(
+        pushSecondary(
           getJson('/api/accounts')
             .then((d) => {
               const followedId = updateAccountsState(d);
@@ -1492,7 +1622,7 @@
         );
         if (isStandaloneMode()) {
           const srcs = encodeURIComponent(getActiveSourcesList().join(','));
-          tasks.push(
+          pushSecondary(
             getJson(`/api/sessions/recent?limit=15&sources=${srcs}&account=${accParam}`)
               .then((d) => {
                 if (Array.isArray(d?.sessions)) state.recentSessions = d.sessions;
@@ -1523,8 +1653,9 @@
 
       if (inMini) {
         const srcs = encodeURIComponent(getActiveSourcesList().join(','));
+        const cid = encodeURIComponent(resolveConversationId());
         tasks.push(
-          getJson(`/api/mini-summary?account=${accParam}&sources=${srcs}`)
+          getJson(`/api/mini-summary?account=${accParam}&sources=${srcs}&conversationId=${cid}`)
             .then((d) => {
               if (d && typeof d === 'object') state.miniSummary = d;
             })
@@ -1550,12 +1681,9 @@
               state.quotaError = e.message;
             })
         );
-        if (!state.quotaEstimation.loaded && !state.quotaEstimation.loading) {
-          tasks.push(fetchQuotaEstimationSettings({ silent: true }));
-        }
       }
 
-      tasks.push(
+      pushSecondary(
         getJson('/api/accounts/switch-proposals')
           .then((d) => {
             if (d && typeof d === 'object') {
@@ -1579,7 +1707,7 @@
         (needQuota || state.settingsOpen) &&
         (manual || Date.now() - state.autoQuota.lastFetchedAt > 60000)
       ) {
-        tasks.push(
+        pushSecondary(
           getJson('/api/auto-quota/status')
             .then((d) => {
               state.autoQuota.data = d;
@@ -1591,7 +1719,7 @@
 
       if (isModuleActiveForView('model-cost') && !state.pricing.data && !state.pricing.prefetching) {
         state.pricing.prefetching = true;
-        tasks.push(
+        pushSecondary(
           getJson('/api/pricing')
             .then((d) => {
               if (!state.pricing.data) state.pricing.data = d;
@@ -1603,8 +1731,8 @@
         );
       }
 
-      if (!manual && Date.now() - state.lastHealthCheckAt > 20000) {
-        tasks.push(
+      if (isBoot || (!manual && Date.now() - state.lastHealthCheckAt > 20000)) {
+        pushSecondary(
           getJson('/api/health')
             .then((h) => {
               state.lastHealthCheckAt = Date.now();
@@ -1617,7 +1745,7 @@
       }
 
       if (manual || Date.now() - state.update.lastFetchedAt > 60000) {
-        tasks.push(
+        pushSecondary(
           getJson('/api/update/status')
             .then((d) => {
               state.update.data = d;
@@ -1632,11 +1760,16 @@
         isCardExpandedForView('request-speed') &&
         state.reqSpeed.tab === 'requests'
       ) {
-        tasks.push(fetchRequestsPage({ silent: true }));
+        pushSecondary(fetchRequestsPage({ silent: true }));
       }
 
       await Promise.all(tasks);
       state.lastUpdatedAt = Date.now();
+      if (bgTasks.length > 0) {
+        Promise.all(bgTasks).then(() => {
+          if (state.booted) renderAll(true);
+        });
+      }
     } catch (err) {
       state.globalError = err.message || t('header.refreshFailed');
     } finally {
@@ -1982,7 +2115,8 @@
                const dotHtml = it.dotColor
                  ? `<span class="acc-dot" style="background:${safeColor(it.dotColor)}"></span>`
                  : '';
-               return `<button type="button" class="req-dd-item ${sel ? 'active' : ''}" role="option" aria-selected="${sel}" data-action="${esc(pickAction)}" data-value="${esc(it.value)}"${extraAttrs}>
+               const tipAttr = it.tip ? ` data-tip="${esc(it.tip)}"` : '';
+               return `<button type="button" class="req-dd-item ${sel ? 'active' : ''}" role="option" aria-selected="${sel}" data-action="${esc(pickAction)}" data-value="${esc(it.value)}"${extraAttrs}${tipAttr}>
                  <span class="req-dd-item-main">${dotHtml}<span class="truncate">${esc(it.label)}</span></span>
                  ${sel ? checkSvg : ''}
                </button>`;
@@ -2501,7 +2635,7 @@
                 const gPct = recInfo.geminiRemByAcc.get(a.id);
                 const hrHtml =
                   gPct != null
-                    ? `<span class="acc-target-headroom">G ${Math.round(gPct)}%</span>`
+                    ? `<span class="acc-target-headroom" data-tip="Gemini 7d ${Math.round(gPct)}%">G ${Math.round(gPct)}%</span>`
                     : '';
                 const checkSvg = selected
                   ? '<svg class="icon" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>'
@@ -2651,7 +2785,137 @@
     el.classList.remove('hidden');
   }
 
+  function buildPreviewMockProposals() {
+    const now = Date.now();
+    const accs = getActiveAccountsList();
+    const targetAcc = accs[1] || accs[0] || { id: 'default', name: 'Work Pro' };
+    return {
+      notice: {
+        switchId: 99001,
+        fromAccountId: accs[0]?.id || 'default',
+        toAccountId: targetAcc.id,
+        toAccountName: targetAcc.name,
+        email: 'work.pro@gmail.com',
+        effectiveFromMs: now - 14 * 60_000,
+        timeConfidence: 'inferred_high',
+        method: 'first_turn_inference',
+        offerDesktopSync: true,
+        createdAt: now,
+      },
+      bProposal: {
+        id: 'preview_b',
+        level: 'B',
+        kind: 'email_match',
+        origin: 'auto_email',
+        confidence: 'exact',
+        fromAccountId: accs[0]?.id || 'default',
+        suggestedAccountId: targetAcc.id,
+        suggestedAccountName: targetAcc.name,
+        email: 'work.pro@gmail.com',
+        planTier: 'Google AI Pro',
+        suggestedTier: 'pro',
+        downgradedOver30m: true,
+        candidates: [
+          { kind: 'first_turn', ts: now - 48 * 60_000, hasTurns: true, label: 'first_turn_in_window' },
+          { kind: 'detect_time', ts: now, label: 'detect_time' },
+        ],
+        observedFingerprint: { 'gemini|7d': now + 5 * 86400_000, '3p|7d': now + 4 * 86400_000 },
+        observedBuckets: [
+          { pool: 'gemini', windowType: '7d', remainingPct: 84, resetAt: now + 5 * 86400_000 },
+          { pool: '3p', windowType: '7d', remainingPct: 62, resetAt: now + 4 * 86400_000 },
+        ],
+      },
+      cNewEmail: {
+        id: 'preview_c_email',
+        level: 'C',
+        kind: 'new_email',
+        origin: 'auto_email',
+        confidence: 'exact',
+        fromAccountId: accs[0]?.id || 'default',
+        suggestedAccountId: null,
+        suggestedAccountName: null,
+        email: 'ultra.team@gmail.com',
+        planTier: 'Google AI Ultra (5x)',
+        suggestedTier: 'ultra_5x',
+        candidates: [
+          { kind: 'first_turn', ts: now - 18 * 60_000, hasTurns: true, label: 'first_turn_in_window' },
+          { kind: 'detect_time', ts: now, label: 'detect_time' },
+        ],
+        observedFingerprint: { 'gemini|7d': now + 6 * 86400_000 },
+        observedBuckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 96, resetAt: now + 6 * 86400_000 }],
+      },
+      cAnomaly: {
+        id: 'preview_c_anom',
+        level: 'C',
+        kind: 'anomaly_unknown',
+        origin: 'auto_fingerprint',
+        confidence: 'medium',
+        fromAccountId: accs[0]?.id || 'default',
+        suggestedAccountId: null,
+        suggestedAccountName: null,
+        email: '',
+        planTier: '',
+        suggestedTier: 'unknown',
+        candidates: [
+          { kind: 'first_turn', ts: now - 25 * 60_000, hasTurns: true, label: 'first_turn_in_window' },
+          { kind: 'detect_time', ts: now, label: 'detect_time' },
+        ],
+        observedFingerprint: { 'gemini|7d': now + 3 * 86400_000, '3p|7d': now + 2 * 86400_000 },
+        observedBuckets: [
+          { pool: 'gemini', windowType: '7d', remainingPct: 41, resetAt: now + 3 * 86400_000 },
+          { pool: '3p', windowType: '7d', remainingPct: 18, resetAt: now + 2 * 86400_000 },
+        ],
+      },
+    };
+  }
+
   function renderSwitchBanners() {
+    if (state.query.previewBanners) {
+      const mocks = buildPreviewMockProposals();
+      state.switchProposals = {
+        ...(state.switchProposals || {}),
+        notice: mocks.notice,
+        proposal: state.previewSelectedProposal || mocks.cNewEmail,
+      };
+      renderSwitchNoticeBanner();
+      const el = dom.switchProposalBanner;
+      if (el) {
+        const renderPreviewRow = (prop, key) => {
+          const isNewEmail = prop.kind === 'new_email' && prop.email;
+          const titleText = isNewEmail
+            ? t('switchProposal.bannerTitleNewEmail', { email: prop.email })
+            : prop.suggestedAccountId
+              ? t('switchProposal.bannerTitleB', { acc: prop.suggestedAccountName || prop.suggestedAccountId })
+              : t('switchProposal.bannerTitleUnknown');
+          const confLbl =
+            prop.confidence === 'high' ? t('accounts.confHigh') : prop.confidence === 'medium' ? t('accounts.confMedium') : t('accounts.confExact');
+          const actionsHtml = isNewEmail
+            ? `<button type="button" class="btn-xs primary" data-action="preview-open-prop" data-preview-key="${key}" data-mode="create">${esc(t('switchProposal.bannerCreateBindBtn', { email: prop.email }))}</button>
+               <button type="button" class="btn-xs" data-action="preview-open-prop" data-preview-key="${key}" data-mode="bind">${esc(t('switchProposal.bannerBindExistingBtn'))}</button>`
+            : `<button type="button" class="btn-xs primary" data-action="preview-open-prop" data-preview-key="${key}" data-mode="pick">${esc(t('switchProposal.bannerReviewBtn'))}</button>`;
+          return `
+            <div class="preview-banner-item">
+              <div class="switch-banner-main">
+                <span class="pill xs warn">${esc(prop.level)}</span>
+                <span class="pill xs outline">${esc(confLbl)}</span>
+                <span class="switch-banner-text">${esc(titleText)}</span>
+                ${prop.planTier ? `<span class="pill xs accent">${esc(prop.planTier)}</span>` : ''}
+              </div>
+              <div class="switch-banner-actions">${actionsHtml}</div>
+            </div>
+          `;
+        };
+        el.innerHTML = `
+          <div class="preview-banners-stack">
+            ${renderPreviewRow(mocks.bProposal, 'bProposal')}
+            ${renderPreviewRow(mocks.cNewEmail, 'cNewEmail')}
+            ${renderPreviewRow(mocks.cAnomaly, 'cAnomaly')}
+          </div>
+        `;
+        el.classList.remove('hidden');
+      }
+      return;
+    }
     renderSwitchNoticeBanner();
     renderSwitchProposalBanner();
   }
@@ -2750,12 +3014,20 @@
               ? `→ ${Math.round(liveB.remainingPct)}%`
               : '—';
 
+      const deltaDiff = curRem != null && liveB?.remainingPct != null ? Math.round(liveB.remainingPct - curRem) : null;
+      const deltaTone = deltaDiff == null ? '' : deltaDiff > 0 ? 'ok' : deltaDiff < 0 ? 'warn' : '';
       return `
-        <div class="prop-fp-row num">
-          <span class="prop-fp-pool"><strong>${esc(poolLabel(pool))}</strong> <span class="muted-note">${esc(win)}</span></span>
-          <span class="mono">${esc(t('switchProposal.modalObservedReset'))}: ${esc(fmtTimeShort(obsReset))}</span>
-          <span class="muted-note mono">${esc(t('switchProposal.modalCurrentReset'))}: ${esc(curReset ? fmtTimeShort(curReset) : '—')}</span>
-          <span class="muted-note mono">${esc(t('switchProposal.modalRemainingDelta'))}: ${esc(deltaStr)}</span>
+        <div class="prop-fp-card num">
+          <div class="prop-fp-card-head">
+            <span class="prop-fp-pool"><strong>${esc(poolLabel(pool))}</strong> <span class="prop-fp-win mono">${esc(win)}</span></span>
+            <span class="prop-fp-delta mono ${deltaTone}">${esc(deltaStr)}</span>
+          </div>
+          <div class="prop-fp-kv-grid">
+            <span class="prop-fp-k">${esc(t('switchProposal.modalObservedReset'))}</span>
+            <span class="prop-fp-v mono">${esc(fmtTimeShort(obsReset))}</span>
+            <span class="prop-fp-k">${esc(t('switchProposal.modalCurrentReset'))}</span>
+            <span class="prop-fp-v muted mono">${esc(curReset ? fmtTimeShort(curReset) : '—')}</span>
+          </div>
         </div>
       `;
     });
@@ -3343,38 +3615,39 @@
       'quota-budget': renderQuotaBudget
     };
 
-    const cardsHtml = enabledIds
-      .map((id) => {
-        const expanded = isCardExpandedForView(id);
-        const wideClass =
-          expanded &&
-          (id === 'calendar-trends' ||
-            id === 'model-cost' ||
-            id === 'cache-observatory' ||
-            id === 'request-speed' ||
-            id === 'quota-budget')
-            ? 'span-wide'
-            : '';
-        const res = renderers[id](expanded);
-        return `
-          <section class="card ${expanded ? 'expanded' : ''} ${wideClass}" data-module="${esc(id)}">
-            <div class="card-head" data-action="toggle-card" data-module="${esc(id)}" role="button" tabindex="0" aria-expanded="${expanded}">
-              <div class="card-head-left">
-                <h2 class="card-title">${esc(t(`modules.${id}.title`))}</h2>
-                ${helpTip(t(`modules.${id}.headHelp`))}
-                ${res.badges || ''}
-              </div>
-              <div class="card-head-right">
-                <svg class="icon chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
-              </div>
+    const renderCard = (id) => {
+      const expanded = isCardExpandedForView(id);
+      const res = renderers[id](expanded);
+      return `
+        <section class="card ${expanded ? 'expanded' : ''}" data-module="${esc(id)}">
+          <div class="card-head" data-action="toggle-card" data-module="${esc(id)}" role="button" tabindex="0" aria-expanded="${expanded}">
+            <div class="card-head-left">
+              <h2 class="card-title">${esc(t(`modules.${id}.title`))}</h2>
+              ${helpTip(t(`modules.${id}.headHelp`))}
+              ${res.badges || ''}
             </div>
-            <div class="card-body">${res.body}</div>
-          </section>
-        `;
-      })
-      .join('');
+            <div class="card-head-right">
+              <svg class="icon chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+            </div>
+          </div>
+          <div class="card-body">${res.body}</div>
+        </section>
+      `;
+    };
 
-    dom.modulesGrid.innerHTML = cardsHtml;
+    if (state.widePane && enabledIds.length > 1) {
+      const leftCards = [];
+      const rightCards = [];
+      enabledIds.forEach((id, idx) => {
+        if (idx % 2 === 0) leftCards.push(renderCard(id));
+        else rightCards.push(renderCard(id));
+      });
+      dom.modulesGrid.classList.add('is-wide-cols');
+      dom.modulesGrid.innerHTML = `<div class="modules-col">${leftCards.join('')}</div><div class="modules-col">${rightCards.join('')}</div>`;
+    } else {
+      dom.modulesGrid.classList.remove('is-wide-cols');
+      dom.modulesGrid.innerHTML = enabledIds.map(renderCard).join('');
+    }
     syncPinnedObsPopover();
     syncPinnedQuotaPopover();
     syncObsScatterStripScroll();
@@ -3752,9 +4025,11 @@
   });
   if (dom.btnThemeToggle) {
     dom.btnThemeToggle.addEventListener('click', () => {
-      if (typeof window.__AGY_LENS_SET_THEME__ !== 'function') return;
-      const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-      window.__AGY_LENS_SET_THEME__(next);
+      const cur = state.uiState?.themeMode || 'auto';
+      const next = cur === 'auto' ? 'light' : cur === 'light' ? 'dark' : 'auto';
+      state.uiState = normalizeUiStatePayload({ ...state.uiState, themeMode: next });
+      applyThemeMode(next);
+      schedulePersistUiState({ themeMode: next });
     });
   }
   if (dom.btnMiniToggle) {
@@ -3871,8 +4146,30 @@
         renderMiniView();
       } else if (action === 'open-popout-modal') {
         openPopoutModal();
+      } else if (action === 'mini-toggle-rail') {
+        const curRail = Boolean(miniUiRef?.isRailLayout?.());
+        toggleMiniMode(curRail ? 'mini' : 'rail');
       } else if (action === 'mini-expand') {
         toggleMiniMode('standard');
+      } else if (action === 'mini-set-stats-scope') {
+        e.stopPropagation();
+        const rawScope = actionEl.dataset.scope;
+        const scope = rawScope === 'session' || rawScope === 'today' ? rawScope : '5h';
+        schedulePersistUiState({ miniStatsScope: scope });
+        renderMiniView();
+      } else if (action === 'mini-toggle-theme') {
+        e.stopPropagation();
+        const cur = state.uiState?.themeMode || 'auto';
+        const next = cur === 'auto' ? 'light' : cur === 'light' ? 'dark' : 'auto';
+        state.uiState = normalizeUiStatePayload({ ...state.uiState, themeMode: next });
+        applyThemeMode(next);
+        schedulePersistUiState({ themeMode: next });
+        renderMiniView();
+      } else if (action === 'set-view-mode') {
+        e.stopPropagation();
+        const rawMode = actionEl.dataset.mode;
+        const mode = rawMode === 'rail' ? 'rail' : rawMode === 'mini' ? 'mini' : 'standard';
+        toggleMiniMode(mode);
       } else if (action === 'mini-open-account-switch') {
         e.stopPropagation();
         if (typeof toggleAccountSwitchPopover === 'function') {
@@ -3932,13 +4229,32 @@
       } else if (action === 'mini-toggle-auto') {
         const checked = Boolean(tgt.checked);
         schedulePersistUiState({ autoMiniEnabled: checked });
-        if (!checked) state.narrowForcedStandard = false;
+        if (!checked) {
+          state.narrowForcedStandard = false;
+          state.autoCollapsedActive = false;
+        }
         renderAll();
       } else if (action === 'mini-set-auto-px') {
         const n = Number(tgt.value);
         const clamped = Number.isFinite(n) ? Math.max(200, Math.min(480, Math.round(n))) : 320;
         tgt.value = String(clamped);
         schedulePersistUiState({ autoMiniBelowPx: clamped });
+        renderAll();
+      } else if (action === 'mini-toggle-auto-expand') {
+        const checked = Boolean(tgt.checked);
+        schedulePersistUiState({ autoExpandEnabled: checked });
+        renderAll();
+      } else if (action === 'mini-set-expand-px') {
+        const n = Number(tgt.value);
+        const clamped = Number.isFinite(n) ? Math.max(240, Math.min(800, Math.round(n))) : 420;
+        tgt.value = String(clamped);
+        schedulePersistUiState({ autoExpandAbovePx: clamped });
+        renderAll();
+      } else if (action === 'mini-set-rail-px') {
+        const n = Number(tgt.value);
+        const clamped = Number.isFinite(n) ? Math.max(140, Math.min(260, Math.round(n))) : 210;
+        tgt.value = String(clamped);
+        schedulePersistUiState({ autoRailBelowPx: clamped });
         renderAll();
       }
     });
@@ -4367,8 +4683,17 @@
       const actionEl = e.target.closest?.('[data-action]');
       if (!actionEl) return;
       const action = actionEl.dataset.action;
-      if (isReadOnlyMode()) return;
 
+      if (action === 'preview-open-prop') {
+        const mocks = buildPreviewMockProposals();
+        const key = actionEl.dataset.previewKey || 'bProposal';
+        const picked = mocks[key] || mocks.bProposal;
+        state.previewSelectedProposal = picked;
+        state.switchProposals = { ...(state.switchProposals || {}), proposal: picked };
+        openProposalModal(actionEl.dataset.mode || '');
+        return;
+      }
+      if (isReadOnlyMode()) return;
       if (action === 'open-proposal-modal') {
         openProposalModal(actionEl.dataset.mode || '');
         return;
@@ -4381,12 +4706,17 @@
 
       if (action === 'confirm-proposal-quick') {
         const prop = state.switchProposals?.proposal;
+        if (state.query.previewBanners) {
+          openProposalModal('pick');
+          return;
+        }
         if (!prop || !prop.suggestedAccountId) {
           openProposalModal('pick');
           return;
         }
         try {
           const res = await postJson('/api/accounts/switch-proposals/confirm', {
+            proposalId: prop.id,
             accountId: prop.suggestedAccountId,
             effectiveFromMs: prop.candidates?.[0]?.ts ?? Date.now(),
             source: 'cli'
@@ -4477,6 +4807,10 @@
       }
 
       if (action === 'modal-dismiss-proposal') {
+        if (state.query.previewBanners) {
+          closeProposalModal();
+          return;
+        }
         pm.busy = true;
         renderSwitchProposalModal();
         await dismissPendingProposal();
@@ -4496,6 +4830,10 @@
     dom.switchProposalModal.addEventListener('submit', async (e) => {
       if (e.target.id !== 'switch-proposal-form') return;
       e.preventDefault();
+      if (state.query.previewBanners) {
+        closeProposalModal();
+        return;
+      }
       if (isReadOnlyMode()) return;
       const pm = state.proposalModal;
       const prop = state.switchProposals?.proposal;
@@ -4516,7 +4854,12 @@
         if (cand?.ts != null) effectiveFromMs = Math.round(Number(cand.ts));
       }
 
+      if (state.query.previewBanners) {
+        closeProposalModal();
+        return;
+      }
       const payload = {
+        proposalId: prop.id,
         effectiveFromMs,
         source: pm.source === 'all' ? 'all' : 'cli'
       };
@@ -6778,7 +7121,8 @@
 
     if (action === 'set-view-mode') {
       e.stopPropagation();
-      const mode = actionEl.dataset.mode === 'mini' ? 'mini' : 'standard';
+      const rawMode = actionEl.dataset.mode;
+      const mode = rawMode === 'rail' ? 'rail' : rawMode === 'mini' ? 'mini' : 'standard';
       toggleMiniMode(mode);
       renderSettings();
       return;
@@ -7002,7 +7346,10 @@
     if (action === 'set-auto-mini-enabled') {
       const checked = Boolean(tgt.checked);
       schedulePersistUiState({ autoMiniEnabled: checked });
-      if (!checked) state.narrowForcedStandard = false;
+      if (!checked) {
+        state.narrowForcedStandard = false;
+        state.autoCollapsedActive = false;
+      }
       renderAll();
       return;
     }
@@ -7012,6 +7359,22 @@
       const clamped = Number.isFinite(n) ? Math.max(200, Math.min(480, Math.round(n))) : 320;
       tgt.value = String(clamped);
       schedulePersistUiState({ autoMiniBelowPx: clamped });
+      renderAll();
+      return;
+    }
+
+    if (action === 'set-auto-expand-enabled') {
+      const checked = Boolean(tgt.checked);
+      schedulePersistUiState({ autoExpandEnabled: checked });
+      renderAll();
+      return;
+    }
+
+    if (action === 'set-auto-expand-px') {
+      const n = Number(tgt.value);
+      const clamped = Number.isFinite(n) ? Math.max(240, Math.min(800, Math.round(n))) : 420;
+      tgt.value = String(clamped);
+      schedulePersistUiState({ autoExpandAbovePx: clamped });
       renderAll();
       return;
     }
@@ -7955,17 +8318,43 @@
       const w = entry?.contentRect?.width || dom.app.clientWidth || window.innerWidth || 0;
       if (!w) return;
       const wasMini = isMiniModeActive();
-      state.viewportWidth = Math.round(w);
-      const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 320))));
-      if (state.viewportWidth >= threshold) {
+      const prevW = state.viewportWidth || 0;
+      const nextW = Math.round(w);
+      state.viewportWidth = nextW;
+
+      const autoCollapseOn = Boolean(state.uiState?.autoMiniEnabled ?? true);
+      const collapsePx = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 300))));
+      const autoExpandOn = Boolean(state.uiState?.autoExpandEnabled ?? true);
+      const expandPx = Math.max(collapsePx, Math.min(800, Math.round(Number(state.uiState?.autoExpandAbovePx ?? 320))));
+
+      if (nextW >= collapsePx) {
         state.narrowForcedStandard = false;
       }
+      // Shrinking across collapse threshold triggers auto-collapse to Mini
+      if (autoCollapseOn && nextW < collapsePx && !state.narrowForcedStandard && state.query.mode !== 'standard') {
+        state.autoCollapsedActive = true;
+      }
+      // Widening across expand threshold triggers auto-restore to Standard
+      if (autoExpandOn && nextW >= expandPx && state.query.mode !== 'mini' && state.query.mode !== 'rail') {
+        const crossedUp = prevW > 0 && prevW < expandPx;
+        if (state.autoCollapsedActive || (crossedUp && state.uiState?.viewMode === 'mini')) {
+          state.autoCollapsedActive = false;
+          if (state.uiState?.viewMode === 'mini' || state.uiState?.viewMode === 'rail') {
+            schedulePersistUiState({ viewMode: 'standard' });
+          }
+        }
+      }
+
       const nextMini = isMiniModeActive();
       if (state.booted && wasMini !== nextMini) {
         renderAll();
-        if (nextMini) {
+        if (nextMini && !wasMini) {
+          void refreshAll(true);
+        } else if (!nextMini && wasMini && !state.analytics) {
           void refreshAll(true);
         }
+      } else if (state.booted && nextMini && Math.abs(nextW - prevW) >= 24) {
+        renderMiniView();
       }
     });
     appResizeObserver.observe(dom.app);
@@ -7983,16 +8372,29 @@
   // 21. Bootstrap
   // =========================================================================
   async function boot() {
-    // Retry /api/config briefly so transient sidecar restart windows after self-update
-    // never fall back to DEFAULT_CONFIG ('7d') when user saved e.g. '5h'.
+    // Load config, server-side UI preferences, and accounts in a single parallel round-trip
+    // (eliminating the 4-stage serial waterfall when switching conversations).
     let lastCfgErr = null;
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
-        const cfgRes = await getJson('/api/config');
+        const [cfgRes, uiRes, accRes] = await Promise.all([
+          getJson('/api/config'),
+          getJson('/api/ui-state').catch(() => null),
+          getJson('/api/accounts').catch(() => null),
+        ]);
         normalizeConfigPayload(cfgRes);
         state.configLoaded = true;
         if (!state.userChangedRange) {
           state.rangeKey = state.config.defaultRange || '7d';
+        }
+        if (uiRes && typeof uiRes === 'object') {
+          applyRestoredUiState(uiRes);
+        } else {
+          updateThemeToggleBtn();
+        }
+        if (accRes && typeof accRes === 'object') {
+          state.accountsState = accRes;
+          reconcileSelectedAccount();
         }
         lastCfgErr = null;
         break;
@@ -8007,23 +8409,14 @@
       state.globalError = t('header.configLoadErr', { msg: lastCfgErr.message });
     }
 
-    // Restore server-side UI preferences (NEVER overriding host window.sidecar.conversationId).
-    try {
-      const uiRes = await getJson('/api/ui-state');
-      applyRestoredUiState(uiRes);
-    } catch {
-      // keep default UI state if endpoint unavailable
-    }
-
     state.viewportWidth = dom.app?.clientWidth || window.innerWidth || state.viewportWidth || 0;
     syncViewModeLayout();
 
-    // Load initial data before unveiling the grid so placeholder empty/7d frames do not flash.
-    // Retry once automatically if initial analytics/session requests caught a restart blip.
-    await refreshAll(true);
+    // Load core session/analytics/quota in parallel while non-blocking metadata loads in background.
+    await refreshAll(true, { isBoot: true });
     if ((!state.configLoaded || state.analyticsError || state.sessionError) && !state.refreshing) {
-      await new Promise((r) => setTimeout(r, 500));
-      await refreshAll(true);
+      await new Promise((r) => setTimeout(r, 400));
+      await refreshAll(true, { isBoot: true });
     }
 
     dom.loadingShell.classList.add('hidden');
@@ -8033,7 +8426,6 @@
     renderAll();
     if (state.query.openSettings) openSettings();
     resetRefreshTimer();
-    fetchUpdateStatus();
   }
 
   boot();

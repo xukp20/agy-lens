@@ -716,51 +716,53 @@ export function updateAccount(db, payload = {}, nowMs = Date.now()) {
   ensureAccountSchema(db, nowMs);
   const id = String(payload.id || '').trim();
   if (!id) throw new Error('Account id is required');
-  const existing = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
-  if (!existing) throw new Error(`Account "${id}" not found`);
-
-  const nextName =
-    payload.name !== undefined ? String(payload.name || '').trim().slice(0, 48) : existing.name;
-  if (!nextName) throw new Error('Account name cannot be empty');
-
-  const nextColor =
-    payload.color !== undefined ? normalizeAccountColor(payload.color, 0) : existing.color;
-  const nextNote =
-    payload.note !== undefined ? String(payload.note || '').trim().slice(0, 160) : existing.note;
 
   const hasEmailPatch = payload.externalEmail !== undefined || payload.external_email !== undefined;
-  const nextEmail = hasEmailPatch
-    ? normalizeExternalEmail(payload.externalEmail ?? payload.external_email)
-    : normalizeExternalEmail(existing.external_email);
   const reassignEmail = Boolean(payload.reassignEmail);
-
-  const existingTier = normalizeAccountTier(existing.tier);
-  const nextTier = payload.tier !== undefined ? normalizeAccountTier(payload.tier) : existingTier;
-  const nextTierSource =
-    payload.tierSource !== undefined || payload.tier_source !== undefined
-      ? normalizeTierSource(payload.tierSource ?? payload.tier_source)
-      : payload.tier !== undefined && nextTier !== existingTier
-        ? 'manual'
-        : normalizeTierSource(existing.tier_source);
-  let nextTierChangedAt = existing.tier_changed_at != null ? Number(existing.tier_changed_at) : null;
-  if (payload.tierChangedAt !== undefined) {
-    nextTierChangedAt = payload.tierChangedAt != null ? Math.round(Number(payload.tierChangedAt)) : null;
-  } else if (payload.tier !== undefined && nextTier !== existingTier) {
-    nextTierChangedAt = nowMs;
-  }
-
-  let nextArchivedAt = existing.archived_at;
-  if (payload.archived === true) {
-    if (id === DEFAULT_ACCOUNT_ID) {
-      throw new Error('Default account cannot be archived');
-    }
-    nextArchivedAt = existing.archived_at ?? nowMs;
-  } else if (payload.archived === false) {
-    nextArchivedAt = null;
-  }
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    const existing = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
+    if (!existing) throw new Error(`Account "${id}" not found`);
+
+    const nextName =
+      payload.name !== undefined ? String(payload.name || '').trim().slice(0, 48) : existing.name;
+    if (!nextName) throw new Error('Account name cannot be empty');
+
+    const nextColor =
+      payload.color !== undefined ? normalizeAccountColor(payload.color, 0) : existing.color;
+    const nextNote =
+      payload.note !== undefined ? String(payload.note || '').trim().slice(0, 160) : existing.note;
+
+    const nextEmail = hasEmailPatch
+      ? normalizeExternalEmail(payload.externalEmail ?? payload.external_email)
+      : normalizeExternalEmail(existing.external_email);
+
+    const existingTier = normalizeAccountTier(existing.tier);
+    const nextTier = payload.tier !== undefined ? normalizeAccountTier(payload.tier) : existingTier;
+    const nextTierSource =
+      payload.tierSource !== undefined || payload.tier_source !== undefined
+        ? normalizeTierSource(payload.tierSource ?? payload.tier_source)
+        : payload.tier !== undefined && nextTier !== existingTier
+          ? 'manual'
+          : normalizeTierSource(existing.tier_source);
+    let nextTierChangedAt = existing.tier_changed_at != null ? Number(existing.tier_changed_at) : null;
+    if (payload.tierChangedAt !== undefined) {
+      nextTierChangedAt = payload.tierChangedAt != null ? Math.round(Number(payload.tierChangedAt)) : null;
+    } else if (payload.tier !== undefined && nextTier !== existingTier) {
+      nextTierChangedAt = nowMs;
+    }
+
+    let nextArchivedAt = existing.archived_at;
+    if (payload.archived === true) {
+      if (id === DEFAULT_ACCOUNT_ID) {
+        throw new Error('Default account cannot be archived');
+      }
+      nextArchivedAt = existing.archived_at ?? nowMs;
+    } else if (payload.archived === false) {
+      nextArchivedAt = null;
+    }
+
     if (hasEmailPatch && nextEmail) {
       const conflict = db
         .prepare(
@@ -1030,8 +1032,11 @@ export function undoAccountSwitch(db, switchId, nowMs = Date.now()) {
   try {
     db.prepare('DELETE FROM account_switches WHERE id = ?').run(numId);
     if (snap?.prevAccountTier && typeof snap.prevAccountTier === 'object' && snap.prevAccountTier.accountId) {
-      const targetAcc = db.prepare('SELECT id FROM accounts WHERE id = ?').get(snap.prevAccountTier.accountId);
-      if (targetAcc) {
+      const targetAcc = db
+        .prepare('SELECT id, tier, tier_source FROM accounts WHERE id = ?')
+        .get(snap.prevAccountTier.accountId);
+      // Only roll back auto-written tier if user has not subsequently edited the tier manually
+      if (targetAcc && normalizeTierSource(targetAcc.tier_source) === 'auto_plan_tier') {
         db.prepare(
           `UPDATE accounts
            SET tier = ?, tier_source = ?, tier_changed_at = ?

@@ -113,6 +113,7 @@ export function openTelemetryCacheDb(dataDir) {
     );
     CREATE INDEX IF NOT EXISTS idx_turns_completed ON turns(completed_at_ms);
     CREATE INDEX IF NOT EXISTS idx_turns_source_completed ON turns(source, completed_at_ms);
+    CREATE INDEX IF NOT EXISTS idx_turns_conv_src_step ON turns(conversation_id, source, step_idx);
 
     CREATE TABLE IF NOT EXISTS model_enums (
       model_enum INTEGER PRIMARY KEY,
@@ -614,8 +615,37 @@ function indexSingleDb(cacheDb, entry, summariesMap, learnedEnums) {
   return { changed: true };
 }
 
-export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'] } = {}) {
+const INCREMENTAL_INDEX_COALESCE_MS = 1500;
+const indexMetaByDb = new WeakMap();
+
+function getIndexMeta(cacheDb) {
+  let meta = indexMetaByDb.get(cacheDb);
+  if (!meta) {
+    meta = { revision: 0, lastScanByKey: new Map() };
+    indexMetaByDb.set(cacheDb, meta);
+  }
+  return meta;
+}
+
+export function getDbIndexRevision(cacheDb) {
+  return getIndexMeta(cacheDb).revision;
+}
+
+export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'], force = false } = {}) {
   const t0 = Date.now();
+  const meta = getIndexMeta(cacheDb);
+  const sourcesKey = Array.isArray(sources) ? [...sources].sort().join(',') : 'cli,desktop';
+  if (!force) {
+    const prev = meta.lastScanByKey.get(sourcesKey);
+    if (prev && t0 - prev.at < INCREMENTAL_INDEX_COALESCE_MS) {
+      return {
+        scannedDbs: prev.scannedDbs,
+        changedDbs: 0,
+        elapsedMs: 0,
+        coalesced: true,
+      };
+    }
+  }
   const sourceDirs = resolveSourceDirs();
   const dbList = listConversationDbs(sourceDirs, sources);
   const summariesMap = loadSummariesMap(sourceDirs, sources);
@@ -626,6 +656,11 @@ export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'] } = 
     const res = indexSingleDb(cacheDb, entry, summariesMap, learnedEnums);
     if (res.changed) changedDbs++;
   }
+
+  if (changedDbs > 0) {
+    meta.revision += 1;
+  }
+  meta.lastScanByKey.set(sourcesKey, { at: Date.now(), scannedDbs: dbList.length });
 
   return {
     scannedDbs: dbList.length,
@@ -681,7 +716,10 @@ export function rebuildIndex(cacheDb, { sources = ['desktop', 'cli'], dataDir = 
       }
       throw err;
     }
-    return runIncrementalIndex(cacheDb, { sources });
+    const meta = getIndexMeta(cacheDb);
+    meta.revision += 1;
+    meta.lastScanByKey.clear();
+    return runIncrementalIndex(cacheDb, { sources, force: true });
   } finally {
     release();
   }
@@ -795,24 +833,32 @@ export function listRecentConversations(
   let rows;
   if (useAcc) {
     const accWhere = accFilter !== 'all' ? 'WHERE resolved_acc = ?' : '';
-    const params = accFilter !== 'all' ? [...enabledSources, accFilter, cap] : [...enabledSources, cap];
+    const params =
+      accFilter !== 'all'
+        ? [...enabledSources, ...enabledSources, accFilter, cap]
+        : [...enabledSources, ...enabledSources, cap];
     rows = cacheDb
       .prepare(
-        `WITH base AS (
+        `WITH turn_agg AS (
+           SELECT conversation_id, source,
+                  COUNT(*) AS turns,
+                  MAX(step_idx) AS max_step_idx,
+                  MIN(CASE WHEN COALESCE(completed_at_ms, created_at_ms, 0) > 0 THEN COALESCE(completed_at_ms, created_at_ms) END) AS first_turn_ms,
+                  MAX(CASE WHEN COALESCE(completed_at_ms, created_at_ms, 0) > 0 THEN COALESCE(completed_at_ms, created_at_ms) END) AS last_turn_ms
+           FROM turns
+           WHERE source IN (${placeholders})
+           GROUP BY conversation_id, source
+         ),
+         base AS (
            SELECT f.conversation_id, f.source, f.title, f.workspace,
                   MAX(f.db_mtime_ms, f.wal_mtime_ms, f.last_activity_ms) AS recent_ms,
-                  (SELECT t.canonical_model_id FROM turns t
-                   WHERE t.conversation_id = f.conversation_id AND t.source = f.source
-                   ORDER BY t.step_idx DESC LIMIT 1) AS last_model,
-                  (SELECT COUNT(*) FROM turns t
-                   WHERE t.conversation_id = f.conversation_id AND t.source = f.source) AS turns,
-                  (SELECT MIN(COALESCE(t.completed_at_ms, t.created_at_ms)) FROM turns t
-                   WHERE t.conversation_id = f.conversation_id AND t.source = f.source
-                     AND COALESCE(t.completed_at_ms, t.created_at_ms, 0) > 0) AS first_turn_ms,
-                  (SELECT MAX(COALESCE(t.completed_at_ms, t.created_at_ms)) FROM turns t
-                   WHERE t.conversation_id = f.conversation_id AND t.source = f.source
-                     AND COALESCE(t.completed_at_ms, t.created_at_ms, 0) > 0) AS last_turn_ms
+                  ta.max_step_idx,
+                  COALESCE(ta.turns, 0) AS turns,
+                  ta.first_turn_ms,
+                  ta.last_turn_ms
            FROM ${CANONICAL_INDEXED_FILES_SQL} f
+           LEFT JOIN turn_agg ta
+             ON ta.conversation_id = f.conversation_id AND ta.source = f.source
            WHERE f.source IN (${placeholders})
          ),
          attributed AS (
@@ -831,37 +877,60 @@ export function listRecentConversations(
             AND COALESCE(b.last_turn_ms, 0) > 0
             AND b.last_turn_ms >= _ai.from_ms
             AND b.last_turn_ms < _ai.to_ms
+         ),
+         top_rows AS (
+           SELECT * FROM attributed
+           ${accWhere}
+           ORDER BY recent_ms DESC
+           LIMIT ?
          )
-         SELECT * FROM attributed
-         ${accWhere}
-         ORDER BY recent_ms DESC
-         LIMIT ?`
+         SELECT tr.*,
+                t_last.canonical_model_id AS last_model
+         FROM top_rows tr
+         LEFT JOIN turns t_last
+           ON t_last.conversation_id = tr.conversation_id
+          AND t_last.step_idx = tr.max_step_idx
+         ORDER BY tr.recent_ms DESC`
       )
       .all(...params);
   } else {
     rows = cacheDb
       .prepare(
-        `SELECT f.conversation_id, f.source, f.title, f.workspace,
-                MAX(f.db_mtime_ms, f.wal_mtime_ms, f.last_activity_ms) AS recent_ms,
-                (SELECT t.canonical_model_id FROM turns t
-                 WHERE t.conversation_id = f.conversation_id AND t.source = f.source
-                 ORDER BY t.step_idx DESC LIMIT 1) AS last_model,
-                (SELECT COUNT(*) FROM turns t
-                 WHERE t.conversation_id = f.conversation_id AND t.source = f.source) AS turns,
-                (SELECT MIN(COALESCE(t.completed_at_ms, t.created_at_ms)) FROM turns t
-                 WHERE t.conversation_id = f.conversation_id AND t.source = f.source
-                   AND COALESCE(t.completed_at_ms, t.created_at_ms, 0) > 0) AS first_turn_ms,
-                (SELECT MAX(COALESCE(t.completed_at_ms, t.created_at_ms)) FROM turns t
-                 WHERE t.conversation_id = f.conversation_id AND t.source = f.source
-                   AND COALESCE(t.completed_at_ms, t.created_at_ms, 0) > 0) AS last_turn_ms,
-                'default' AS resolved_acc,
-                0 AS has_override
-         FROM ${CANONICAL_INDEXED_FILES_SQL} f
-         WHERE f.source IN (${placeholders})
-         ORDER BY recent_ms DESC
-         LIMIT ?`
+        `WITH turn_agg AS (
+           SELECT conversation_id, source,
+                  COUNT(*) AS turns,
+                  MAX(step_idx) AS max_step_idx,
+                  MIN(CASE WHEN COALESCE(completed_at_ms, created_at_ms, 0) > 0 THEN COALESCE(completed_at_ms, created_at_ms) END) AS first_turn_ms,
+                  MAX(CASE WHEN COALESCE(completed_at_ms, created_at_ms, 0) > 0 THEN COALESCE(completed_at_ms, created_at_ms) END) AS last_turn_ms
+           FROM turns
+           WHERE source IN (${placeholders})
+           GROUP BY conversation_id, source
+         ),
+         top_rows AS (
+           SELECT f.conversation_id, f.source, f.title, f.workspace,
+                  MAX(f.db_mtime_ms, f.wal_mtime_ms, f.last_activity_ms) AS recent_ms,
+                  ta.max_step_idx,
+                  COALESCE(ta.turns, 0) AS turns,
+                  ta.first_turn_ms,
+                  ta.last_turn_ms,
+                  'default' AS resolved_acc,
+                  0 AS has_override
+           FROM ${CANONICAL_INDEXED_FILES_SQL} f
+           LEFT JOIN turn_agg ta
+             ON ta.conversation_id = f.conversation_id AND ta.source = f.source
+           WHERE f.source IN (${placeholders})
+           ORDER BY recent_ms DESC
+           LIMIT ?
+         )
+         SELECT tr.*,
+                t_last.canonical_model_id AS last_model
+         FROM top_rows tr
+         LEFT JOIN turns t_last
+           ON t_last.conversation_id = tr.conversation_id
+          AND t_last.step_idx = tr.max_step_idx
+         ORDER BY tr.recent_ms DESC`
       )
-      .all(...enabledSources, cap);
+      .all(...enabledSources, ...enabledSources, cap);
   }
 
   return rows.map((r) => ({
@@ -1931,33 +2000,90 @@ function isBoundaryCutTurnPair(prev, cur) {
 export function getMiniSummary(
   cacheDb,
   pricingState,
-  { sources = ['desktop', 'cli'], accountId = 'all', nowMs = Date.now(), skipIndex = false } = {}
+  {
+    sources = ['desktop', 'cli'],
+    accountId = 'all',
+    conversationId = '',
+    nowMs = Date.now(),
+    skipIndex = false,
+  } = {}
 ) {
   const activeSources = (Array.isArray(sources) ? sources : ['desktop', 'cli']).filter(
     (s) => s === 'desktop' || s === 'cli'
   );
   const accFilter = normalizeAccountIdFilter(accountId);
+  const cleanConvId = typeof conversationId === 'string' && isValidConversationId(conversationId.trim())
+    ? conversationId.trim()
+    : '';
+
+  const makeAgg = () => ({
+    turns: 0,
+    cacheRead: 0,
+    uncachedIn: 0,
+    totalOut: 0,
+    totalIn: 0,
+    truncations: 0,
+    cost: 0,
+    ttftSum: 0,
+    ttftCnt: 0,
+    genOutSum: 0,
+    genMsSum: 0,
+  });
+
+  const pushTurn = (agg, t, prev, turnCost) => {
+    agg.turns++;
+    const cr = Math.max(0, Number(t.cache_read || 0));
+    const uc = Math.max(0, Number(t.uncached_in || 0));
+    const cc = Math.max(0, Number(t.cache_create || 0));
+    const to = Math.max(0, Number(t.total_out || 0));
+    agg.cacheRead += cr;
+    agg.uncachedIn += uc + cc;
+    agg.totalOut += to;
+    agg.totalIn += cr + uc + cc;
+    agg.cost += turnCost;
+    if (t.ttft_ms != null && Number.isFinite(Number(t.ttft_ms)) && Number(t.ttft_ms) >= 0) {
+      agg.ttftSum += Number(t.ttft_ms);
+      agg.ttftCnt++;
+    }
+    if (
+      t.gen_ms != null &&
+      Number.isFinite(Number(t.gen_ms)) &&
+      Number(t.gen_ms) > 0 &&
+      Number(t.total_out || 0) > 0
+    ) {
+      agg.genOutSum += Number(t.total_out);
+      agg.genMsSum += Number(t.gen_ms);
+    }
+    if (isBoundaryCutTurnPair(prev, t)) {
+      agg.truncations++;
+    }
+  };
+
+  const finalizeAgg = (agg) => ({
+    turns: agg.turns,
+    cacheHitRatio: agg.totalIn > 0 ? agg.cacheRead / agg.totalIn : 0,
+    truncations: agg.truncations,
+    costUsd: Math.round(agg.cost * 10000) / 10000,
+    uncachedIn: agg.uncachedIn,
+    cacheRead: agg.cacheRead,
+    totalOut: agg.totalOut,
+    avgTtftMs: agg.ttftCnt > 0 ? Math.round(agg.ttftSum / agg.ttftCnt) : null,
+    decodeTps: agg.genMsSum > 0 ? Math.round(((agg.genOutSum * 1000) / agg.genMsSum) * 10) / 10 : null,
+  });
 
   if (!skipIndex && activeSources.length > 0) {
     runIncrementalIndex(cacheDb, { sources: activeSources });
   }
 
   if (activeSources.length === 0) {
+    const empty = finalizeAgg(makeAgg());
     return {
       accountId: accFilter,
       sources: activeSources,
-      recent5h: {
-        turns: 0,
-        cacheHitRatio: 0,
-        truncations: 0,
-        costUsd: 0,
-        avgTtftMs: null,
-        decodeTps: null,
-      },
-      today: {
-        turns: 0,
-        costUsd: 0,
-      },
+      conversationId: cleanConvId,
+      recent5h: { ...empty },
+      today: { ...empty },
+      session: { ...empty },
     };
   }
 
@@ -1970,7 +2096,6 @@ export function getMiniSummary(
   const hasAcc = hasAccountSchema(cacheDb);
   const useAcc = accFilter !== 'all' && hasAcc;
   const accSql = hasAcc ? buildTurnAccountSql('t') : null;
-  const tsExpr = hasAcc ? accSql.tsExprSql : 'COALESCE(t.completed_at_ms, t.created_at_ms, 0)';
 
   let sql = `
     SELECT t.*
@@ -1989,18 +2114,8 @@ export function getMiniSummary(
 
   const rows = cacheDb.prepare(sql).all(...params);
 
-  let turns5h = 0;
-  let cacheRead5h = 0;
-  let totalIn5h = 0;
-  let truncations5h = 0;
-  let cost5h = 0;
-  let ttftSum5h = 0;
-  let ttftCnt5h = 0;
-  let genOutSum5h = 0;
-  let genMsSum5h = 0;
-
-  let turnsToday = 0;
-  let costToday = 0;
+  const agg5h = makeAgg();
+  const aggToday = makeAgg();
 
   let prevConvKey = '';
   let prevTurn = null;
@@ -2017,52 +2132,40 @@ export function getMiniSummary(
     const turnCost = cost && !cost.unpriced ? cost.costUsd : 0;
 
     if (ts >= todayStartMs && ts <= nowMs) {
-      turnsToday++;
-      costToday += turnCost;
+      pushTurn(aggToday, t, prev, turnCost);
     }
-
     if (ts >= from5hMs && ts <= nowMs) {
-      turns5h++;
-      const cr = Math.max(0, Number(t.cache_read || 0));
-      const uc = Math.max(0, Number(t.uncached_in || 0));
-      const cc = Math.max(0, Number(t.cache_create || 0));
-      cacheRead5h += cr;
-      totalIn5h += cr + uc + cc;
-      cost5h += turnCost;
+      pushTurn(agg5h, t, prev, turnCost);
+    }
+  }
 
-      if (t.ttft_ms != null && Number.isFinite(Number(t.ttft_ms)) && Number(t.ttft_ms) >= 0) {
-        ttftSum5h += Number(t.ttft_ms);
-        ttftCnt5h++;
-      }
-      if (
-        t.gen_ms != null &&
-        Number.isFinite(Number(t.gen_ms)) &&
-        Number(t.gen_ms) > 0 &&
-        Number(t.total_out || 0) > 0
-      ) {
-        genOutSum5h += Number(t.total_out);
-        genMsSum5h += Number(t.gen_ms);
-      }
-      if (isBoundaryCutTurnPair(prev, t)) {
-        truncations5h++;
-      }
+  const aggSession = makeAgg();
+  if (cleanConvId) {
+    const sessRows = cacheDb
+      .prepare(
+        `SELECT * FROM turns
+         WHERE conversation_id = ? AND source IN (${placeholders})
+         ORDER BY source ASC, step_idx ASC`
+      )
+      .all(cleanConvId, ...activeSources);
+    let prevSessSrc = '';
+    let prevSessTurn = null;
+    for (const t of sessRows) {
+      const prev = t.source === prevSessSrc ? prevSessTurn : null;
+      prevSessSrc = t.source;
+      prevSessTurn = t;
+      const cost = calculateTurnCost(t, pricingState);
+      const turnCost = cost && !cost.unpriced ? cost.costUsd : 0;
+      pushTurn(aggSession, t, prev, turnCost);
     }
   }
 
   return {
     accountId: accFilter,
     sources: activeSources,
-    recent5h: {
-      turns: turns5h,
-      cacheHitRatio: totalIn5h > 0 ? cacheRead5h / totalIn5h : 0,
-      truncations: truncations5h,
-      costUsd: Math.round(cost5h * 10000) / 10000,
-      avgTtftMs: ttftCnt5h > 0 ? Math.round(ttftSum5h / ttftCnt5h) : null,
-      decodeTps: genMsSum5h > 0 ? Math.round(((genOutSum5h * 1000) / genMsSum5h) * 10) / 10 : null,
-    },
-    today: {
-      turns: turnsToday,
-      costUsd: Math.round(costToday * 10000) / 10000,
-    },
+    conversationId: cleanConvId,
+    recent5h: finalizeAgg(agg5h),
+    today: finalizeAgg(aggToday),
+    session: finalizeAgg(aggSession),
   };
 }

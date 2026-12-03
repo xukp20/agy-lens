@@ -335,14 +335,15 @@ test('C7: hard cutoff on tierChangedAt + pricing-reset boundary + 2-cycle archiv
   assert.equal(detectArchiveRegimeShiftCutoff(noisyConsecutive).shiftedCount, 0);
 });
 
-test('C7: null-safety for free / pro_trial / ultra_20x.3p never fabricates USD', () => {
+test('C7: null-safety for free / pro_trial / unknown / custom never fabricates USD', () => {
   const nowMs = Date.parse('2026-12-03T12:00:00Z');
   for (const [tier, pool] of [
     ['free', 'gemini'],
     ['free', '3p'],
     ['pro_trial', 'gemini'],
     ['pro_trial', '3p'],
-    ['ultra_20x', '3p'],
+    ['unknown', '3p'],
+    ['custom', 'gemini'],
   ]) {
     const res = computeHierarchicalPoolEstimate({
       pool,
@@ -393,8 +394,10 @@ test('C7: legacy default mode preserves exact quota output; hierarchical mode in
     addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '5h', capturedAt: t0 + 40 * 60_000, remainingPct: 25, resetAt: reset5h }, t0 + 40 * 60_000);
 
     const nowMs = t0 + 45 * 60_000;
-    // Default legacy mode (no dataDir vs with default dataDir)
+    // Bare getQuotaStatus without dataDir defaults to legacy; with dataDir defaults to smart hierarchical fusion
     const legacyNoDir = getQuotaStatus(db, pricing, { accountId: DEFAULT_ACCOUNT_ID }, nowMs);
+    assert.equal(legacyNoDir.estimationSettings.mode, 'legacy');
+    saveQuotaEstimationSettings(dir, { mode: 'legacy' });
     const legacyWithDir = getQuotaStatus(db, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: dir }, nowMs);
     assert.equal(legacyWithDir.estimationSettings.mode, 'legacy');
 
@@ -419,10 +422,10 @@ test('C7: legacy default mode preserves exact quota output; hierarchical mode in
     assert.ok(h7d.estimation.estimatedPoolUsd > 80 && h7d.estimation.estimatedPoolUsd < 105);
     assert.equal(h7d.estimation.hierarchical.approximateAttribution, true);
     assert.ok(h5h.estimation.hierarchical.poolUsd > 15 && h5h.estimation.hierarchical.poolUsd < 40);
-    // 3p on pro has cold-start tier prior (no measured data) -> isColdStartPriorOnly = true
+    // 3p on pro has cold-start tier prior (no measured data) -> isColdStartPriorOnly = true ($5)
     const h3p7d = hierOut.summaries.find((s) => s.pool === '3p' && s.windowType === '7d');
     assert.equal(h3p7d.estimation.hierarchical.isColdStartPriorOnly, true);
-    assert.equal(h3p7d.estimation.estimatedPoolUsd, 6);
+    assert.equal(h3p7d.estimation.estimatedPoolUsd, 5);
 
     // Enable opt-in L2 cross-account pooling -> ProPeer contributes L2 with weight <= 1/0.25^2
     saveQuotaEstimationSettings(dir, { useCrossAccount: true });
@@ -748,16 +751,15 @@ test('C8 UI: i18n ZH/EN parity, CSP compliance, API wiring, attribution bar & ti
       fmt,
     });
     const renderedQuota = qUi.renderQuotaBudget(true);
-    assert.ok(renderedQuota.badges.includes('set-quota-est-mode'));
-    assert.ok(renderedQuota.body.includes('hier-attrib'));
-    assert.ok(renderedQuota.body.includes('≈'));
+    // Main Quota card & drawer stay clean (estimation mode controls live in Settings; attribution lives in `i` popover)
+    assert.equal(renderedQuota.badges.includes('set-quota-est-mode'), false);
+    assert.equal(renderedQuota.body.includes('hier-attrib'), false);
     assert.ok(renderedQuota.body.includes('quota-cold-start-pill'));
-    assert.ok(renderedQuota.body.includes('data-layer="useHistory"'));
-    assert.ok(renderedQuota.body.includes('data-layer="useCrossWindow"'));
-    assert.ok(renderedQuota.body.includes('data-layer="useCrossAccount"'));
-    assert.ok(renderedQuota.body.includes('data-layer="useTierPriors"'));
-    assert.ok(renderedQuota.body.includes('5h→7d') || renderedQuota.body.includes('5h → 7d'));
     assert.ok(renderedQuota.body.includes(lang === 'zh-CN' ? '冷启动参考' : 'Cold-start ref'));
+    const popHtml = qUi.buildQuotaDetailPopoverHtml('gemini', true);
+    assert.ok(popHtml.includes('hier-attrib'));
+    assert.ok(popHtml.includes('≈'));
+    assert.ok(popHtml.includes('5h→7d') || popHtml.includes('5h → 7d'));
 
     const settingsBody = { innerHTML: '', scrollTop: 0, querySelector: () => null };
     const sUi = createSettingsUi({

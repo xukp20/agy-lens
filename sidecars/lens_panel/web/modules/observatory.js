@@ -229,10 +229,6 @@ function createObservatoryUi(ctx) {
     const cuts = num(sum.boundaryCuts, 0);
     const hitPct = fmtPct(sum.weightedFollowUpHitRatio, 1);
 
-    const badge = misses > 0
-      ? `<span class="pill bad num">${esc(t('obs.badgeMiss', { n: misses }))}</span>`
-      : `<span class="pill ok num">${esc(t('obs.badgeOk', { pct: fmtPct(sum.weightedFollowUpHitRatio, 0) }))}</span>`;
-
     let html = `
       <div class="obs-kpi-grid">
         <div class="kpi-tile">
@@ -262,7 +258,7 @@ function createObservatoryUi(ctx) {
       html += renderCacheObservatoryExpanded(co);
     }
 
-    return { badges: badge, body: html };
+    return { badges: '', body: html };
   }
 
   function getActiveObsModelFilter(co) {

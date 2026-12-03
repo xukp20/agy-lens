@@ -371,6 +371,26 @@ test('C4 Pending Queue & pauseAnchorWrite: singleton dedup, stronger replacement
     assert.equal(p3.proposal.email, 'newuser@example.com');
     assert.equal(p3.proposal.suggestedTier, 'ultra_5x');
 
+    // P1 #5: Stale proposalId confirm must reject without mutating timeline
+    assert.throws(
+      () => resolvePendingProposal(db, dir, { decision: 'confirm', proposalId: p1.proposal.id, accountId: accB.id }, base + 6 * MIN),
+      /expired or been superseded/i
+    );
+    // P1 #4: Conflicting bindEmail must fail BEFORE writing switch (zero partial commits!)
+    const switchesBeforeErr = listAccountsState(db, base + 6 * MIN).switches.length;
+    const { account: accC } = createAccount(db, { name: 'C' }, base - 4 * DAY);
+    assert.throws(
+      () =>
+        resolvePendingProposal(
+          db,
+          dir,
+          { decision: 'confirm', proposalId: p3.proposal.id, accountId: accC.id, bindEmail: 'b@example.com' },
+          base + 6 * MIN
+        ),
+      /already bound/i
+    );
+    assert.equal(listAccountsState(db, base + 6 * MIN).switches.length, switchesBeforeErr);
+
     // 4. 24h TTL auto-expiry
     assert.ok(getPendingProposal(dir, base + 6 * MIN + PENDING_PROPOSAL_TTL_MS - 1000));
     assert.equal(getPendingProposal(dir, base + 6 * MIN + PENDING_PROPOSAL_TTL_MS + 1000), null);

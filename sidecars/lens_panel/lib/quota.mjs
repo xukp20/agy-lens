@@ -2573,7 +2573,7 @@ export function getQuotaStatus(
   const accFilter = normalizeAccountIdFilter(accountId);
   const baseEstSettings = dataDir
     ? loadQuotaEstimationSettings(dataDir)
-    : { ...DEFAULT_QUOTA_ESTIMATION_SETTINGS };
+    : { ...DEFAULT_QUOTA_ESTIMATION_SETTINGS, mode: 'legacy' };
   const resolvedEstimationSettings = estimationSettings
     ? sanitizeQuotaEstimationSettings(baseEstSettings, estimationSettings)
     : baseEstSettings;
@@ -2675,15 +2675,19 @@ export function getQuotaStatus(
             manualRatio,
           })
         );
-        linkPool5hAnd7d(byWin.get('7d'), byWin.get('5h'), {
-          rows5h,
-          rows7d,
-          cacheDb,
-          pricingState,
-          manualRatio,
-          accountId: turnAccFilter,
-          nowMs,
-        });
+        // Only apply Legacy 7d->5h linking in Legacy mode so Hierarchical fusion
+        // receives pristine independent 5h/7d L0 estimates and honors `useCrossWindow`.
+        if (resolvedEstimationSettings.mode !== 'hierarchical') {
+          linkPool5hAnd7d(byWin.get('7d'), byWin.get('5h'), {
+            rows5h,
+            rows7d,
+            cacheDb,
+            pricingState,
+            manualRatio,
+            accountId: turnAccFilter,
+            nowMs,
+          });
+        }
       }
     }
 
@@ -2736,16 +2740,108 @@ export function getQuotaStatus(
         globalResets,
         nowMs,
       });
-      computed.push({ sum7d, sum5h, hier });
+      computed.push({ sum7d, sum5h, hier, rInfo, manualRatio });
     }
     return computed;
   }
 
+  function attachHierarchicalCoupling(sum7d, sum5h, rInfo, manualRatio) {
+    if (!sum7d || !sum5h) return;
+    const est7dUsd =
+      sum7d.estimation?.estimatedPoolUsd != null && Number.isFinite(Number(sum7d.estimation.estimatedPoolUsd))
+        ? Number(sum7d.estimation.estimatedPoolUsd)
+        : null;
+    const est5hUsd =
+      sum5h.estimation?.estimatedPoolUsd != null && Number.isFinite(Number(sum5h.estimation.estimatedPoolUsd))
+        ? Number(sum5h.estimation.estimatedPoolUsd)
+        : null;
+    const independentRatio =
+      est7dUsd && est7dUsd > 0 && est5hUsd && est5hUsd > 0
+        ? Math.min(1, Math.max(0.01, Number((est5hUsd / est7dUsd).toFixed(4))))
+        : null;
+
+    const cleanManual =
+      manualRatio != null && Number.isFinite(Number(manualRatio)) && Number(manualRatio) > 0 && Number(manualRatio) <= 1
+        ? Number(manualRatio)
+        : null;
+    const obsRatio =
+      rInfo?.observedRatio != null && Number.isFinite(Number(rInfo.observedRatio)) && Number(rInfo.observedRatio) > 0
+        ? Number(rInfo.observedRatio)
+        : null;
+
+    let effectiveRatio = null;
+    let source = 'none';
+    if (cleanManual != null) {
+      effectiveRatio = cleanManual;
+      source = 'manual';
+    } else if (obsRatio != null) {
+      effectiveRatio = obsRatio;
+      source = 'observed';
+    } else if (independentRatio != null) {
+      effectiveRatio = independentRatio;
+      source = 'independent';
+    }
+
+    const derived5hPoolUsd =
+      effectiveRatio != null && est7dUsd && est7dUsd > 0
+        ? Number((est7dUsd * effectiveRatio).toFixed(2))
+        : est5hUsd != null
+          ? Number(est5hUsd.toFixed(2))
+          : null;
+
+    let limitingWindow = null;
+    const rem7dPct = sum7d.projectedRemainingPct ?? sum7d.latestAnchor?.remainingPct ?? null;
+    const rem5hPct = sum5h.projectedRemainingPct ?? sum5h.latestAnchor?.remainingPct ?? null;
+    if (rem7dPct != null && rem5hPct != null) {
+      const rem7dUsd =
+        sum7d.estimation?.impliedRemainingUsd != null
+          ? Number(sum7d.estimation.impliedRemainingUsd)
+          : est7dUsd != null
+            ? (est7dUsd * Number(rem7dPct)) / 100
+            : null;
+      const rem5hUsd =
+        sum5h.estimation?.impliedRemainingUsd != null
+          ? Number(sum5h.estimation.impliedRemainingUsd)
+          : derived5hPoolUsd != null
+            ? (derived5hPoolUsd * Number(rem5hPct)) / 100
+            : null;
+      if (rem7dUsd != null && rem5hUsd != null && Number.isFinite(rem7dUsd) && Number.isFinite(rem5hUsd)) {
+        if (rem5hUsd < rem7dUsd * 0.85) limitingWindow = '5h';
+        else if (rem7dUsd < rem5hUsd * 0.85) limitingWindow = '7d';
+        else limitingWindow = 'balanced';
+      } else if (effectiveRatio != null && effectiveRatio > 0) {
+        const rem5hIn7d = Number(rem5hPct) * effectiveRatio;
+        if (rem5hIn7d < Number(rem7dPct) * 0.85) limitingWindow = '5h';
+        else if (Number(rem7dPct) < rem5hIn7d * 0.85) limitingWindow = '7d';
+        else limitingWindow = 'balanced';
+      }
+    }
+
+    const coupling = {
+      ratio: effectiveRatio,
+      observedRatio: obsRatio,
+      independentRatio,
+      manualRatio: cleanManual,
+      source,
+      pairCount: Number(rInfo?.pairCount || 0),
+      sumDelta5hPct: Number(rInfo?.sumDelta5hPct || 0),
+      sumDelta7dPct: Number(rInfo?.sumDelta7dPct || 0),
+      confidence: rInfo?.confidence || (source === 'manual' ? 'high' : source === 'independent' ? 'medium' : 'none'),
+      hasApproximatePairs: Boolean(rInfo?.hasApproximatePairs),
+      derived5hPoolUsd,
+      used7dWeights: false,
+      limitingWindow,
+    };
+    sum7d.coupling = coupling;
+    sum5h.coupling = coupling;
+  }
+
   function applyHierarchicalToAccountResult(targetAccObj, targetRes, peerList = []) {
     const computed = computeHierarchicalForAccountResult(targetAccObj, targetRes, peerList);
-    for (const { sum7d, sum5h, hier } of computed) {
+    for (const { sum7d, sum5h, hier, rInfo, manualRatio } of computed) {
       if (sum7d) applyHierarchicalWindowSummary(sum7d, hier['7d']);
       if (sum5h) applyHierarchicalWindowSummary(sum5h, hier['5h']);
+      attachHierarchicalCoupling(sum7d, sum5h, rInfo, manualRatio);
     }
   }
 
@@ -2821,9 +2917,10 @@ export function getQuotaStatus(
       return computeHierarchicalForAccountResult(entry.account, entry.res, peers);
     });
     for (const computedList of stagedHier) {
-      for (const { sum7d, sum5h, hier } of computedList) {
+      for (const { sum7d, sum5h, hier, rInfo, manualRatio } of computedList) {
         if (sum7d) applyHierarchicalWindowSummary(sum7d, hier['7d']);
         if (sum5h) applyHierarchicalWindowSummary(sum5h, hier['5h']);
+        attachHierarchicalCoupling(sum7d, sum5h, rInfo, manualRatio);
       }
     }
   }

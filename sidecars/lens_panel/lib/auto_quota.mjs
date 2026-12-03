@@ -32,11 +32,13 @@ import { promisify } from 'node:util';
 import {
   DEFAULT_ACCOUNT_ID,
   buildTurnAccountSql,
+  findAccountByEmail,
   hasAccountSchema,
   listAccountsState,
   mapPlanTierString,
   normalizeExternalEmail,
   resolveActiveAccountAt,
+  updateAccount,
 } from './accounts.mjs';
 import { calculateTurnCost, writeJsonAtomic } from './pricing.mjs';
 import { addQuotaAnchor, getQuotaStatus } from './quota.mjs';
@@ -50,7 +52,7 @@ const PROBE_CACHE_FILENAME = 'statusline_probe_cache.json';
 const PROBE_STATE_FILENAME = 'statusline_probe_state.json';
 const PROBE_LOCK_FILENAME = 'statusline_probe.lock';
 const PROBE_CACHE_TTL_MS = 60_000;
-const PROBE_TIMEOUT_MS = 15_000;
+const PROBE_TIMEOUT_MS = 18_000;
 const PROBE_SIGKILL_GRACE_MS = 2_000;
 const PROBE_LOCK_STALE_MS = 30_000;
 const PROBE_BACKOFF_BASE_MS = 30_000;
@@ -1063,7 +1065,15 @@ function resolveTargetAccount(cacheDb, autoCfg, { email = '', atMs = Date.now() 
     return { accountId: DEFAULT_ACCOUNT_ID, matchedBy: 'single', blockedByNearSwitch: false, nearSwitch: null };
   }
 
-  // 1. Forward-compatible exact email match (if future /usage JSON exposes email & account has external_email)
+  // 1. Explicit user-fixed account binding for agy CLI takes priority over email
+  if (autoCfg.accountMode === 'fixed' && autoCfg.accountId) {
+    const exists = allAccounts.some((a) => a.id === autoCfg.accountId);
+    if (exists) {
+      return { accountId: autoCfg.accountId, matchedBy: 'fixed', blockedByNearSwitch: false, nearSwitch: null };
+    }
+  }
+
+  // 2. Forward-compatible exact email match (if future /usage JSON exposes email & account has external_email)
   if (email) {
     const cols = cacheDb.prepare('PRAGMA table_info(accounts)').all();
     if (cols.some((c) => c.name === 'external_email')) {
@@ -1078,14 +1088,6 @@ function resolveTargetAccount(cacheDb, autoCfg, { email = '', atMs = Date.now() 
       if (match?.id) {
         return { accountId: match.id, matchedBy: 'email', blockedByNearSwitch: false, nearSwitch: null };
       }
-    }
-  }
-
-  // 2. Explicit user-fixed account binding for agy CLI
-  if (autoCfg.accountMode === 'fixed' && autoCfg.accountId) {
-    const exists = allAccounts.some((a) => a.id === autoCfg.accountId);
-    if (exists) {
-      return { accountId: autoCfg.accountId, matchedBy: 'fixed', blockedByNearSwitch: false, nearSwitch: null };
     }
   }
 
@@ -1519,43 +1521,211 @@ export function createAutoQuotaManager({
       const nowMs = Date.now();
       persistState({ lastAttemptAt: nowMs, lastTrigger: trigger });
 
-      const raw = await fetchAgyUsageRaw({
-        cliPath: cfg.cliPath,
-        env,
-        platform,
-        homeDir,
-        fileExistsFn,
-        execFileFn,
-      });
-      if (!raw.ok) {
-        persistState({
-          lastStatus: 'error',
-          lastErrorCode: raw.code,
-          lastError: raw.error,
-          consecutiveFailures: Number(state.consecutiveFailures || 0) + 1,
+      const hasPtyRunner =
+        Boolean(ptyRunnerFn) ||
+        Boolean(resolvePosixHelperBinary('python3', env, fileExistsFn)) ||
+        Boolean(resolvePosixHelperBinary('script', env, fileExistsFn));
+      const usePtyPrimary =
+        cfg.provider === 'agy_cli_statusline_probe' &&
+        allowOnDemandProbe &&
+        platform !== 'win32' &&
+        hasPtyRunner;
+
+      let raw = null;
+      let parsed = null;
+      let probeEmail = '';
+      let probePlanTier = '';
+
+      if (usePtyPrimary) {
+        const probePrimary = await probeIdentityOnDemand({
+          dataDir,
+          force: trigger === 'manual',
+          reason: trigger === 'manual' ? 'manual_pty_sync' : 'pty_primary_sync',
+          cliPath: cfg.cliPath,
+          env,
+          platform,
+          homeDir,
+          fileExistsFn,
+          execFileFn,
+          ptyRunnerFn,
         });
-        return { ok: false, code: raw.code, error: raw.error };
+        if (probePrimary.ok) {
+          probeEmail = probePrimary.email || '';
+          probePlanTier = probePrimary.plan_tier || '';
+          if (Array.isArray(probePrimary.quota) && probePrimary.quota.length > 0) {
+            raw = { ok: true, cliPath: cfg.cliPath || state.detectedCliPath || '' };
+            parsed = {
+              ok: true,
+              layer: 'statusline_pty',
+              email: probeEmail,
+              buckets: probePrimary.quota,
+            };
+          }
+        }
       }
 
-      const parsed = parseAgyUsageOutput(raw.stdout, raw.stderr, nowMs);
-      if (!parsed.ok) {
-        persistState({
-          lastStatus: 'error',
-          lastErrorCode: parsed.code,
-          lastError: parsed.error,
-          consecutiveFailures: Number(state.consecutiveFailures || 0) + 1,
+      if (!parsed) {
+        raw = await fetchAgyUsageRaw({
+          cliPath: cfg.cliPath,
+          env,
+          platform,
+          homeDir,
+          fileExistsFn,
+          execFileFn,
         });
-        return { ok: false, code: parsed.code, error: parsed.error };
+        if (!raw.ok) {
+          persistState({
+            lastStatus: 'error',
+            lastErrorCode: raw.code,
+            lastError: raw.error,
+            consecutiveFailures: Number(state.consecutiveFailures || 0) + 1,
+          });
+          return { ok: false, code: raw.code, error: raw.error };
+        }
+
+        parsed = parseAgyUsageOutput(raw.stdout, raw.stderr, nowMs);
+        if (!parsed.ok) {
+          persistState({
+            lastStatus: 'error',
+            lastErrorCode: parsed.code,
+            lastError: parsed.error,
+            consecutiveFailures: Number(state.consecutiveFailures || 0) + 1,
+          });
+          return { ok: false, code: parsed.code, error: parsed.error };
+        }
       }
 
       const explicitManualAcc = trigger === 'manual' ? accountId : '';
       let detection = null;
       let detectedForceAcc = explicitManualAcc;
+      let autoBoundIdentity = null;
+
+      const accStateNow = hasAccountSchema(cacheDb) ? listAccountsState(cacheDb, nowMs) : null;
+      const targetCliId =
+        explicitManualAcc ||
+        (cfg.accountMode === 'fixed' && cfg.accountId ? cfg.accountId : accStateNow?.activeBySource?.cli || DEFAULT_ACCOUNT_ID);
+      const targetAccObj = accStateNow?.accounts?.find((a) => a.id === targetCliId) || null;
+
+      const identitySnap =
+        !probeEmail && !parsed.email ? getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs) : null;
+      let email = normalizeExternalEmail(probeEmail || parsed.email || identitySnap?.email || '');
+      let planTier = probePlanTier || identitySnap?.plan_tier || '';
+
+      // If user explicitly runs manual sync and the target account has no bound email yet,
+      // opportunistically run on-demand PTY identity probe on Linux/macOS to auto-identify & bind it.
+      if (
+        trigger === 'manual' &&
+        !usePtyPrimary &&
+        !email &&
+        targetAccObj &&
+        !targetAccObj.externalEmail &&
+        allowOnDemandProbe &&
+        platform !== 'win32' &&
+        hasPtyRunner
+      ) {
+        const probeManual = await probeIdentityOnDemand({
+          dataDir,
+          force: false,
+          reason: 'manual_identity_bind',
+          cliPath: cfg.cliPath,
+          env,
+          platform,
+          homeDir,
+          fileExistsFn,
+          execFileFn,
+          ptyRunnerFn,
+        });
+        if (probeManual.ok) {
+          email = normalizeExternalEmail(probeManual.email || '');
+          planTier = probeManual.plan_tier || planTier;
+        }
+      }
+
+      // Auto-bind unbound email & backfill tier when safe:
+      // 1) Single-account mode with unbound default account; OR
+      // 2) User explicitly triggered manual sync while on an unbound active account,
+      //    and the detected email is not yet bound to any other account.
+      if (!readOnly && hasAccountSchema(cacheDb) && email) {
+        const existingOwner = findAccountByEmail(cacheDb, email);
+        const mappedTier = mapPlanTierString(planTier);
+        if (!existingOwner && targetAccObj && !targetAccObj.externalEmail) {
+          const isSingleAcc = !accStateNow?.multiAccountActive;
+          if (isSingleAcc || trigger === 'manual') {
+            const shouldSetTier = mappedTier !== 'unknown' && (!targetAccObj.tier || targetAccObj.tier === 'unknown');
+            try {
+              updateAccount(
+                cacheDb,
+                {
+                  id: targetAccObj.id,
+                  externalEmail: email,
+                  ...(shouldSetTier ? { tier: mappedTier, tierSource: 'auto_plan_tier' } : {}),
+                },
+                nowMs
+              );
+              autoBoundIdentity = {
+                accountId: targetAccObj.id,
+                accountName: targetAccObj.name,
+                email,
+                tier: shouldSetTier ? mappedTier : targetAccObj.tier,
+              };
+            } catch {
+              // ignore duplicate/constraint race
+            }
+          }
+        } else if (
+          existingOwner &&
+          mappedTier !== 'unknown' &&
+          (!existingOwner.tier || existingOwner.tier === 'unknown')
+        ) {
+          try {
+            updateAccount(
+              cacheDb,
+              { id: existingOwner.id, tier: mappedTier, tierSource: 'auto_plan_tier' },
+              nowMs
+            );
+          } catch {
+            // ignore
+          }
+        }
+      }
 
       if (!explicitManualAcc && cfg.accountMode !== 'fixed') {
-        const identitySnap = !parsed.email ? getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs) : null;
-        let email = parsed.email || identitySnap?.email || '';
-        let planTier = identitySnap?.plan_tier || '';
+        const emailFromLiveFetch = Boolean(probeEmail || parsed.email);
+        // P1 #1 guard: when identity came only from a cached/bridge snapshot (not the live usage fetch),
+        // evaluate fresh quota buckets via S2 FIRST so a stale cached A email cannot hide a fresh switch to B!
+        if (!emailFromLiveFetch && email) {
+          const s2Check = evaluateAccountSwitchDetection(cacheDb, pricingState, {
+            dataDir,
+            buckets: parsed.buckets,
+            email: '',
+            planTier: '',
+            readOnly: true,
+            nowMs,
+          });
+          if (s2Check.shouldProbeIdentity) {
+            // Contradiction between fresh buckets and cached identity: drop stale email and force fresh PTY probe!
+            email = '';
+            planTier = '';
+            if (allowOnDemandProbe && platform !== 'win32' && hasPtyRunner) {
+              const freshProbe = await probeIdentityOnDemand({
+                dataDir,
+                force: true,
+                reason: s2Check.action === 'idle_uncertain' ? 'idle_uncertain' : 's2_cache_contradiction',
+                cliPath: cfg.cliPath,
+                env,
+                platform,
+                homeDir,
+                fileExistsFn,
+                execFileFn,
+                ptyRunnerFn,
+              });
+              if (freshProbe.ok && (freshProbe.email || freshProbe.plan_tier)) {
+                email = normalizeExternalEmail(freshProbe.email || '');
+                planTier = freshProbe.plan_tier || '';
+              }
+            }
+          }
+        }
 
         detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
           dataDir,
@@ -1565,11 +1735,6 @@ export function createAutoQuotaManager({
           readOnly,
           nowMs,
         });
-
-        const hasPtyRunner =
-          Boolean(ptyRunnerFn) ||
-          Boolean(resolvePosixHelperBinary('python3', env, fileExistsFn)) ||
-          Boolean(resolvePosixHelperBinary('script', env, fileExistsFn));
 
         if (detection.shouldProbeIdentity && !email && allowOnDemandProbe && platform !== 'win32' && hasPtyRunner) {
           const probeRes = await probeIdentityOnDemand({
@@ -1584,7 +1749,7 @@ export function createAutoQuotaManager({
             ptyRunnerFn,
           });
           if (probeRes.ok && (probeRes.email || probeRes.plan_tier)) {
-            email = probeRes.email || '';
+            email = normalizeExternalEmail(probeRes.email || '');
             planTier = probeRes.plan_tier || '';
             detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
               dataDir,
@@ -1680,6 +1845,7 @@ export function createAutoQuotaManager({
         skipped: applied.skipped,
         summary,
         syncedAt: nowMs,
+        ...(autoBoundIdentity ? { autoBoundIdentity } : {}),
         ...(detection ? { detection, switchNotice: detection.notice || null } : {}),
       };
     })();
@@ -2109,16 +2275,33 @@ async function runPosixPtyStatusline({
 
     if (pythonBin) {
       const pyScript = [
-        'import os, pty, select, subprocess, sys, time',
+        'import json, os, pty, select, subprocess, sys, time',
         'out_file = sys.argv[1]',
         'cmd = sys.argv[2:]',
         'master, slave = pty.openpty()',
         'proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)',
         'os.close(slave)',
-        'deadline = time.monotonic() + float(os.environ.get("AGY_PROBE_TIMEOUT_S", "14.5"))',
+        'deadline = time.monotonic() + float(os.environ.get("AGY_PROBE_TIMEOUT_S", "17.5"))',
+        'partial_since = None',
         'while time.monotonic() < deadline:',
         '  if os.path.exists(out_file) and os.path.getsize(out_file) > 2:',
-        '    break',
+        '    try:',
+        '      with open(out_file, "r", encoding="utf-8", errors="ignore") as f:',
+        '        d = json.load(f)',
+        '      if isinstance(d, dict):',
+        '        has_email = isinstance(d.get("email"), str) and "@" in d.get("email", "")',
+        '        q = d.get("quota") or d.get("groups") or d.get("buckets")',
+        '        has_quota = bool(q) and (isinstance(q, dict) and len(q) > 0 or isinstance(q, list) and len(q) > 0)',
+        '        has_tier = bool(d.get("plan_tier") or d.get("planTier"))',
+        '        if has_email and has_quota:',
+        '          break',
+        '        if has_email or has_quota or has_tier:',
+        '          if partial_since is None:',
+        '            partial_since = time.monotonic()',
+        '          elif time.monotonic() - partial_since >= 8.5:',
+        '            break',
+        '    except Exception:',
+        '      pass',
         '  if proc.poll() is not None:',
         '    break',
         '  r, _, _ = select.select([master], [], [], 0.08)',
@@ -2184,13 +2367,31 @@ async function runPosixPtyStatusline({
     };
 
     const deadlineAt = Date.now() + timeoutMs;
+    let partialSinceMs = 0;
+    let bestPartialRaw = '';
     while (Date.now() < deadlineAt) {
       if (existsSync(outFile)) {
         try {
           const text = readFileSync(outFile, 'utf8').trim();
-          if (text && extractJsonObject(text)) {
-            capturedRaw = text;
-            break;
+          const obj = text ? extractJsonObject(text) : null;
+          if (obj) {
+            const hasEmail = Boolean(extractEmailFromObject(obj) || (typeof obj.email === 'string' && EMAIL_RE.test(obj.email.trim())));
+            const q = obj.quota || obj.groups || obj.buckets;
+            const hasQuota = Boolean(q && ((Array.isArray(q) && q.length > 0) || (typeof q === 'object' && Object.keys(q).length > 0)));
+            const hasTier = Boolean(obj.plan_tier || obj.planTier);
+            if (hasEmail && hasQuota) {
+              capturedRaw = text;
+              break;
+            }
+            if (hasEmail || hasQuota || hasTier) {
+              bestPartialRaw = text;
+              if (!partialSinceMs) {
+                partialSinceMs = Date.now();
+              } else if (Date.now() - partialSinceMs >= 8500) {
+                capturedRaw = text;
+                break;
+              }
+            }
           }
         } catch {
           // Wait for complete atomic write
@@ -2198,6 +2399,9 @@ async function runPosixPtyStatusline({
       }
       if (exited) break;
       await new Promise((r) => setTimeout(r, 80));
+    }
+    if (!capturedRaw && bestPartialRaw) {
+      capturedRaw = bestPartialRaw;
     }
 
     if (!capturedRaw && Date.now() >= deadlineAt) {

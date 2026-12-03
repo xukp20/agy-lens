@@ -253,7 +253,7 @@ export function evaluateStep1(
   // S1: Authoritative Email
   if (cleanEmail) {
     const matched = findAccountByEmail(db, cleanEmail);
-    if (matched) {
+    if (matched && matched.archivedAt == null) {
       if (matched.id === activeAccountId) {
         return {
           kind: 'same_account',
@@ -324,14 +324,14 @@ export function evaluateStep1(
     activeSummaryMap.set(`${s.pool}|${s.windowType}`, s);
   }
 
-  // IDLE_UNCERTAIN guard: unexpired active account receives idle-full reading(s)
+  // IDLE_UNCERTAIN guard: unexpired active account receives idle-full reading(s) (all-idle OR partially idle)
+  const hasIdleContradiction = idleBuckets.some((ib) => {
+    const s = activeSummaryMap.get(`${ib.pool}|${ib.windowType}`);
+    const rem = Number(s?.latestAnchor?.remainingPct ?? 100);
+    return Boolean(s && !s.cycleExpired && s.cycleResetAt != null && s.cycleResetAt > nowMs + tolMs && rem < 99.995);
+  });
   if (nonIdleBuckets.length === 0 && idleBuckets.length > 0) {
-    const hasUnexpiredActive = idleBuckets.some((ib) => {
-      const s = activeSummaryMap.get(`${ib.pool}|${ib.windowType}`);
-      const rem = Number(s?.latestAnchor?.remainingPct ?? 100);
-      return Boolean(s && !s.cycleExpired && s.cycleResetAt != null && s.cycleResetAt > nowMs + tolMs && rem < 99.995);
-    });
-    if (hasUnexpiredActive) {
+    if (hasIdleContradiction) {
       return {
         kind: 'idle_uncertain',
         origin: null,
@@ -373,6 +373,22 @@ export function evaluateStep1(
         break;
       }
     }
+  }
+
+  if (!jumpDetected && !wasIdleUncertain && hasIdleContradiction) {
+    return {
+      kind: 'idle_uncertain',
+      origin: null,
+      confidence: null,
+      targetAccountId: activeAccountId,
+      targetAccount: activeAcc,
+      email: '',
+      planTier,
+      tolMs,
+      nonIdleBuckets,
+      shouldProbeIdentity: true,
+      nextDetectorState: { state: 'IDLE_UNCERTAIN', sinceMs: nowMs, prevAccountId: activeAccountId },
+    };
   }
 
   if (!jumpDetected && !wasIdleUncertain) {
@@ -610,7 +626,23 @@ export function evaluateStep2(
     if (spendUsd <= 0 && totalTokens <= 0) continue;
 
     const backdateMs = tDetect - turnKTs;
-    if (backdateMs <= MAX_AUTO_BACKDATE_MS) {
+    // P1 #3 guard: auto-inferred switch time must strictly follow the latest recorded CLI/all switch
+    let latestCliSwitchMs = 0;
+    try {
+      const swRow = db
+        .prepare(
+          `SELECT MAX(effective_from_ms) AS max_sw
+           FROM account_switches
+           WHERE (source = 'cli' OR source = 'all') AND effective_from_ms <= ?`
+        )
+        .get(tDetect);
+      latestCliSwitchMs = Number(swRow?.max_sw || 0);
+    } catch {
+      latestCliSwitchMs = 0;
+    }
+    const crossesExistingSwitch = latestCliSwitchMs > 0 && turnKTs <= latestCliSwitchMs;
+
+    if (backdateMs <= MAX_AUTO_BACKDATE_MS && !crossesExistingSwitch) {
       return {
         tSwitch: turnKTs,
         tLo,
@@ -868,8 +900,8 @@ export function evaluateAccountSwitchDetection(
       (existingPending.email || '') === (step1.email || '') &&
       (existingPending.suggestedAccountId || null) === (step1.targetAccountId || null);
 
-    // Avoid duplicate spam if identical fingerprint/identity and signal is not strictly stronger
-    if (rank <= oldRank && sameFp && sameIdentity) {
+    // Avoid duplicate spam AND never weaken a higher-rank pending proposal on the same fingerprint
+    if (rank <= oldRank && (sameFp || (sameIdentity && Object.keys(fpNow).length === 0))) {
       saveDetectorState(dataDir, {
         ...prevDetState,
         ...step1.nextDetectorState,
@@ -954,6 +986,11 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
   ensureAccountSchema(db, nowMs);
   const proposal = getPendingProposal(dataDir, nowMs);
   const decision = String(action.decision || '').trim().toLowerCase();
+  const reqProposalId = action.proposalId ? String(action.proposalId).trim() : '';
+
+  if (reqProposalId && (!proposal || proposal.id !== reqProposalId)) {
+    throw new Error('Pending switch proposal has expired or been superseded; please refresh.');
+  }
 
   if (decision === 'dismiss') {
     clearPendingProposal(dataDir);
@@ -1010,6 +1047,15 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
   const source = action.source === 'all' || action.source === 'desktop' ? action.source : 'cli';
 
   const emailToBind = normalizeExternalEmail(action.bindEmail ?? proposal?.email);
+  // Pre-validate email binding BEFORE committing the switch so a conflict never leaves a half-committed switch!
+  if (emailToBind && !targetAcc.externalEmail) {
+    const emailOwner = findAccountByEmail(db, emailToBind);
+    if (emailOwner && emailOwner.id !== targetAccountId) {
+      throw new Error(
+        `Email "${emailToBind}" is already bound to account "${emailOwner.name}" (${emailOwner.id})`
+      );
+    }
+  }
   const tierToApply =
     proposal?.suggestedTier && proposal.suggestedTier !== 'unknown' && targetAcc.tier === 'unknown'
       ? proposal.suggestedTier

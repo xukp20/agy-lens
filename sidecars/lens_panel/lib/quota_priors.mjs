@@ -599,6 +599,37 @@ async function readResponseTextBounded(res, maxBytes = MAX_REMOTE_BYTES) {
       throw err;
     }
   }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.from(value);
+        total += buf.byteLength;
+        if (total >= maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore cancel error
+          }
+          const err = new Error(`Remote payload exceeds strict <${maxBytes} byte limit`);
+          err.code = 'payload_too_large';
+          throw err;
+        }
+        chunks.push(buf);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+    return Buffer.concat(chunks).toString('utf-8');
+  }
   let text;
   if (typeof res.arrayBuffer === 'function') {
     const buf = Buffer.from(await res.arrayBuffer());

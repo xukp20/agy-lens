@@ -18,7 +18,7 @@ import { getTierPriorFor } from './quota_priors.mjs';
 
 export const QUOTA_ESTIMATION_SETTINGS_FILENAME = 'quota_estimation_settings.json';
 export const DEFAULT_QUOTA_ESTIMATION_SETTINGS = {
-  mode: 'legacy',
+  mode: 'hierarchical',
   useHistory: true,
   useCrossWindow: true,
   useCrossAccount: false,
@@ -58,7 +58,7 @@ export function sanitizeQuotaEstimationSettings(baseSettings, patchSettings) {
   const p = patchSettings && typeof patchSettings === 'object' ? patchSettings : {};
   const rawMode = typeof p.mode === 'string' ? p.mode.trim().toLowerCase() : b.mode;
   return {
-    mode: rawMode === 'hierarchical' ? 'hierarchical' : 'legacy',
+    mode: rawMode === 'legacy' ? 'legacy' : 'hierarchical',
     useHistory: typeof p.useHistory === 'boolean' ? p.useHistory : Boolean(b.useHistory),
     useCrossWindow: typeof p.useCrossWindow === 'boolean' ? p.useCrossWindow : Boolean(b.useCrossWindow),
     useCrossAccount: typeof p.useCrossAccount === 'boolean' ? p.useCrossAccount : Boolean(b.useCrossAccount),
@@ -450,8 +450,9 @@ export function fuseRatioEstimate({
   const validPairItems = [];
   for (const p of pairs) {
     if (!p || !(p.ratio > 0)) continue;
+    const startTs = Number(p.startAt ?? p.endAt ?? nowMs);
     const ts = Number(p.endAt ?? p.startAt ?? nowMs);
-    if (ts < cutoffMs) continue;
+    if (startTs < cutoffMs || ts < cutoffMs) continue;
     const ageMs = Math.max(0, nowMs - ts);
     const decay = Math.pow(2, -ageMs / HIERARCHY_CONSTANTS.HALF_LIFE_RATIO_MS);
     const se = clamp(
@@ -517,7 +518,10 @@ function buildLocalWindowEstimate(
 ) {
   const layers = [];
 
-  const l0 = extractL0FromSummary(summary);
+  const rawL0 = extractL0FromSummary(summary);
+  // Suppress pre-cutoff L0 evidence (e.g. anchors captured before a tier upgrade)
+  const latestCapMs = Number(summary?.latestAnchor?.capturedAt ?? summary?.latestAnchor?.captured_at ?? 0);
+  const l0 = rawL0 && !(cutoffMs > 0 && latestCapMs > 0 && latestCapMs < cutoffMs) ? rawL0 : null;
   if (l0) {
     layers.push({
       layer: 'L0',

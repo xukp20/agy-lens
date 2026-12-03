@@ -97,12 +97,23 @@ try {
   // never crash primary sidecar if optional companion port fails to bind
 }
 
-const shutdownSidecar = () => {
-  runtime.close();
-  process.exit(0);
+const shutdownSidecar = (signal) => {
+  try {
+    runtime.close();
+  } catch {
+    // ignore cleanup errors during signal shutdown
+  }
+  // Re-raise the original signal instead of process.exit(0): Antigravity's sidecar
+  // supervisor treats exit code 0 as an intentional stop (no respawn, causing 502),
+  // whereas signal termination triggers clean auto-respawn while still flushing state.
+  try {
+    process.kill(process.pid, signal);
+  } catch {
+    process.exit(1);
+  }
 };
-process.once('SIGINT', shutdownSidecar);
-process.once('SIGTERM', shutdownSidecar);
+process.once('SIGINT', () => shutdownSidecar('SIGINT'));
+process.once('SIGTERM', () => shutdownSidecar('SIGTERM'));
 
 // Mark any recently applied update as healthy after 10 seconds of stable operation.
 const healthTimer = setTimeout(() => {

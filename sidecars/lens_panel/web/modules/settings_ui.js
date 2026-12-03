@@ -230,12 +230,27 @@ function createSettingsUi(ctx) {
           <div class="set-mod-row">
             <div class="set-mod-meta">
               <span class="set-mod-name">${esc(t('mini.autoCollapseLabel'))}</span>
-              <span class="set-mod-desc">${esc(t('mini.autoCollapsePx'))} ${Math.max(200, Math.min(480, Math.round(num(state.uiState?.autoMiniBelowPx, 320))))}px</span>
             </div>
-            <div style="display:flex;align-items:center;gap:6px">
-              <input class="mini-px-input num" type="number" min="200" max="480" step="10" value="${Math.max(200, Math.min(480, Math.round(num(state.uiState?.autoMiniBelowPx, 320))))}" data-action="set-auto-mini-px" ${ro || !(state.uiState?.autoMiniEnabled ?? true) ? 'disabled' : ''}>
+            <div class="mini-auto-ctrl">
+              <span class="muted-note">&lt;</span>
+              <input class="mini-px-input num" type="number" min="200" max="480" step="10" value="${Math.max(200, Math.min(480, Math.round(num(state.uiState?.autoMiniBelowPx, 300))))}" data-action="set-auto-mini-px" ${ro || !(state.uiState?.autoMiniEnabled ?? true) ? 'disabled' : ''}>
+              <span class="muted-note">px</span>
               <label class="switch">
                 <input type="checkbox" data-action="set-auto-mini-enabled" ${(state.uiState?.autoMiniEnabled ?? true) ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">${esc(t('mini.autoExpandLabel'))}</span>
+            </div>
+            <div class="mini-auto-ctrl">
+              <span class="muted-note">≥</span>
+              <input class="mini-px-input num" type="number" min="240" max="800" step="10" value="${Math.max(240, Math.min(800, Math.round(num(state.uiState?.autoExpandAbovePx, 320))))}" data-action="set-auto-expand-px" ${ro || !(state.uiState?.autoExpandEnabled ?? true) ? 'disabled' : ''}>
+              <span class="muted-note">px</span>
+              <label class="switch">
+                <input type="checkbox" data-action="set-auto-expand-enabled" ${(state.uiState?.autoExpandEnabled ?? true) ? 'checked' : ''} ${ro ? 'disabled' : ''}>
                 <span class="switch-track"></span>
               </label>
             </div>
@@ -638,15 +653,21 @@ function createSettingsUi(ctx) {
         const mergeLbl = isMerging ? t('common.cancel') : t('accounts.mergeBtn');
         const tierLabel = getAccountTierLabel(a.tier);
         const tierTone = getAccountTierTone(a.tier);
-        const tierTip = a.tierSource === 'auto_plan_tier' ? ` title="${esc(t('accounts.autoPlanTierTip'))}"` : '';
+        const hasKnownTier = Boolean(a.tier && a.tier !== 'unknown');
+        const tierTip = a.tierSource === 'auto_plan_tier' ? ` data-tip="${esc(t('accounts.autoPlanTierTip'))}"` : '';
+        const nameTipParts = [a.name];
+        if (a.externalEmail) nameTipParts.push(a.externalEmail);
+        if (hasKnownTier) nameTipParts.push(tierLabel);
+        if (a.note) nameTipParts.push(a.note);
+        const nameTip = nameTipParts.join('\n');
         return `
           <div class="acc-list-row">
             <div class="acc-list-top">
               <div class="acc-list-name">
                 <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
-                <span class="acc-list-title truncate" title="${esc(a.name)}">${esc(a.name)}</span>
-                <span class="pill xs ${tierTone} acc-tier-badge"${tierTip}>${esc(tierLabel)}</span>
-                ${a.isDefault ? `<span class="pill xs outline">${esc(t('accounts.defaultTag'))}</span>` : ''}
+                <span class="acc-list-title truncate" data-tip="${esc(nameTip)}" data-tip-anchor="1">${esc(a.name)}</span>
+                ${a.isDefault ? `<span class="pill xs outline acc-default-pill">${esc(t('accounts.defaultTag'))}</span>` : ''}
+                ${hasKnownTier ? `<span class="pill xs ${tierTone} acc-tier-badge"${tierTip}>${esc(tierLabel)}</span>` : ''}
                 ${isArchived ? `<span class="pill xs warn">${esc(t('accounts.archivedTag'))}</span>` : ''}
               </div>
               ${miniQuotaHtml}
@@ -661,11 +682,8 @@ function createSettingsUi(ctx) {
               </div>
             </div>
             ${
-              a.externalEmail || a.note
-                ? `<div class="acc-submeta-row">
-                     ${a.externalEmail ? `<span class="acc-email-line mono truncate" title="${esc(a.externalEmail)}">${esc(a.externalEmail)}</span>` : ''}
-                     ${a.note ? `<span class="muted-note truncate" style="font-size:10.5px">${esc(a.note)}</span>` : ''}
-                   </div>`
+              a.note
+                ? `<div class="acc-submeta-row"><span class="muted-note truncate" style="font-size:10px">${esc(a.note)}</span></div>`
                 : ''
             }
             ${editBoxHtml}
@@ -728,13 +746,15 @@ function createSettingsUi(ctx) {
                             <div class="acc-switch-info">
                               <div class="acc-switch-top num">
                                 <span class="acc-dot" style="background:${safeColor(acc?.color)}"></span>
-                                <strong>${esc(getAccountDisplayName(sw.accountId))}</strong>
-                                <span class="pill xs outline">${srcLbl}</span>
-                                <span class="pill xs ${origin === 'manual' ? 'outline' : 'accent'} acc-origin-pill">${esc(originLbl)}</span>
-                                <span class="pill xs ${confTone} acc-conf-pill">${esc(confLbl)}</span>
-                                <span class="muted-note mono">${esc(fmtTimeShort(sw.effectiveFromMs))}</span>
+                                <strong class="acc-switch-acc truncate">${esc(getAccountDisplayName(sw.accountId))}</strong>
+                                <span class="acc-switch-tags">
+                                  <span class="pill xs outline">${srcLbl}</span>
+                                  <span class="pill xs ${origin === 'manual' ? 'outline' : 'accent'} acc-origin-pill">${esc(originLbl)}</span>
+                                  ${origin !== 'manual' ? `<span class="pill xs ${confTone} acc-conf-pill">${esc(confLbl)}</span>` : ''}
+                                </span>
+                                <span class="acc-switch-time mono">${esc(fmtTimeShort(sw.effectiveFromMs))}</span>
                               </div>
-                              ${sw.note ? `<div class="muted-note truncate" style="font-size:10.5px">${esc(sw.note)}</div>` : ''}
+                              ${sw.note ? `<div class="muted-note truncate" style="font-size:10px">${esc(sw.note)}</div>` : ''}
                             </div>
                             ${
                               isAutoSwitch
@@ -955,6 +975,9 @@ function createSettingsUi(ctx) {
           } else {
             aq.msg = n > 0 ? t('autoQuota.syncOkInserted', { n }) : t('autoQuota.syncOkUnchanged');
           }
+          if (sr.autoBoundIdentity?.email) {
+            aq.msg = `${aq.msg} · ${t('autoQuota.autoBoundEmailMsg', { email: sr.autoBoundIdentity.email })}`;
+          }
           aq.msgTone = 'ok';
         }
       } else {
@@ -981,11 +1004,14 @@ function createSettingsUi(ctx) {
     const st = aq.data;
     const ro = isReadOnlyMode();
 
+    const ICO_GEAR =
+      '<svg class="icon" width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>';
+
     if (!cfg.enabled) {
       return `
         <div class="aq-quota-bar muted" data-stop-card>
           <span class="muted-note" style="font-size:11px">${esc(t('autoQuota.quotaBarOff'))}</span>
-          <button type="button" class="aq-link-btn" data-action="open-settings-auto-quota">${esc(t('autoQuota.quotaBarGoSettings'))}</button>
+          <button type="button" class="icon-btn aq-settings-icon-btn" data-action="open-settings-auto-quota" title="${esc(t('autoQuota.quotaBarGoSettings'))}" aria-label="${esc(t('autoQuota.quotaBarGoSettings'))}">${ICO_GEAR}</button>
         </div>
       `;
     }
@@ -1039,7 +1065,7 @@ function createSettingsUi(ctx) {
 
     const statusBadge = hasCliErr
       ? `<button type="button" class="pill warn aq-pill-btn" data-action="open-settings-auto-quota" title="${esc(warnLabel)}">⚠ ${esc(t('autoQuota.quotaBarWarn'))}</button>`
-      : `<span class="aq-status-pill" title="${esc(tipStr)}"><span class="aq-dot ok"></span><span>${esc(t('autoQuota.quotaBarOn', { h: hrs }))}</span>${targetChipHtml}${targetLastSyncAt ? `<span class="muted-note num">· ${esc(lastStr)}</span>` : ''}</span>`;
+      : `<span class="aq-status-pill" title="${esc(tipStr)}"><span class="aq-dot ok"></span><span class="aq-interval-txt">${esc(`${hrs}h`)}</span>${targetChipHtml}${targetLastSyncAt ? `<span class="muted-note num aq-last-txt">· ${esc(lastStr)}</span>` : ''}</span>`;
 
     const syncBtnTitle =
       multiAcc && targetAccName ? ` title="${esc(t('autoQuota.syncNowTargetTip', { acc: targetAccName }))}"` : '';
@@ -1048,9 +1074,9 @@ function createSettingsUi(ctx) {
       <div class="aq-quota-bar-wrap" data-stop-card>
         <div class="aq-quota-bar">
           ${statusBadge}
-          <div style="display:flex;align-items:center;gap:6px;flex:none">
+          <div style="display:flex;align-items:center;gap:4px;flex:none">
             <button type="button" class="btn-sm" data-action="sync-auto-quota-now"${syncBtnTitle} ${aq.syncing || ro ? 'disabled' : ''}>${esc(aq.syncing ? t('autoQuota.syncingBtn') : t('autoQuota.syncNowBtn'))}</button>
-            <button type="button" class="aq-link-btn" data-action="open-settings-auto-quota">${esc(t('autoQuota.quotaBarGoSettings'))}</button>
+            <button type="button" class="icon-btn aq-settings-icon-btn" data-action="open-settings-auto-quota" title="${esc(t('autoQuota.quotaBarGoSettings'))}" aria-label="${esc(t('autoQuota.quotaBarGoSettings'))}">${ICO_GEAR}</button>
           </div>
         </div>
         ${aq.msg ? `<div class="muted-note" style="font-size:10.5px;color:${aq.msgTone === 'bad' ? 'var(--bad)' : aq.msgTone === 'warn' ? 'var(--warn)' : 'var(--ok)'}">${esc(aq.msg)}</div>` : ''}
@@ -1167,19 +1193,33 @@ function createSettingsUi(ctx) {
     };
 
     const providerList = Array.isArray(aq.providersData?.providers) ? aq.providersData.providers : [];
+    const buildProviderTip = (p) => {
+      if (!p) return '';
+      const locBase = `autoQuota.providers.${p.id}`;
+      const descText = t(`${locBase}.desc`) !== `${locBase}.desc` ? t(`${locBase}.desc`) : p.description || '';
+      const riskText = t(`${locBase}.risk`) !== `${locBase}.risk` ? t(`${locBase}.risk`) : p.riskNotice || '';
+      const ps = p.platformSupport || {};
+      const plats = [ps.linux && 'Linux', ps.darwin && 'macOS', ps.win32 && 'Windows'].filter(Boolean).join(' / ');
+      return [descText, riskText, plats ? `${t('autoQuota.platformSupportLabel')}: ${plats}` : ''].filter(Boolean).join('\n');
+    };
     const providerItems =
       providerList.length > 0
         ? providerList
             .filter((p) => p.id === 'agy_cli_usage' || p.available !== false)
             .map((p) => ({
               value: p.id === 'agy_cli_usage' ? 'agy_cli' : p.id,
-              label: t(`autoQuota.providers.${p.id}.name`) !== `autoQuota.providers.${p.id}.name` ? t(`autoQuota.providers.${p.id}.name`) : p.name
+              label: t(`autoQuota.providers.${p.id}.name`) !== `autoQuota.providers.${p.id}.name` ? t(`autoQuota.providers.${p.id}.name`) : p.name,
+              tip: buildProviderTip(p),
             }))
         : [{ value: 'agy_cli', label: t('autoQuota.providerAgyCli') }];
     const curProviderVal =
       cfg.provider === 'agy_cli_usage' ? 'agy_cli' : cfg.provider || 'agy_cli';
     const curProviderItem =
       providerItems.find((it) => it.value === curProviderVal) || providerItems[0];
+    const curProviderMeta =
+      providerList.find((p) => p.id === curProviderVal || (Array.isArray(p.aliases) && p.aliases.includes(curProviderVal))) || null;
+    const curProviderTip = buildProviderTip(curProviderMeta) || curProviderItem.tip || t('autoQuota.gateHelp');
+    const bridgeSnippet = aq.providersData?.bridgeSnippet || null;
 
     let bodyHtml = '';
     if (cfg.enabled) {
@@ -1213,15 +1253,25 @@ function createSettingsUi(ctx) {
         const multiAcc = isMultiAccountActive();
         const targetAccName = multiAcc ? getAccountDisplayName(getAutoQuotaTargetAccountId()) : '';
         const lastSyncBase = st?.lastSyncAt ? fmtTimeShort(st.lastSyncAt) : t('autoQuota.neverSynced');
-        const lastSyncStr =
-          multiAcc && st?.lastSyncAt && st?.lastAccountId
-            ? `${lastSyncBase} (${getAccountDisplayName(st.lastAccountId)})`
-            : lastSyncBase;
-        const summaryStr = Array.isArray(st?.lastSummary) && st.lastSummary.length > 0
-          ? st.lastSummary
+        const lastSyncAcc = multiAcc && st?.lastSyncAt && st?.lastAccountId ? getAccountDisplayName(st.lastAccountId) : '';
+        const lastSyncStr = lastSyncAcc ? `${lastSyncBase} · ${lastSyncAcc}` : lastSyncBase;
+        const summaryList = Array.isArray(st?.lastSummary) ? st.lastSummary : [];
+        const fullSummaryTip = summaryList.length > 0
+          ? summaryList
               .map((b) => `${poolLabel(b.pool)} ${b.windowType} ${fmtPctDirect(b.remainingPct, b.precisionStep ?? 0.01)}`)
-              .join(' · ')
+              .join('\n')
           : '';
+        const compactSummaryParts = [];
+        for (const [poolKey, shortTag] of [['gemini', 'G'], ['3p', '3P']]) {
+          const b7 = summaryList.find((b) => b.pool === poolKey && b.windowType === '7d');
+          const b5 = summaryList.find((b) => b.pool === poolKey && b.windowType === '5h');
+          if (b7 || b5) {
+            const p7 = b7 ? `${Math.round(num(b7.remainingPct, 0))}%` : '—';
+            const p5 = b5 ? `${Math.round(num(b5.remainingPct, 0))}%` : '—';
+            compactSummaryParts.push(`${shortTag} ${p7}/${p5}`);
+          }
+        }
+        const compactSummaryStr = compactSummaryParts.join(' · ');
         const errHtml = cliErrored && cli.error
           ? `<div class="muted-note" style="color:var(--bad);font-size:11px">${esc(cli.error)}</div>`
           : st?.lastStatus === 'error' && (st.lastErrorCode || st.lastError)
@@ -1243,8 +1293,8 @@ function createSettingsUi(ctx) {
                 <button type="button" class="btn-sm primary" data-action="sync-auto-quota-now"${syncBtnTitle} ${aq.syncing || ro ? 'disabled' : ''}>${esc(aq.syncing ? t('autoQuota.syncingBtn') : t('autoQuota.syncNowBtn'))}</button>
               </div>
             </div>
-            <div class="muted-note num" style="font-size:11px">
-              ${esc(t('autoQuota.lastSyncedAt', { time: lastSyncStr }))}${summaryStr ? ` · <span class="mono">${esc(summaryStr)}</span>` : ''}
+            <div class="muted-note num" style="font-size:10.5px"${fullSummaryTip ? ` data-tip="${esc(fullSummaryTip)}" data-tip-anchor="1"` : ''}>
+              ${esc(lastSyncStr)}${compactSummaryStr ? ` · <span class="mono">${esc(compactSummaryStr)}</span>` : ''}
             </div>
             ${aq.msg ? `<div class="muted-note" style="font-size:11px;color:${aq.msgTone === 'bad' ? 'var(--bad)' : aq.msgTone === 'warn' ? 'var(--warn)' : 'var(--ok)'}">${esc(aq.msg)}</div>` : ''}
             ${errHtml}
@@ -1302,11 +1352,11 @@ function createSettingsUi(ctx) {
           cfg.accountMode === 'fixed' && cfg.accountId ? `fixed:${cfg.accountId}` : 'timeline';
         const curAccItem = accItems.find((it) => it.value === curAccVal) || accItems[0];
         accountBindHtml = `
-          <div class="set-mod-row">
+          <div class="set-mod-row aq-compact-row">
             <div class="set-mod-meta">
-              <span class="set-mod-name">${esc(t('autoQuota.accountBindLabel'))}</span>
+              <span class="set-mod-name nowrap">${esc(t('autoQuota.accountBindLabel'))}</span>
             </div>
-            <div style="min-width:168px">
+            <div class="aq-dd-slot">
               ${renderCustomDropdown({
                 id: 'set-aq-account',
                 label: curAccItem.label,
@@ -1332,14 +1382,31 @@ function createSettingsUi(ctx) {
         w5: cfg.include5h ? ' · 5h' : ''
       });
 
+      const bridgeInlineHtml =
+        curProviderVal === 'agy_cli_statusline_bridge' && bridgeSnippet
+          ? `
+            <div class="aq-bridge-box">
+              <div class="aq-bridge-head">
+                <span class="aq-bridge-title">${esc(t('autoQuota.bridgeSnippetTitle'))}</span>
+                <button type="button" class="btn-xs" data-action="copy-aq-bridge-snippet">${esc(aq.bridgeCopyStatus || t('autoQuota.copyBridgeBtn'))}</button>
+              </div>
+              <div class="aq-bridge-note">${esc(t('autoQuota.bridgeNeverModifies'))}</div>
+              <pre class="aq-bridge-pre mono">${esc(bridgeSnippet.settingsSnippet || '')}</pre>
+            </div>
+          `
+          : '';
+
       const advancedFieldsHtml = advOpen
         ? `
           <div class="aq-adv-body">
-            <div class="set-mod-row">
+            <div class="set-mod-row aq-compact-row">
               <div class="set-mod-meta">
-                <span class="set-mod-name">${esc(t('autoQuota.providerLabel'))}</span>
+                <span class="set-mod-name nowrap">
+                  <span>${esc(t('autoQuota.providerLabel'))}</span>
+                  ${helpTip(curProviderTip)}
+                </span>
               </div>
-              <div style="min-width:176px">
+              <div class="aq-dd-slot">
                 ${renderCustomDropdown({
                   id: 'set-aq-provider',
                   label: curProviderItem.label,
@@ -1353,6 +1420,7 @@ function createSettingsUi(ctx) {
                 })}
               </div>
             </div>
+            ${bridgeInlineHtml}
 
             <div class="set-mod-row">
               <div class="set-mod-meta">
@@ -1439,7 +1507,6 @@ function createSettingsUi(ctx) {
               <span class="switch-track"></span>
             </label>
           </div>
-          ${renderAutoQuotaProvidersBlock(cfg)}
           ${bodyHtml}
           ${renderSettingsGlobalResetsBlock()}
         </div>
@@ -1568,7 +1635,7 @@ function createSettingsUi(ctx) {
   function renderSettingsQuotaEstimationSection() {
     const ro = isReadOnlyMode();
     const est = state.quotaEstimation?.data || {
-      mode: 'legacy',
+      mode: 'hierarchical',
       useHistory: true,
       useCrossWindow: true,
       useCrossAccount: false,
@@ -1578,31 +1645,33 @@ function createSettingsUi(ctx) {
     const estBusy = Boolean(state.quotaEstimation?.saving);
 
     const layerDefs = [
-      { key: 'useHistory', label: t('quotaEst.layerHistory') },
-      { key: 'useCrossWindow', label: t('quotaEst.layerCrossWindow') },
-      { key: 'useCrossAccount', label: t('quotaEst.layerCrossAccount'), note: t('quotaEst.layerCrossAccountNote') },
-      { key: 'useTierPriors', label: t('quotaEst.layerTierPriors') },
+      { key: 'useHistory', label: t('quotaEst.layerHistory'), help: t('quotaEst.layerHistoryHelp') },
+      { key: 'useCrossWindow', label: t('quotaEst.layerCrossWindow'), help: t('quotaEst.layerCrossWindowHelp') },
+      { key: 'useCrossAccount', label: t('quotaEst.layerCrossAccount'), help: t('quotaEst.layerCrossAccountHelp') },
+      { key: 'useTierPriors', label: t('quotaEst.layerTierPriors'), help: t('quotaEst.layerTierPriorsHelp') },
     ];
 
     const layersHtml = isHier
       ? `
         <div class="quota-est-layers-wrap">
-          <div class="quota-est-layers-title">${esc(t('quotaEst.layersTitle'))}</div>
-          <div class="quota-est-checks">
-            ${layerDefs
-              .map(
-                (ld) => `
-                  <label class="quota-est-check">
-                    <input type="checkbox" data-action="toggle-quota-est-layer" data-layer="${ld.key}" ${est[ld.key] ? 'checked' : ''} ${ro || estBusy ? 'disabled' : ''}>
-                    <span class="quota-est-check-body">
-                      <span class="quota-est-check-lbl">${esc(ld.label)}</span>
-                      ${ld.note ? `<span class="quota-est-check-note">${esc(ld.note)}</span>` : ''}
+          ${layerDefs
+            .map(
+              (ld) => `
+                <div class="set-mod-row quota-est-switch-row">
+                  <div class="set-mod-meta">
+                    <span class="set-mod-name">
+                      <span>${esc(ld.label)}</span>
+                      ${helpTip(ld.help)}
                     </span>
+                  </div>
+                  <label class="switch switch-sm">
+                    <input type="checkbox" data-action="toggle-quota-est-layer" data-layer="${ld.key}" ${est[ld.key] ? 'checked' : ''} ${ro || estBusy ? 'disabled' : ''}>
+                    <span class="switch-track"></span>
                   </label>
-                `
-              )
-              .join('')}
-          </div>
+                </div>
+              `
+            )
+            .join('')}
         </div>
       `
       : '';
@@ -1721,9 +1790,11 @@ function createSettingsUi(ctx) {
             <div class="priors-actions-row">
               <button type="button" class="btn-sm primary" data-action="save-quota-priors" ${ro || prBusy ? 'disabled' : ''}>${esc(pr.saving ? t('quotaEst.priorsSavingBtn') : t('quotaEst.priorsSaveBtn'))}</button>
               <button type="button" class="btn-sm" data-action="reset-quota-priors" ${ro || prBusy || !prData.hasOverrides ? 'disabled' : ''}>${esc(t('quotaEst.priorsResetBtn'))}</button>
-              <button type="button" class="btn-sm" data-action="sync-quota-priors" ${ro || prBusy ? 'disabled' : ''}>${esc(pr.syncing ? t('quotaEst.priorsSyncingBtn') : t('quotaEst.priorsSyncBtn'))}</button>
+              <span class="priors-sync-wrap">
+                <button type="button" class="btn-sm" data-action="sync-quota-priors" ${ro || prBusy ? 'disabled' : ''}>${esc(pr.syncing ? t('quotaEst.priorsSyncingBtn') : t('quotaEst.priorsSyncBtn'))}</button>
+                ${helpTip(t('quotaEst.priorsSyncReadonlyHelp'))}
+              </span>
             </div>
-            <div class="muted-note" style="font-size:10px;line-height:1.35">${esc(t('quotaEst.priorsSyncReadonlyNote'))}</div>
             ${pr.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(pr.error)}</div>` : ''}
             ${pr.msg ? `<div class="muted-note" style="font-size:11px;color:${pr.msgTone === 'warn' ? 'var(--warn)' : 'var(--ok)'}">${esc(pr.msg)}</div>` : ''}
           </div>
@@ -1776,7 +1847,7 @@ function createSettingsUi(ctx) {
     const running = Boolean(d.running);
     const port = d.port || Number(po.portDraft) || 19415;
     const portDraft = po.portDraft ?? String(port);
-    const roDraft = po.readOnlyDraft !== undefined ? Boolean(po.readOnlyDraft) : (d.readOnly !== undefined ? Boolean(d.readOnly) : true);
+    const roDraft = po.readOnlyDraft !== undefined ? Boolean(po.readOnlyDraft) : d.readOnly !== undefined ? Boolean(d.readOnly) : true;
     const miniUrl = d.miniUrl || `http://127.0.0.1:${port}/?mode=mini`;
     const sshCmd = d.sshTunnelCommand || `ssh -N -L 127.0.0.1:${port}:127.0.0.1:${port} ${d.hostname || 'localhost'}`;
     const statusPill = running
@@ -1803,22 +1874,25 @@ function createSettingsUi(ctx) {
               <span class="switch-track"></span>
             </label>
           </div>
-          <div class="acc-inline-grid">
-            <div class="field">
-              <label for="set-companion-port">${esc(t('companion.portLabel'))}</label>
-              <input id="set-companion-port" type="number" min="1024" max="65535" step="1" value="${esc(portDraft)}" ${ro || po.saving ? 'disabled' : ''}>
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">${esc(t('companion.readOnlyLabel'))}</span>
+              <span class="set-mod-desc">${esc(t('companion.readOnlyDesc'))}</span>
             </div>
-            <div class="field" style="justify-content:flex-end">
-              <label class="mini-cust-row" style="padding-top:16px">
-                <input type="checkbox" data-action="companion-toggle-ro" ${roDraft ? 'checked' : ''} ${ro || po.saving ? 'disabled' : ''}>
-                <span class="mini-cust-lbl">${esc(t('companion.readOnlyLabel'))}</span>
-              </label>
-            </div>
+            <label class="switch">
+              <input type="checkbox" data-action="companion-toggle-ro" ${roDraft ? 'checked' : ''} ${ro || po.saving ? 'disabled' : ''}>
+              <span class="switch-track"></span>
+            </label>
           </div>
-          <div class="muted-note" style="font-size:10.5px">${esc(t('companion.readOnlyDesc'))}</div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
-            <button type="button" class="btn-sm" data-action="open-popout-from-settings">${esc(t('companion.openPopoutBtn'))}</button>
-            ${!ro ? `<button type="button" class="btn-sm primary" data-action="companion-apply-settings" ${po.saving ? 'disabled' : ''}>${esc(t('companion.applyBtn'))}</button>` : ''}
+          <div class="set-mod-row companion-port-row">
+            <div class="set-mod-meta">
+              <label for="set-companion-port" class="set-mod-name">${esc(t('companion.portLabel'))}</label>
+            </div>
+            <div class="companion-port-controls">
+              <input id="set-companion-port" class="companion-port-input num mono" type="number" min="1024" max="65535" step="1" value="${esc(portDraft)}" ${ro || po.saving ? 'disabled' : ''}>
+              ${!ro ? `<button type="button" class="btn-sm primary" data-action="companion-apply-settings" ${po.saving ? 'disabled' : ''}>${esc(t('companion.applyBtn'))}</button>` : ''}
+              <button type="button" class="btn-sm" data-action="open-popout-from-settings">${esc(t('companion.openPopoutBtn'))}</button>
+            </div>
           </div>
           ${
             running
@@ -1830,11 +1904,12 @@ function createSettingsUi(ctx) {
           }
           ${
             d.isRemoteHost || running
-              ? `<div style="display:flex;flex-direction:column;gap:4px">
-                   <pre class="popout-ssh-pre mono">${esc(sshCmd)}</pre>
-                   <div style="display:flex;justify-content:flex-end">
+              ? `<div class="companion-ssh-box">
+                   <div class="companion-ssh-head">
+                     <span class="muted-note" style="font-size:10.5px">${esc(t('companion.remoteAccordionTitle'))}</span>
                      <button type="button" class="btn-xs" data-action="companion-copy-ssh" data-cmd="${esc(sshCmd)}">${esc(po.copySshStatus || t('companion.copySshBtn'))}</button>
                    </div>
+                   <pre class="popout-ssh-pre mono">${esc(sshCmd)}</pre>
                  </div>`
               : ''
           }

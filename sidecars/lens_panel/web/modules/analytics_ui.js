@@ -119,10 +119,7 @@ function createAnalyticsUi(ctx) {
     const pct = ratio * 100;
     const barClass = pct >= 80 ? 'bad' : pct >= 55 ? 'warn' : '';
 
-    const badges = `
-      <span class="pill accent truncate" title="${esc(lc.modelId || lc.displayName)}">${esc(lc.displayName || lc.modelId || t('common.unknownModel'))}</span>
-      ${lc.pool ? `<span class="pill outline">${esc(poolLabel(lc.pool))}</span>` : ''}
-    `;
+    const badges = '';
 
     const titleText = s.title || baseName(s.workspace) || (s.conversationId ? s.conversationId.slice(0, 8) : '');
     let sessionAccPillHtml = '';
@@ -221,12 +218,7 @@ function createAnalyticsUi(ctx) {
 
     let html = `
       ${sessionPickerHtml}
-      <div class="session-meta-row">
-        <span class="pill outline">${esc(sourceLabel(s.source))}</span>
-        ${sessionAccPillHtml}
-        <span class="truncate" title="${esc(s.title || s.workspace || s.conversationId)}">${esc(titleText)}</span>
-      </div>
-      ${sessionAccEditorHtml}
+      ${titleText ? `<div class="session-meta-row"><span class="truncate" title="${esc(s.title || s.workspace || s.conversationId)}">${esc(titleText)}</span></div>` : ''}
       <div class="ctx-progress-wrap">
         <div class="ctx-numbers">
           <span class="ctx-used num mono">${fmtTokens(used)} <span class="muted-note">/ ${limit ? fmtTokens(limit) : '—'}</span></span>
@@ -423,11 +415,11 @@ function createAnalyticsUi(ctx) {
     const avgTot = totals.reduce((a, b) => a + b, 0) / totals.length;
 
     const W = 480;
-    const H = 132;
-    const padL = 52;
-    const padR = 10;
-    const padT = 10;
-    const padB = 20;
+    const H = 128;
+    const padL = 32;
+    const padR = 4;
+    const padT = 8;
+    const padB = 18;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const baseY = padT + plotH;
@@ -465,7 +457,7 @@ function createAnalyticsUi(ctx) {
     const avgLineSvg = hasAvg
       ? `
         <line x1="${padL}" y1="${yAvg.toFixed(1)}" x2="${W - padR}" y2="${yAvg.toFixed(1)}" stroke="var(--fg-muted)" stroke-width="0.9" stroke-dasharray="4,3" stroke-opacity="0.6" pointer-events="none"/>
-        ${showAvgLbl ? `<text class="obs-axis-label obs-axis-avg mono" x="${padL - 5}" y="${(yAvg + 3).toFixed(1)}" text-anchor="end">avg ${esc(fmtTokens(avgTot))}</text>` : ''}
+        ${showAvgLbl ? `<text class="obs-axis-label obs-axis-avg mono" x="${padL - 4}" y="${(yAvg + 3).toFixed(1)}" text-anchor="end">${esc(fmtTokens(avgTot))}</text>` : ''}
       `
       : '';
 
@@ -758,10 +750,6 @@ function createAnalyticsUi(ctx) {
     const totalUsd = num(mc.totalCostUsd, 0);
     const savedUsd = num(mc.cacheSavedUsd, 0);
 
-    const top3 = [...models]
-      .sort((a, b) => num(b.costUsd, 0) - num(a.costUsd, 0))
-      .slice(0, 3);
-
     let html = `
       <div class="cost-headline-row">
         <span class="cost-big num mono">${fmtUsd(totalUsd)}</span>
@@ -771,14 +759,7 @@ function createAnalyticsUi(ctx) {
           ${num(mc.unpricedTurns, 0) > 0 ? `<span class="pill outline num">${esc(t('cost.unpricedPill', { n: mc.unpricedTurns }))}</span>` : ''}
         </div>
       </div>
-      ${
-        top3.length
-          ? `<div class="top-models-pills">${top3.map((m) => {
-              const share = num(m.share, totalUsd > 0 ? num(m.costUsd, 0) / totalUsd : 0);
-              return `<span class="pill num" title="${esc(m.canonicalId)}">${esc(m.displayName || m.canonicalId)} · ${(share * 100).toFixed(0)}%</span>`;
-            }).join('')}</div>`
-          : `<div class="muted-note">${esc(t('cost.emptyRange'))}</div>`
-      }
+      ${models.length ? '' : `<div class="muted-note">${esc(t('cost.emptyRange'))}</div>`}
     `;
 
     if (expanded && (models.length || workspaces.length || topSessions.length)) {
@@ -1338,10 +1319,7 @@ function createAnalyticsUi(ctx) {
     const tot = rs.totals;
     const avg = rs.averages || {};
     const tps = pickAggTps(avg, aggMode);
-    const badges = `
-      <span class="pill outline num">${num(tot.requests).toLocaleString()}</span>
-      ${tps.decode != null ? `<span class="pill accent num mono">${fmtTps(tps.decode)} / ${fmtTps(tps.e2e)} t/s</span>` : ''}
-    `;
+    const badges = '';
 
     const latest = rs.latestRequest;
     const latestHtml = latest
