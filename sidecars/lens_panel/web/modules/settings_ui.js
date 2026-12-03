@@ -23,6 +23,8 @@ function createSettingsUi(ctx) {
     renderCustomDropdown,
     renderHeader,
     renderGrid,
+    renderMiniView,
+    isMiniModeActive,
     renderAccountSwitchPopover,
     renderSwitchBanners,
     fetchSwitchProposals,
@@ -215,6 +217,29 @@ function createSettingsUi(ctx) {
               <button type="button" class="${getReqSpeedAggMode() === 'p50' ? 'active' : ''}" data-action="set-tps-agg" data-mode="p50">${esc(t('reqSpeed.aggP50'))}</button>
             </div>
           </div>
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">${esc(t('mini.viewModeLabel'))}</span>
+              <span class="set-mod-desc">${esc(t('mini.viewModeDesc'))}</span>
+            </div>
+            <div class="seg">
+              <button type="button" class="${!(typeof isMiniModeActive === 'function' ? isMiniModeActive() : state.uiState?.viewMode === 'mini') ? 'active' : ''}" data-action="set-view-mode" data-mode="standard">${esc(t('mini.modeStandard'))}</button>
+              <button type="button" class="${(typeof isMiniModeActive === 'function' ? isMiniModeActive() : state.uiState?.viewMode === 'mini') ? 'active' : ''}" data-action="set-view-mode" data-mode="mini">${esc(t('mini.modeMini'))}</button>
+            </div>
+          </div>
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">${esc(t('mini.autoCollapseLabel'))}</span>
+              <span class="set-mod-desc">${esc(t('mini.autoCollapsePx'))} ${Math.max(200, Math.min(480, Math.round(num(state.uiState?.autoMiniBelowPx, 320))))}px</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <input class="mini-px-input num" type="number" min="200" max="480" step="10" value="${Math.max(200, Math.min(480, Math.round(num(state.uiState?.autoMiniBelowPx, 320))))}" data-action="set-auto-mini-px" ${ro || !(state.uiState?.autoMiniEnabled ?? true) ? 'disabled' : ''}>
+              <label class="switch">
+                <input type="checkbox" data-action="set-auto-mini-enabled" ${(state.uiState?.autoMiniEnabled ?? true) ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -315,6 +340,8 @@ function createSettingsUi(ctx) {
           </div>
         </div>
       </section>
+
+      ${renderSettingsCompanionSection()}
 
       ${renderSettingsUpdateSection()}
     `;
@@ -1741,6 +1768,82 @@ function createSettingsUi(ctx) {
     `;
   }
 
+  function renderSettingsCompanionSection() {
+    const ro = isReadOnlyMode();
+    const po = state.popout || {};
+    const d = po.data || {};
+    const enabled = Boolean(d.enabled);
+    const running = Boolean(d.running);
+    const port = d.port || Number(po.portDraft) || 19415;
+    const portDraft = po.portDraft ?? String(port);
+    const roDraft = po.readOnlyDraft !== undefined ? Boolean(po.readOnlyDraft) : (d.readOnly !== undefined ? Boolean(d.readOnly) : true);
+    const miniUrl = d.miniUrl || `http://127.0.0.1:${port}/?mode=mini`;
+    const sshCmd = d.sshTunnelCommand || `ssh -N -L 127.0.0.1:${port}:127.0.0.1:${port} ${d.hostname || 'localhost'}`;
+    const statusPill = running
+      ? `<span class="pill xs ok">${esc(t('companion.statusRunning', { port }))}</span>`
+      : `<span class="pill xs outline">${esc(t('companion.statusStopped'))}</span>`;
+
+    return `
+      <section class="set-section" id="set-section-companion">
+        <div class="set-title-row">
+          <h3 class="set-title">
+            <span>${esc(t('companion.sectionTitle'))}</span>
+            ${helpTip(t('companion.sectionHelp'))}
+          </h3>
+          ${statusPill}
+        </div>
+        <div class="set-card">
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">${esc(t('companion.enableLabel'))}</span>
+              <span class="set-mod-desc">${esc(t('companion.enableDesc'))}</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-action="companion-toggle-enabled" ${enabled ? 'checked' : ''} ${ro || po.saving ? 'disabled' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="acc-inline-grid">
+            <div class="field">
+              <label for="set-companion-port">${esc(t('companion.portLabel'))}</label>
+              <input id="set-companion-port" type="number" min="1024" max="65535" step="1" value="${esc(portDraft)}" ${ro || po.saving ? 'disabled' : ''}>
+            </div>
+            <div class="field" style="justify-content:flex-end">
+              <label class="mini-cust-row" style="padding-top:16px">
+                <input type="checkbox" data-action="companion-toggle-ro" ${roDraft ? 'checked' : ''} ${ro || po.saving ? 'disabled' : ''}>
+                <span class="mini-cust-lbl">${esc(t('companion.readOnlyLabel'))}</span>
+              </label>
+            </div>
+          </div>
+          <div class="muted-note" style="font-size:10.5px">${esc(t('companion.readOnlyDesc'))}</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn-sm" data-action="open-popout-from-settings">${esc(t('companion.openPopoutBtn'))}</button>
+            ${!ro ? `<button type="button" class="btn-sm primary" data-action="companion-apply-settings" ${po.saving ? 'disabled' : ''}>${esc(t('companion.applyBtn'))}</button>` : ''}
+          </div>
+          ${
+            running
+              ? `<div class="popout-url-row">
+                   <a class="popout-url-code mono truncate" href="${esc(miniUrl)}" target="_blank" rel="noopener noreferrer">${esc(miniUrl)}</a>
+                   <button type="button" class="btn-xs" data-action="companion-copy-url" data-url="${esc(miniUrl)}">${esc(po.copyUrlStatus || t('companion.copyUrlBtn'))}</button>
+                 </div>`
+              : ''
+          }
+          ${
+            d.isRemoteHost || running
+              ? `<div style="display:flex;flex-direction:column;gap:4px">
+                   <pre class="popout-ssh-pre mono">${esc(sshCmd)}</pre>
+                   <div style="display:flex;justify-content:flex-end">
+                     <button type="button" class="btn-xs" data-action="companion-copy-ssh" data-cmd="${esc(sshCmd)}">${esc(po.copySshStatus || t('companion.copySshBtn'))}</button>
+                   </div>
+                 </div>`
+              : ''
+          }
+          ${po.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(po.error)}</div>` : ''}
+        </div>
+      </section>
+    `;
+  }
+
   function renderSettingsUpdateSection() {
     const u = state.update.data;
     const ro = isReadOnlyMode();
@@ -1846,6 +1949,9 @@ function createSettingsUi(ctx) {
     if (!editingQuotaForm) renderGrid();
     if (!editingSettingsInput) renderSettings();
     if (!editingSwitchPop) renderAccountSwitchPopover();
+    if (typeof renderMiniView === 'function' && (!isBackground || !state.miniCustomizeOpen)) {
+      renderMiniView();
+    }
   }
 
   return {

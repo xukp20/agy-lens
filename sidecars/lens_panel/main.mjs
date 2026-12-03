@@ -91,6 +91,19 @@ runtime.registerRoutes((method, path, handler) => {
 
 serverHandle = await app.run();
 
+try {
+  await runtime.startCompanionIfEnabled();
+} catch {
+  // never crash primary sidecar if optional companion port fails to bind
+}
+
+const shutdownSidecar = () => {
+  runtime.close();
+  process.exit(0);
+};
+process.once('SIGINT', shutdownSidecar);
+process.once('SIGTERM', shutdownSidecar);
+
 // Mark any recently applied update as healthy after 10 seconds of stable operation.
 const healthTimer = setTimeout(() => {
   try {

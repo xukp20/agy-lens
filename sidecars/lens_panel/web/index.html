@@ -49,6 +49,17 @@
               <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
             </svg>
           </button>
+          <button id="btn-mini-toggle" type="button" class="icon-btn" title="切换极简监控条 (Mini Mode)" aria-label="切换极简监控条 (Mini Mode)" aria-pressed="false">
+            <svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+              <rect x="2.5" y="2.5" width="11" height="11" rx="2"/>
+              <path d="M6 2.5v11"/>
+            </svg>
+          </button>
+          <button id="btn-popout" type="button" class="icon-btn" title="小窗弹出 / 127.0.0.1 伴随服务" aria-label="小窗弹出 / 127.0.0.1 伴随服务" aria-haspopup="dialog" aria-expanded="false">
+            <svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M9.5 2.5h4v4M13.5 2.5L7.5 8.5M12 9v4a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h4"/>
+            </svg>
+          </button>
           <button id="btn-refresh" type="button" class="icon-btn" title="立即刷新" aria-label="立即刷新">
             <svg class="icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
               <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65M13.5 2.5v2.75h-2.75"/>
@@ -97,6 +108,8 @@
       </div>
     </header>
 
+    <div id="mini-shell" class="mini-shell hidden" aria-live="polite"></div>
+
     <main id="main-content" class="main">
       <div id="update-banner" class="banner update-banner hidden" role="status"></div>
       <div id="switch-notice-banner" class="banner switch-notice-banner hidden" role="status"></div>
@@ -140,12 +153,17 @@
   <!-- Switch Proposal Confirmation Modal -->
   <div id="switch-proposal-backdrop" class="modal-backdrop hidden" aria-hidden="true"></div>
   <div id="switch-proposal-modal" class="modal-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="switch-proposal-modal-title" tabindex="-1"></div>
+  <!-- Companion Pop-out Modal -->
+  <div id="popout-backdrop" class="modal-backdrop hidden" aria-hidden="true"></div>
+  <div id="popout-modal" class="modal-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="popout-modal-title" tabindex="-1"></div>
 
   <script src="./modules/i18n.js"></script>
   <script src="./modules/format.js"></script>
+  <script src="./modules/api_client.js"></script>
   <script src="./modules/observatory.js"></script>
   <script src="./modules/quota_ui.js"></script>
   <script src="./modules/analytics_ui.js"></script>
+  <script src="./modules/mini_ui.js"></script>
   <script src="./modules/settings_ui.js"></script>
   <script src="./app.js"></script>
 </body>

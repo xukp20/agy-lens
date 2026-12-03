@@ -1041,6 +1041,24 @@ export function getSessionSnapshot(
         Number(latestTurn.cache_create || 0)
       : 0;
     const lastTurnCold = Boolean(latestTurn && latestIn > 0 && Number(latestTurn.cache_read || 0) === 0);
+    const lastTurnHitRatio = latestTurn && latestIn > 0 ? Number(latestTurn.cache_read || 0) / latestIn : null;
+    let lastTurnDurationMs = null;
+    if (latestTurn) {
+      const cAt = Number(latestTurn.created_at_ms || 0);
+      const dAt = Number(latestTurn.completed_at_ms || 0);
+      if (dAt > 0 && cAt > 0 && dAt >= cAt) {
+        lastTurnDurationMs = dAt - cAt;
+      } else {
+        const sumMs =
+          (latestTurn.ttft_ms != null && Number(latestTurn.ttft_ms) >= 0 ? Number(latestTurn.ttft_ms) : 0) +
+          (latestTurn.gen_ms != null && Number(latestTurn.gen_ms) >= 0 ? Number(latestTurn.gen_ms) : 0);
+        if (sumMs > 0) lastTurnDurationMs = sumMs;
+      }
+    }
+    let sessionTruncations = 0;
+    for (let i = 1; i < turns.length; i++) {
+      if (isBoundaryCutTurnPair(turns[i - 1], turns[i])) sessionTruncations++;
+    }
     const cacheFreshness =
       lastReplyAtMs && modelId
         ? computeSessionCacheFreshness(cacheDb, {
@@ -1061,6 +1079,9 @@ export function getSessionSnapshot(
       sessionDurationMs,
       lastReplyAtMs,
       lastTurnCold,
+      lastTurnDurationMs,
+      lastTurnHitRatio,
+      truncations: sessionTruncations,
       cacheFreshness,
       breakdown: latestGen?.breakdown || [],
     };
@@ -1874,5 +1895,174 @@ export function getDayDetail(
     totals: { turns: totalTurns, totalTokens, costUsd: totalCostUsd },
     conversations,
     models,
+  };
+}
+
+function isBoundaryCutTurnPair(prev, cur) {
+  if (!prev || !cur) return false;
+  const prevRead = Number(prev.cache_read || 0);
+  const prevIn = Number(prev.uncached_in || 0) + prevRead + Number(prev.cache_create || 0);
+  const curRead = Number(cur.cache_read || 0);
+  const curIn = Number(cur.uncached_in || 0) + curRead + Number(cur.cache_create || 0);
+  if (prevIn <= 0 || curIn <= 0) return false;
+
+  const prevHit = prevRead / prevIn;
+  const curHit = curRead / curIn;
+  const modelSwitched = Boolean(
+    prev.canonical_model_id &&
+      cur.canonical_model_id &&
+      prev.canonical_model_id !== cur.canonical_model_id
+  );
+  const compacted = prevIn > 20000 && curIn < prevIn * 0.65;
+  return (
+    !modelSwitched &&
+    !compacted &&
+    prevHit >= 0.7 &&
+    curHit < 0.4 &&
+    curRead >= 5000 &&
+    curRead <= 28000
+  );
+}
+
+/**
+ * Fast indexed SQLite summary for Mini Mode (`GET /api/mini-summary`).
+ * Returns recent 5h health/usage/speed and today's total spend scoped to accountId.
+ */
+export function getMiniSummary(
+  cacheDb,
+  pricingState,
+  { sources = ['desktop', 'cli'], accountId = 'all', nowMs = Date.now(), skipIndex = false } = {}
+) {
+  const activeSources = (Array.isArray(sources) ? sources : ['desktop', 'cli']).filter(
+    (s) => s === 'desktop' || s === 'cli'
+  );
+  const accFilter = normalizeAccountIdFilter(accountId);
+
+  if (!skipIndex && activeSources.length > 0) {
+    runIncrementalIndex(cacheDb, { sources: activeSources });
+  }
+
+  if (activeSources.length === 0) {
+    return {
+      accountId: accFilter,
+      sources: activeSources,
+      recent5h: {
+        turns: 0,
+        cacheHitRatio: 0,
+        truncations: 0,
+        costUsd: 0,
+        avgTtftMs: null,
+        decodeTps: null,
+      },
+      today: {
+        turns: 0,
+        costUsd: 0,
+      },
+    };
+  }
+
+  const from5hMs = nowMs - 5 * 3600 * 1000;
+  const d = new Date(nowMs);
+  const todayStartMs = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime();
+  const minMs = Math.min(from5hMs, todayStartMs);
+
+  const placeholders = activeSources.map(() => '?').join(',');
+  const hasAcc = hasAccountSchema(cacheDb);
+  const useAcc = accFilter !== 'all' && hasAcc;
+  const accSql = hasAcc ? buildTurnAccountSql('t') : null;
+  const tsExpr = hasAcc ? accSql.tsExprSql : 'COALESCE(t.completed_at_ms, t.created_at_ms, 0)';
+
+  let sql = `
+    SELECT t.*
+    FROM turns t
+    ${hasAcc ? accSql.joinSql : ''}
+    WHERE t.source IN (${placeholders})
+      AND ((t.completed_at_ms >= ? AND t.completed_at_ms <= ?)
+        OR (t.completed_at_ms IS NULL AND t.created_at_ms >= ? AND t.created_at_ms <= ?))
+  `;
+  const params = [...activeSources, minMs, nowMs, minMs, nowMs];
+  if (useAcc) {
+    sql += ` AND (${accSql.exprSql}) = ?`;
+    params.push(accFilter);
+  }
+  sql += ' ORDER BY t.source ASC, t.conversation_id ASC, t.step_idx ASC';
+
+  const rows = cacheDb.prepare(sql).all(...params);
+
+  let turns5h = 0;
+  let cacheRead5h = 0;
+  let totalIn5h = 0;
+  let truncations5h = 0;
+  let cost5h = 0;
+  let ttftSum5h = 0;
+  let ttftCnt5h = 0;
+  let genOutSum5h = 0;
+  let genMsSum5h = 0;
+
+  let turnsToday = 0;
+  let costToday = 0;
+
+  let prevConvKey = '';
+  let prevTurn = null;
+
+  for (const t of rows) {
+    const ts = Number(t.completed_at_ms || t.created_at_ms || 0);
+    if (ts <= 0) continue;
+    const convKey = `${t.source}:${t.conversation_id}`;
+    const prev = convKey === prevConvKey ? prevTurn : null;
+    prevConvKey = convKey;
+    prevTurn = t;
+
+    const cost = calculateTurnCost(t, pricingState);
+    const turnCost = cost && !cost.unpriced ? cost.costUsd : 0;
+
+    if (ts >= todayStartMs && ts <= nowMs) {
+      turnsToday++;
+      costToday += turnCost;
+    }
+
+    if (ts >= from5hMs && ts <= nowMs) {
+      turns5h++;
+      const cr = Math.max(0, Number(t.cache_read || 0));
+      const uc = Math.max(0, Number(t.uncached_in || 0));
+      const cc = Math.max(0, Number(t.cache_create || 0));
+      cacheRead5h += cr;
+      totalIn5h += cr + uc + cc;
+      cost5h += turnCost;
+
+      if (t.ttft_ms != null && Number.isFinite(Number(t.ttft_ms)) && Number(t.ttft_ms) >= 0) {
+        ttftSum5h += Number(t.ttft_ms);
+        ttftCnt5h++;
+      }
+      if (
+        t.gen_ms != null &&
+        Number.isFinite(Number(t.gen_ms)) &&
+        Number(t.gen_ms) > 0 &&
+        Number(t.total_out || 0) > 0
+      ) {
+        genOutSum5h += Number(t.total_out);
+        genMsSum5h += Number(t.gen_ms);
+      }
+      if (isBoundaryCutTurnPair(prev, t)) {
+        truncations5h++;
+      }
+    }
+  }
+
+  return {
+    accountId: accFilter,
+    sources: activeSources,
+    recent5h: {
+      turns: turns5h,
+      cacheHitRatio: totalIn5h > 0 ? cacheRead5h / totalIn5h : 0,
+      truncations: truncations5h,
+      costUsd: Math.round(cost5h * 10000) / 10000,
+      avgTtftMs: ttftCnt5h > 0 ? Math.round(ttftSum5h / ttftCnt5h) : null,
+      decodeTps: genMsSum5h > 0 ? Math.round(((genOutSum5h * 1000) / genMsSum5h) * 10) / 10 : null,
+    },
+    today: {
+      turns: turnsToday,
+      costUsd: Math.round(costToday * 10000) / 10000,
+    },
   };
 }

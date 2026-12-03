@@ -4,6 +4,7 @@
   const M = window.__AGY_LENS_MODULES__ || {};
   const { createI18n } = M.i18n;
   const { createFormatHelpers } = M.format;
+  const { createApiClient } = M.apiClient || {};
   const {
     OBS_MATRIX_METRIC_IDS,
     DEFAULT_OBS_GAP_BREAKPOINTS,
@@ -12,6 +13,7 @@
   } = M.observatory;
   const { createQuotaUi } = M.quotaUi;
   const { createAnalyticsUi } = M.analyticsUi;
+  const { createMiniUi } = M.miniUi || {};
   const { createSettingsUi } = M.settingsUi;
 
   // =========================================================================
@@ -40,45 +42,44 @@
   });
 
   // =========================================================================
-  // 2. Host Sidecar & REST Helpers
+  // 2. Host Sidecar & Pluggable REST Helpers (apiRequest transport layer)
   // =========================================================================
-  function apiFetch(path, options) {
-    if (window.sidecar && typeof window.sidecar.fetch === 'function') {
-      return window.sidecar.fetch(path, options);
-    }
-    const rel = typeof path === 'string' && path.startsWith('/') ? '.' + path : path;
-    return fetch(rel, options);
-  }
+  const apiClient = typeof createApiClient === 'function'
+    ? createApiClient()
+    : {
+        apiRequest: (path, options) => {
+          if (window.sidecar && typeof window.sidecar.fetch === 'function') {
+            return window.sidecar.fetch(path, options);
+          }
+          const rel = typeof path === 'string' && path.startsWith('/') ? '.' + path : path;
+          return fetch(rel, options);
+        },
+        getJson: async (path) => {
+          const res = await apiRequest(path, { method: 'GET' });
+          if (!res.ok) throw new Error(`${path}: ${res.status}`);
+          return res.json();
+        },
+        postJson: async (path, body) => {
+          const res = await apiRequest(path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body ?? {}),
+          });
+          if (!res.ok) throw new Error(`${path}: ${res.status}`);
+          return res.json();
+        },
+        patchJson: async (path, body) => {
+          const res = await apiRequest(path, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body ?? {}),
+          });
+          if (!res.ok) throw new Error(`${path}: ${res.status}`);
+          return res.json();
+        },
+      };
 
-  async function getJson(path) {
-    const res = await apiFetch(path, { method: 'GET' });
-    if (!res.ok) {
-      let msg = `${res.status}`;
-      try {
-        const errBody = await res.json();
-        if (errBody && errBody.error) msg = errBody.error;
-      } catch (_) {}
-      throw new Error(`${path}: ${msg}`);
-    }
-    return res.json();
-  }
-
-  async function postJson(path, body) {
-    const res = await apiFetch(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body ?? {})
-    });
-    if (!res.ok) {
-      let msg = `${res.status}`;
-      try {
-        const errBody = await res.json();
-        if (errBody && errBody.error) msg = errBody.error;
-      } catch (_) {}
-      throw new Error(`${path}: ${msg}`);
-    }
-    return res.json();
-  }
+  const { apiRequest, getJson, postJson, patchJson } = apiClient;
 
   function isStandaloneMode() {
     return Boolean(window.__AGY_LENS_STANDALONE__ || state.runtime?.mode === 'standalone');
@@ -131,7 +132,8 @@
       expandSet: null,
       onlySet: null,
       openSettings: false,
-      hideHeader: false
+      hideHeader: false,
+      mode: null
     };
     try {
       const sp = new URLSearchParams(window.location.search);
@@ -157,6 +159,9 @@
 
       const qHide = (sp.get('hideHeader') || '').trim().toLowerCase();
       if (qHide === '1' || qHide === 'true') out.hideHeader = true;
+
+      const qMode = (sp.get('mode') || '').trim().toLowerCase();
+      if (qMode === 'mini' || qMode === 'standard') out.mode = qMode;
     } catch (_) {}
     return out;
   }
@@ -498,7 +503,38 @@
     globalError: '',
     refreshTimer: null,
     freshnessTimer: null,
-    pinnedHelpEl: null
+    pinnedHelpEl: null,
+
+    uiState: {
+      viewMode: 'standard',
+      autoMiniEnabled: true,
+      autoMiniBelowPx: 320,
+      miniModules: ['accountHeader', 'liveContextRing', 'quotaDualBars', 'recent5hHealth'],
+      activeTab: 'overview',
+      analyticsRange: '7d',
+      selectedAccountFilter: 'all',
+      collapsedSections: {}
+    },
+    uiStateLoaded: false,
+    uiStatePersistTimer: null,
+    uiStatePendingPatch: null,
+    viewportWidth: typeof window !== 'undefined' ? window.innerWidth || 0 : 0,
+    narrowForcedStandard: false,
+    miniOverrideExit: false,
+    miniCustomizeOpen: false,
+    miniSummary: null,
+    popout: {
+      open: false,
+      loading: false,
+      saving: false,
+      data: null,
+      portDraft: '19415',
+      readOnlyDraft: true,
+      sshOpen: false,
+      copyUrlStatus: '',
+      copySshStatus: '',
+      error: ''
+    }
   };
 
   const LOADED_ASSET_SIG =
@@ -520,7 +556,9 @@
         state.quotaPinnedPool ||
         state.update?.popoverOpen ||
         state.sessionAccMenuOpen ||
-        state.globalResetUi?.formOpen
+        state.globalResetUi?.formOpen ||
+        state.popout?.open ||
+        state.miniCustomizeOpen
     );
   }
 
@@ -566,9 +604,13 @@
     btnUpdatePill: $('btn-update-pill'),
     readonlyPill: $('readonly-pill'),
     btnThemeToggle: $('btn-theme-toggle'),
+    btnMiniToggle: $('btn-mini-toggle'),
+    btnPopout: $('btn-popout'),
     refreshSelectWrap: $('refresh-select-wrap'),
     btnRefresh: $('btn-refresh'),
     btnSettings: $('btn-settings'),
+    miniShell: $('mini-shell'),
+    mainContent: $('main-content'),
     accountBar: $('account-bar'),
     btnAccountFilter: $('btn-account-filter'),
     accountFilterDot: $('account-filter-dot'),
@@ -603,7 +645,9 @@
     accountSwitchPopover: $('account-switch-popover'),
     accountFilterMenu: $('account-filter-menu'),
     switchProposalBackdrop: $('switch-proposal-backdrop'),
-    switchProposalModal: $('switch-proposal-modal')
+    switchProposalModal: $('switch-proposal-modal'),
+    popoutBackdrop: $('popout-backdrop'),
+    popoutModal: $('popout-modal')
   };
 
   // Self-heal update DOM anchors in case an older cached index.html was loaded.
@@ -715,6 +759,37 @@
     div.setAttribute('aria-label', 'Account filter');
     document.body.appendChild(div);
     dom.accountFilterMenu = div;
+  }
+  if (!dom.miniShell && dom.app) {
+    const div = document.createElement('div');
+    div.id = 'mini-shell';
+    div.className = 'mini-shell hidden';
+    div.setAttribute('aria-live', 'polite');
+    if (dom.mainContent && dom.mainContent.parentNode === dom.app) {
+      dom.app.insertBefore(div, dom.mainContent);
+    } else {
+      dom.app.appendChild(div);
+    }
+    dom.miniShell = div;
+  }
+  if (!dom.popoutBackdrop) {
+    const div = document.createElement('div');
+    div.id = 'popout-backdrop';
+    div.className = 'modal-backdrop hidden';
+    div.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(div);
+    dom.popoutBackdrop = div;
+  }
+  if (!dom.popoutModal) {
+    const div = document.createElement('div');
+    div.id = 'popout-modal';
+    div.className = 'modal-dialog hidden';
+    div.setAttribute('role', 'dialog');
+    div.setAttribute('aria-modal', 'true');
+    div.setAttribute('aria-labelledby', 'popout-modal-title');
+    div.tabIndex = -1;
+    document.body.appendChild(div);
+    dom.popoutModal = div;
   }
 
   function setupLogoFallback() {
@@ -873,7 +948,10 @@
       dom.readonlyPill.classList.toggle('hidden', !state.runtime.readOnly);
     }
     if (dom.btnThemeToggle) {
-      dom.btnThemeToggle.classList.toggle('hidden', !isStandaloneMode() || typeof window.__AGY_LENS_SET_THEME__ !== 'function');
+      const canTheme =
+        (isStandaloneMode() || Boolean(window.__AGY_LENS_COMPANION__)) &&
+        typeof window.__AGY_LENS_SET_THEME__ === 'function';
+      dom.btnThemeToggle.classList.toggle('hidden', !canTheme);
     }
   }
 
@@ -891,6 +969,371 @@
       renderHeader();
       return false;
     }
+  }
+
+  // =========================================================================
+  // 8b. Server-Side UI State Persistence, Mini Mode & Companion Pop-out
+  // =========================================================================
+  const VALID_MINI_MODS_SET = new Set([
+    'accountHeader',
+    'liveContextRing',
+    'quotaDualBars',
+    'recent5hHealth',
+    'recent5hUsage',
+    'recent5hSpeed',
+    'todaySpend',
+  ]);
+
+  function normalizeUiStatePayload(raw) {
+    const cur = state.uiState || {};
+    const out = {
+      viewMode: raw?.viewMode === 'mini' ? 'mini' : raw?.viewMode === 'standard' ? 'standard' : (cur.viewMode === 'mini' ? 'mini' : 'standard'),
+      autoMiniEnabled: typeof raw?.autoMiniEnabled === 'boolean' ? raw.autoMiniEnabled : Boolean(cur.autoMiniEnabled ?? true),
+      autoMiniBelowPx: (() => {
+        const n = Number(raw?.autoMiniBelowPx);
+        if (raw?.autoMiniBelowPx !== null && raw?.autoMiniBelowPx !== undefined && typeof raw?.autoMiniBelowPx !== 'boolean' && Number.isFinite(n)) {
+          return Math.max(200, Math.min(480, Math.round(n)));
+        }
+        return Math.max(200, Math.min(480, Math.round(Number(cur.autoMiniBelowPx ?? 320))));
+      })(),
+      miniModules: Array.isArray(raw?.miniModules)
+        ? [...new Set(raw.miniModules.filter((m) => typeof m === 'string' && VALID_MINI_MODS_SET.has(m)))]
+        : Array.isArray(cur.miniModules)
+          ? [...cur.miniModules]
+          : ['accountHeader', 'liveContextRing', 'quotaDualBars', 'recent5hHealth'],
+      activeTab: typeof raw?.activeTab === 'string' && raw.activeTab.trim() ? raw.activeTab.trim() : (cur.activeTab || 'overview'),
+      analyticsRange: typeof raw?.analyticsRange === 'string' && raw.analyticsRange.trim() ? raw.analyticsRange.trim() : (cur.analyticsRange || '7d'),
+      selectedAccountFilter: typeof raw?.selectedAccountFilter === 'string' && raw.selectedAccountFilter.trim() ? raw.selectedAccountFilter.trim() : (cur.selectedAccountFilter || 'all'),
+      collapsedSections:
+        raw?.collapsedSections && typeof raw.collapsedSections === 'object' && !Array.isArray(raw.collapsedSections)
+          ? { ...raw.collapsedSections }
+          : { ...(cur.collapsedSections || {}) },
+    };
+    return out;
+  }
+
+  function applyRestoredUiState(raw) {
+    if (!raw || typeof raw !== 'object') return;
+    const ui = normalizeUiStatePayload(raw);
+    state.uiState = ui;
+    state.uiStateLoaded = true;
+
+    if (ui.activeTab === 'requests' || ui.activeTab === 'speed') {
+      state.reqSpeed.tab = ui.activeTab;
+    } else if (ui.activeTab === 'matrix' || ui.activeTab === 'timeline' || ui.activeTab === 'compare') {
+      state.obsView = ui.activeTab;
+    }
+
+    if (!state.userChangedRange && ['today', '5h', '7d', '30d', 'all'].includes(ui.analyticsRange)) {
+      state.rangeKey = ui.analyticsRange;
+    }
+    if (!state.userChangedAccount && ui.selectedAccountFilter) {
+      state.accountId = ui.selectedAccountFilter;
+    }
+    if (ui.collapsedSections && typeof ui.collapsedSections === 'object') {
+      for (const [k, collapsed] of Object.entries(ui.collapsedSections)) {
+        if (ALL_MODULE_IDS.includes(k) && typeof collapsed === 'boolean') {
+          state.config.expanded[k] = !collapsed;
+        }
+      }
+    }
+  }
+
+  function schedulePersistUiState(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    const cleanLocal = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (k === 'selectedConversationId' || k === 'conversationId' || k === '__proto__' || k === 'constructor' || k === 'prototype') {
+        continue;
+      }
+      cleanLocal[k] = v;
+    }
+    if (cleanLocal.collapsedSections && typeof cleanLocal.collapsedSections === 'object') {
+      cleanLocal.collapsedSections = {
+        ...(state.uiState.collapsedSections || {}),
+        ...cleanLocal.collapsedSections,
+      };
+    }
+    state.uiState = normalizeUiStatePayload({ ...state.uiState, ...cleanLocal });
+
+    if (isReadOnlyMode()) return;
+
+    const netPatch = { ...cleanLocal };
+    if (state.query.mode && 'viewMode' in netPatch) {
+      delete netPatch.viewMode;
+    }
+    if (Object.keys(netPatch).length === 0) return;
+
+    const prevPending = state.uiStatePendingPatch || {};
+    state.uiStatePendingPatch = {
+      ...prevPending,
+      ...netPatch,
+      ...(prevPending.collapsedSections || netPatch.collapsedSections
+        ? {
+            collapsedSections: {
+              ...(prevPending.collapsedSections || {}),
+              ...(netPatch.collapsedSections || {}),
+            },
+          }
+        : {}),
+    };
+
+    if (state.uiStatePersistTimer) {
+      clearTimeout(state.uiStatePersistTimer);
+    }
+    state.uiStatePersistTimer = setTimeout(async () => {
+      state.uiStatePersistTimer = null;
+      const toSend = state.uiStatePendingPatch;
+      state.uiStatePendingPatch = null;
+      if (!toSend || isReadOnlyMode()) return;
+      try {
+        const res = await patchJson('/api/ui-state', toSend);
+        if (res && typeof res === 'object') {
+          state.uiState = normalizeUiStatePayload(res);
+        }
+      } catch {
+        // ignore transient UI state persistence errors
+      }
+    }, 300);
+  }
+
+  function isMiniModeActive() {
+    if (state.query.mode === 'mini' && !state.miniOverrideExit) return true;
+    if (state.query.mode === 'standard') return false;
+    if (state.uiState?.viewMode === 'mini') return true;
+    const autoOn = Boolean(state.uiState?.autoMiniEnabled ?? true);
+    const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 320))));
+    if (autoOn && state.viewportWidth > 0 && state.viewportWidth < threshold && !state.narrowForcedStandard) {
+      return true;
+    }
+    return false;
+  }
+
+  function syncViewModeLayout() {
+    const isMini = isMiniModeActive();
+    document.documentElement.dataset.viewMode = isMini ? 'mini' : 'standard';
+    if (dom.stickyHeader) {
+      dom.stickyHeader.classList.toggle('hidden', isMini || Boolean(state.query.hideHeader));
+    }
+    if (dom.mainContent) {
+      dom.mainContent.classList.toggle('hidden', isMini);
+    }
+    if (dom.miniShell) {
+      dom.miniShell.classList.toggle('hidden', !isMini);
+    }
+    if (dom.btnMiniToggle) {
+      dom.btnMiniToggle.classList.toggle('active', isMini);
+      dom.btnMiniToggle.setAttribute('aria-pressed', isMini ? 'true' : 'false');
+    }
+    return isMini;
+  }
+
+  function renderMiniView() {
+    const isMini = syncViewModeLayout();
+    if (!isMini || !dom.miniShell || !miniUiRef) return;
+    dom.miniShell.innerHTML = miniUiRef.renderMiniShell();
+  }
+
+  function toggleMiniMode(targetMode = null) {
+    const curMini = isMiniModeActive();
+    const nextMini = targetMode === 'mini' ? true : targetMode === 'standard' ? false : !curMini;
+    const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 320))));
+    const isNarrow = state.viewportWidth > 0 && state.viewportWidth < threshold;
+
+    if (nextMini) {
+      state.miniOverrideExit = false;
+      state.narrowForcedStandard = false;
+      state.miniCustomizeOpen = false;
+      schedulePersistUiState({ viewMode: 'mini' });
+    } else {
+      if (state.query.mode === 'mini') {
+        state.miniOverrideExit = true;
+      }
+      state.narrowForcedStandard = isNarrow;
+      state.miniCustomizeOpen = false;
+      schedulePersistUiState({ viewMode: 'standard' });
+    }
+    renderAll();
+    if (nextMini) {
+      void refreshAll(true);
+    }
+  }
+
+  async function fetchCompanionStatus({ syncDrafts = false } = {}) {
+    const po = state.popout;
+    po.loading = true;
+    try {
+      const data = await getJson('/api/companion-web');
+      po.data = data;
+      if (syncDrafts || !po.open) {
+        po.portDraft = String(data.configuredPort ?? data.port ?? 19415);
+        po.readOnlyDraft = data.readOnly !== undefined ? Boolean(data.readOnly) : true;
+        if (data.isRemoteHost) po.sshOpen = true;
+      }
+      po.error = data.lastError || '';
+    } catch (err) {
+      po.error = err.message;
+    } finally {
+      po.loading = false;
+      if (po.open) renderPopoutModal();
+      if (state.settingsOpen) renderSettingsIfNotEditing();
+    }
+  }
+
+  async function saveCompanionConfig(patch) {
+    if (isReadOnlyMode()) return;
+    const po = state.popout;
+    po.saving = true;
+    po.error = '';
+    if (po.open) renderPopoutModal();
+    if (state.settingsOpen) renderSettings();
+    try {
+      const data = await postJson('/api/companion-web', patch);
+      po.data = data;
+      po.portDraft = String(data.configuredPort ?? data.port ?? 19415);
+      po.readOnlyDraft = data.readOnly !== undefined ? Boolean(data.readOnly) : true;
+      if (data.isRemoteHost) po.sshOpen = true;
+      if (data.lastError) po.error = data.lastError;
+    } catch (err) {
+      po.error = err.message;
+    } finally {
+      po.saving = false;
+      if (po.open) renderPopoutModal();
+      if (state.settingsOpen) renderSettings();
+    }
+  }
+
+  function openPopoutModal() {
+    dismissHelpPin();
+    dismissQuotaDetailPopover();
+    dismissObsCellPopover();
+    closeCustomDropdown();
+    state.popout.open = true;
+    state.popout.error = '';
+    if (dom.btnPopout) dom.btnPopout.setAttribute('aria-expanded', 'true');
+    renderPopoutModal();
+    if (dom.popoutModal) dom.popoutModal.focus({ preventScroll: true });
+    void fetchCompanionStatus({ syncDrafts: true });
+  }
+
+  function closePopoutModal() {
+    state.popout.open = false;
+    state.popout.error = '';
+    if (dom.btnPopout) dom.btnPopout.setAttribute('aria-expanded', 'false');
+    if (dom.popoutBackdrop) dom.popoutBackdrop.classList.add('hidden');
+    if (dom.popoutModal) dom.popoutModal.classList.add('hidden');
+  }
+
+  function renderPopoutModal() {
+    const modal = dom.popoutModal;
+    const backdrop = dom.popoutBackdrop;
+    if (!modal || !backdrop) return;
+    const po = state.popout;
+    if (!po.open) {
+      backdrop.classList.add('hidden');
+      modal.classList.add('hidden');
+      return;
+    }
+    const ro = isReadOnlyMode();
+    const d = po.data || {};
+    const running = Boolean(d.running);
+    const enabled = Boolean(d.enabled);
+    const port = d.port || Number(po.portDraft) || 19415;
+    const miniUrl =
+      d.miniUrl ||
+      (isStandaloneMode()
+        ? `${window.location.origin}${window.location.pathname}?mode=mini`
+        : `http://127.0.0.1:${port}/?mode=mini`);
+    const sshCmd = d.sshTunnelCommand || `ssh -N -L 127.0.0.1:${port}:127.0.0.1:${port} ${d.hostname || 'localhost'}`;
+    const isRemote = Boolean(d.isRemoteHost);
+    const showSsh = isRemote || po.sshOpen;
+    const statusBadge = running
+      ? `<span class="pill xs ok">${esc(t('companion.statusRunning', { port }))}</span>`
+      : `<span class="pill xs outline">${esc(t('companion.statusStopped'))}</span>`;
+
+    const standaloneNote = isStandaloneMode() && !d.canManageServer
+      ? `<div class="muted-note" style="font-size:11px">${esc(t('companion.standaloneNote'))}</div>`
+      : '';
+
+    modal.innerHTML = `
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <h3 id="popout-modal-title" class="modal-title">${esc(t('companion.modalTitle'))}</h3>
+          ${statusBadge}
+        </div>
+        <button type="button" class="icon-btn" data-action="close-popout-modal" aria-label="${esc(t('common.cancel'))}">
+          <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        ${standaloneNote}
+        <div class="set-mod-row">
+          <div class="set-mod-meta">
+            <span class="set-mod-name">${esc(t('companion.toggleServerLabel'))}</span>
+            <span class="set-mod-desc">${esc(t('companion.enableDesc'))}</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-action="popout-toggle-enabled" ${enabled ? 'checked' : ''} ${ro || po.saving ? 'disabled' : ''}>
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="acc-inline-grid">
+          <div class="field">
+            <label for="popout-port-input">${esc(t('companion.portLabel'))}</label>
+            <input id="popout-port-input" type="number" min="1024" max="65535" step="1" value="${esc(po.portDraft)}" ${ro || po.saving ? 'disabled' : ''}>
+          </div>
+          <div class="field" style="justify-content:flex-end">
+            <label class="mini-cust-row" style="padding-top:16px">
+              <input id="popout-ro-check" type="checkbox" data-action="popout-toggle-ro" ${po.readOnlyDraft ? 'checked' : ''} ${ro || po.saving ? 'disabled' : ''}>
+              <span class="mini-cust-lbl">${esc(t('companion.readOnlyLabel'))}</span>
+            </label>
+          </div>
+        </div>
+        ${
+          !ro
+            ? `<div style="display:flex;justify-content:flex-end">
+                 <button type="button" class="btn-sm" data-action="popout-apply-settings" ${po.saving ? 'disabled' : ''}>${esc(t('companion.applyBtn'))}</button>
+               </div>`
+            : ''
+        }
+        <div class="field">
+          <label>${esc(t('companion.miniUrlLabel'))}</label>
+          <div class="popout-url-row">
+            <a class="popout-url-code mono truncate" href="${esc(miniUrl)}" target="_blank" rel="noopener noreferrer">${esc(miniUrl)}</a>
+            <button type="button" class="btn-xs" data-action="popout-copy-url" data-url="${esc(miniUrl)}">${esc(po.copyUrlStatus || t('companion.copyUrlBtn'))}</button>
+            <a class="btn-xs primary" href="${esc(miniUrl)}" target="_blank" rel="noopener noreferrer">${esc(t('companion.openMiniLink'))}</a>
+          </div>
+        </div>
+        <div class="set-fold-block">
+          <button type="button" class="set-fold-toggle is-full ${showSsh ? 'open' : ''}" data-action="popout-toggle-ssh" aria-expanded="${showSsh}">
+            <span class="set-fold-toggle-left">
+              <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+              <span>${esc(t('companion.remoteAccordionTitle'))}</span>
+            </span>
+            ${isRemote ? `<span class="pill xs accent">${esc(t('companion.remoteDetectedBadge', { host: d.hostname || 'remote' }))}</span>` : ''}
+          </button>
+          ${
+            showSsh
+              ? `<div style="display:flex;flex-direction:column;gap:5px;padding-top:4px">
+                   <div class="muted-note" style="font-size:10.5px">${esc(t('companion.sshHint'))}</div>
+                   <pre class="popout-ssh-pre mono">${esc(sshCmd)}</pre>
+                   <div style="display:flex;justify-content:flex-end">
+                     <button type="button" class="btn-xs" data-action="popout-copy-ssh" data-cmd="${esc(sshCmd)}">${esc(po.copySshStatus || t('companion.copySshBtn'))}</button>
+                   </div>
+                 </div>`
+              : ''
+          }
+        </div>
+        <div class="popout-tip-box">
+          <strong>${esc(t('companion.alwaysOnTopTitle'))}</strong>
+          <span>${esc(t('companion.alwaysOnTopTip'))}</span>
+        </div>
+        ${po.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(po.error)}</div>` : ''}
+      </div>
+    `;
+
+    backdrop.classList.remove('hidden');
+    modal.classList.remove('hidden');
   }
 
   async function refreshQuotaOnly() {
@@ -1003,9 +1446,14 @@
       }
 
       const accParam = encodeURIComponent(state.accountId || 'all');
+      const inMini = isMiniModeActive();
       const sessionMods = getNeededSessionModules();
-      const analyticsMods = getNeededAnalyticsModules();
-      const needQuota = isModuleActiveForView('quota-budget');
+      if (inMini) {
+        if (!sessionMods.includes('live-context')) sessionMods.push('live-context');
+        if (!sessionMods.includes('cache-diagnostics')) sessionMods.push('cache-diagnostics');
+      }
+      const analyticsMods = inMini ? [] : getNeededAnalyticsModules();
+      const needQuota = inMini || isModuleActiveForView('quota-budget');
       const tasks = [];
 
       if (!fetchedAccounts) {
@@ -1063,6 +1511,17 @@
             .catch((e) => {
               state.analyticsError = e.message;
             })
+        );
+      }
+
+      if (inMini) {
+        const srcs = encodeURIComponent(getActiveSourcesList().join(','));
+        tasks.push(
+          getJson(`/api/mini-summary?account=${accParam}&sources=${srcs}`)
+            .then((d) => {
+              if (d && typeof d === 'object') state.miniSummary = d;
+            })
+            .catch(() => {})
         );
       }
 
@@ -1290,6 +1749,14 @@
     if (dom.btnThemeToggle) {
       dom.btnThemeToggle.title = t('header.themeToggleTitle');
       dom.btnThemeToggle.setAttribute('aria-label', t('header.themeToggleTitle'));
+    }
+    if (dom.btnMiniToggle) {
+      dom.btnMiniToggle.title = t('header.miniToggleTitle');
+      dom.btnMiniToggle.setAttribute('aria-label', t('header.miniToggleTitle'));
+    }
+    if (dom.btnPopout) {
+      dom.btnPopout.title = t('header.popoutTitle');
+      dom.btnPopout.setAttribute('aria-label', t('header.popoutTitle'));
     }
     if (dom.obsCellPopover) {
       dom.obsCellPopover.setAttribute('aria-label', t('header.matrixPopoverAria'));
@@ -1535,7 +2002,13 @@
 
   function renderHeader(isBackground = false) {
     applyStaticI18n();
-    dom.stickyHeader.classList.toggle('hidden', Boolean(state.query.hideHeader));
+    const isMini = syncViewModeLayout();
+    if (isMini) {
+      renderAccountBar();
+      renderUpdateUI();
+      renderSwitchBanners();
+      return;
+    }
 
     const sec = String(num(state.config.refreshSec, 30));
     if (dom.refreshSelectWrap && !(isBackground && state.openDropdown === 'hdr-refresh')) {
@@ -1617,6 +2090,7 @@
     setAccountFilterLocal(nextAcc);
     renderHeader();
     if (persist) {
+      schedulePersistUiState({ selectedAccountFilter: nextAcc });
       await saveConfigPatch({ defaultAccountId: nextAcc });
     }
     if (refresh) {
@@ -2603,7 +3077,7 @@
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 800));
       try {
-        const res = await apiFetch('/api/health', { cache: 'no-store' });
+        const res = await apiRequest('/api/health', { cache: 'no-store' });
         if (res.ok) {
           const h = await res.json();
           if (h && h.ok && (sawDown || (h.version && h.version !== prevVersion))) {
@@ -2749,6 +3223,7 @@
 
   let settingsUiRef = null;
   let analyticsUiRef = null;
+  const miniUiRef = typeof createMiniUi === 'function' ? createMiniUi({ state, t, isReadOnlyMode, fmt }) : null;
 
   const quotaUi = createQuotaUi({
     state,
@@ -2805,6 +3280,14 @@
     renderCustomDropdown,
     renderHeader: () => renderHeader(),
     renderGrid: () => renderGrid(),
+    renderMiniView: () => renderMiniView(),
+    isMiniModeActive: () => isMiniModeActive(),
+    toggleMiniMode: (mode) => toggleMiniMode(mode),
+    openPopoutModal: () => openPopoutModal(),
+    fetchCompanionStatus: (opts) => fetchCompanionStatus(opts),
+    saveCompanionConfig: (patch) => saveCompanionConfig(patch),
+    schedulePersistUiState: (patch) => schedulePersistUiState(patch),
+    copyTextWithFallback,
     renderAccountSwitchPopover: () => renderAccountSwitchPopover(),
     renderSwitchBanners: () => renderSwitchBanners(),
     fetchSwitchProposals: (opts) => fetchSwitchProposals(opts),
@@ -2826,6 +3309,10 @@
   // 17. Rendering: Main Modules Grid
   // =========================================================================
   function renderGrid() {
+    if (isMiniModeActive()) {
+      renderMiniView();
+      return;
+    }
     const order = state.config.moduleOrder || DEFAULT_CONFIG.moduleOrder;
     const enabledIds = order.filter((id) => ALL_MODULE_IDS.includes(id) && isModuleActiveForView(id));
 
@@ -2911,6 +3398,7 @@
     renderSettings();
     dom.settingsDrawer.focus({ preventScroll: true });
     fetchUpdateStatus();
+    void fetchCompanionStatus({ syncDrafts: !state.popout.open });
     if (!state.autoQuota.providersData && !state.autoQuota.providersLoading) {
       fetchAutoQuotaProviders();
     }
@@ -3260,6 +3748,149 @@
       window.__AGY_LENS_SET_THEME__(next);
     });
   }
+  if (dom.btnMiniToggle) {
+    dom.btnMiniToggle.addEventListener('click', () => {
+      toggleMiniMode();
+    });
+  }
+  if (dom.btnPopout) {
+    dom.btnPopout.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openPopoutModal();
+    });
+  }
+  if (dom.popoutBackdrop) {
+    dom.popoutBackdrop.addEventListener('click', closePopoutModal);
+  }
+  if (dom.popoutModal) {
+    dom.popoutModal.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const actionEl = e.target.closest?.('[data-action]');
+      if (!actionEl) return;
+      const action = actionEl.dataset.action;
+
+      if (action === 'close-popout-modal') {
+        closePopoutModal();
+        return;
+      }
+      if (action === 'popout-toggle-ssh') {
+        state.popout.sshOpen = !state.popout.sshOpen;
+        renderPopoutModal();
+        return;
+      }
+      if (action === 'popout-copy-url') {
+        const url = actionEl.dataset.url || '';
+        const ok = await copyTextWithFallback(url);
+        state.popout.copyUrlStatus = ok ? t('common.copied') : t('common.copyFailed');
+        renderPopoutModal();
+        setTimeout(() => {
+          state.popout.copyUrlStatus = '';
+          if (state.popout.open) renderPopoutModal();
+        }, 1800);
+        return;
+      }
+      if (action === 'popout-copy-ssh') {
+        const cmd = actionEl.dataset.cmd || '';
+        const ok = await copyTextWithFallback(cmd);
+        state.popout.copySshStatus = ok ? t('common.copied') : t('common.copyFailed');
+        renderPopoutModal();
+        setTimeout(() => {
+          state.popout.copySshStatus = '';
+          if (state.popout.open) renderPopoutModal();
+        }, 1800);
+        return;
+      }
+      if (action === 'popout-apply-settings') {
+        if (isReadOnlyMode()) return;
+        const rawPort = Number(state.popout.portDraft);
+        const port = Number.isFinite(rawPort) ? Math.max(1024, Math.min(65535, Math.round(rawPort))) : 19415;
+        state.popout.portDraft = String(port);
+        await saveCompanionConfig({
+          port,
+          readOnly: Boolean(state.popout.readOnlyDraft),
+        });
+        return;
+      }
+    });
+    dom.popoutModal.addEventListener('input', (e) => {
+      if (e.target.id === 'popout-port-input') {
+        state.popout.portDraft = e.target.value;
+      }
+    });
+    dom.popoutModal.addEventListener('change', async (e) => {
+      const action = e.target?.dataset?.action;
+      if (action === 'popout-toggle-enabled') {
+        if (isReadOnlyMode()) return;
+        const rawPort = Number(state.popout.portDraft);
+        const port = Number.isFinite(rawPort) ? Math.max(1024, Math.min(65535, Math.round(rawPort))) : 19415;
+        await saveCompanionConfig({
+          enabled: Boolean(e.target.checked),
+          port,
+          readOnly: Boolean(state.popout.readOnlyDraft),
+        });
+      } else if (action === 'popout-toggle-ro') {
+        if (isReadOnlyMode()) return;
+        state.popout.readOnlyDraft = Boolean(e.target.checked);
+        if (state.popout.data?.enabled) {
+          await saveCompanionConfig({ readOnly: state.popout.readOnlyDraft });
+        }
+      }
+    });
+  }
+  if (dom.miniShell) {
+    dom.miniShell.addEventListener('click', (e) => {
+      const actionEl = e.target.closest?.('[data-action]');
+      if (!actionEl) return;
+      const action = actionEl.dataset.action;
+      if (action === 'mini-refresh') {
+        refreshAll(true);
+      } else if (action === 'mini-toggle-customize') {
+        state.miniCustomizeOpen = !state.miniCustomizeOpen;
+        renderMiniView();
+      } else if (action === 'open-popout-modal') {
+        openPopoutModal();
+      } else if (action === 'mini-expand') {
+        toggleMiniMode('standard');
+      }
+    });
+    dom.miniShell.addEventListener('change', (e) => {
+      const tgt = e.target;
+      const action = tgt?.dataset?.action;
+      if (!action || isReadOnlyMode()) return;
+      if (action === 'mini-toggle-module') {
+        const mod = tgt.dataset.miniMod;
+        const order = miniUiRef?.MINI_MODULE_ORDER || [
+          'accountHeader',
+          'liveContextRing',
+          'quotaDualBars',
+          'recent5hHealth',
+          'recent5hUsage',
+          'recent5hSpeed',
+          'todaySpend',
+        ];
+        if (!mod || !order.includes(mod)) return;
+        const curSet = new Set(Array.isArray(state.uiState.miniModules) ? state.uiState.miniModules : []);
+        if (tgt.checked) curSet.add(mod);
+        else curSet.delete(mod);
+        const nextList = order.filter((id) => curSet.has(id));
+        schedulePersistUiState({ miniModules: nextList });
+        renderMiniView();
+      } else if (action === 'mini-toggle-auto') {
+        const checked = Boolean(tgt.checked);
+        schedulePersistUiState({ autoMiniEnabled: checked });
+        if (!checked) state.narrowForcedStandard = false;
+        renderAll();
+      } else if (action === 'mini-set-auto-px') {
+        const n = Number(tgt.value);
+        const clamped = Number.isFinite(n) ? Math.max(200, Math.min(480, Math.round(n))) : 320;
+        tgt.value = String(clamped);
+        schedulePersistUiState({ autoMiniBelowPx: clamped });
+        renderAll();
+      }
+    });
+  }
+
   dom.btnSettings.addEventListener('click', openSettings);
   dom.btnOpenSettingsEmpty.addEventListener('click', openSettings);
   dom.btnCloseSettings.addEventListener('click', closeSettings);
@@ -3945,6 +4576,7 @@
       return;
     }
     renderHeader();
+    schedulePersistUiState({ analyticsRange: r });
     await saveConfigPatch({ defaultRange: r });
     refreshAll(true);
   });
@@ -3997,6 +4629,7 @@
         if (mod === 'request-speed' && next && state.reqSpeed.tab === 'requests') {
           fetchRequestsPage();
         }
+        schedulePersistUiState({ collapsedSections: { [mod]: !next } });
         await saveConfigPatch({ expanded: { [mod]: next } });
         return;
       }
@@ -4005,6 +4638,7 @@
         e.stopPropagation();
         const tab = actionEl.dataset.tab === 'speed' ? 'speed' : 'requests';
         state.reqSpeed.tab = tab;
+        schedulePersistUiState({ activeTab: tab });
         renderGrid();
         if (tab === 'requests') {
           await fetchRequestsPage();
@@ -4617,6 +5251,7 @@
         const v = actionEl.dataset.view;
         if (v !== 'matrix' && v !== 'timeline' && v !== 'compare') return;
         state.obsView = v;
+        schedulePersistUiState({ activeTab: v });
         if (v !== 'matrix') {
           state.obsMetricMenuOpen = false;
           state.obsGapMenuOpen = false;
@@ -6087,10 +6722,67 @@
       }
       return;
     }
+
+    if (action === 'set-view-mode') {
+      e.stopPropagation();
+      const mode = actionEl.dataset.mode === 'mini' ? 'mini' : 'standard';
+      toggleMiniMode(mode);
+      renderSettings();
+      return;
+    }
+
+    if (action === 'open-popout-from-settings') {
+      e.stopPropagation();
+      openPopoutModal();
+      return;
+    }
+
+    if (action === 'companion-apply-settings') {
+      e.stopPropagation();
+      if (isReadOnlyMode()) return;
+      const rawPort = Number(state.popout.portDraft);
+      const port = Number.isFinite(rawPort) ? Math.max(1024, Math.min(65535, Math.round(rawPort))) : 19415;
+      state.popout.portDraft = String(port);
+      await saveCompanionConfig({
+        port,
+        readOnly: Boolean(state.popout.readOnlyDraft),
+      });
+      return;
+    }
+
+    if (action === 'companion-copy-url') {
+      e.stopPropagation();
+      const url = actionEl.dataset.url || '';
+      const ok = await copyTextWithFallback(url);
+      state.popout.copyUrlStatus = ok ? t('common.copied') : t('common.copyFailed');
+      renderSettings();
+      setTimeout(() => {
+        state.popout.copyUrlStatus = '';
+        renderSettingsIfNotEditing();
+      }, 1800);
+      return;
+    }
+
+    if (action === 'companion-copy-ssh') {
+      e.stopPropagation();
+      const cmd = actionEl.dataset.cmd || '';
+      const ok = await copyTextWithFallback(cmd);
+      state.popout.copySshStatus = ok ? t('common.copied') : t('common.copyFailed');
+      renderSettings();
+      setTimeout(() => {
+        state.popout.copySshStatus = '';
+        renderSettingsIfNotEditing();
+      }, 1800);
+      return;
+    }
   });
 
   dom.settingsBody.addEventListener('input', (e) => {
     const tgt = e.target;
+    if (tgt.id === 'set-companion-port') {
+      state.popout.portDraft = tgt.value;
+      return;
+    }
     if (tgt.dataset?.priorKey) {
       state.quotaPriors.drafts[tgt.dataset.priorKey] = tgt.value;
       state.quotaPriors.error = '';
@@ -6251,6 +6943,46 @@
 
     if (action === 'change-acc-merge-anchor') {
       state.accSettings.mergeAnchorAction = tgt.value === 'delete' ? 'delete' : 'reassign';
+      return;
+    }
+
+    if (action === 'set-auto-mini-enabled') {
+      const checked = Boolean(tgt.checked);
+      schedulePersistUiState({ autoMiniEnabled: checked });
+      if (!checked) state.narrowForcedStandard = false;
+      renderAll();
+      return;
+    }
+
+    if (action === 'set-auto-mini-px') {
+      const n = Number(tgt.value);
+      const clamped = Number.isFinite(n) ? Math.max(200, Math.min(480, Math.round(n))) : 320;
+      tgt.value = String(clamped);
+      schedulePersistUiState({ autoMiniBelowPx: clamped });
+      renderAll();
+      return;
+    }
+
+    if (action === 'companion-toggle-enabled') {
+      if (isReadOnlyMode()) return;
+      const rawPort = Number(state.popout.portDraft);
+      const port = Number.isFinite(rawPort) ? Math.max(1024, Math.min(65535, Math.round(rawPort))) : 19415;
+      await saveCompanionConfig({
+        enabled: Boolean(tgt.checked),
+        port,
+        readOnly: Boolean(state.popout.readOnlyDraft),
+      });
+      return;
+    }
+
+    if (action === 'companion-toggle-ro') {
+      if (isReadOnlyMode()) return;
+      state.popout.readOnlyDraft = Boolean(tgt.checked);
+      if (state.popout.data?.enabled) {
+        await saveCompanionConfig({ readOnly: state.popout.readOnlyDraft });
+      } else {
+        renderSettings();
+      }
       return;
     }
   });
@@ -7086,6 +7818,15 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (state.popout.open) {
+        closePopoutModal();
+        return;
+      }
+      if (state.miniCustomizeOpen) {
+        state.miniCustomizeOpen = false;
+        renderMiniView();
+        return;
+      }
       if (state.proposalModal.open) {
         closeProposalModal();
         return;
@@ -7155,6 +7896,28 @@
     }
   });
 
+  if (typeof ResizeObserver === 'function' && dom.app) {
+    const appResizeObserver = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      const w = entry?.contentRect?.width || dom.app.clientWidth || window.innerWidth || 0;
+      if (!w) return;
+      const wasMini = isMiniModeActive();
+      state.viewportWidth = Math.round(w);
+      const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 320))));
+      if (state.viewportWidth >= threshold) {
+        state.narrowForcedStandard = false;
+      }
+      const nextMini = isMiniModeActive();
+      if (state.booted && wasMini !== nextMini) {
+        renderAll();
+        if (nextMini) {
+          void refreshAll(true);
+        }
+      }
+    });
+    appResizeObserver.observe(dom.app);
+  }
+
   if (window.sidecar && typeof window.sidecar.onWorkspaceChange === 'function') {
     try {
       window.sidecar.onWorkspaceChange(() => {
@@ -7191,6 +7954,17 @@
       state.globalError = t('header.configLoadErr', { msg: lastCfgErr.message });
     }
 
+    // Restore server-side UI preferences (NEVER overriding host window.sidecar.conversationId).
+    try {
+      const uiRes = await getJson('/api/ui-state');
+      applyRestoredUiState(uiRes);
+    } catch {
+      // keep default UI state if endpoint unavailable
+    }
+
+    state.viewportWidth = dom.app?.clientWidth || window.innerWidth || state.viewportWidth || 0;
+    syncViewModeLayout();
+
     // Load initial data before unveiling the grid so placeholder empty/7d frames do not flash.
     // Retry once automatically if initial analytics/session requests caught a restart blip.
     await refreshAll(true);
@@ -7202,6 +7976,7 @@
     dom.loadingShell.classList.add('hidden');
     dom.app.classList.remove('hidden');
     state.booted = true;
+    state.viewportWidth = dom.app?.clientWidth || window.innerWidth || state.viewportWidth || 0;
     renderAll();
     if (state.query.openSettings) openSettings();
     resetRefreshTimer();

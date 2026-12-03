@@ -11,6 +11,7 @@ import {
   getAnalytics,
   getDayDetail,
   getIndexStatus,
+  getMiniSummary,
   getSessionSnapshot,
   isValidConversationId,
   isValidCustomRangeBound,
@@ -94,6 +95,12 @@ import {
   loadDetectorState,
   resolvePendingProposal,
 } from './switch_detector.mjs';
+import {
+  closeUiState,
+  getUiState,
+  patchUiState,
+} from './ui_state.mjs';
+import { createCompanionWebManager } from './companion_web.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(__dirname, '..', '..', '..');
@@ -101,9 +108,11 @@ const DEFAULT_WEB_DIR = resolve(__dirname, '..', 'web');
 export const WEB_MODULE_FILES = [
   'i18n.js',
   'format.js',
+  'api_client.js',
   'observatory.js',
   'quota_ui.js',
   'analytics_ui.js',
+  'mini_ui.js',
   'settings_ui.js',
 ];
 
@@ -482,6 +491,7 @@ export function createLensRuntime({
   onRestartRequested = null,
   autoQuotaOptions = null,
   priorsSyncFetch = null,
+  companionOptions = null,
 } = {}) {
   const isStandalone = mode === 'standalone';
   const resolvedDataDir = dataDir ? resolve(dataDir) : resolveDataDir();
@@ -494,6 +504,13 @@ export function createLensRuntime({
     dataDir: resolvedDataDir,
     readOnly,
     ...(autoQuotaOptions && typeof autoQuotaOptions === 'object' ? autoQuotaOptions : {}),
+  });
+  const companionMgr = createCompanionWebManager({
+    dataDir: resolvedDataDir,
+    registerRoutes,
+    runtimeReadOnly: Boolean(readOnly),
+    canServe: !isStandalone || Boolean(companionOptions?.canServe),
+    ...(companionOptions && typeof companionOptions === 'object' ? companionOptions : {}),
   });
 
   const normalizedSourcesOverride =
@@ -1436,9 +1453,58 @@ export function createLensRuntime({
         return { ok: true };
       })
     );
+
+    register('GET', '/api/ui-state', () => {
+      touchActivity();
+      return getUiState(resolvedDataDir);
+    });
+
+    const handlePatchUiState = guardWrite((data) => {
+      touchActivity();
+      return patchUiState(resolvedDataDir, data || {});
+    });
+    register('PATCH', '/api/ui-state', handlePatchUiState);
+    register('POST', '/api/ui-state', handlePatchUiState);
+
+    register('GET', '/api/mini-summary', (data) => {
+      touchActivity();
+      const config = loadConfig();
+      const pricingState = loadPricingState(resolvedDataDir);
+      const sources = enabledSourcesList(config, data?.sources);
+      const accountId = normalizeAccountIdFilter(data?.account);
+      return getMiniSummary(cacheDb, pricingState, { sources, accountId });
+    });
+
+    register('GET', '/api/companion-web', () => {
+      touchActivity();
+      return companionMgr.getStatus();
+    });
+
+    register(
+      'POST',
+      '/api/companion-web',
+      guardWrite(async (data) => {
+        touchActivity();
+        try {
+          return await companionMgr.applySettings(data || {});
+        } catch (err) {
+          return jsonError(400, err.message);
+        }
+      })
+    );
   }
 
   function close() {
+    try {
+      companionMgr.stopSync();
+    } catch {
+      // ignore
+    }
+    try {
+      closeUiState(resolvedDataDir);
+    } catch {
+      // ignore
+    }
     try {
       cacheDb.close();
     } catch {
@@ -1458,6 +1524,9 @@ export function createLensRuntime({
     buildConfigPayload,
     buildPricingPayload,
     registerRoutes,
+    startCompanionIfEnabled: () => companionMgr.start(),
+    stopCompanion: () => companionMgr.stop(),
+    getCompanionStatus: () => companionMgr.getStatus(),
     close,
   };
 }
