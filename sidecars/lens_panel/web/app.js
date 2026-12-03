@@ -460,6 +460,33 @@
       draft: null
     },
 
+    quotaEstimation: {
+      loaded: false,
+      loading: false,
+      saving: false,
+      error: '',
+      data: {
+        mode: 'legacy',
+        useHistory: true,
+        useCrossWindow: true,
+        useCrossAccount: false,
+        useTierPriors: true
+      }
+    },
+
+    quotaPriors: {
+      expanded: true,
+      loading: false,
+      prefetching: false,
+      saving: false,
+      syncing: false,
+      data: null,
+      drafts: {},
+      msg: '',
+      msgTone: '',
+      error: ''
+    },
+
     rebuilding: false,
     rebuildMsg: '',
 
@@ -871,6 +898,10 @@
       const accQs = `?account=${encodeURIComponent(state.accountId || 'all')}`;
       const qRes = await getJson(`/api/quota/anchors${accQs}`);
       state.quotaData = qRes;
+      if (qRes?.estimationSettings) {
+        state.quotaEstimation.data = { ...state.quotaEstimation.data, ...qRes.estimationSettings };
+        state.quotaEstimation.loaded = true;
+      }
       if (Array.isArray(qRes?.byAccount)) state.quotaOverviewByAccount = qRes.byAccount;
       else if (!qRes?.multiAccountActive) state.quotaOverviewByAccount = null;
       if (Array.isArray(qRes?.globalResets)) state.quotaGlobalResets = qRes.globalResets;
@@ -879,6 +910,7 @@
       state.quotaError = err.message;
     }
     renderGrid();
+    renderSettingsIfNotEditing();
   }
 
   async function fetchRequestsPage({ silent = false } = {}) {
@@ -1039,6 +1071,10 @@
           getJson(`/api/quota/anchors?account=${accParam}`)
             .then((d) => {
               state.quotaData = d;
+              if (d?.estimationSettings) {
+                state.quotaEstimation.data = { ...state.quotaEstimation.data, ...d.estimationSettings };
+                state.quotaEstimation.loaded = true;
+              }
               if (Array.isArray(d?.byAccount)) state.quotaOverviewByAccount = d.byAccount;
               else if (!d?.multiAccountActive) state.quotaOverviewByAccount = null;
               if (Array.isArray(d?.globalResets)) state.quotaGlobalResets = d.globalResets;
@@ -1048,6 +1084,9 @@
               state.quotaError = e.message;
             })
         );
+        if (!state.quotaEstimation.loaded && !state.quotaEstimation.loading) {
+          tasks.push(fetchQuotaEstimationSettings({ silent: true }));
+        }
       }
 
       tasks.push(
@@ -2910,6 +2949,15 @@
           state.pricing.prefetching = false;
         });
     }
+    if (!state.quotaEstimation.loaded && !state.quotaEstimation.loading) {
+      fetchQuotaEstimationSettings({ silent: true });
+    }
+    if (!state.quotaPriors.data && !state.quotaPriors.loading && !state.quotaPriors.prefetching) {
+      state.quotaPriors.prefetching = true;
+      loadQuotaPriors({ silent: true }).finally(() => {
+        state.quotaPriors.prefetching = false;
+      });
+    }
   }
 
   function closeSettings() {
@@ -2919,6 +2967,222 @@
     dom.btnSettings.setAttribute('aria-expanded', 'false');
     dom.settingsBackdrop.classList.add('hidden');
     dom.settingsDrawer.classList.add('hidden');
+  }
+
+  function initTierPriorDrafts(priorsData) {
+    const drafts = {};
+    for (const tier of ['pro', 'ultra_5x', 'ultra_20x']) {
+      for (const pool of ['gemini', '3p']) {
+        for (const entryKey of ['7d', '5h', 'ratio7dTo5h']) {
+          const entry = priorsData?.tiers?.[tier]?.[pool]?.[entryKey] ?? null;
+          const val = entry ? (entryKey === 'ratio7dTo5h' ? entry.value : entry.usd) : null;
+          drafts[`${tier}.${pool}.${entryKey}`] = val != null ? String(val) : '';
+        }
+      }
+    }
+    state.quotaPriors.drafts = drafts;
+  }
+
+  async function fetchQuotaEstimationSettings({ silent = false } = {}) {
+    const qe = state.quotaEstimation;
+    if (qe.loading) return;
+    qe.loading = true;
+    try {
+      const res = await getJson('/api/quota/estimation-settings');
+      if (res && typeof res === 'object') {
+        qe.data = { ...qe.data, ...res };
+        qe.loaded = true;
+      }
+      if (!silent) qe.error = '';
+    } catch (err) {
+      if (!silent) qe.error = err.message;
+    } finally {
+      qe.loading = false;
+      renderGrid();
+      renderSettingsIfNotEditing();
+    }
+  }
+
+  async function updateQuotaEstimationSettings(patch) {
+    if (isReadOnlyMode()) return;
+    const qe = state.quotaEstimation;
+    const prev = { ...qe.data };
+    qe.data = { ...qe.data, ...patch };
+    qe.saving = true;
+    qe.error = '';
+    renderGrid();
+    if (state.settingsOpen) renderSettings();
+    try {
+      const next = await postJson('/api/quota/estimation-settings', patch);
+      if (next && typeof next === 'object') {
+        qe.data = { ...qe.data, ...next };
+        qe.loaded = true;
+      }
+      await refreshQuotaOnly();
+    } catch (err) {
+      qe.data = prev;
+      qe.error = err.message;
+    } finally {
+      qe.saving = false;
+      renderGrid();
+      if (state.settingsOpen) renderSettings();
+    }
+  }
+
+  async function loadQuotaPriors({ silent = false } = {}) {
+    const qp = state.quotaPriors;
+    qp.loading = true;
+    if (!silent) qp.error = '';
+    if (!silent && state.settingsOpen) renderSettings();
+    try {
+      const data = await getJson('/api/quota/priors');
+      qp.data = data;
+      qp.error = '';
+      initTierPriorDrafts(data);
+    } catch (err) {
+      if (!silent || !qp.data) qp.error = err.message;
+    } finally {
+      qp.loading = false;
+      if (state.settingsOpen) renderSettingsIfNotEditing();
+    }
+  }
+
+  async function saveQuotaPriorOverrides() {
+    if (isReadOnlyMode()) return;
+    const qp = state.quotaPriors;
+    if (qp.saving || qp.syncing || !qp.data) return;
+    qp.error = '';
+    qp.msg = '';
+    qp.msgTone = '';
+
+    const tiersPatch = {};
+    let hasChanges = false;
+    const tierNames = { pro: 'Pro', ultra_5x: 'Ultra 5×', ultra_20x: 'Ultra 20×' };
+    const poolNames = { gemini: 'Gemini', '3p': t('quota.pool3p') };
+
+    for (const tier of ['pro', 'ultra_5x', 'ultra_20x']) {
+      for (const pool of ['gemini', '3p']) {
+        for (const entryKey of ['7d', '5h', 'ratio7dTo5h']) {
+          const key = `${tier}.${pool}.${entryKey}`;
+          const rawStr = String(qp.drafts?.[key] ?? '').trim();
+          const effEntry = qp.data.tiers?.[tier]?.[pool]?.[entryKey] ?? null;
+          const effSrc = qp.data.entrySources?.[tier]?.[pool]?.[entryKey] || qp.data.baseSource || 'bundled';
+          const effNum = effEntry ? (entryKey === 'ratio7dTo5h' ? effEntry.value : effEntry.usd) : null;
+
+          if (!rawStr) {
+            if (effSrc === 'override') {
+              if (!tiersPatch[tier]) tiersPatch[tier] = {};
+              if (!tiersPatch[tier][pool]) tiersPatch[tier][pool] = {};
+              tiersPatch[tier][pool][entryKey] = null;
+              hasChanges = true;
+            }
+            continue;
+          }
+
+          const numVal = Number(rawStr);
+          if (entryKey === 'ratio7dTo5h') {
+            if (!Number.isFinite(numVal) || numVal < 1 || numVal > 20) {
+              qp.error = t('quotaEst.priorErrRatio', { tier: tierNames[tier], pool: poolNames[pool] });
+              renderSettings();
+              return;
+            }
+          } else {
+            if (!Number.isFinite(numVal) || numVal < 1 || numVal > 100000) {
+              qp.error = t('quotaEst.priorErrUsd', { tier: tierNames[tier], pool: poolNames[pool], win: entryKey });
+              renderSettings();
+              return;
+            }
+          }
+
+          if (effNum === null || Math.abs(numVal - effNum) > 1e-6) {
+            if (!tiersPatch[tier]) tiersPatch[tier] = {};
+            if (!tiersPatch[tier][pool]) tiersPatch[tier][pool] = {};
+            tiersPatch[tier][pool][entryKey] =
+              entryKey === 'ratio7dTo5h'
+                ? { value: numVal, ...(effEntry?.logSd ? { logSd: effEntry.logSd } : {}) }
+                : { usd: numVal, ...(effEntry?.logSd ? { logSd: effEntry.logSd } : {}) };
+            hasChanges = true;
+          }
+        }
+      }
+    }
+
+    if (!hasChanges) {
+      qp.msg = t('quotaEst.priorNoChanges');
+      qp.msgTone = 'warn';
+      renderSettings();
+      return;
+    }
+
+    qp.saving = true;
+    renderSettings();
+    try {
+      const next = await postJson('/api/quota/priors/overrides', { tiers: tiersPatch });
+      qp.data = next;
+      initTierPriorDrafts(next);
+      qp.msg = t('quotaEst.priorSavedMsg');
+      qp.msgTone = 'ok';
+      await refreshQuotaOnly();
+    } catch (err) {
+      qp.error = err.message;
+    } finally {
+      qp.saving = false;
+      renderSettings();
+    }
+  }
+
+  async function resetQuotaPriorOverrides() {
+    if (isReadOnlyMode()) return;
+    const qp = state.quotaPriors;
+    if (qp.saving || qp.syncing) return;
+    qp.saving = true;
+    qp.error = '';
+    qp.msg = '';
+    qp.msgTone = '';
+    renderSettings();
+    try {
+      const next = await postJson('/api/quota/priors/reset', {});
+      qp.data = next;
+      initTierPriorDrafts(next);
+      qp.msg = t('quotaEst.priorResetMsg');
+      qp.msgTone = 'ok';
+      await refreshQuotaOnly();
+    } catch (err) {
+      qp.error = err.message;
+    } finally {
+      qp.saving = false;
+      renderSettings();
+    }
+  }
+
+  async function syncQuotaPriorsFromGitHub() {
+    if (isReadOnlyMode()) return;
+    const qp = state.quotaPriors;
+    if (qp.saving || qp.syncing) return;
+    qp.syncing = true;
+    qp.error = '';
+    qp.msg = '';
+    qp.msgTone = '';
+    renderSettings();
+    try {
+      const res = await postJson('/api/quota/priors/sync', {});
+      if (res?.priors) {
+        qp.data = res.priors;
+        initTierPriorDrafts(res.priors);
+      }
+      if (res?.ok) {
+        qp.msg = t('quotaEst.priorSyncOk', { date: res.priors?.updatedAt || '—' });
+        qp.msgTone = 'ok';
+        await refreshQuotaOnly();
+      } else {
+        qp.error = t('quotaEst.priorSyncErr', { msg: res?.error || res?.code || t('common.unknown') });
+      }
+    } catch (err) {
+      qp.error = t('quotaEst.priorSyncErr', { msg: err.message });
+    } finally {
+      qp.syncing = false;
+      renderSettings();
+    }
   }
 
   async function loadPricingList() {
@@ -4589,6 +4853,25 @@
         return;
       }
 
+      if (action === 'set-quota-est-mode') {
+        e.stopPropagation();
+        const mode = actionEl.dataset.mode === 'hierarchical' ? 'hierarchical' : 'legacy';
+        await updateQuotaEstimationSettings({ mode });
+        return;
+      }
+
+      if (action === 'open-settings-quota-est') {
+        e.stopPropagation();
+        openSettings();
+        requestAnimationFrame(() => {
+          const sec = document.getElementById('set-section-quota-estimation');
+          if (sec && typeof sec.scrollIntoView === 'function') {
+            sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        });
+        return;
+      }
+
       if (action === 'set-qa-offset') {
         const off = actionEl.dataset.offset;
         state.quotaForm.captureOffsetMin = off === 'custom' ? 'custom' : Number(off);
@@ -5046,6 +5329,11 @@
       state.sessionSwitchPreview = null;
       state.sessionAccError = '';
       await refreshAll(true);
+    } else if (tgt.dataset?.action === 'toggle-quota-est-layer') {
+      const layer = tgt.dataset.layer;
+      if (['useHistory', 'useCrossWindow', 'useCrossAccount', 'useTierPriors'].includes(layer)) {
+        await updateQuotaEstimationSettings({ [layer]: Boolean(tgt.checked) });
+      }
     } else if (tgt.dataset?.action === 'set-pool-anchor') {
       const pool = tgt.dataset.pool;
       const modelId = tgt.value;
@@ -5341,6 +5629,42 @@
     if (action === 'sync-auto-quota-now') {
       e.stopPropagation();
       await triggerAutoQuotaSync();
+      return;
+    }
+
+    if (action === 'set-quota-est-mode') {
+      e.stopPropagation();
+      const mode = actionEl.dataset.mode === 'hierarchical' ? 'hierarchical' : 'legacy';
+      await updateQuotaEstimationSettings({ mode });
+      return;
+    }
+
+    if (action === 'toggle-priors-editor') {
+      e.stopPropagation();
+      state.quotaPriors.expanded = !(state.quotaPriors.expanded !== false);
+      if (state.quotaPriors.expanded && !state.quotaPriors.data) {
+        await loadQuotaPriors();
+      } else {
+        renderSettings();
+      }
+      return;
+    }
+
+    if (action === 'save-quota-priors') {
+      e.stopPropagation();
+      await saveQuotaPriorOverrides();
+      return;
+    }
+
+    if (action === 'reset-quota-priors') {
+      e.stopPropagation();
+      await resetQuotaPriorOverrides();
+      return;
+    }
+
+    if (action === 'sync-quota-priors') {
+      e.stopPropagation();
+      await syncQuotaPriorsFromGitHub();
       return;
     }
 
@@ -5767,6 +6091,12 @@
 
   dom.settingsBody.addEventListener('input', (e) => {
     const tgt = e.target;
+    if (tgt.dataset?.priorKey) {
+      state.quotaPriors.drafts[tgt.dataset.priorKey] = tgt.value;
+      state.quotaPriors.error = '';
+      state.quotaPriors.msg = '';
+      return;
+    }
     const as = state.accSettings;
     const createForm = tgt.closest?.('form[data-action="create-account"]');
     if (createForm) {
@@ -5863,6 +6193,15 @@
       renderGrid();
       await saveConfigPatch({ autoQuota: { enabled } });
       if (enabled) fetchAutoQuotaStatus({ forceProbe: true });
+      return;
+    }
+
+    if (action === 'toggle-quota-est-layer') {
+      if (isReadOnlyMode()) return;
+      const layer = tgt.dataset.layer;
+      if (['useHistory', 'useCrossWindow', 'useCrossAccount', 'useTierPriors'].includes(layer)) {
+        await updateQuotaEstimationSettings({ [layer]: Boolean(tgt.checked) });
+      }
       return;
     }
 

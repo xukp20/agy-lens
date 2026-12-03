@@ -4427,3 +4427,242 @@ button { cursor: pointer; }
   color: var(--accent);
   font-weight: 600;
 }
+
+/* ------------------------------------------------------------------ */
+/* C8: Hierarchical Quota Estimation, Attribution Bar & Tier Priors   */
+/* ------------------------------------------------------------------ */
+.quota-est-seg {
+  flex: none;
+}
+.quota-cold-start-pill {
+  font-size: 9.5px;
+  height: 16px;
+  padding: 0 5px;
+  border-style: dashed;
+  color: var(--fg-muted);
+}
+
+.hier-attrib {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 4px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--line);
+  cursor: help;
+}
+.hier-attrib:not(.is-compact) {
+  padding: 5px 7px;
+  margin-top: 2px;
+  border-top: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--field);
+}
+.hier-bar {
+  display: flex;
+  width: 100%;
+  height: 3.5px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--fill);
+  gap: 1px;
+}
+.hier-attrib:not(.is-compact) .hier-bar {
+  height: 4.5px;
+}
+.hier-seg {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  transition: width 0.2s ease;
+}
+.hier-seg.is-l0 { background: var(--ch-uncached); }
+.hier-seg.is-l1 { background: var(--ch-cache); }
+.hier-seg.is-l2 { background: var(--ch-think); }
+.hier-seg.is-cw { background: var(--ch-visible); }
+.hier-seg.is-l3 { background: var(--fg-faint); }
+
+.hier-legend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 9.5px;
+  line-height: 1.3;
+  color: var(--fg-muted);
+}
+.hier-legend-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.hier-legacy-ref {
+  flex: none;
+  color: var(--fg-2);
+  font-weight: 500;
+}
+
+.quota-pop-hier {
+  margin-top: 4px;
+}
+
+.quota-est-drawer-box {
+  padding: 7px 9px;
+  border-radius: var(--r-md);
+  background: var(--field);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.quota-est-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.quota-est-drawer-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.quota-est-drawer-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-2);
+}
+
+.quota-est-layers-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--field);
+  border: 1px solid var(--line);
+}
+.quota-est-layers-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+.quota-est-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.quota-est-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  cursor: pointer;
+  user-select: none;
+}
+.quota-est-check input[type="checkbox"] {
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+  flex: none;
+  cursor: pointer;
+}
+.quota-est-check-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.quota-est-check-lbl {
+  font-size: 11px;
+  color: var(--fg);
+  line-height: 1.35;
+}
+.quota-est-check-note {
+  font-size: 10px;
+  color: var(--fg-muted);
+  line-height: 1.3;
+}
+
+.priors-editor-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+.priors-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 10.5px;
+}
+.priors-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--field);
+}
+.priors-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+.priors-table th {
+  text-align: left;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--fg-muted);
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.priors-table th:not(:first-child),
+.priors-table td:not(:first-child) {
+  text-align: right;
+}
+.priors-table td {
+  padding: 4px 5px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+.priors-table tr:last-child td {
+  border-bottom: 0;
+}
+.priors-row-lbl {
+  font-weight: 500;
+  color: var(--fg);
+  white-space: nowrap;
+}
+.priors-cell-input {
+  width: 100%;
+  min-width: 48px;
+  max-width: 74px;
+  height: 23px;
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-c);
+  background: var(--surface);
+  color: var(--fg);
+  font-size: 11px;
+  text-align: right;
+}
+.priors-cell-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.priors-cell-input.is-override {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--border-c));
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+}
+.priors-cell-input::placeholder {
+  color: var(--fg-faint);
+}
+.priors-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}

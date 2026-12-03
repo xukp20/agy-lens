@@ -269,6 +269,8 @@ function createSettingsUi(ctx) {
 
       ${renderSettingsAutoQuotaSection()}
 
+      ${renderSettingsQuotaEstimationSection()}
+
       <section class="set-section">
         <div class="set-title-row">
           <h3 class="set-title">${esc(t('settings.pricingSection'))}</h3>
@@ -1533,6 +1535,209 @@ function createSettingsUi(ctx) {
         ${formHtml}
         ${listHtml}
       </div>
+    `;
+  }
+
+  function renderSettingsQuotaEstimationSection() {
+    const ro = isReadOnlyMode();
+    const est = state.quotaEstimation?.data || {
+      mode: 'legacy',
+      useHistory: true,
+      useCrossWindow: true,
+      useCrossAccount: false,
+      useTierPriors: true,
+    };
+    const isHier = est.mode === 'hierarchical';
+    const estBusy = Boolean(state.quotaEstimation?.saving);
+
+    const layerDefs = [
+      { key: 'useHistory', label: t('quotaEst.layerHistory') },
+      { key: 'useCrossWindow', label: t('quotaEst.layerCrossWindow') },
+      { key: 'useCrossAccount', label: t('quotaEst.layerCrossAccount'), note: t('quotaEst.layerCrossAccountNote') },
+      { key: 'useTierPriors', label: t('quotaEst.layerTierPriors') },
+    ];
+
+    const layersHtml = isHier
+      ? `
+        <div class="quota-est-layers-wrap">
+          <div class="quota-est-layers-title">${esc(t('quotaEst.layersTitle'))}</div>
+          <div class="quota-est-checks">
+            ${layerDefs
+              .map(
+                (ld) => `
+                  <label class="quota-est-check">
+                    <input type="checkbox" data-action="toggle-quota-est-layer" data-layer="${ld.key}" ${est[ld.key] ? 'checked' : ''} ${ro || estBusy ? 'disabled' : ''}>
+                    <span class="quota-est-check-body">
+                      <span class="quota-est-check-lbl">${esc(ld.label)}</span>
+                      ${ld.note ? `<span class="quota-est-check-note">${esc(ld.note)}</span>` : ''}
+                    </span>
+                  </label>
+                `
+              )
+              .join('')}
+          </div>
+        </div>
+      `
+      : '';
+
+    const pr = state.quotaPriors || {};
+    const prData = pr.data;
+    const prExpanded = pr.expanded !== false;
+    const prBusy = Boolean(pr.saving || pr.syncing);
+
+    const srcKey = prData?.source || 'bundled';
+    const srcLabel =
+      srcKey === 'override' || srcKey === 'overrides'
+        ? t('quotaEst.priorsSrcOverride')
+        : srcKey === 'remote'
+          ? t('quotaEst.priorsSrcRemote')
+          : t('quotaEst.priorsSrcBundled');
+    const srcTone = srcKey === 'override' || srcKey === 'overrides' ? 'accent' : srcKey === 'remote' ? 'ok' : 'outline';
+
+    const mismatchBadgeHtml = prData?.pricingMismatch
+      ? `<span class="pill xs warn" data-tip="${esc(
+          t('quotaEst.priorsMismatchTip', {
+            priorVer: prData.pricingVersion || '—',
+            curVer: prData.currentPricingVersion || '—',
+          })
+        )}">${esc(t('quotaEst.priorsMismatchBadge'))}</span>`
+      : '';
+
+    const metaRowHtml = prData
+      ? `
+        <div class="priors-meta-row num">
+          <span class="pill xs ${srcTone}">${esc(t('quotaEst.priorsSourceLabel'))}: ${esc(srcLabel)}</span>
+          ${prData.updatedAt ? `<span class="muted-note mono">${esc(t('quotaEst.priorsUpdatedAt', { date: prData.updatedAt }))}</span>` : ''}
+          ${prData.pricingVersion ? `<span class="muted-note mono">${esc(t('quotaEst.priorsPricingVer', { ver: prData.pricingVersion }))}</span>` : ''}
+          ${mismatchBadgeHtml}
+        </div>
+      `
+      : '';
+
+    const tierRowsDefs = [
+      { tier: 'pro', tierLabel: 'Pro' },
+      { tier: 'ultra_5x', tierLabel: 'Ultra 5×' },
+      { tier: 'ultra_20x', tierLabel: 'Ultra 20×' },
+    ];
+    const poolRowsDefs = [
+      { pool: 'gemini', poolLabel: 'Gemini' },
+      { pool: '3p', poolLabel: t('quota.pool3p') },
+    ];
+
+    let priorsBodyHtml = '';
+    if (prExpanded) {
+      if (pr.loading && !prData) {
+        priorsBodyHtml = `<div class="muted-note" style="font-size:11px">${esc(t('settings.loadingPricing'))}</div>`;
+      } else if (pr.error && !prData) {
+        priorsBodyHtml = `<div class="banner error" style="margin:0;padding:5px 7px">${esc(pr.error)}</div>`;
+      } else if (prData) {
+        const rowsHtml = tierRowsDefs
+          .flatMap(({ tier, tierLabel }) =>
+            poolRowsDefs.map(({ pool, poolLabel: pLbl }) => {
+              const entryObj = prData.tiers?.[tier]?.[pool] || {};
+              const srcObj = prData.entrySources?.[tier]?.[pool] || {};
+              function renderPriorCell(entryKey, maxVal, stepVal) {
+                const key = `${tier}.${pool}.${entryKey}`;
+                const draftVal =
+                  pr.drafts && Object.prototype.hasOwnProperty.call(pr.drafts, key)
+                    ? pr.drafts[key]
+                    : entryObj[entryKey] != null
+                      ? String(entryKey === 'ratio7dTo5h' ? entryObj[entryKey].value : entryObj[entryKey].usd)
+                      : '';
+                const isOv = srcObj[entryKey] === 'override';
+                return `
+                  <td>
+                    <input
+                      type="number"
+                      class="priors-cell-input num mono${isOv ? ' is-override' : ''}"
+                      data-prior-key="${esc(key)}"
+                      min="1"
+                      max="${maxVal}"
+                      step="${stepVal}"
+                      placeholder="—"
+                      value="${esc(draftVal)}"
+                      aria-label="${esc(`${tierLabel} ${pLbl} ${entryKey}`)}"
+                      ${ro || prBusy ? 'disabled' : ''}
+                    >
+                  </td>
+                `;
+              }
+              return `
+                <tr>
+                  <td class="priors-row-lbl">${esc(tierLabel)} <span class="muted-note">· ${esc(pLbl)}</span></td>
+                  ${renderPriorCell('7d', 100000, '1')}
+                  ${renderPriorCell('5h', 100000, '0.5')}
+                  ${renderPriorCell('ratio7dTo5h', 20, '0.1')}
+                </tr>
+              `;
+            })
+          )
+          .join('');
+
+        priorsBodyHtml = `
+          <div class="priors-editor-body">
+            ${metaRowHtml}
+            <div class="priors-table-wrap">
+              <table class="priors-table">
+                <thead>
+                  <tr>
+                    <th>${esc(t('quotaEst.priorsColTierPool'))}</th>
+                    <th>${esc(t('quotaEst.priorsCol7d'))}</th>
+                    <th>${esc(t('quotaEst.priorsCol5h'))}</th>
+                    <th>${esc(t('quotaEst.priorsColRatio'))}</th>
+                  </tr>
+                </thead>
+                <tbody>${rowsHtml}</tbody>
+              </table>
+            </div>
+            <div class="muted-note" style="font-size:10px;line-height:1.35">${esc(t('quotaEst.priorsEmptyNote'))}</div>
+            <div class="priors-actions-row">
+              <button type="button" class="btn-sm primary" data-action="save-quota-priors" ${ro || prBusy ? 'disabled' : ''}>${esc(pr.saving ? t('quotaEst.priorsSavingBtn') : t('quotaEst.priorsSaveBtn'))}</button>
+              <button type="button" class="btn-sm" data-action="reset-quota-priors" ${ro || prBusy || !prData.hasOverrides ? 'disabled' : ''}>${esc(t('quotaEst.priorsResetBtn'))}</button>
+              <button type="button" class="btn-sm" data-action="sync-quota-priors" ${ro || prBusy ? 'disabled' : ''}>${esc(pr.syncing ? t('quotaEst.priorsSyncingBtn') : t('quotaEst.priorsSyncBtn'))}</button>
+            </div>
+            <div class="muted-note" style="font-size:10px;line-height:1.35">${esc(t('quotaEst.priorsSyncReadonlyNote'))}</div>
+            ${pr.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(pr.error)}</div>` : ''}
+            ${pr.msg ? `<div class="muted-note" style="font-size:11px;color:${pr.msgTone === 'warn' ? 'var(--warn)' : 'var(--ok)'}">${esc(pr.msg)}</div>` : ''}
+          </div>
+        `;
+      }
+    }
+
+    return `
+      <section class="set-section" id="set-section-quota-estimation">
+        <div class="set-title-row">
+          <h3 class="set-title">
+            <span>${esc(t('quotaEst.sectionTitle'))}</span>
+            ${helpTip(t('quotaEst.sectionHelp'))}
+          </h3>
+        </div>
+        <div class="set-card">
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">${esc(t('quotaEst.modeLabel'))}</span>
+              <span class="set-mod-desc">${esc(t('quotaEst.modeDesc'))}</span>
+            </div>
+            <div class="seg">
+              <button type="button" class="${!isHier ? 'active' : ''}" data-action="set-quota-est-mode" data-mode="legacy" ${ro || estBusy ? 'disabled' : ''}>${esc(t('quotaEst.modeLegacy'))}</button>
+              <button type="button" class="${isHier ? 'active' : ''}" data-action="set-quota-est-mode" data-mode="hierarchical" ${ro || estBusy ? 'disabled' : ''}>${esc(t('quotaEst.modeHier'))}</button>
+            </div>
+          </div>
+          ${layersHtml}
+          ${state.quotaEstimation?.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(state.quotaEstimation.error)}</div>` : ''}
+          <div class="set-fold-block">
+            <button type="button" class="set-fold-toggle is-full ${prExpanded ? 'open' : ''}" data-action="toggle-priors-editor" aria-expanded="${prExpanded}">
+              <span class="set-fold-toggle-left">
+                <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                <span>${esc(t('quotaEst.priorsFoldTitle'))}</span>
+                ${!prExpanded && prData?.pricingMismatch ? `<span class="pill xs warn">${esc(t('quotaEst.priorsMismatchBadge'))}</span>` : ''}
+              </span>
+              ${prData ? `<span class="set-fold-summary num">${esc(srcLabel)}</span>` : ''}
+            </button>
+            ${priorsBodyHtml}
+          </div>
+        </div>
+      </section>
     `;
   }
 

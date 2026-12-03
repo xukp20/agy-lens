@@ -120,9 +120,179 @@ function createQuotaUi(ctx) {
     </button>`;
   }
 
+  function formatHierTierShort(tier) {
+    switch (String(tier || '').toLowerCase()) {
+      case 'pro':
+        return 'Pro';
+      case 'ultra_5x':
+        return 'Ultra 5×';
+      case 'ultra_20x':
+        return 'Ultra 20×';
+      case 'pro_trial':
+        return 'Pro Trial';
+      case 'free':
+        return 'Free';
+      default:
+        return '';
+    }
+  }
+
+  function formatHierLayerShort(b, tier) {
+    if (!b) return '';
+    const tierShort = formatHierTierShort(tier);
+    switch (b.layer) {
+      case 'L0':
+        return t('quotaEst.layerShortL0');
+      case 'L1':
+        return t('quotaEst.layerShortL1');
+      case 'L2':
+        return t('quotaEst.layerShortL2');
+      case 'cross_window':
+        return b.detail?.direction === '5h->7d'
+          ? '5h→7d'
+          : b.detail?.direction === '7d->5h'
+            ? '7d→5h'
+            : '5h↔7d';
+      case 'L3':
+        return tierShort
+          ? t('quotaEst.layerShortL3Tier', { tier: tierShort })
+          : t('quotaEst.layerShortL3');
+      default:
+        return b.layer || '';
+    }
+  }
+
+  function formatHierLayerFull(b, tier) {
+    if (!b) return '';
+    const tierShort = formatHierTierShort(tier);
+    switch (b.layer) {
+      case 'L0':
+        return t('quotaEst.layerFullL0');
+      case 'L1':
+        return t('quotaEst.layerFullL1');
+      case 'L2':
+        return t('quotaEst.layerFullL2');
+      case 'cross_window': {
+        const dir =
+          b.detail?.direction === '5h->7d'
+            ? '5h → 7d'
+            : b.detail?.direction === '7d->5h'
+              ? '7d → 5h'
+              : '5h ↔ 7d';
+        return t('quotaEst.layerFullCrossWin', { dir });
+      }
+      case 'L3':
+        return tierShort ? `${t('quotaEst.layerFullL3')} (${tierShort})` : t('quotaEst.layerFullL3');
+      default:
+        return b.layer || '';
+    }
+  }
+
+  function hierLayerToneClass(layer) {
+    switch (layer) {
+      case 'L0':
+        return 'is-l0';
+      case 'L1':
+        return 'is-l1';
+      case 'L2':
+        return 'is-l2';
+      case 'cross_window':
+        return 'is-cw';
+      case 'L3':
+        return 'is-l3';
+      default:
+        return 'is-l3';
+    }
+  }
+
+  function buildHierAttributionTooltip(hier, legacyEst) {
+    if (!hier || !Array.isArray(hier.breakdown) || hier.breakdown.length === 0) return '';
+    const lines = [t('quotaEst.attribTipTitle')];
+    for (const b of hier.breakdown) {
+      const name = formatHierLayerFull(b, hier.tier);
+      const pctStr = Number.isFinite(Number(b.sharePct)) ? Number(b.sharePct).toFixed(1) : '0.0';
+      let line = t('quotaEst.attribTipLayer', {
+        name,
+        pct: pctStr,
+        usd: fmtUsd(b.poolUsd),
+      });
+      if (b.layer === 'L1' && b.detail?.cyclesUsed) {
+        line += t('quotaEst.attribTipHistDetail', { n: b.detail.cyclesUsed });
+      } else if (b.layer === 'L2' && b.detail?.accountsCount) {
+        line += t('quotaEst.attribTipPeerDetail', { n: b.detail.accountsCount });
+      } else if (b.layer === 'cross_window' && b.detail?.sourcePoolUsd != null) {
+        line += t('quotaEst.attribTipCrossDetail', {
+          srcUsd: fmtUsd(b.detail.sourcePoolUsd),
+          ratio: Number(b.detail.ratio7dTo5h || 0).toFixed(2),
+        });
+      }
+      lines.push(line);
+    }
+    if (hier.crossWindowDirection) {
+      const dir = hier.crossWindowDirection === '5h->7d' ? '5h → 7d' : '7d → 5h';
+      lines.push(t('quotaEst.attribTipCrossDir', { dir }));
+    }
+    if (legacyEst && legacyEst.estimatedPoolUsd != null) {
+      if (legacyEst.ciLowUsd != null && legacyEst.ciHighUsd != null) {
+        lines.push(
+          t('quotaEst.attribTipLegacyCi', {
+            usd: fmtUsd(legacyEst.estimatedPoolUsd),
+            lo: fmtUsd(legacyEst.ciLowUsd),
+            hi: fmtUsd(legacyEst.ciHighUsd),
+          })
+        );
+      } else {
+        lines.push(t('quotaEst.attribTipLegacy', { usd: fmtUsd(legacyEst.estimatedPoolUsd) }));
+      }
+    }
+    if (hier.isColdStartPriorOnly) {
+      lines.push(t('quotaEst.coldStartTip'));
+    }
+    return lines.join('\n');
+  }
+
+  function renderHierarchicalBreakdownBar(hier, legacyEst = null, { compact = true } = {}) {
+    if (!hier || !Array.isArray(hier.breakdown) || hier.breakdown.length === 0) return '';
+    const items = hier.breakdown.filter((b) => Number(b.sharePct) > 0);
+    if (items.length === 0) return '';
+    const sumPct = items.reduce((acc, b) => acc + Math.max(0, Number(b.sharePct) || 0), 0) || 100;
+    const segsHtml = items
+      .map((b) => {
+        const w = ((Math.max(0, Number(b.sharePct) || 0) / sumPct) * 100).toFixed(2);
+        return `<span class="hier-seg ${hierLayerToneClass(b.layer)}" style="width:${w}%"></span>`;
+      })
+      .join('');
+    const legendParts = items.map(
+      (b) => `${formatHierLayerShort(b, hier.tier)} ${Math.round(num(b.sharePct, 0))}%`
+    );
+    const legendText = `${t('quotaEst.approxPrefix')} ${legendParts.join(' · ')}`;
+    const tip = buildHierAttributionTooltip(hier, legacyEst);
+    const legacyLine =
+      !compact && legacyEst?.estimatedPoolUsd != null
+        ? `<span class="hier-legacy-ref num">${esc(t('quotaEst.attribLegacyLine', { usd: fmtUsd(legacyEst.estimatedPoolUsd) }))}</span>`
+        : '';
+    return `
+      <div class="hier-attrib${compact ? ' is-compact' : ''}" data-tip="${esc(tip)}" data-tip-anchor="1" data-stop-card>
+        <div class="hier-bar" aria-hidden="true">${segsHtml}</div>
+        <div class="hier-legend-row num">
+          <span class="hier-legend-text truncate">${esc(legendText)}</span>
+          ${legacyLine}
+        </div>
+      </div>
+    `;
+  }
+
   function resolveEstimationSourceLabel(s, usedPrevRef) {
     if (!s) return t('quota.popSrcNone');
     if (usedPrevRef) return t('quota.popSrcPrevCycle');
+    if (s.hierarchical?.isColdStartPriorOnly) return t('quotaEst.popSrcColdStart');
+    if (s.hierarchical?.breakdown?.length) {
+      const layers = s.hierarchical.breakdown
+        .map((b) => formatHierLayerShort(b, s.hierarchical.tier))
+        .filter(Boolean)
+        .join('+');
+      return t('quotaEst.popSrcHier', { layers });
+    }
     if (s.estimation?.derivedFrom7d) return t('quota.popSrcDerived7d');
     if (s.estimation?.originBootstrap) return t('quota.popSrcOrigin');
     if (s.estimation?.estimatedPoolUsd != null) {
@@ -161,6 +331,29 @@ function createQuotaUi(ctx) {
       Number(s.coupling.derived5hPoolUsd) > 0
         ? Number(s.coupling.derived5hPoolUsd)
         : null;
+
+    if (!isIdle5h && !isExpired && !s.latestAnchor && s.hierarchical?.poolUsd != null) {
+      return {
+        isIdle5h: false,
+        isExpired: false,
+        isColdStartNoAnchor: true,
+        noPct: true,
+        effRem: null,
+        anchorRem: null,
+        step: 1,
+        isEstimated: true,
+        usedPrevRef: false,
+        driftPp: 0,
+        solidWidth: 0,
+        driftStart: 0,
+        driftWidth: 0,
+        healthCls: 'muted',
+        cycleSpend,
+        estCapUsd: ownCap ?? Number(s.hierarchical.poolUsd),
+        paceTickPct: null,
+        pctDisplay: '',
+      };
+    }
 
     if (isIdle5h) {
       const shownVal = mode === 'used' ? 0 : 100;
@@ -332,7 +525,9 @@ function createQuotaUi(ctx) {
     const lines = [];
     const modeLbl = mode === 'used' ? t('quota.used') : t('quota.remaining');
 
-    if (m.isExpired) {
+    if (m.isColdStartNoAnchor) {
+      lines.push(t('quotaEst.coldStartTip'));
+    } else if (m.isExpired) {
       if (m.noPct) {
         lines.push(t('quota.trackTipNoRef', { usd: fmtUsd(m.cycleSpend) }));
       } else if (s.cycleState === 'awaiting_activity') {
@@ -409,8 +604,9 @@ function createQuotaUi(ctx) {
     const m = resolveTrackMetrics(s, mode);
     const tip = buildTrackHoverTip(s, m, mode);
     const modeLbl = mode === 'used' ? t('quota.used') : t('quota.remaining');
+    const noPctText = m.isColdStartNoAnchor ? t('quotaEst.coldStartNoAnchor') : t('quota.trackNewCycleNoRef');
     const ariaLabel = m.noPct
-      ? `${s.windowType} ${t('quota.trackNewCycleNoRef')}`
+      ? `${s.windowType} ${noPctText}`
       : `${s.windowType} ${modeLbl} ${m.isEstimated ? '~' : ''}${m.pctDisplay}`;
 
     const pctToneCls =
@@ -423,7 +619,7 @@ function createQuotaUi(ctx) {
             : '';
 
     const pctHtml = m.noPct
-      ? `<span class="quota-track-status-text">${esc(t('quota.trackNewCycleNoRef'))}</span>`
+      ? `<span class="quota-track-status-text">${esc(noPctText)}</span>`
       : `<span class="quota-track-pct ${pctToneCls} num">${esc(m.pctDisplay)}</span>`;
 
     const spendHtml =
@@ -484,8 +680,14 @@ function createQuotaUi(ctx) {
   function buildQuotaDetailPopoverHtml(pool, pinned) {
     const qd = state.quotaData || {};
     const summaries = Array.isArray(qd.summaries) ? qd.summaries : [];
-    const s7 = summaries.find((s) => s.pool === pool && s.windowType === '7d' && s.latestAnchor != null) || null;
-    const s5 = summaries.find((s) => s.pool === pool && s.windowType === '5h' && s.latestAnchor != null) || null;
+    const s7 =
+      summaries.find(
+        (s) => s.pool === pool && s.windowType === '7d' && (s.latestAnchor != null || s.hierarchical?.poolUsd != null)
+      ) || null;
+    const s5 =
+      summaries.find(
+        (s) => s.pool === pool && s.windowType === '5h' && (s.latestAnchor != null || s.hierarchical?.poolUsd != null)
+      ) || null;
     if (!s7 && !s5) return '';
 
     const mode = state.config.quotaDisplayMode === 'used' ? 'used' : 'remaining';
@@ -502,6 +704,12 @@ function createQuotaUi(ctx) {
         rows.push({
           k: t('quota.popRowCurrent'),
           v: `${modeLbl} ${m.pctDisplay} · ${t('quota.trackIdle5h')}`,
+        });
+      } else if (m.isColdStartNoAnchor) {
+        rows.push({
+          k: t('quota.popRowCurrent'),
+          v: t('quotaEst.coldStartNoAnchor'),
+          sub: t('quotaEst.coldStartBadge'),
         });
       } else if (m.noPct) {
         rows.push({
@@ -610,6 +818,10 @@ function createQuotaUi(ctx) {
         });
       }
 
+      const hierBarHtml = s.hierarchical?.breakdown?.length
+        ? `<div class="quota-pop-hier">${renderHierarchicalBreakdownBar(s.hierarchical, s.estimation?.legacyEstimate, { compact: false })}</div>`
+        : '';
+
       const fullSpan = fmtCycleSpanShort(s);
       return `
         <div class="quota-pop-sec">
@@ -628,6 +840,7 @@ function createQuotaUi(ctx) {
               )
               .join('')}
           </div>
+          ${hierBarHtml}
         </div>
       `;
     };
@@ -820,6 +1033,59 @@ function createQuotaUi(ctx) {
     };
   }
 
+  function renderQuotaEstimationDrawerBar() {
+    const est = state.quotaEstimation?.data || state.quotaData?.estimationSettings || {
+      mode: 'legacy',
+      useHistory: true,
+      useCrossWindow: true,
+      useCrossAccount: false,
+      useTierPriors: true,
+    };
+    const isHier = est.mode === 'hierarchical';
+    const ro = isReadOnlyMode();
+    const busy = Boolean(state.quotaEstimation?.saving);
+    const layerDefs = [
+      { key: 'useHistory', label: t('quotaEst.layerHistory') },
+      { key: 'useCrossWindow', label: t('quotaEst.layerCrossWindow') },
+      { key: 'useCrossAccount', label: t('quotaEst.layerCrossAccount'), note: t('quotaEst.layerCrossAccountNote') },
+      { key: 'useTierPriors', label: t('quotaEst.layerTierPriors') },
+    ];
+    const checksHtml = isHier
+      ? `<div class="quota-est-checks">
+          ${layerDefs
+            .map(
+              (ld) => `
+                <label class="quota-est-check">
+                  <input type="checkbox" data-action="toggle-quota-est-layer" data-layer="${ld.key}" ${est[ld.key] ? 'checked' : ''} ${ro || busy ? 'disabled' : ''}>
+                  <span class="quota-est-check-body">
+                    <span class="quota-est-check-lbl">${esc(ld.label)}</span>
+                    ${ld.note ? `<span class="quota-est-check-note">${esc(ld.note)}</span>` : ''}
+                  </span>
+                </label>`
+            )
+            .join('')}
+        </div>`
+      : '';
+
+    return `
+      <div class="quota-est-drawer-box" data-stop-card>
+        <div class="quota-est-drawer-head">
+          <div class="quota-est-drawer-left">
+            <span class="quota-est-drawer-title">${esc(t('quotaEst.modeLabel'))}</span>
+            ${helpTip(t('quotaEst.sectionHelp'))}
+            <div class="seg seg-xs">
+              <button type="button" class="${!isHier ? 'active' : ''}" data-action="set-quota-est-mode" data-mode="legacy" ${ro || busy ? 'disabled' : ''}>${esc(t('quotaEst.modeLegacy'))}</button>
+              <button type="button" class="${isHier ? 'active' : ''}" data-action="set-quota-est-mode" data-mode="hierarchical" ${ro || busy ? 'disabled' : ''}>${esc(t('quotaEst.modeHier'))}</button>
+            </div>
+          </div>
+          <button type="button" class="aq-link-btn" data-action="open-settings-quota-est">${esc(t('quotaEst.drawerSettingsBtn'))}</button>
+        </div>
+        ${checksHtml}
+        ${state.quotaEstimation?.error ? `<div class="muted-note" style="color:var(--bad);font-size:10.5px">${esc(state.quotaEstimation.error)}</div>` : ''}
+      </div>
+    `;
+  }
+
   function renderQuotaBudget(expanded) {
     const mode = state.config.quotaDisplayMode === 'used' ? 'used' : 'remaining';
     const modeToggle = `
@@ -828,9 +1094,20 @@ function createQuotaUi(ctx) {
         <button type="button" class="${mode === 'used' ? 'active' : ''}" data-action="set-quota-mode" data-mode="used">${esc(t('quota.used'))}</button>
       </div>
     `;
+    const estData = state.quotaEstimation?.data || state.quotaData?.estimationSettings || { mode: 'legacy' };
+    const estMode = estData.mode === 'hierarchical' ? 'hierarchical' : 'legacy';
+    const estTip = estMode === 'hierarchical' ? t('quotaEst.modeHeaderTipHier') : t('quotaEst.modeHeaderTipLegacy');
+    const ro = isReadOnlyMode();
+    const estBusy = Boolean(state.quotaEstimation?.saving);
+    const estModeToggle = `
+      <div class="seg seg-xs quota-est-seg" data-stop-card data-tip="${esc(estTip)}">
+        <button type="button" class="${estMode === 'legacy' ? 'active' : ''}" data-action="set-quota-est-mode" data-mode="legacy" ${ro || estBusy ? 'disabled' : ''}>${esc(t('quotaEst.modeLegacyShort'))}</button>
+        <button type="button" class="${estMode === 'hierarchical' ? 'active' : ''}" data-action="set-quota-est-mode" data-mode="hierarchical" ${ro || estBusy ? 'disabled' : ''}>${esc(t('quotaEst.modeHierShort'))}</button>
+      </div>
+    `;
 
     if (state.quotaError) {
-      return { badges: modeToggle, body: `<div class="banner error">${esc(state.quotaError)}</div>` };
+      return { badges: `${estModeToggle}${modeToggle}`, body: `<div class="banner error">${esc(state.quotaError)}</div>` };
     }
 
     const qd = state.quotaData || {};
@@ -839,10 +1116,10 @@ function createQuotaUi(ctx) {
     const isAllMulti =
       isMultiAccountActive() && state.accountId === 'all' && Array.isArray(qd.byAccount);
 
-    let headerBadges = modeToggle;
+    let headerBadges = `${estModeToggle}${modeToggle}`;
     if (isMultiAccountActive() && state.accountId !== 'all') {
       const curAcc = getAccountById(state.accountId);
-      headerBadges = `<span class="pill outline" style="display:inline-flex;align-items:center;gap:4px"><span class="acc-dot" style="background:${safeColor(curAcc?.color)}"></span><span class="truncate" style="max-width:96px">${esc(getAccountDisplayName(state.accountId))}</span></span>${modeToggle}`;
+      headerBadges = `<span class="pill outline" style="display:inline-flex;align-items:center;gap:4px"><span class="acc-dot" style="background:${safeColor(curAcc?.color)}"></span><span class="truncate" style="max-width:96px">${esc(getAccountDisplayName(state.accountId))}</span></span>${estModeToggle}${modeToggle}`;
     }
 
     if (isAllMulti) {
@@ -888,8 +1165,8 @@ function createQuotaUi(ctx) {
           const poolPairs = ['gemini', '3p']
             .map((p) => ({
               pool: p,
-              s7: accAllSums.find((s) => s.pool === p && s.windowType === '7d' && s.latestAnchor != null) || null,
-              s5: accAllSums.find((s) => s.pool === p && s.windowType === '5h' && s.latestAnchor != null) || null,
+              s7: accAllSums.find((s) => s.pool === p && s.windowType === '7d' && (s.latestAnchor != null || s.hierarchical?.poolUsd != null)) || null,
+              s5: accAllSums.find((s) => s.pool === p && s.windowType === '5h' && (s.latestAnchor != null || s.hierarchical?.poolUsd != null)) || null,
             }))
             .filter((x) => x.s7 || x.s5);
 
@@ -929,7 +1206,7 @@ function createQuotaUi(ctx) {
                           ? 'warn'
                           : '';
                   const pctHtml = pm.noPct
-                    ? `<span class="quota-acc-pct muted">${esc(t('quota.statusNewCycle'))}</span>`
+                    ? `<span class="quota-acc-pct muted">${esc(pm.isColdStartNoAnchor ? t('quotaEst.coldStartBadge') : t('quota.statusNewCycle'))}</span>`
                     : `<span class="quota-acc-pct ${pctToneCls} num">${esc(pm.pctDisplay)}</span>`;
 
                   const spendHtml =
@@ -1026,8 +1303,8 @@ function createQuotaUi(ctx) {
       .map((p) => {
         const s7 = summaries.find((s) => s.pool === p && s.windowType === '7d') || null;
         const s5 = summaries.find((s) => s.pool === p && s.windowType === '5h') || null;
-        const has7 = Boolean(s7 && s7.latestAnchor != null);
-        const has5 = Boolean(s5 && s5.latestAnchor != null);
+        const has7 = Boolean(s7 && (s7.latestAnchor != null || s7.hierarchical?.poolUsd != null));
+        const has5 = Boolean(s5 && (s5.latestAnchor != null || s5.hierarchical?.poolUsd != null));
         if (!has7 && !has5) return null;
         return {
           pool: p,
@@ -1061,6 +1338,20 @@ function createQuotaUi(ctx) {
             alertPillHtml = `<span class="pill warn quota-alert-pill">${esc(t('quota.statusNewCycle'))}</span>`;
           }
 
+          const coldStartPillHtml =
+            prim.hierarchical?.isColdStartPriorOnly || (!prim.hierarchical && sub5h?.hierarchical?.isColdStartPriorOnly)
+              ? `<span class="pill xs outline quota-cold-start-pill" data-tip="${esc(t('quotaEst.coldStartTip'))}" data-stop-card>${esc(t('quotaEst.coldStartBadge'))}</span>`
+              : '';
+
+          const hierTarget = prim.hierarchical?.breakdown?.length
+            ? prim
+            : sub5h?.hierarchical?.breakdown?.length
+              ? sub5h
+              : null;
+          const hierBarHtml = hierTarget
+            ? renderHierarchicalBreakdownBar(hierTarget.hierarchical, hierTarget.estimation?.legacyEstimate, { compact: true })
+            : '';
+
           const isPinned = state.quotaPinnedPool === pool;
           const infoBtnHtml = `<button type="button" class="quota-info-btn${isPinned ? ' active' : ''}" data-quota-info-pool="${esc(pool)}" data-stop-card aria-label="${esc(t('quota.infoBtnTitle'))}" aria-haspopup="dialog" aria-expanded="${isPinned ? 'true' : 'false'}">
             <svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
@@ -1077,6 +1368,7 @@ function createQuotaUi(ctx) {
                   <span class="quota-pool-name">${esc(poolLabel(pool))}</span>
                 </div>
                 <div class="quota-pool-head-right">
+                  ${coldStartPillHtml}
                   ${alertPillHtml}
                   ${infoBtnHtml}
                 </div>
@@ -1085,6 +1377,7 @@ function createQuotaUi(ctx) {
                 ${renderQuotaTrack(prim, { primary: true, mode })}
                 ${sub5h ? renderQuotaTrack(sub5h, { primary: false, mode }) : ''}
               </div>
+              ${hierBarHtml}
             </div>
           `;
         })
@@ -1219,11 +1512,13 @@ function createQuotaUi(ctx) {
       : `<button type="button" class="acc-add-toggle" data-action="toggle-quota-form" data-open="1" ${isReadOnlyMode() ? 'disabled' : ''}>+ ${esc(t('quota.formTitle'))}</button>`;
 
     const aqBarHtml = renderQuotaAutoBar();
+    const estBarHtml = renderQuotaEstimationDrawerBar();
 
     let expHtml = `
       <div class="card-expanded">
         ${overviewOnly ? `<div class="muted-note" style="font-size:11px;line-height:1.45">${esc(t('accounts.quotaAllHint'))}</div>` : ''}
         ${aqBarHtml}
+        ${estBarHtml}
         ${formSectionHtml}
         ${nearWarnHtml}
     `;
@@ -1313,6 +1608,17 @@ function createQuotaUi(ctx) {
             ? `<span class="pill warn" title="${esc(t('quota.resetConflictHint'))}">${esc(t('quota.resetConflictBadge'))}</span>`
             : '';
 
+          const hierData = e.hierarchical || s.hierarchical || null;
+          const coldStartBadgeHtml = hierData?.isColdStartPriorOnly
+            ? `<span class="pill outline quota-cold-start-pill" data-tip="${esc(t('quotaEst.coldStartTip'))}">${esc(t('quotaEst.coldStartBadge'))}</span>`
+            : '';
+          const mismatchBadgeHtml = hierData?.pricingMismatch
+            ? `<span class="pill warn" data-tip="${esc(t('quotaEst.priorsMismatchTip', { priorVer: state.quotaPriors?.data?.pricingVersion || '—', curVer: state.quotaPriors?.data?.currentPricingVersion || '—' }))}">${esc(t('quotaEst.priorsMismatchBadge'))}</span>`
+            : '';
+          const hierCardBarHtml = hierData?.breakdown?.length
+            ? renderHierarchicalBreakdownBar(hierData, e.legacyEstimate, { compact: false })
+            : '';
+
           const weightStripHtml =
             !isBoot && cal && activeSubset !== 'base' && activeSubObj ? renderCalibWeightStrip(activeSubObj) : '';
           const calibLabHtml = !isBoot && cal ? buildCalibrationLabHtml(s, cal) : '';
@@ -1339,6 +1645,8 @@ function createQuotaUi(ctx) {
                 <div class="est-head-left">
                   <span style="font-weight:600;font-size:12px">${esc(t('quota.impliedTitle', { pool: poolLabel(s.pool), wt: s.windowType }))}</span>
                   ${calibBadgeHtml}
+                  ${coldStartBadgeHtml}
+                  ${mismatchBadgeHtml}
                   ${conflictBadgeHtml}
                 </div>
                 <span class="pill ${st.cls}">${esc(st.text)}</span>
@@ -1359,13 +1667,18 @@ function createQuotaUi(ctx) {
                   `
                   : `
                     <div class="est-total num">~${fmtUsd(e.estimatedPoolUsd)} <span class="muted-note" style="font-size:11px;font-weight:400">${esc(ciText)}${!isBoot && activeSubset !== 'base' ? ` · ${esc(t('quota.mixEqHint'))}` : ''}</span></div>
-                    <div class="chart-caption-row num">
-                      <span>${esc(deltaLineText)}</span>
-                      <span>${esc(t('quota.impliedRem', { usd: e.impliedRemainingUsd != null ? fmtUsd(e.impliedRemainingUsd) : '—' }))}</span>
-                    </div>
+                    ${
+                      s.latestAnchor != null || num(e.segmentsUsed) > 0
+                        ? `<div class="chart-caption-row num">
+                            <span>${esc(deltaLineText)}</span>
+                            <span>${esc(t('quota.impliedRem', { usd: e.impliedRemainingUsd != null ? fmtUsd(e.impliedRemainingUsd) : '—' }))}</span>
+                          </div>`
+                        : ''
+                    }
                     ${refLineHtml}
                   `
               }
+              ${hierCardBarHtml}
               ${couplingHtml}
               ${weightStripHtml}
               ${

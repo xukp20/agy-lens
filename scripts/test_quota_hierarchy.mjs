@@ -4,9 +4,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import vm from 'node:vm';
 
 import {
   DEFAULT_QUOTA_ESTIMATION_SETTINGS,
@@ -487,5 +488,315 @@ test('C7: HTTP routes /api/quota/estimation-settings support GET/POST and --read
     await srvRo.close();
     rmSync(dirRw, { recursive: true, force: true });
     rmSync(dirRo, { recursive: true, force: true });
+  }
+});
+
+test('C8 UI: i18n ZH/EN parity, CSP compliance, API wiring, attribution bar & tier priors render smoke test', () => {
+  const webRoot = resolve(import.meta.dirname, '../sidecars/lens_panel/web');
+  const i18nSrc = readFileSync(join(webRoot, 'modules', 'i18n.js'), 'utf8');
+  const fmtSrc = readFileSync(join(webRoot, 'modules', 'format.js'), 'utf8');
+  const quotaUiSrc = readFileSync(join(webRoot, 'modules', 'quota_ui.js'), 'utf8');
+  const setUiSrc = readFileSync(join(webRoot, 'modules', 'settings_ui.js'), 'utf8');
+  const appSrc = readFileSync(join(webRoot, 'app.js'), 'utf8');
+  const cssSrc = readFileSync(join(webRoot, 'styles.css'), 'utf8');
+
+  // 1. Bilingual i18n key parity + static t('...') key existence
+  const sandbox = { window: {} };
+  vm.runInNewContext(i18nSrc, sandbox);
+  vm.runInNewContext(fmtSrc, sandbox);
+  vm.runInNewContext(quotaUiSrc, sandbox);
+  vm.runInNewContext(setUiSrc, sandbox);
+
+  const { I18N, createI18n } = sandbox.window.__AGY_LENS_MODULES__.i18n;
+  const { createFormatHelpers } = sandbox.window.__AGY_LENS_MODULES__.format;
+  const { createQuotaUi } = sandbox.window.__AGY_LENS_MODULES__.quotaUi;
+  const { createSettingsUi } = sandbox.window.__AGY_LENS_MODULES__.settingsUi;
+
+  function collectLeafKeys(obj, prefix = '') {
+    const keys = [];
+    for (const [k, v] of Object.entries(obj)) {
+      const next = prefix ? `${prefix}.${k}` : k;
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        keys.push(...collectLeafKeys(v, next));
+      } else {
+        keys.push(next);
+      }
+    }
+    return keys.sort();
+  }
+
+  const zhKeys = collectLeafKeys(I18N['zh-CN']);
+  const enKeys = collectLeafKeys(I18N.en);
+  assert.deepEqual(
+    zhKeys.filter((k) => !enKeys.includes(k)),
+    [],
+    'Every zh-CN i18n key must exist in en'
+  );
+  assert.deepEqual(
+    enKeys.filter((k) => !zhKeys.includes(k)),
+    [],
+    'Every en i18n key must exist in zh-CN'
+  );
+
+  const zhKeySet = new Set(zhKeys);
+  const enKeySet = new Set(enKeys);
+  for (const [name, src] of [
+    ['app.js', appSrc],
+    ['quota_ui.js', quotaUiSrc],
+    ['settings_ui.js', setUiSrc],
+  ]) {
+    for (const m of src.matchAll(/\bt\(\s*'([A-Za-z0-9_.-]+)'/g)) {
+      const key = m[1];
+      assert.ok(zhKeySet.has(key), `${name} missing zh-CN i18n key: ${key}`);
+      assert.ok(enKeySet.has(key), `${name} missing en i18n key: ${key}`);
+    }
+  }
+
+  // 2. CSP compliance: no inline onclick= and no eval()
+  for (const [name, src] of [
+    ['i18n.js', i18nSrc],
+    ['quota_ui.js', quotaUiSrc],
+    ['settings_ui.js', setUiSrc],
+    ['app.js', appSrc],
+  ]) {
+    assert.equal(/\bonclick\s*=/i.test(src), false, `${name} must not contain inline onclick=`);
+    assert.equal(/\beval\s*\(/.test(src), false, `${name} must not contain eval()`);
+  }
+
+  // 3. API endpoints & CSS classes check
+  for (const endpoint of [
+    '/api/quota/estimation-settings',
+    '/api/quota/priors',
+    '/api/quota/priors/overrides',
+    '/api/quota/priors/reset',
+    '/api/quota/priors/sync',
+  ]) {
+    assert.ok(appSrc.includes(endpoint), `app.js must wire ${endpoint}`);
+  }
+  for (const cls of ['.hier-attrib', '.hier-bar', '.hier-seg', '.quota-cold-start-pill', '.priors-table']) {
+    assert.ok(cssSrc.includes(cls), `styles.css must define ${cls}`);
+  }
+
+  // 4. Functional render smoke test in both zh-CN and en (rw + readOnly)
+  const makeTestState = (lang, readOnly = false) => ({
+    query: { lang },
+    openDropdown: '',
+    settingsOpen: true,
+    runtime: { readOnly },
+    paths: {},
+    pricingStatus: {},
+    indexStatus: {},
+    config: {
+      lang,
+      modules: { 'quota-budget': true },
+      moduleOrder: ['quota-budget'],
+      sources: { desktop: true, cli: true },
+      refreshSec: 30,
+      quotaDisplayMode: 'remaining',
+      quotaCalibMode: 'auto',
+      quotaManualFactors: { M: false, C: false, O: false },
+      autoQuota: { enabled: false },
+    },
+    accountsState: {
+      accounts: [{ id: 'default', name: 'Default', color: '#4eb88e', tier: 'pro', archivedAt: null, isDefault: true }],
+      activeAccounts: [{ id: 'default', name: 'Default', color: '#4eb88e', tier: 'pro', archivedAt: null, isDefault: true }],
+      switches: [],
+      multiAccountActive: false,
+    },
+    accountId: 'all',
+    accSettings: { addTier: 'unknown', editTier: 'unknown', addColor: '#4eb88e', editColor: '#5b9cf6' },
+    globalResetUi: { listOpen: false, formOpen: false, timeMode: 'now', pool: 'gemini' },
+    autoQuota: { data: null, providersData: null },
+    pricing: { expanded: false, data: null },
+    update: { data: null },
+    quotaForm: { accountId: 'default', pool: 'gemini', windowType: '7d', remainingPct: '', resetInput: '', captureOffsetMin: 0, note: '' },
+    quotaFormOpen: false,
+    quotaLabOpenByKey: new Map(),
+    quotaEstimation: {
+      loaded: true,
+      saving: false,
+      error: '',
+      data: { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: true },
+    },
+    quotaPriors: {
+      expanded: true,
+      loading: false,
+      saving: false,
+      syncing: false,
+      msg: '',
+      error: '',
+      drafts: {
+        'pro.gemini.7d': '92',
+        'pro.gemini.5h': '24',
+        'pro.gemini.ratio7dTo5h': '3.6',
+        'ultra_20x.3p.7d': '',
+      },
+      data: {
+        schemaVersion: 1,
+        updatedAt: '2026-12-03',
+        pricingVersion: '2026-11-01',
+        currentPricingVersion: '2026-12-03',
+        pricingMismatch: true,
+        source: 'bundled',
+        hasOverrides: false,
+        tiers: {
+          pro: {
+            gemini: { '7d': { usd: 92, logSd: 0.45 }, '5h': { usd: 24, logSd: 0.48 }, ratio7dTo5h: { value: 3.6, logSd: 0.28 } },
+            '3p': { '7d': { usd: 6, logSd: 0.55 }, '5h': { usd: 3, logSd: 0.55 }, ratio7dTo5h: { value: 2.0, logSd: 0.3 } },
+          },
+          ultra_5x: { gemini: { '7d': { usd: 280 }, '5h': { usd: 70 }, ratio7dTo5h: { value: 3.8 } }, '3p': { '7d': { usd: 25 }, '5h': { usd: 12 }, ratio7dTo5h: { value: 2.2 } } },
+          ultra_20x: { gemini: { '7d': { usd: 1300 }, '5h': { usd: 350 }, ratio7dTo5h: { value: 3.7 } }, '3p': { '7d': null, '5h': null, ratio7dTo5h: null } },
+        },
+        entrySources: {},
+      },
+    },
+    quotaData: {
+      estimationSettings: { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: true },
+      anchors: [{ id: 1, pool: 'gemini', windowType: '7d', remainingPct: 80, capturedAt: Date.now() }],
+      summaries: [
+        {
+          pool: 'gemini',
+          windowType: '7d',
+          latestAnchor: { id: 1, remainingPct: 80, precisionStep: 1, capturedAt: Date.now() },
+          projectedRemainingPct: 80,
+          cycleSpendUsd: 18,
+          spendSinceLastUsd: 0,
+          cycleExpired: false,
+          estimation: {
+            status: 'ok',
+            estimatedPoolUsd: 91.5,
+            ciLowUsd: 84,
+            ciHighUsd: 99,
+            impliedRemainingUsd: 73.2,
+            totalDeltaPct: 20,
+            segmentsUsed: 2,
+            windowSpendUsd: 18,
+            legacyEstimate: { status: 'ok', estimatedPoolUsd: 90, ciLowUsd: 82, ciHighUsd: 98 },
+            hierarchical: {
+              poolUsd: 91.5,
+              tier: 'pro',
+              isColdStartPriorOnly: false,
+              approximateAttribution: true,
+              crossWindowDirection: '5h->7d',
+              breakdown: [
+                { layer: 'L0', sharePct: 64, poolUsd: 90, detail: {} },
+                { layer: 'L1', sharePct: 21, poolUsd: 94, detail: { cyclesUsed: 2 } },
+                { layer: 'cross_window', sharePct: 10, poolUsd: 88, detail: { direction: '5h->7d', sourcePoolUsd: 24, ratio7dTo5h: 3.6 } },
+                { layer: 'L3', sharePct: 5, poolUsd: 92, detail: {} },
+              ],
+            },
+          },
+          hierarchical: {
+            poolUsd: 91.5,
+            tier: 'pro',
+            isColdStartPriorOnly: false,
+            approximateAttribution: true,
+            crossWindowDirection: '5h->7d',
+            breakdown: [
+              { layer: 'L0', sharePct: 64, poolUsd: 90, detail: {} },
+              { layer: 'L1', sharePct: 21, poolUsd: 94, detail: { cyclesUsed: 2 } },
+              { layer: 'cross_window', sharePct: 10, poolUsd: 88, detail: { direction: '5h->7d', sourcePoolUsd: 24, ratio7dTo5h: 3.6 } },
+              { layer: 'L3', sharePct: 5, poolUsd: 92, detail: {} },
+            ],
+          },
+        },
+        {
+          pool: '3p',
+          windowType: '7d',
+          latestAnchor: null,
+          cycleExpired: false,
+          cycleSpendUsd: 0,
+          spendSinceLastUsd: 0,
+          estimation: {
+            status: 'low_confidence',
+            estimatedPoolUsd: 6,
+            ciLowUsd: 2,
+            ciHighUsd: 18,
+            legacyEstimate: { status: 'no_data', estimatedPoolUsd: null },
+            hierarchical: {
+              poolUsd: 6,
+              tier: 'pro',
+              isColdStartPriorOnly: true,
+              approximateAttribution: true,
+              crossWindowDirection: null,
+              breakdown: [{ layer: 'L3', sharePct: 100, poolUsd: 6, detail: {} }],
+            },
+          },
+          hierarchical: {
+            poolUsd: 6,
+            tier: 'pro',
+            isColdStartPriorOnly: true,
+            approximateAttribution: true,
+            crossWindowDirection: null,
+            breakdown: [{ layer: 'L3', sharePct: 100, poolUsd: 6, detail: {} }],
+          },
+        },
+      ],
+    },
+  });
+
+  for (const lang of ['zh-CN', 'en']) {
+    const st = makeTestState(lang, lang === 'en');
+    const { getLang, t } = createI18n({ state: st, normalizeLang: (x) => x });
+    const fmt = createFormatHelpers({ state: st, DEFAULT_CONFIG: st.config, t });
+    const qUi = createQuotaUi({
+      state: st,
+      t,
+      isReadOnlyMode: () => Boolean(st.runtime.readOnly),
+      renderCustomDropdown: () => '<div></div>',
+      renderQuotaAutoBar: () => '<div></div>',
+      fmt,
+    });
+    const renderedQuota = qUi.renderQuotaBudget(true);
+    assert.ok(renderedQuota.badges.includes('set-quota-est-mode'));
+    assert.ok(renderedQuota.body.includes('hier-attrib'));
+    assert.ok(renderedQuota.body.includes('≈'));
+    assert.ok(renderedQuota.body.includes('quota-cold-start-pill'));
+    assert.ok(renderedQuota.body.includes('data-layer="useHistory"'));
+    assert.ok(renderedQuota.body.includes('data-layer="useCrossWindow"'));
+    assert.ok(renderedQuota.body.includes('data-layer="useCrossAccount"'));
+    assert.ok(renderedQuota.body.includes('data-layer="useTierPriors"'));
+    assert.ok(renderedQuota.body.includes('5h→7d') || renderedQuota.body.includes('5h → 7d'));
+    assert.ok(renderedQuota.body.includes(lang === 'zh-CN' ? '冷启动参考' : 'Cold-start ref'));
+
+    const settingsBody = { innerHTML: '', scrollTop: 0, querySelector: () => null };
+    const sUi = createSettingsUi({
+      state: st,
+      dom: { settingsBody },
+      ALL_MODULE_IDS: ['quota-budget'],
+      DEFAULT_CONFIG: st.config,
+      getLang,
+      t,
+      getJson: async () => ({}),
+      postJson: async () => ({}),
+      isReadOnlyMode: () => Boolean(st.runtime.readOnly),
+      isModuleActiveForView: () => true,
+      getRefreshOptions: () => [{ value: '30', label: '30s' }],
+      getUpdateBlockedMessage: () => '',
+      getUpdateInstallLabel: () => '',
+      dropdownScopeOf: () => '',
+      renderCustomDropdown: () => '<div></div>',
+      renderHeader: () => {},
+      renderGrid: () => {},
+      renderAccountSwitchPopover: () => {},
+      renderSwitchBanners: () => {},
+      fetchSwitchProposals: () => {},
+      getRecentUnboundIdentity: () => null,
+      getReqSpeedAggMode: () => 'weighted',
+      formatPromoLabel: (x) => x,
+      fmt,
+    });
+    sUi.renderSettings();
+    assert.ok(settingsBody.innerHTML.includes('set-section-quota-estimation'));
+    assert.ok(settingsBody.innerHTML.includes('priors-table'));
+    assert.ok(settingsBody.innerHTML.includes('save-quota-priors'));
+    assert.ok(settingsBody.innerHTML.includes('reset-quota-priors'));
+    assert.ok(settingsBody.innerHTML.includes('sync-quota-priors'));
+    assert.ok(settingsBody.innerHTML.includes('placeholder="—"'));
+    assert.ok(settingsBody.innerHTML.includes(lang === 'zh-CN' ? '定价基线不一致' : 'Pricing mismatch'));
+    if (st.runtime.readOnly) {
+      assert.match(settingsBody.innerHTML, /data-action="save-quota-priors"[^>]*disabled/);
+      assert.match(settingsBody.innerHTML, /data-action="sync-quota-priors"[^>]*disabled/);
+    }
   }
 });
