@@ -24,6 +24,9 @@ function createSettingsUi(ctx) {
     renderHeader,
     renderGrid,
     renderAccountSwitchPopover,
+    renderSwitchBanners,
+    fetchSwitchProposals,
+    getRecentUnboundIdentity,
     getReqSpeedAggMode,
     formatPromoLabel,
     fmt: {
@@ -325,18 +328,55 @@ function createSettingsUi(ctx) {
     }
   }
 
+  function getAccountTierOptions() {
+    return [
+      { value: 'unknown', label: t('accounts.tiers.unknown') },
+      { value: 'pro', label: t('accounts.tiers.pro') },
+      { value: 'ultra_5x', label: t('accounts.tiers.ultra_5x') },
+      { value: 'ultra_20x', label: t('accounts.tiers.ultra_20x') },
+      { value: 'pro_trial', label: t('accounts.tiers.pro_trial') },
+      { value: 'free', label: t('accounts.tiers.free') },
+      { value: 'custom', label: t('accounts.tiers.custom') }
+    ];
+  }
+
+  function getAccountTierLabel(tier) {
+    const key = String(tier || 'unknown').toLowerCase();
+    const opts = getAccountTierOptions();
+    const hit = opts.find((o) => o.value === key);
+    return hit ? hit.label : t('accounts.tiers.unknown');
+  }
+
+  function getAccountTierTone(tier) {
+    switch (String(tier || 'unknown').toLowerCase()) {
+      case 'ultra_20x':
+      case 'ultra_5x':
+        return 'accent';
+      case 'pro':
+        return 'ok';
+      case 'pro_trial':
+        return 'warn';
+      default:
+        return 'outline';
+    }
+  }
+
   function renderSettingsAccountsSection() {
     const ro = isReadOnlyMode();
     const st = state.accountsState || {
-      accounts: [{ id: 'default', name: 'Default', color: ACCOUNT_PALETTE[0], note: '', archivedAt: null, isDefault: true }],
-      activeAccounts: [{ id: 'default', name: 'Default', color: ACCOUNT_PALETTE[0], note: '', archivedAt: null, isDefault: true }],
+      accounts: [{ id: 'default', name: 'Default', color: ACCOUNT_PALETTE[0], note: '', externalEmail: '', tier: 'unknown', tierSource: 'manual', archivedAt: null, isDefault: true }],
+      activeAccounts: [{ id: 'default', name: 'Default', color: ACCOUNT_PALETTE[0], note: '', externalEmail: '', tier: 'unknown', tierSource: 'manual', archivedAt: null, isDefault: true }],
       switches: [],
+      settings: { syncDesktopAndCliTimeline: false },
       multiAccountActive: false,
       unattributedTurns: 0
     };
     const as = state.accSettings;
     const accounts = Array.isArray(st.accounts) ? st.accounts : [];
     const switches = Array.isArray(st.switches) ? st.switches : [];
+    const syncDesktop = Boolean(st.settings?.syncDesktopAndCliTimeline);
+    const tierOptions = getAccountTierOptions();
+    const recentIdentity = typeof getRecentUnboundIdentity === 'function' ? getRecentUnboundIdentity() : null;
     const showRenameDefaultHint =
       accounts.length === 1 && accounts[0].id === 'default' && accounts[0].name === 'Default';
 
@@ -471,11 +511,31 @@ function createSettingsUi(ctx) {
         const isMerging = !ro && as.mergingId === a.id;
         const mergeTargets = accounts.filter((x) => x.id !== a.id);
 
+        const curEditTierVal = as.editTier || a.tier || 'unknown';
+        const curEditTierItem = tierOptions.find((o) => o.value === curEditTierVal) || tierOptions[0];
         const editBoxHtml = isEditing
           ? `<form class="acc-inline-box" data-action="save-acc-edit" data-id="${esc(a.id)}">
                <div class="field">
                  <label>${esc(t('accounts.nameLabel'))}</label>
                  <input type="text" name="name" maxlength="48" value="${esc(as.editName)}" required>
+               </div>
+               <div class="acc-inline-grid">
+                 <div class="field">
+                   <label>${esc(t('accounts.emailLabel'))}</label>
+                   <input type="email" name="externalEmail" maxlength="160" placeholder="${esc(t('accounts.emailPlaceholder'))}" value="${esc(as.editEmail)}">
+                 </div>
+                 <div class="field">
+                   <label>${esc(t('accounts.tierLabel'))}</label>
+                   ${renderCustomDropdown({
+                     id: `set-acc-edit-tier-${a.id}`,
+                     label: curEditTierItem.label,
+                     items: tierOptions,
+                     activeVal: curEditTierItem.value,
+                     pickAction: 'pick-acc-edit-tier',
+                     fullWidth: true,
+                     small: true
+                   })}
+                 </div>
                </div>
                <div class="field">
                  <label>${esc(t('accounts.colorLabel'))}</label>
@@ -547,12 +607,16 @@ function createSettingsUi(ctx) {
         const editLbl = isEditing ? t('common.cancel') : t('common.edit');
         const archLbl = isArchived ? t('accounts.restoreBtn') : t('accounts.archiveBtn');
         const mergeLbl = isMerging ? t('common.cancel') : t('accounts.mergeBtn');
+        const tierLabel = getAccountTierLabel(a.tier);
+        const tierTone = getAccountTierTone(a.tier);
+        const tierTip = a.tierSource === 'auto_plan_tier' ? ` title="${esc(t('accounts.autoPlanTierTip'))}"` : '';
         return `
           <div class="acc-list-row">
             <div class="acc-list-top">
               <div class="acc-list-name">
                 <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
                 <span class="acc-list-title truncate" title="${esc(a.name)}">${esc(a.name)}</span>
+                <span class="pill xs ${tierTone} acc-tier-badge"${tierTip}>${esc(tierLabel)}</span>
                 ${a.isDefault ? `<span class="pill xs outline">${esc(t('accounts.defaultTag'))}</span>` : ''}
                 ${isArchived ? `<span class="pill xs warn">${esc(t('accounts.archivedTag'))}</span>` : ''}
               </div>
@@ -567,13 +631,33 @@ function createSettingsUi(ctx) {
                 }
               </div>
             </div>
-            ${a.note ? `<div class="muted-note truncate" style="font-size:10.5px;padding-left:13px">${esc(a.note)}</div>` : ''}
+            ${
+              a.externalEmail || a.note
+                ? `<div class="acc-submeta-row">
+                     ${a.externalEmail ? `<span class="acc-email-line mono truncate" title="${esc(a.externalEmail)}">${esc(a.externalEmail)}</span>` : ''}
+                     ${a.note ? `<span class="muted-note truncate" style="font-size:10.5px">${esc(a.note)}</span>` : ''}
+                   </div>`
+                : ''
+            }
             ${editBoxHtml}
             ${mergeBoxHtml}
           </div>
         `;
       })
       .join('');
+
+    const syncDesktopRowHtml = `
+      <div class="set-mod-row acc-sync-desktop-row">
+        <div class="set-mod-meta">
+          <span class="set-mod-name">${esc(t('accounts.syncDesktopLabel'))}</span>
+          <span class="set-mod-desc">${esc(t('accounts.syncDesktopDesc'))}</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" data-action="toggle-acc-sync-desktop" ${syncDesktop ? 'checked' : ''} ${ro || as.busy ? 'disabled' : ''}>
+          <span class="switch-track"></span>
+        </label>
+      </div>
+    `;
 
     const switchesSectionHtml =
       st.multiAccountActive || switches.length > 0
@@ -594,6 +678,22 @@ function createSettingsUi(ctx) {
                         const acc = getAccountById(sw.accountId);
                         const srcLbl =
                           sw.source === 'all' ? 'ALL' : sw.source === 'cli' ? 'CLI' : 'IDE';
+                        const origin = sw.origin || 'manual';
+                        const conf = sw.confidence || 'exact';
+                        const originLbl =
+                          origin === 'auto_email'
+                            ? t('accounts.originAutoEmail')
+                            : origin === 'auto_fingerprint'
+                              ? t('accounts.originAutoFingerprint')
+                              : t('accounts.originManual');
+                        const confLbl =
+                          conf === 'high'
+                            ? t('accounts.confHigh')
+                            : conf === 'medium'
+                              ? t('accounts.confMedium')
+                              : t('accounts.confExact');
+                        const confTone = conf === 'exact' ? 'ok' : conf === 'high' ? 'accent' : 'warn';
+                        const isAutoSwitch = origin !== 'manual' || Boolean(sw.hasUndoSnapshot);
                         return `
                           <div class="acc-switch-row">
                             <div class="acc-switch-info">
@@ -601,11 +701,17 @@ function createSettingsUi(ctx) {
                                 <span class="acc-dot" style="background:${safeColor(acc?.color)}"></span>
                                 <strong>${esc(getAccountDisplayName(sw.accountId))}</strong>
                                 <span class="pill xs outline">${srcLbl}</span>
+                                <span class="pill xs ${origin === 'manual' ? 'outline' : 'accent'} acc-origin-pill">${esc(originLbl)}</span>
+                                <span class="pill xs ${confTone} acc-conf-pill">${esc(confLbl)}</span>
                                 <span class="muted-note mono">${esc(fmtTimeShort(sw.effectiveFromMs))}</span>
                               </div>
                               ${sw.note ? `<div class="muted-note truncate" style="font-size:10.5px">${esc(sw.note)}</div>` : ''}
                             </div>
-                            <button type="button" class="btn-xs danger" data-action="delete-acc-switch" data-id="${esc(sw.id)}" ${ro || as.busy ? 'disabled' : ''}>${esc(t('accounts.deleteSwitch'))}</button>
+                            ${
+                              isAutoSwitch
+                                ? `<button type="button" class="btn-xs" data-action="undo-acc-switch" data-id="${esc(sw.id)}" ${ro || as.busy ? 'disabled' : ''}>${esc(t('accounts.undoSwitchBtn'))}</button>`
+                                : `<button type="button" class="btn-xs danger" data-action="delete-acc-switch" data-id="${esc(sw.id)}" ${ro || as.busy ? 'disabled' : ''}>${esc(t('accounts.deleteSwitch'))}</button>`
+                            }
                           </div>
                         `;
                       })
@@ -617,8 +723,26 @@ function createSettingsUi(ctx) {
         `
         : '';
 
+    const curAddTierItem = tierOptions.find((o) => o.value === (as.addTier || 'unknown')) || tierOptions[0];
+    const detectedChipHtml =
+      recentIdentity && recentIdentity.email
+        ? `<div class="acc-detected-chip">
+             <span class="truncate">${esc(
+               t('accounts.detectedLoginChip', {
+                 email: recentIdentity.email,
+                 tier:
+                   recentIdentity.plan_tier ||
+                   (recentIdentity.tier && recentIdentity.tier !== 'unknown' ? getAccountTierLabel(recentIdentity.tier) : '')
+                     ? ` (${recentIdentity.plan_tier || getAccountTierLabel(recentIdentity.tier)})`
+                     : ''
+               })
+             )}</span>
+             <button type="button" class="btn-xs" data-action="prefill-acc-identity">${esc(t('accounts.prefillBtn'))}</button>
+           </div>`
+        : '';
+
     return `
-      <section class="set-section">
+      <section class="set-section" id="set-section-accounts">
         <div class="set-title-row">
           <h3 class="set-title">
             <span>${esc(t('accounts.sectionTitle'))}</span>
@@ -634,9 +758,28 @@ function createSettingsUi(ctx) {
               ? as.addOpen
                 ? `<form class="acc-inline-box" data-action="create-account">
                      <strong style="font-size:11.5px">${esc(t('accounts.addTitle'))}</strong>
+                     ${detectedChipHtml}
                      <div class="field">
                        <label for="set-acc-add-name">${esc(t('accounts.nameLabel'))}</label>
                        <input id="set-acc-add-name" type="text" name="name" maxlength="48" placeholder="${esc(t('accounts.namePlaceholder'))}" value="${esc(as.addName)}" required>
+                     </div>
+                     <div class="acc-inline-grid">
+                       <div class="field">
+                         <label for="set-acc-add-email">${esc(t('accounts.emailLabel'))}</label>
+                         <input id="set-acc-add-email" type="email" name="externalEmail" maxlength="160" placeholder="${esc(t('accounts.emailPlaceholder'))}" value="${esc(as.addEmail)}">
+                       </div>
+                       <div class="field">
+                         <label>${esc(t('accounts.tierLabel'))}</label>
+                         ${renderCustomDropdown({
+                           id: 'set-acc-add-tier',
+                           label: curAddTierItem.label,
+                           items: tierOptions,
+                           activeVal: curAddTierItem.value,
+                           pickAction: 'pick-acc-add-tier',
+                           fullWidth: true,
+                           small: true
+                         })}
+                       </div>
                      </div>
                      <div class="field">
                        <label>${esc(t('accounts.colorLabel'))}</label>
@@ -664,6 +807,7 @@ function createSettingsUi(ctx) {
           }
           ${as.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(as.error)}</div>` : ''}
           ${as.msg ? `<div class="muted-note" style="color:var(--ok);font-size:11px">${esc(as.msg)}</div>` : ''}
+          ${syncDesktopRowHtml}
           ${switchesSectionHtml}
           ${num(st.unattributedTurns, 0) > 0 ? `<div class="muted-note" style="font-size:10.5px;border-top:1px solid var(--line);padding-top:6px">${esc(t('accounts.unattributedNote', { n: num(st.unattributedTurns, 0) }))}</div>` : ''}
         </div>
@@ -757,21 +901,39 @@ function createSettingsUi(ctx) {
         state.quotaError = null;
       }
       const sr = res.syncResult || {};
+      if (sr.proposal || sr.switchNotice) {
+        state.switchProposals = {
+          ...(state.switchProposals || {}),
+          ...(sr.proposal !== undefined ? { proposal: sr.proposal } : {}),
+          ...(sr.switchNotice ? { notice: sr.switchNotice } : {}),
+        };
+      }
       if (sr.ok) {
-        const n = Array.isArray(sr.inserted) ? sr.inserted.length : 0;
-        if (isMultiAccountActive() && sr.accountId) {
-          const accName = getAccountDisplayName(sr.accountId);
+        if (sr.pauseAnchorWrite) {
           aq.msg =
-            n > 0
-              ? t('autoQuota.syncOkInsertedAcc', { n, acc: accName })
-              : t('autoQuota.syncOkUnchangedAcc', { acc: accName });
+            sr.code === 'idle_uncertain'
+              ? t('autoQuota.syncPausedIdleUncertain')
+              : t('autoQuota.syncPausedPendingSwitch');
+          aq.msgTone = 'warn';
         } else {
-          aq.msg = n > 0 ? t('autoQuota.syncOkInserted', { n }) : t('autoQuota.syncOkUnchanged');
+          const n = Array.isArray(sr.inserted) ? sr.inserted.length : 0;
+          if (isMultiAccountActive() && sr.accountId) {
+            const accName = getAccountDisplayName(sr.accountId);
+            aq.msg =
+              n > 0
+                ? t('autoQuota.syncOkInsertedAcc', { n, acc: accName })
+                : t('autoQuota.syncOkUnchangedAcc', { acc: accName });
+          } else {
+            aq.msg = n > 0 ? t('autoQuota.syncOkInserted', { n }) : t('autoQuota.syncOkUnchanged');
+          }
+          aq.msgTone = 'ok';
         }
-        aq.msgTone = 'ok';
       } else {
         aq.msg = formatAutoQuotaError(sr.code, sr.error);
         aq.msgTone = 'bad';
+      }
+      if (typeof fetchSwitchProposals === 'function') {
+        void fetchSwitchProposals({ silent: true });
       }
     } catch (err) {
       aq.msg = err.message;
@@ -779,6 +941,7 @@ function createSettingsUi(ctx) {
     } finally {
       aq.syncing = false;
       if (state.settingsOpen) renderSettings();
+      if (typeof renderSwitchBanners === 'function') renderSwitchBanners();
       renderGrid();
     }
   }
@@ -861,7 +1024,93 @@ function createSettingsUi(ctx) {
             <button type="button" class="aq-link-btn" data-action="open-settings-auto-quota">${esc(t('autoQuota.quotaBarGoSettings'))}</button>
           </div>
         </div>
-        ${aq.msg ? `<div class="muted-note" style="font-size:10.5px;color:${aq.msgTone === 'bad' ? 'var(--bad)' : 'var(--ok)'}">${esc(aq.msg)}</div>` : ''}
+        ${aq.msg ? `<div class="muted-note" style="font-size:10.5px;color:${aq.msgTone === 'bad' ? 'var(--bad)' : aq.msgTone === 'warn' ? 'var(--warn)' : 'var(--ok)'}">${esc(aq.msg)}</div>` : ''}
+      </div>
+    `;
+  }
+
+  function formatProviderCapBadges(caps = {}) {
+    const items = [];
+    if (caps.quota) items.push(t('autoQuota.capQuota'));
+    if (caps.email) items.push(t('autoQuota.capEmail'));
+    if (caps.planTier) items.push(t('autoQuota.capPlanTier'));
+    if (caps.zeroToken) items.push(t('autoQuota.capZeroToken'));
+    if (caps.backgroundDefault) items.push(t('autoQuota.capBackground'));
+    if (caps.onDemandOnly) items.push(t('autoQuota.capOnDemand'));
+    if (caps.passiveReadOnly) items.push(t('autoQuota.capPassive'));
+    return items.map((lbl) => `<span class="pill xs outline">${esc(lbl)}</span>`).join('');
+  }
+
+  function formatProviderPlatformBadge(ps = {}) {
+    const plats = [];
+    if (ps.linux) plats.push('Linux');
+    if (ps.darwin) plats.push('macOS');
+    if (ps.win32) plats.push('Windows');
+    const base = plats.join(' · ') || '—';
+    const note = ps.windowsNote ? ` (${ps.windowsNote})` : '';
+    return `<span class="pill xs outline aq-plat-pill">${esc(t('autoQuota.platformSupportLabel'))}: ${esc(base + note)}</span>`;
+  }
+
+  function renderAutoQuotaProvidersBlock(cfg) {
+    const aq = state.autoQuota;
+    const provData = aq.providersData;
+    const providers = Array.isArray(provData?.providers) ? provData.providers : [];
+    const bridgeSnippet = provData?.bridgeSnippet || null;
+
+    if (!provData) {
+      return `<div class="muted-note" style="font-size:11px">${esc(aq.providersLoading ? t('autoQuota.rechecking') : t('autoQuota.providersTitle'))}</div>`;
+    }
+
+    const activeProv = cfg.provider || 'agy_cli';
+    const cardsHtml = providers
+      .map((p) => {
+        const isCurrent = activeProv === p.id || (Array.isArray(p.aliases) && p.aliases.includes(activeProv));
+        const locBase = `autoQuota.providers.${p.id}`;
+        const nameText = t(`${locBase}.name`) !== `${locBase}.name` ? t(`${locBase}.name`) : p.name;
+        const descText = t(`${locBase}.desc`) !== `${locBase}.desc` ? t(`${locBase}.desc`) : p.description;
+        const riskText = t(`${locBase}.risk`) !== `${locBase}.risk` ? t(`${locBase}.risk`) : p.riskNotice;
+
+        let bridgeBoxHtml = '';
+        if (p.id === 'agy_cli_statusline_bridge' && bridgeSnippet) {
+          bridgeBoxHtml = `
+            <div class="aq-bridge-box">
+              <div class="aq-bridge-head">
+                <span class="aq-bridge-title">${esc(t('autoQuota.bridgeSnippetTitle'))}</span>
+                <button type="button" class="btn-xs" data-action="copy-aq-bridge-snippet">${esc(aq.bridgeCopyStatus || t('autoQuota.copyBridgeBtn'))}</button>
+              </div>
+              <div class="aq-bridge-note">${esc(t('autoQuota.bridgeNeverModifies'))}</div>
+              <div class="muted-note mono" style="font-size:10px">${esc(t('autoQuota.bridgeTargetFileLabel'))}: ${esc(bridgeSnippet.targetFile || '')}</div>
+              <pre class="aq-bridge-pre mono">${esc(bridgeSnippet.settingsSnippet || '')}</pre>
+            </div>
+          `;
+        }
+
+        return `
+          <div class="aq-provider-card${isCurrent ? ' is-active' : ''}${p.available === false ? ' is-unavailable' : ''}">
+            <div class="aq-provider-head">
+              <strong class="aq-provider-name">${esc(nameText)}</strong>
+              <div class="aq-provider-badges">
+                ${p.defaultForBackground ? `<span class="pill xs accent">${esc(t('autoQuota.providerDefaultBadge'))}</span>` : ''}
+                ${isCurrent ? `<span class="pill xs ok">${esc(t('autoQuota.providerActiveBadge'))}</span>` : ''}
+                ${p.available === false ? `<span class="pill xs warn">${esc(t('autoQuota.providerUnavailableBadge'))}</span>` : ''}
+              </div>
+            </div>
+            <div class="aq-provider-desc">${esc(descText)}</div>
+            <div class="aq-provider-caps">
+              ${formatProviderCapBadges(p.capabilities || {})}
+              ${formatProviderPlatformBadge(p.platformSupport || {})}
+            </div>
+            <div class="aq-provider-risk">${esc(riskText)}</div>
+            ${bridgeBoxHtml}
+          </div>
+        `;
+      })
+      .join('');
+
+    return `
+      <div class="aq-providers-block">
+        <div class="aq-providers-title">${esc(t('autoQuota.providersTitle'))}</div>
+        <div class="aq-providers-list">${cardsHtml}</div>
       </div>
     `;
   }
@@ -888,9 +1137,20 @@ function createSettingsUi(ctx) {
       label: `${Math.round((num(cfg.intervalMinutes, 120) / 60) * 10) / 10}h`
     };
 
-    const providerItems = [
-      { value: 'agy_cli', label: t('autoQuota.providerAgyCli') }
-    ];
+    const providerList = Array.isArray(aq.providersData?.providers) ? aq.providersData.providers : [];
+    const providerItems =
+      providerList.length > 0
+        ? providerList
+            .filter((p) => p.id === 'agy_cli_usage' || p.available !== false)
+            .map((p) => ({
+              value: p.id === 'agy_cli_usage' ? 'agy_cli' : p.id,
+              label: t(`autoQuota.providers.${p.id}.name`) !== `autoQuota.providers.${p.id}.name` ? t(`autoQuota.providers.${p.id}.name`) : p.name
+            }))
+        : [{ value: 'agy_cli', label: t('autoQuota.providerAgyCli') }];
+    const curProviderVal =
+      cfg.provider === 'agy_cli_usage' ? 'agy_cli' : cfg.provider || 'agy_cli';
+    const curProviderItem =
+      providerItems.find((it) => it.value === curProviderVal) || providerItems[0];
 
     let bodyHtml = '';
     if (cfg.enabled) {
@@ -957,7 +1217,7 @@ function createSettingsUi(ctx) {
             <div class="muted-note num" style="font-size:11px">
               ${esc(t('autoQuota.lastSyncedAt', { time: lastSyncStr }))}${summaryStr ? ` · <span class="mono">${esc(summaryStr)}</span>` : ''}
             </div>
-            ${aq.msg ? `<div class="muted-note" style="font-size:11px;color:${aq.msgTone === 'bad' ? 'var(--bad)' : 'var(--ok)'}">${esc(aq.msg)}</div>` : ''}
+            ${aq.msg ? `<div class="muted-note" style="font-size:11px;color:${aq.msgTone === 'bad' ? 'var(--bad)' : aq.msgTone === 'warn' ? 'var(--warn)' : 'var(--ok)'}">${esc(aq.msg)}</div>` : ''}
             ${errHtml}
           </div>
         `;
@@ -1053,9 +1313,9 @@ function createSettingsUi(ctx) {
               <div style="min-width:176px">
                 ${renderCustomDropdown({
                   id: 'set-aq-provider',
-                  label: providerItems[0].label,
+                  label: curProviderItem.label,
                   items: providerItems,
-                  activeVal: cfg.provider || 'agy_cli',
+                  activeVal: curProviderItem.value,
                   pickAction: 'pick-aq-provider',
                   alignRight: true,
                   small: true,
@@ -1150,13 +1410,7 @@ function createSettingsUi(ctx) {
               <span class="switch-track"></span>
             </label>
           </div>
-          <div class="aq-disclosure-box">
-            <button type="button" class="aq-disclosure-toggle ${aq.disclosureOpen ? 'open' : ''}" data-action="toggle-aq-disclosure" aria-expanded="${aq.disclosureOpen}">
-              <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-              <span>${esc(t('autoQuota.disclosureTitle'))}</span>
-            </button>
-            ${aq.disclosureOpen ? `<div class="aq-disclosure-body muted-note">${esc(t('autoQuota.disclosure'))}</div>` : ''}
-          </div>
+          ${renderAutoQuotaProvidersBlock(cfg)}
           ${bodyHtml}
           ${renderSettingsGlobalResetsBlock()}
         </div>

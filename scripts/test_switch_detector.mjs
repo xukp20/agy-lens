@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 import { openTelemetryCacheDb } from '../sidecars/lens_panel/lib/indexer.mjs';
 import { loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
@@ -520,5 +521,120 @@ test('C4 HTTP routes: switch-proposals, confirm, dismiss, detect, and quota/auto
     roRt.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C5 UI: bilingual ZH/EN i18n key parity, DOM IDs, CSP compliance, and M1 helper/API wiring', () => {
+  const webRoot = path.resolve(import.meta.dirname, '../sidecars/lens_panel/web');
+  const htmlSrc = readFileSync(path.join(webRoot, 'index.html'), 'utf8');
+  const i18nSrc = readFileSync(path.join(webRoot, 'modules', 'i18n.js'), 'utf8');
+  const appSrc = readFileSync(path.join(webRoot, 'app.js'), 'utf8');
+  const setSrc = readFileSync(path.join(webRoot, 'modules', 'settings_ui.js'), 'utf8');
+  const fmtSrc = readFileSync(path.join(webRoot, 'modules', 'format.js'), 'utf8');
+
+  // 1. Load I18N dictionary in a sandboxed VM and verify full zh-CN <-> en key parity
+  const sandbox = { window: {} };
+  vm.runInNewContext(i18nSrc, sandbox);
+  const { I18N } = sandbox.window.__AGY_LENS_MODULES__.i18n;
+  assert.ok(I18N && I18N['zh-CN'] && I18N.en, 'I18N zh-CN and en dictionaries exist');
+
+  function collectLeafKeys(obj, prefix = '') {
+    const keys = [];
+    for (const [k, v] of Object.entries(obj)) {
+      const next = prefix ? `${prefix}.${k}` : k;
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        keys.push(...collectLeafKeys(v, next));
+      } else {
+        keys.push(next);
+      }
+    }
+    return keys.sort();
+  }
+
+  const zhKeys = collectLeafKeys(I18N['zh-CN']);
+  const enKeys = collectLeafKeys(I18N.en);
+  assert.deepEqual(
+    zhKeys.filter((k) => !enKeys.includes(k)),
+    [],
+    'Every zh-CN i18n key must exist in en'
+  );
+  assert.deepEqual(
+    enKeys.filter((k) => !zhKeys.includes(k)),
+    [],
+    'Every en i18n key must exist in zh-CN'
+  );
+
+  // Check every static t('...') key referenced in app.js & settings_ui.js exists in both zh-CN and en
+  const zhKeySet = new Set(zhKeys);
+  const enKeySet = new Set(enKeys);
+  for (const src of [appSrc, setSrc]) {
+    for (const m of src.matchAll(/\bt\(\s*'([A-Za-z0-9_.-]+)'/g)) {
+      const key = m[1];
+      assert.ok(zhKeySet.has(key), `Missing zh-CN i18n key: ${key}`);
+      assert.ok(enKeySet.has(key), `Missing en i18n key: ${key}`);
+    }
+  }
+
+  // 2. Verify C5 DOM IDs exist in both index.html and app.js
+  for (const domId of [
+    'switch-notice-banner',
+    'switch-proposal-banner',
+    'switch-proposal-backdrop',
+    'switch-proposal-modal',
+  ]) {
+    assert.ok(htmlSrc.includes(`id="${domId}"`), `index.html missing #${domId}`);
+    assert.ok(appSrc.includes(domId), `app.js missing #${domId}`);
+  }
+
+  // 3. CSP compliance: no inline onclick or eval in edited UI scripts
+  for (const [name, src] of [
+    ['app.js', appSrc],
+    ['settings_ui.js', setSrc],
+    ['i18n.js', i18nSrc],
+  ]) {
+    assert.equal(/\bonclick\s*=/i.test(src), false, `${name} must not contain inline onclick`);
+    assert.equal(/\beval\s*\(/.test(src), false, `${name} must not contain eval()`);
+  }
+
+  // 4. Verify all helper functions referenced in settings_ui.js & proposal UI are defined
+  const combined = `${appSrc}\n${fmtSrc}\n${setSrc}`;
+  const definedFns = new Set(
+    [...combined.matchAll(/\bfunction\s+([A-Za-z0-9_$]+)\s*\(/g)].map((m) => m[1])
+  );
+  for (const fn of [
+    'getAccountTierLabel',
+    'getAccountTierTone',
+    'getAccountTierOptions',
+    'formatProviderCapBadges',
+    'formatProviderPlatformBadge',
+    'renderAutoQuotaProvidersBlock',
+    'getRecentUnboundIdentity',
+    'fetchAutoQuotaProviders',
+    'fetchSwitchProposals',
+    'renderSwitchNoticeBanner',
+    'renderSwitchProposalBanner',
+    'renderSwitchBanners',
+    'renderSwitchProposalModal',
+    'openProposalModal',
+    'closeProposalModal',
+    'formatDetectStep1Reason',
+  ]) {
+    assert.ok(definedFns.has(fn), `Expected helper function ${fn} to be defined`);
+  }
+
+  // 5. Verify C5 API endpoint wiring
+  for (const endpoint of [
+    '/api/accounts/settings',
+    '/api/quota/auto/providers',
+    '/api/accounts/detect',
+    '/api/accounts/switch-proposals',
+    '/api/accounts/switch-proposals/confirm',
+    '/api/accounts/switch-proposals/dismiss',
+    '/api/accounts/switches/',
+  ]) {
+    assert.ok(
+      appSrc.includes(endpoint) || setSrc.includes(endpoint),
+      `Expected UI to wire ${endpoint}`
+    );
   }
 });

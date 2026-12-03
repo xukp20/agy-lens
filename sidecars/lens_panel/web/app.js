@@ -250,6 +250,8 @@
 
     autoQuota: {
       data: null,
+      providersData: null,
+      providersLoading: false,
       lastFetchedAt: 0,
       loading: false,
       probing: false,
@@ -258,7 +260,8 @@
       advancedOpen: false,
       msg: '',
       msgTone: '',
-      copyStatus: ''
+      copyStatus: '',
+      bridgeCopyStatus: ''
     },
 
     configLoaded: false,
@@ -282,6 +285,33 @@
       submitting: false,
       previewing: false,
       preview: null,
+      detecting: false,
+      detectResult: null,
+      editingSwitchId: null,
+      error: ''
+    },
+    switchProposals: {
+      proposal: null,
+      notice: null,
+      latestIdentity: null,
+      detectorState: 'NORMAL',
+      lastFetchedAt: 0
+    },
+    lastDetectedIdentity: null,
+    dismissedNoticeIds: new Set(),
+    noticeBusy: false,
+    proposalModal: {
+      open: false,
+      mode: 'pick', // 'pick' | 'create' | 'bind'
+      accountId: '',
+      source: 'cli',
+      candKey: '0',
+      customAt: '',
+      createName: '',
+      createColor: '#4eb88e',
+      createEmail: '',
+      createTier: 'unknown',
+      busy: false,
       error: ''
     },
     sessionAccMenuOpen: false,
@@ -295,12 +325,16 @@
       addOpen: false,
       switchesOpen: false,
       addName: '',
+      addEmail: '',
+      addTier: 'unknown',
       addColor: '#4eb88e',
       addNote: '',
       renameDefaultTo: '',
       adding: false,
       editingId: null,
       editName: '',
+      editEmail: '',
+      editTier: 'unknown',
       editColor: '#5b9cf6',
       editNote: '',
       mergingId: null,
@@ -522,6 +556,8 @@
     btnApplyCustom: $('btn-apply-custom'),
     sourcesBadge: $('sources-badge'),
     updateBanner: $('update-banner'),
+    switchNoticeBanner: $('switch-notice-banner'),
+    switchProposalBanner: $('switch-proposal-banner'),
     globalBanner: $('global-banner'),
     modulesGrid: $('modules-grid'),
     emptyModules: $('empty-modules'),
@@ -538,7 +574,9 @@
     quotaDetailPopover: $('quota-detail-popover'),
     updatePopover: $('update-popover'),
     accountSwitchPopover: $('account-switch-popover'),
-    accountFilterMenu: $('account-filter-menu')
+    accountFilterMenu: $('account-filter-menu'),
+    switchProposalBackdrop: $('switch-proposal-backdrop'),
+    switchProposalModal: $('switch-proposal-modal')
   };
 
   // Self-heal update DOM anchors in case an older cached index.html was loaded.
@@ -565,6 +603,55 @@
       main.prepend(div);
       dom.updateBanner = div;
     }
+  }
+  if (!dom.switchNoticeBanner) {
+    const main = $('main-content');
+    if (main) {
+      const div = document.createElement('div');
+      div.id = 'switch-notice-banner';
+      div.className = 'banner switch-notice-banner hidden';
+      div.setAttribute('role', 'status');
+      if (dom.updateBanner && dom.updateBanner.parentNode === main) {
+        dom.updateBanner.after(div);
+      } else {
+        main.prepend(div);
+      }
+      dom.switchNoticeBanner = div;
+    }
+  }
+  if (!dom.switchProposalBanner) {
+    const main = $('main-content');
+    if (main) {
+      const div = document.createElement('div');
+      div.id = 'switch-proposal-banner';
+      div.className = 'banner switch-proposal-banner hidden';
+      div.setAttribute('role', 'status');
+      if (dom.switchNoticeBanner && dom.switchNoticeBanner.parentNode === main) {
+        dom.switchNoticeBanner.after(div);
+      } else {
+        main.prepend(div);
+      }
+      dom.switchProposalBanner = div;
+    }
+  }
+  if (!dom.switchProposalBackdrop) {
+    const div = document.createElement('div');
+    div.id = 'switch-proposal-backdrop';
+    div.className = 'modal-backdrop hidden';
+    div.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(div);
+    dom.switchProposalBackdrop = div;
+  }
+  if (!dom.switchProposalModal) {
+    const div = document.createElement('div');
+    div.id = 'switch-proposal-modal';
+    div.className = 'modal-dialog hidden';
+    div.setAttribute('role', 'dialog');
+    div.setAttribute('aria-modal', 'true');
+    div.setAttribute('aria-labelledby', 'switch-proposal-modal-title');
+    div.tabIndex = -1;
+    document.body.appendChild(div);
+    dom.switchProposalModal = div;
   }
   if (!dom.quotaDetailPopover) {
     const div = document.createElement('div');
@@ -963,6 +1050,25 @@
         );
       }
 
+      tasks.push(
+        getJson('/api/accounts/switch-proposals')
+          .then((d) => {
+            if (d && typeof d === 'object') {
+              state.switchProposals = {
+                proposal: d.proposal || null,
+                notice: d.notice || null,
+                latestIdentity: d.latestIdentity || null,
+                detectorState: d.detectorState || 'NORMAL',
+                lastFetchedAt: Date.now()
+              };
+              if (d.latestIdentity?.email) {
+                state.lastDetectedIdentity = d.latestIdentity;
+              }
+            }
+          })
+          .catch(() => {})
+      );
+
       if (
         state.config.autoQuota?.enabled &&
         (needQuota || state.settingsOpen) &&
@@ -1189,16 +1295,103 @@
     ];
   }
 
+  function mapPlanTierClient(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return 'unknown';
+    const low = s.toLowerCase();
+    if (['unknown', 'free', 'pro_trial', 'pro', 'ultra_5x', 'ultra_20x', 'custom'].includes(low)) return low;
+    if (/ultra.*20\s*[x×]|\b20\s*[x×]\b/i.test(low)) return 'ultra_20x';
+    if (/ultra.*5\s*[x×]|\b5\s*[x×]\b/i.test(low)) return 'ultra_5x';
+    if (/trial/i.test(low)) return 'pro_trial';
+    if (/\bpro\b/i.test(low)) return 'pro';
+    if (/\b(free|plus)\b/i.test(low)) return 'free';
+    return 'unknown';
+  }
+
+  function getFreshLatestIdentity() {
+    const maxAgeMs = 30 * 60_000;
+    const now = Date.now();
+    const candidates = [state.switchProposals?.latestIdentity, state.lastDetectedIdentity].filter(
+      (id) =>
+        id &&
+        typeof id === 'object' &&
+        id.email &&
+        Number.isFinite(Number(id.capturedAt)) &&
+        now - Number(id.capturedAt) <= maxAgeMs &&
+        now - Number(id.capturedAt) >= -60_000
+    );
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => Number(b.capturedAt || 0) - Number(a.capturedAt || 0));
+    return candidates[0];
+  }
+
+  function getRecentUnboundIdentity() {
+    const snap = getFreshLatestIdentity();
+    if (!snap || !snap.email) return null;
+    const cleanEmail = String(snap.email).trim().toLowerCase();
+    const accounts = Array.isArray(state.accountsState?.accounts) ? state.accountsState.accounts : [];
+    const bound = accounts.some((a) => String(a.externalEmail || '').trim().toLowerCase() === cleanEmail);
+    if (bound) return null;
+    return {
+      ...snap,
+      email: cleanEmail,
+      tier: snap.tier || mapPlanTierClient(snap.plan_tier)
+    };
+  }
+
+  async function fetchAutoQuotaProviders() {
+    const aq = state.autoQuota;
+    if (aq.providersLoading) return;
+    aq.providersLoading = true;
+    try {
+      const data = await getJson('/api/quota/auto/providers');
+      if (data && Array.isArray(data.providers)) {
+        aq.providersData = data;
+      }
+    } catch {
+      // ignore transient provider fetch errors
+    } finally {
+      aq.providersLoading = false;
+      renderSettingsIfNotEditing();
+    }
+  }
+
+  async function fetchSwitchProposals({ silent = false } = {}) {
+    try {
+      const d = await getJson('/api/accounts/switch-proposals');
+      if (d && typeof d === 'object') {
+        state.switchProposals = {
+          proposal: d.proposal || null,
+          notice: d.notice || null,
+          latestIdentity: d.latestIdentity || null,
+          detectorState: d.detectorState || 'NORMAL',
+          lastFetchedAt: Date.now()
+        };
+        if (d.latestIdentity?.email) {
+          state.lastDetectedIdentity = d.latestIdentity;
+        }
+        if (!silent) {
+          renderSwitchBanners();
+          renderSettingsIfNotEditing();
+        }
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }
+
   function dropdownScopeOf(id) {
     if (!id) return '';
     if (id.startsWith('hdr-')) return 'header';
     if (id.startsWith('set-') || id.startsWith('acc-merge-')) return 'settings';
+    if (id.startsWith('prop-')) return 'modal';
     return 'grid';
   }
 
   function rerenderDropdownScope(scope) {
     if (scope === 'header') renderHeader();
     else if (scope === 'settings') renderSettings();
+    else if (scope === 'modal') renderSwitchProposalModal();
     else if (scope === 'grid') renderGrid();
   }
 
@@ -1354,6 +1547,7 @@
 
     renderAccountBar();
     renderUpdateUI();
+    renderSwitchBanners();
   }
 
   function setAccountFilterLocal(nextAcc) {
@@ -1620,6 +1814,36 @@
     pop.style.left = `${Math.round(left)}px`;
   }
 
+  function formatDetectStep1Reason(step1) {
+    if (!step1) return '';
+    const accName = step1.targetAccount?.name || (step1.targetAccountId ? getAccountDisplayName(step1.targetAccountId) : '');
+    switch (step1.kind) {
+      case 'email_match':
+        return t('accounts.detectRecReasonEmailMatch', { acc: accName });
+      case 'same_account':
+        return t('accounts.detectRecReasonSameAccount', { acc: accName });
+      case 'new_email':
+        return t('accounts.detectRecReasonNewEmail', { email: step1.email || '' });
+      case 'fingerprint_high':
+        return t('accounts.detectRecReasonFpHigh', { acc: accName });
+      case 'fingerprint_medium':
+        return t('accounts.detectRecReasonFpMed', { acc: accName });
+      case 'idle_uncertain':
+        return t('accounts.detectRecReasonIdleUncertain');
+      case 'anomaly_unknown':
+        return t('accounts.detectRecReasonAnomalyUnknown');
+      default:
+        return '';
+    }
+  }
+
+  function formatDetectCandidateLabel(cand) {
+    if (!cand) return '';
+    const timeStr = fmtResetClock(cand.ts);
+    if (cand.kind === 'detect_time') return t('accounts.detectRecCandidateNow', { time: timeStr });
+    return t('accounts.detectRecCandidateFirst', { time: timeStr });
+  }
+
   function renderAccountSwitchPopover() {
     const pop = dom.accountSwitchPopover;
     if (!pop) return;
@@ -1652,6 +1876,56 @@
     const deskAcc = getAccountById(st.activeBySource?.desktop || 'default');
     const cliSw = st.activeSwitchBySource?.cli;
     const deskSw = st.activeSwitchBySource?.desktop;
+
+    const detRes = f.detectResult;
+    const det = detRes?.detection || null;
+    const detTargetId = det?.step1?.targetAccountId || '';
+    let detectBoxHtml = '';
+    if (detRes && det) {
+      const snap = detRes.identitySnapshot;
+      const reasonStr = formatDetectStep1Reason(det.step1);
+      const step2 = det.step2;
+      let timeLine = '';
+      let candHtml = '';
+      if (step2) {
+        if (step2.timeConfidence === 'inferred_high' && step2.tSwitch != null) {
+          timeLine = t('accounts.detectRecTimeInferred', { time: fmtResetClock(step2.tSwitch) });
+        } else if (step2.timeConfidence === 'exact' && step2.tSwitch != null) {
+          timeLine = t('accounts.detectRecTimeFast', { time: fmtResetClock(step2.tSwitch) });
+        } else if (step2.timeConfidence === 'ambiguous') {
+          timeLine = t('accounts.detectRecTimeAmbiguous');
+        }
+        const cands = Array.isArray(step2.candidates) ? step2.candidates : [];
+        if (cands.length > 0 && det.level !== 'A' && det.step1?.kind !== 'same_account') {
+          candHtml = `<div class="acc-detect-cands">${cands
+            .map(
+              (c) =>
+                `<button type="button" class="btn-xs" data-action="apply-detect-time" data-ts="${esc(c.ts)}">${esc(formatDetectCandidateLabel(c))}</button>`
+            )
+            .join('')}</div>`;
+        }
+      }
+      const idLine = snap?.email
+        ? `<div class="acc-detect-id mono">${esc(snap.email)}${snap.plan_tier ? ` · ${esc(snap.plan_tier)}` : ''}</div>`
+        : '';
+      detectBoxHtml = `
+        <div class="acc-detect-box">
+          <div class="acc-detect-head">
+            <strong>${esc(t('accounts.detectRecTitle'))}</strong>
+            ${det.level === 'A' ? `<span class="pill xs ok">${esc(t('accounts.detectRecAutoApplied'))}</span>` : ''}
+          </div>
+          ${idLine}
+          ${reasonStr ? `<div class="acc-detect-reason">${esc(reasonStr)}</div>` : ''}
+          ${timeLine ? `<div class="muted-note num" style="font-size:10.5px">${esc(timeLine)}</div>` : ''}
+          ${candHtml}
+          ${!detRes.probeOk && detRes.probeCode === 'unsupported_platform' ? `<div class="muted-note" style="font-size:10px">${esc(t('accounts.detectRecProbeUnavailable'))}</div>` : ''}
+        </div>
+      `;
+    }
+
+    const editingHintHtml = f.editingSwitchId
+      ? `<div class="acc-preview-box num">${esc(t('accounts.editingNoticeTimeHint', { time: f.customAt ? f.customAt.replace('T', ' ') : '—' }))}</div>`
+      : '';
 
     const previewHtml = f.preview
       ? `<div class="acc-preview-box num">${
@@ -1691,6 +1965,11 @@
           </span>
         </div>
       </div>
+      <button type="button" class="btn-sm acc-detect-btn" data-action="detect-acc-switch" ${f.detecting || f.submitting ? 'disabled' : ''}>
+        ${esc(f.detecting ? t('accounts.detectingBtn') : t('accounts.detectRecommendBtn'))}
+      </button>
+      ${detectBoxHtml}
+      ${editingHintHtml}
       <form id="acc-switch-form" style="display:flex;flex-direction:column;gap:7px">
         <div class="field">
           <label>${esc(t('accounts.targetAccount'))}</label>
@@ -1698,7 +1977,7 @@
             ${activeAccounts
               .map((a) => {
                 const selected = f.accountId === a.id;
-                const isRec = a.id === recInfo.bestGeminiId || a.id === recInfo.best3pId;
+                const isRec = a.id === detTargetId || a.id === recInfo.bestGeminiId || a.id === recInfo.best3pId;
                 const gPct = recInfo.geminiRemByAcc.get(a.id);
                 const hrHtml =
                   gPct != null
@@ -1753,6 +2032,366 @@
     pop.classList.remove('hidden');
     if (dom.btnAccountSwitch) dom.btnAccountSwitch.setAttribute('aria-expanded', 'true');
     positionAccountSwitchPopover();
+  }
+
+  function renderSwitchNoticeBanner() {
+    const el = dom.switchNoticeBanner;
+    if (!el) return;
+    const notice = state.switchProposals?.notice || null;
+    const switches = state.accountsState?.switches;
+    const swExists =
+      notice &&
+      (!Array.isArray(switches) || switches.some((sw) => sw.id === notice.switchId));
+    if (!notice || !swExists || state.dismissedNoticeIds.has(notice.switchId)) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      return;
+    }
+
+    const swRow = Array.isArray(switches) ? switches.find((s) => s.id === notice.switchId) : null;
+    const accName = getAccountDisplayName(notice.toAccountId) || notice.toAccountName || notice.toAccountId;
+    const acc = getAccountById(notice.toAccountId);
+    const reasonText =
+      notice.method === 'first_turn_inference'
+        ? t('switchProposal.noticeReasonInference')
+        : notice.email
+          ? `${t('switchProposal.noticeReasonEmail')} · ${notice.email}`
+          : t('switchProposal.noticeReasonEmail');
+    const timeText = fmtResetClock(notice.effectiveFromMs);
+    const showSyncDesktop = Boolean(notice.offerDesktopSync && (!swRow || swRow.source === 'cli'));
+    const ro = isReadOnlyMode();
+
+    el.innerHTML = `
+      <div class="switch-banner-main">
+        <span class="acc-dot" style="background:${safeColor(acc?.color)}"></span>
+        <span class="switch-banner-text">${esc(t('switchProposal.noticeText', { acc: accName, time: timeText, reason: reasonText }))}</span>
+      </div>
+      <div class="switch-banner-actions">
+        ${
+          !ro
+            ? `<button type="button" class="btn-xs" data-action="notice-edit-time" ${state.noticeBusy ? 'disabled' : ''}>${esc(t('switchProposal.noticeEditTime'))}</button>
+               <button type="button" class="btn-xs" data-action="notice-undo" ${state.noticeBusy ? 'disabled' : ''}>${esc(t('switchProposal.noticeUndo'))}</button>
+               ${showSyncDesktop ? `<button type="button" class="btn-xs primary" data-action="notice-sync-desktop" ${state.noticeBusy ? 'disabled' : ''}>${esc(t('switchProposal.noticeSyncDesktop'))}</button>` : ''}`
+            : ''
+        }
+        <button type="button" class="icon-btn" data-action="notice-dismiss" aria-label="${esc(t('common.cancel'))}">×</button>
+      </div>
+    `;
+    el.classList.remove('hidden');
+  }
+
+  function renderSwitchProposalBanner() {
+    const el = dom.switchProposalBanner;
+    if (!el) return;
+    const prop = state.switchProposals?.proposal || null;
+    if (!prop) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      return;
+    }
+
+    const ro = isReadOnlyMode();
+    const isNewEmail = prop.kind === 'new_email' && prop.email;
+    let titleText = '';
+    if (isNewEmail) {
+      titleText = t('switchProposal.bannerTitleNewEmail', { email: prop.email });
+    } else if (prop.suggestedAccountId) {
+      const targetName = getAccountDisplayName(prop.suggestedAccountId) || prop.suggestedAccountName || prop.suggestedAccountId;
+      titleText = t('switchProposal.bannerTitleB', { acc: targetName });
+    } else {
+      titleText = t('switchProposal.bannerTitleUnknown');
+    }
+
+    const confLbl =
+      prop.confidence === 'high'
+        ? t('accounts.confHigh')
+        : prop.confidence === 'medium'
+          ? t('accounts.confMedium')
+          : t('accounts.confExact');
+
+    const actionsHtml = ro
+      ? ''
+      : isNewEmail
+        ? `<button type="button" class="btn-xs primary" data-action="open-proposal-modal" data-mode="create">${esc(t('switchProposal.bannerCreateBindBtn', { email: prop.email }))}</button>
+           <button type="button" class="btn-xs" data-action="open-proposal-modal" data-mode="bind">${esc(t('switchProposal.bannerBindExistingBtn'))}</button>
+           <button type="button" class="btn-xs" data-action="dismiss-proposal">${esc(t('switchProposal.bannerDismissBtn'))}</button>`
+        : `<button type="button" class="btn-xs primary" data-action="open-proposal-modal" data-mode="pick">${esc(t('switchProposal.bannerReviewBtn'))}</button>
+           ${prop.suggestedAccountId ? `<button type="button" class="btn-xs" data-action="confirm-proposal-quick">${esc(t('switchProposal.bannerConfirmQuickBtn'))}</button>` : ''}
+           <button type="button" class="btn-xs" data-action="dismiss-proposal">${esc(t('switchProposal.bannerDismissBtn'))}</button>`;
+
+    el.innerHTML = `
+      <div class="switch-banner-main">
+        <span class="pill xs warn">${esc(prop.level || 'B')}</span>
+        <span class="pill xs outline">${esc(confLbl)}</span>
+        <span class="switch-banner-text">${esc(titleText)}</span>
+        ${prop.planTier ? `<span class="pill xs accent">${esc(prop.planTier)}</span>` : ''}
+      </div>
+      <div class="switch-banner-actions">${actionsHtml}</div>
+    `;
+    el.classList.remove('hidden');
+  }
+
+  function renderSwitchBanners() {
+    renderSwitchNoticeBanner();
+    renderSwitchProposalBanner();
+  }
+
+  function suggestNameFromEmail(email) {
+    const local = String(email || '').split('@')[0] || '';
+    const clean = local.replace(/[^a-zA-Z0-9._-]+/g, ' ').trim();
+    if (!clean) return 'CLI Account';
+    return clean.charAt(0).toUpperCase() + clean.slice(1).slice(0, 32);
+  }
+
+  function openProposalModal(requestedMode = '') {
+    const prop = state.switchProposals?.proposal || null;
+    if (!prop) return;
+    const pm = state.proposalModal;
+    const activeAccounts = getActiveAccountsList();
+    const isNewEmail = prop.kind === 'new_email';
+    pm.mode =
+      requestedMode === 'create' || requestedMode === 'bind' || requestedMode === 'pick'
+        ? requestedMode
+        : isNewEmail
+          ? 'create'
+          : 'pick';
+    pm.accountId =
+      prop.suggestedAccountId && activeAccounts.some((a) => a.id === prop.suggestedAccountId)
+        ? prop.suggestedAccountId
+        : (activeAccounts.find((a) => a.id !== prop.fromAccountId) || activeAccounts[0])?.id || 'default';
+    pm.source = 'cli';
+    pm.candKey = '0';
+    pm.customAt = toDatetimeLocalValue(prop.candidates?.[0]?.ts || Date.now());
+    pm.createEmail = prop.email || '';
+    pm.createTier = prop.suggestedTier && prop.suggestedTier !== 'unknown' ? prop.suggestedTier : mapPlanTierClient(prop.planTier);
+    pm.createName = suggestNameFromEmail(prop.email);
+    pm.createColor = pickUnusedAccountColor();
+    pm.busy = false;
+    pm.error = '';
+    pm.open = true;
+    renderSwitchProposalModal();
+    if (dom.switchProposalModal) dom.switchProposalModal.focus({ preventScroll: true });
+  }
+
+  function closeProposalModal() {
+    state.proposalModal.open = false;
+    state.proposalModal.error = '';
+    closeCustomDropdown();
+    if (dom.switchProposalBackdrop) dom.switchProposalBackdrop.classList.add('hidden');
+    if (dom.switchProposalModal) dom.switchProposalModal.classList.add('hidden');
+  }
+
+  function getProposalCandidateLabel(cand) {
+    if (!cand) return '';
+    if (cand.kind === 'detect_time') return t('switchProposal.modalCandDetectTime');
+    if (cand.kind === 'inferred_turn' || cand.label === 'first_turn_in_window') {
+      return cand.kind === 'first_turn' && state.switchProposals?.proposal?.downgradedOver30m
+        ? t('switchProposal.modalCandInferredTurn')
+        : t('switchProposal.modalCandFirstTurn');
+    }
+    return t('switchProposal.modalCandWindowStart');
+  }
+
+  function renderProposalFingerprintHtml(prop) {
+    const fp = prop?.observedFingerprint;
+    if (!fp || typeof fp !== 'object' || Object.keys(fp).length === 0) return '';
+    const ov = Array.isArray(state.quotaOverviewByAccount)
+      ? state.quotaOverviewByAccount
+      : Array.isArray(state.quotaData?.byAccount)
+        ? state.quotaData.byAccount
+        : [];
+    const fromEntry = ov.find((e) => e?.account?.id === prop.fromAccountId) || null;
+    const fromSums = Array.isArray(fromEntry?.summaries)
+      ? fromEntry.summaries
+      : Array.isArray(state.quotaData?.summaries)
+        ? state.quotaData.summaries
+        : [];
+    const liveBuckets = Array.isArray(state.accSwitchForm?.detectResult?.buckets)
+      ? state.accSwitchForm.detectResult.buckets
+      : [];
+
+    const rows = Object.entries(fp).map(([key, obsReset]) => {
+      const [pool, win] = key.split('|');
+      const curSum = fromSums.find((s) => s.pool === pool && s.windowType === win) || null;
+      const curReset = curSum?.cycleResetAt ?? null;
+      const curRem =
+        curSum?.projectedRemainingPct != null
+          ? curSum.projectedRemainingPct
+          : curSum?.latestAnchor?.remainingPct ?? null;
+      const liveB = liveBuckets.find((b) => b.pool === pool && b.windowType === win) || null;
+      const deltaStr =
+        curRem != null && liveB?.remainingPct != null
+          ? `${Math.round(curRem)}% → ${Math.round(liveB.remainingPct)}% (${liveB.remainingPct - curRem >= 0 ? '+' : ''}${Math.round(liveB.remainingPct - curRem)}%)`
+          : curRem != null
+            ? `${Math.round(curRem)}%`
+            : liveB?.remainingPct != null
+              ? `→ ${Math.round(liveB.remainingPct)}%`
+              : '—';
+
+      return `
+        <div class="prop-fp-row num">
+          <span class="prop-fp-pool"><strong>${esc(poolLabel(pool))}</strong> <span class="muted-note">${esc(win)}</span></span>
+          <span class="mono">${esc(t('switchProposal.modalObservedReset'))}: ${esc(fmtTimeShort(obsReset))}</span>
+          <span class="muted-note mono">${esc(t('switchProposal.modalCurrentReset'))}: ${esc(curReset ? fmtTimeShort(curReset) : '—')}</span>
+          <span class="muted-note mono">${esc(t('switchProposal.modalRemainingDelta'))}: ${esc(deltaStr)}</span>
+        </div>
+      `;
+    });
+
+    return `
+      <div class="prop-fp-box">
+        <div class="prop-fp-title">${esc(t('switchProposal.modalFingerprintTitle'))}</div>
+        <div class="prop-fp-grid">${rows.join('')}</div>
+      </div>
+    `;
+  }
+
+  function renderSwitchProposalModal() {
+    const modal = dom.switchProposalModal;
+    const backdrop = dom.switchProposalBackdrop;
+    if (!modal || !backdrop) return;
+    const prop = state.switchProposals?.proposal || null;
+    const pm = state.proposalModal;
+    if (!pm.open || !prop) {
+      backdrop.classList.add('hidden');
+      modal.classList.add('hidden');
+      return;
+    }
+
+    const activeAccounts = getActiveAccountsList();
+    const isNewEmail = prop.kind === 'new_email';
+    const cands = Array.isArray(prop.candidates) ? prop.candidates.slice(0, 2) : [];
+    const tierOptions = [
+      { value: 'unknown', label: t('accounts.tiers.unknown') },
+      { value: 'pro', label: t('accounts.tiers.pro') },
+      { value: 'ultra_5x', label: t('accounts.tiers.ultra_5x') },
+      { value: 'ultra_20x', label: t('accounts.tiers.ultra_20x') },
+      { value: 'pro_trial', label: t('accounts.tiers.pro_trial') },
+      { value: 'free', label: t('accounts.tiers.free') },
+      { value: 'custom', label: t('accounts.tiers.custom') }
+    ];
+    const curTierItem = tierOptions.find((o) => o.value === pm.createTier) || tierOptions[0];
+    const fromName = getAccountDisplayName(prop.fromAccountId || 'default');
+
+    const modeTabsHtml = isNewEmail
+      ? `<div class="seg" style="width:100%">
+           <button type="button" style="flex:1" class="${pm.mode === 'create' ? 'active' : ''}" data-action="set-prop-mode" data-mode="create">${esc(t('switchProposal.modalModeCreate'))}</button>
+           <button type="button" style="flex:1" class="${pm.mode === 'bind' ? 'active' : ''}" data-action="set-prop-mode" data-mode="bind">${esc(t('switchProposal.modalModeBind'))}</button>
+         </div>`
+      : '';
+
+    const targetBodyHtml =
+      pm.mode === 'create'
+        ? `<div class="acc-inline-box">
+             <div class="field">
+               <label for="prop-create-name">${esc(t('accounts.nameLabel'))}</label>
+               <input id="prop-create-name" type="text" maxlength="48" value="${esc(pm.createName)}" required>
+             </div>
+             <div class="acc-inline-grid">
+               <div class="field">
+                 <label for="prop-create-email">${esc(t('accounts.emailLabel'))}</label>
+                 <input id="prop-create-email" type="email" maxlength="160" value="${esc(pm.createEmail)}">
+               </div>
+               <div class="field">
+                 <label>${esc(t('accounts.tierLabel'))}</label>
+                 ${renderCustomDropdown({
+                   id: 'prop-create-tier',
+                   label: curTierItem.label,
+                   items: tierOptions,
+                   activeVal: curTierItem.value,
+                   pickAction: 'pick-prop-create-tier',
+                   fullWidth: true,
+                   small: true
+                 })}
+               </div>
+             </div>
+             <div class="field">
+               <label>${esc(t('accounts.colorLabel'))}</label>
+               <div class="acc-swatch-row">${ACCOUNT_PALETTE.map(
+                 (hex) =>
+                   `<button type="button" class="acc-swatch ${safeColor(pm.createColor).toLowerCase() === hex ? 'active' : ''}" style="background:${hex}" data-action="pick-prop-create-color" data-color="${hex}" aria-label="${hex}"></button>`
+               ).join('')}</div>
+             </div>
+           </div>`
+        : `<div class="field">
+             <label>${esc(t('switchProposal.modalTargetAccount'))}</label>
+             <div class="acc-target-picker">
+               ${activeAccounts
+                 .map((a) => {
+                   const selected = pm.accountId === a.id;
+                   const isRec = a.id === prop.suggestedAccountId;
+                   return `<button type="button" class="acc-target-chip ${selected ? 'active' : ''} ${isRec ? 'recommended' : ''}" data-action="set-prop-target" data-account-id="${esc(a.id)}">
+                     <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
+                     <span class="truncate">${esc(a.name)}</span>
+                     ${a.externalEmail ? `<span class="muted-note mono" style="font-size:9.5px">${esc(a.externalEmail)}</span>` : ''}
+                   </button>`;
+                 })
+                 .join('')}
+             </div>
+             ${prop.email ? `<div class="muted-note" style="font-size:10.5px">${esc(t('switchProposal.modalBindEmailNote', { email: prop.email }))}</div>` : ''}
+           </div>`;
+
+    const candsHtml = `
+      <div class="field">
+        <label>${esc(t('switchProposal.modalCandidateTime'))}</label>
+        <div class="prop-cand-list">
+          ${cands
+            .map(
+              (c, idx) => `<button type="button" class="prop-cand-item ${pm.candKey === String(idx) ? 'active' : ''}" data-action="set-prop-cand" data-key="${idx}">
+                <span class="prop-cand-lbl">${esc(getProposalCandidateLabel(c))}</span>
+                <span class="mono num">${esc(fmtTimeShort(c.ts))}</span>
+              </button>`
+            )
+            .join('')}
+          <button type="button" class="prop-cand-item ${pm.candKey === 'custom' ? 'active' : ''}" data-action="set-prop-cand" data-key="custom">
+            <span class="prop-cand-lbl">${esc(t('switchProposal.modalCandCustom'))}</span>
+          </button>
+        </div>
+        ${
+          pm.candKey === 'custom'
+            ? `<input id="prop-custom-time" type="datetime-local" value="${esc(pm.customAt)}" style="margin-top:4px">`
+            : ''
+        }
+      </div>
+    `;
+
+    modal.innerHTML = `
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <h3 id="switch-proposal-modal-title" class="modal-title">${esc(t('switchProposal.modalTitle'))}</h3>
+          <span class="pill xs warn">${esc(prop.level || 'B')}</span>
+          <span class="pill xs outline">${esc(prop.origin || 'auto_fingerprint')}</span>
+        </div>
+        <button type="button" class="icon-btn" data-action="close-proposal-modal" aria-label="${esc(t('common.cancel'))}">
+          <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+      <form id="switch-proposal-form" class="modal-body">
+        <div class="prop-meta-bar">
+          <span>${esc(t('switchProposal.modalFromTo', { from: fromName }))}</span>
+          ${prop.email ? `<span class="mono">${esc(prop.email)}${prop.planTier ? ` (${esc(prop.planTier)})` : ''}</span>` : ''}
+        </div>
+        ${renderProposalFingerprintHtml(prop)}
+        ${modeTabsHtml}
+        ${targetBodyHtml}
+        ${candsHtml}
+        <div class="field">
+          <label>${esc(t('switchProposal.modalScopeLabel'))}</label>
+          <div class="seg" style="width:100%">
+            <button type="button" style="flex:1" class="${pm.source === 'cli' ? 'active' : ''}" data-action="set-prop-scope" data-scope="cli">${esc(t('accounts.scopeCli'))}</button>
+            <button type="button" style="flex:1" class="${pm.source === 'all' ? 'active' : ''}" data-action="set-prop-scope" data-scope="all">${esc(t('accounts.scopeAll'))}</button>
+          </div>
+        </div>
+        ${pm.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(pm.error)}</div>` : ''}
+        <div class="modal-footer">
+          <button type="button" class="btn-sm" data-action="modal-dismiss-proposal" ${pm.busy ? 'disabled' : ''}>${esc(t('switchProposal.modalDismissBtn'))}</button>
+          <button type="submit" class="btn-sm primary" ${pm.busy ? 'disabled' : ''}>${esc(pm.busy ? t('switchProposal.modalConfirming') : t('switchProposal.modalConfirmBtn'))}</button>
+        </div>
+      </form>
+    `;
+
+    backdrop.classList.remove('hidden');
+    modal.classList.remove('hidden');
   }
 
   function getUpdateInstallLabel(kind) {
@@ -2128,6 +2767,9 @@
     renderHeader: () => renderHeader(),
     renderGrid: () => renderGrid(),
     renderAccountSwitchPopover: () => renderAccountSwitchPopover(),
+    renderSwitchBanners: () => renderSwitchBanners(),
+    fetchSwitchProposals: (opts) => fetchSwitchProposals(opts),
+    getRecentUnboundIdentity: () => getRecentUnboundIdentity(),
     getReqSpeedAggMode: () => getReqSpeedAggMode(),
     formatPromoLabel,
     fmt,
@@ -2230,6 +2872,10 @@
     renderSettings();
     dom.settingsDrawer.focus({ preventScroll: true });
     fetchUpdateStatus();
+    if (!state.autoQuota.providersData && !state.autoQuota.providersLoading) {
+      fetchAutoQuotaProviders();
+    }
+    fetchSwitchProposals({ silent: true });
     if (state.config.autoQuota?.enabled) fetchAutoQuotaStatus();
     if (isMultiAccountActive()) {
       getJson('/api/quota/anchors?account=all')
@@ -2434,6 +3080,8 @@
       if (state.accSwitchOpen) {
         state.accSwitchForm.preview = null;
         state.accSwitchForm.error = '';
+        state.accSwitchForm.editingSwitchId = null;
+        state.accSwitchForm.detectResult = null;
       }
       renderAccountSwitchPopover();
     });
@@ -2458,7 +3106,77 @@
 
       if (action === 'close-acc-switch-pop') {
         state.accSwitchOpen = false;
+        f.editingSwitchId = null;
         renderAccountSwitchPopover();
+        return;
+      }
+
+      if (action === 'detect-acc-switch') {
+        if (f.detecting || f.submitting) return;
+        f.detecting = true;
+        f.error = '';
+        renderAccountSwitchPopover();
+        try {
+          const res = await postJson('/api/accounts/detect', { force: true });
+          f.detectResult = res;
+          if (res.identitySnapshot?.email) {
+            state.lastDetectedIdentity = {
+              ...res.identitySnapshot,
+              capturedAt: res.identitySnapshot.capturedAt || Date.now()
+            };
+          }
+          if (res.state) {
+            updateAccountsState(res.state, { switchScope: 'cli' });
+          }
+          if (res.proposal !== undefined || res.notice !== undefined) {
+            state.switchProposals = {
+              ...(state.switchProposals || {}),
+              ...(res.proposal !== undefined ? { proposal: res.proposal } : {}),
+              ...(res.notice !== undefined ? { notice: res.notice } : {}),
+              lastFetchedAt: Date.now()
+            };
+          }
+          const det = res.detection;
+          const step1 = det?.step1;
+          const step2 = det?.step2;
+          if (step1?.targetAccountId && step1.kind !== 'same_account') {
+            f.accountId = step1.targetAccountId;
+            f.source = 'cli';
+          }
+          if (step2?.tSwitch != null && step1?.kind !== 'same_account') {
+            f.timeMode = 'custom';
+            f.customAt = toDatetimeLocalValue(step2.tSwitch);
+            f.source = 'cli';
+          } else if (step2?.candidates?.[0]?.ts && step1?.kind !== 'same_account' && det?.level !== 'none') {
+            f.timeMode = 'custom';
+            f.customAt = toDatetimeLocalValue(step2.candidates[0].ts);
+            f.source = 'cli';
+          }
+          f.preview = null;
+          renderSwitchBanners();
+          renderAccountBar();
+          if (det?.level === 'A') {
+            await refreshAll(true);
+          }
+        } catch (err) {
+          f.error = err.message;
+        } finally {
+          f.detecting = false;
+          renderAccountSwitchPopover();
+        }
+        return;
+      }
+
+      if (action === 'apply-detect-time') {
+        const ts = Number(actionEl.dataset.ts);
+        if (Number.isFinite(ts) && ts > 0) {
+          f.timeMode = 'custom';
+          f.customAt = toDatetimeLocalValue(ts);
+          f.source = 'cli';
+          f.preview = null;
+          f.error = '';
+          renderAccountSwitchPopover();
+        }
         return;
       }
 
@@ -2560,6 +3278,11 @@
       f.error = '';
       renderAccountSwitchPopover();
       try {
+        if (f.editingSwitchId) {
+          await postJson(`/api/accounts/switches/${encodeURIComponent(f.editingSwitchId)}/undo`, {});
+          state.dismissedNoticeIds.add(f.editingSwitchId);
+          f.editingSwitchId = null;
+        }
         const res = await postJson('/api/accounts/switch', {
           accountId: f.accountId,
           source: f.source,
@@ -2573,6 +3296,7 @@
         f.note = '';
         f.preview = null;
         f.timeMode = 'now';
+        f.detectResult = null;
         state.accSwitchOpen = false;
         renderAll();
         if (autoFollowedId) {
@@ -2584,6 +3308,310 @@
         renderAccountSwitchPopover();
       } finally {
         f.submitting = false;
+      }
+    });
+  }
+
+  async function dismissPendingProposal() {
+    if (isReadOnlyMode()) return;
+    try {
+      const res = await postJson('/api/accounts/switch-proposals/dismiss', {});
+      state.switchProposals.proposal = null;
+      if (res?.state) {
+        updateAccountsState(res.state);
+      }
+      closeProposalModal();
+      renderAll();
+      await refreshAll(true);
+    } catch (err) {
+      if (state.proposalModal.open) {
+        state.proposalModal.error = err.message;
+        renderSwitchProposalModal();
+      } else {
+        state.globalError = err.message;
+        renderHeader();
+      }
+    }
+  }
+
+  if (dom.switchNoticeBanner) {
+    dom.switchNoticeBanner.addEventListener('click', async (e) => {
+      const actionEl = e.target.closest?.('[data-action]');
+      if (!actionEl) return;
+      const action = actionEl.dataset.action;
+      const notice = state.switchProposals?.notice;
+      if (!notice) return;
+
+      if (action === 'notice-dismiss') {
+        state.dismissedNoticeIds.add(notice.switchId);
+        renderSwitchNoticeBanner();
+        return;
+      }
+
+      if (isReadOnlyMode()) return;
+
+      if (action === 'notice-edit-time') {
+        const swRow = Array.isArray(state.accountsState?.switches)
+          ? state.accountsState.switches.find((s) => s.id === notice.switchId)
+          : null;
+        const f = state.accSwitchForm;
+        f.accountId = notice.toAccountId;
+        f.source = swRow?.source || 'cli';
+        f.timeMode = 'custom';
+        f.customAt = toDatetimeLocalValue(notice.effectiveFromMs || Date.now());
+        f.note = swRow?.note || '';
+        f.preview = null;
+        f.detectResult = null;
+        f.editingSwitchId = notice.switchId;
+        f.error = '';
+        state.accSwitchOpen = true;
+        renderAccountSwitchPopover();
+        return;
+      }
+
+      if (action === 'notice-undo') {
+        if (state.noticeBusy) return;
+        state.noticeBusy = true;
+        renderSwitchNoticeBanner();
+        try {
+          const res = await postJson(`/api/accounts/switches/${encodeURIComponent(notice.switchId)}/undo`, {});
+          state.dismissedNoticeIds.add(notice.switchId);
+          if (res?.state) {
+            updateAccountsState(res.state, { switchScope: 'cli' });
+          }
+          renderAll();
+          await refreshAll(true);
+        } catch (err) {
+          state.globalError = err.message;
+          renderHeader();
+        } finally {
+          state.noticeBusy = false;
+          renderSwitchNoticeBanner();
+        }
+        return;
+      }
+
+      if (action === 'notice-sync-desktop') {
+        if (state.noticeBusy) return;
+        state.noticeBusy = true;
+        renderSwitchNoticeBanner();
+        try {
+          const res = await postJson(`/api/accounts/switches/${encodeURIComponent(notice.switchId)}/sync-desktop`, {});
+          if (res?.state) {
+            updateAccountsState(res.state, { switchScope: 'all' });
+          }
+          renderAll();
+          await refreshAll(true);
+        } catch (err) {
+          state.globalError = err.message;
+          renderHeader();
+        } finally {
+          state.noticeBusy = false;
+          renderSwitchNoticeBanner();
+        }
+        return;
+      }
+    });
+  }
+
+  if (dom.switchProposalBanner) {
+    dom.switchProposalBanner.addEventListener('click', async (e) => {
+      const actionEl = e.target.closest?.('[data-action]');
+      if (!actionEl) return;
+      const action = actionEl.dataset.action;
+      if (isReadOnlyMode()) return;
+
+      if (action === 'open-proposal-modal') {
+        openProposalModal(actionEl.dataset.mode || '');
+        return;
+      }
+
+      if (action === 'dismiss-proposal') {
+        await dismissPendingProposal();
+        return;
+      }
+
+      if (action === 'confirm-proposal-quick') {
+        const prop = state.switchProposals?.proposal;
+        if (!prop || !prop.suggestedAccountId) {
+          openProposalModal('pick');
+          return;
+        }
+        try {
+          const res = await postJson('/api/accounts/switch-proposals/confirm', {
+            accountId: prop.suggestedAccountId,
+            effectiveFromMs: prop.candidates?.[0]?.ts ?? Date.now(),
+            source: 'cli'
+          });
+          state.switchProposals.proposal = null;
+          if (res?.state) {
+            updateAccountsState(res.state, { switchScope: 'cli' });
+          }
+          renderAll();
+          await refreshAll(true);
+        } catch (err) {
+          state.globalError = err.message;
+          renderHeader();
+        }
+      }
+    });
+  }
+
+  if (dom.switchProposalBackdrop) {
+    dom.switchProposalBackdrop.addEventListener('click', closeProposalModal);
+  }
+
+  if (dom.switchProposalModal) {
+    dom.switchProposalModal.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (state.openDropdown && !e.target.closest('.req-dd-wrap')) {
+        const prevScope = dropdownScopeOf(state.openDropdown);
+        state.openDropdown = '';
+        if (prevScope && prevScope !== 'modal') rerenderDropdownScope(prevScope);
+      }
+      const actionEl = e.target.closest?.('[data-action]');
+      if (!actionEl) return;
+      const action = actionEl.dataset.action;
+      const pm = state.proposalModal;
+
+      if (action === 'toggle-custom-dd') {
+        e.stopPropagation();
+        toggleCustomDropdown(actionEl.dataset.dd || '');
+        return;
+      }
+
+      if (action === 'close-proposal-modal') {
+        closeProposalModal();
+        return;
+      }
+
+      if (action === 'set-prop-mode') {
+        pm.mode = actionEl.dataset.mode === 'bind' ? 'bind' : 'create';
+        pm.error = '';
+        renderSwitchProposalModal();
+        return;
+      }
+
+      if (action === 'set-prop-target') {
+        pm.accountId = actionEl.dataset.accountId || pm.accountId;
+        pm.error = '';
+        renderSwitchProposalModal();
+        return;
+      }
+
+      if (action === 'set-prop-cand') {
+        pm.candKey = actionEl.dataset.key || '0';
+        if (pm.candKey === 'custom' && !pm.customAt) {
+          pm.customAt = toDatetimeLocalValue(Date.now());
+        }
+        pm.error = '';
+        renderSwitchProposalModal();
+        return;
+      }
+
+      if (action === 'set-prop-scope') {
+        pm.source = actionEl.dataset.scope === 'all' ? 'all' : 'cli';
+        renderSwitchProposalModal();
+        return;
+      }
+
+      if (action === 'pick-prop-create-tier') {
+        state.openDropdown = '';
+        pm.createTier = actionEl.dataset.value || 'unknown';
+        renderSwitchProposalModal();
+        return;
+      }
+
+      if (action === 'pick-prop-create-color') {
+        pm.createColor = safeColor(actionEl.dataset.color);
+        renderSwitchProposalModal();
+        return;
+      }
+
+      if (action === 'modal-dismiss-proposal') {
+        pm.busy = true;
+        renderSwitchProposalModal();
+        await dismissPendingProposal();
+        pm.busy = false;
+        return;
+      }
+    });
+
+    dom.switchProposalModal.addEventListener('input', (e) => {
+      const tgt = e.target;
+      const pm = state.proposalModal;
+      if (tgt.id === 'prop-create-name') pm.createName = tgt.value;
+      else if (tgt.id === 'prop-create-email') pm.createEmail = tgt.value;
+      else if (tgt.id === 'prop-custom-time') pm.customAt = tgt.value;
+    });
+
+    dom.switchProposalModal.addEventListener('submit', async (e) => {
+      if (e.target.id !== 'switch-proposal-form') return;
+      e.preventDefault();
+      if (isReadOnlyMode()) return;
+      const pm = state.proposalModal;
+      const prop = state.switchProposals?.proposal;
+      if (!prop || pm.busy) return;
+
+      let effectiveFromMs = Date.now();
+      if (pm.candKey === 'custom') {
+        const parsed = Date.parse(pm.customAt);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          pm.error = t('accounts.errInvalidTime');
+          renderSwitchProposalModal();
+          return;
+        }
+        effectiveFromMs = Math.round(parsed);
+      } else {
+        const idx = Number(pm.candKey);
+        const cand = Array.isArray(prop.candidates) ? prop.candidates[idx] || prop.candidates[0] : null;
+        if (cand?.ts != null) effectiveFromMs = Math.round(Number(cand.ts));
+      }
+
+      const payload = {
+        effectiveFromMs,
+        source: pm.source === 'all' ? 'all' : 'cli'
+      };
+
+      if (pm.mode === 'create') {
+        const name = String(pm.createName || '').trim();
+        if (!name) {
+          pm.error = t('accounts.errNameRequired');
+          renderSwitchProposalModal();
+          return;
+        }
+        payload.createAccount = {
+          name,
+          color: pm.createColor,
+          externalEmail: String(pm.createEmail || prop.email || '').trim(),
+          tier: pm.createTier || 'unknown'
+        };
+      } else {
+        payload.accountId = pm.accountId;
+        if (prop.email) payload.bindEmail = prop.email;
+      }
+
+      pm.busy = true;
+      pm.error = '';
+      renderSwitchProposalModal();
+      try {
+        const res = await postJson('/api/accounts/switch-proposals/confirm', payload);
+        state.switchProposals.proposal = null;
+        let autoFollowedId = null;
+        if (res?.state) {
+          autoFollowedId = updateAccountsState(res.state, { switchScope: payload.source });
+        }
+        closeProposalModal();
+        renderAll();
+        if (autoFollowedId) {
+          await saveConfigPatch({ defaultAccountId: autoFollowedId });
+        }
+        await refreshAll(true);
+      } catch (err) {
+        pm.error = err.message;
+        renderSwitchProposalModal();
+      } finally {
+        pm.busy = false;
       }
     });
   }
@@ -4330,6 +5358,20 @@
       return;
     }
 
+    if (action === 'copy-aq-bridge-snippet') {
+      e.stopPropagation();
+      const snippet = state.autoQuota.providersData?.bridgeSnippet?.settingsSnippet || '';
+      if (!snippet) return;
+      const ok = await copyTextWithFallback(snippet);
+      state.autoQuota.bridgeCopyStatus = ok ? t('common.copied') : t('common.copyFailed');
+      renderSettings();
+      setTimeout(() => {
+        state.autoQuota.bridgeCopyStatus = '';
+        renderSettingsIfNotEditing();
+      }, 1800);
+      return;
+    }
+
     if (action === 'set-lang') {
       const nextLang = normalizeLang(actionEl.dataset.lang) || 'zh-CN';
       state.query.lang = null; // explicit user choice overrides query param in current view
@@ -4477,18 +5519,66 @@
 
     if (action === 'toggle-acc-add') {
       if (isReadOnlyMode()) return;
-      state.accSettings.addOpen = true;
-      state.accSettings.addColor = pickUnusedAccountColor();
-      state.accSettings.error = '';
-      state.accSettings.msg = '';
+      const as = state.accSettings;
+      as.addOpen = true;
+      as.addColor = pickUnusedAccountColor();
+      as.error = '';
+      as.msg = '';
+      const prefillFromSnap = (snap) => {
+        if (!snap || !snap.email) return;
+        if (!as.addEmail) as.addEmail = snap.email;
+        if ((!as.addTier || as.addTier === 'unknown') && snap.tier && snap.tier !== 'unknown') {
+          as.addTier = snap.tier;
+        }
+        if (!as.addName) as.addName = suggestNameFromEmail(snap.email);
+      };
+      prefillFromSnap(getRecentUnboundIdentity());
       renderSettings();
       const inp = dom.settingsBody.querySelector('#set-acc-add-name');
       if (inp) inp.focus();
+      fetchSwitchProposals({ silent: true }).then(() => {
+        if (!as.addOpen) return;
+        const snap = getRecentUnboundIdentity();
+        if (snap && !as.addEmail) {
+          prefillFromSnap(snap);
+          renderSettingsIfNotEditing();
+        }
+      });
+      return;
+    }
+
+    if (action === 'prefill-acc-identity') {
+      if (isReadOnlyMode()) return;
+      const snap = getRecentUnboundIdentity();
+      if (!snap) return;
+      const as = state.accSettings;
+      as.addEmail = snap.email || '';
+      if (snap.tier && snap.tier !== 'unknown') as.addTier = snap.tier;
+      if (!as.addName && snap.email) as.addName = suggestNameFromEmail(snap.email);
+      renderSettings();
+      return;
+    }
+
+    if (action === 'pick-acc-add-tier') {
+      e.stopPropagation();
+      state.openDropdown = '';
+      state.accSettings.addTier = actionEl.dataset.value || 'unknown';
+      renderSettings();
+      return;
+    }
+
+    if (action === 'pick-acc-edit-tier') {
+      e.stopPropagation();
+      state.openDropdown = '';
+      state.accSettings.editTier = actionEl.dataset.value || 'unknown';
+      renderSettings();
       return;
     }
 
     if (action === 'cancel-acc-add') {
       state.accSettings.addOpen = false;
+      state.accSettings.addEmail = '';
+      state.accSettings.addTier = 'unknown';
       state.accSettings.error = '';
       renderSettings();
       return;
@@ -4522,6 +5612,8 @@
         if (!acc) return;
         as.editingId = id;
         as.editName = acc.name || '';
+        as.editEmail = acc.externalEmail || '';
+        as.editTier = acc.tier || 'unknown';
         as.editColor = safeColor(acc.color);
         as.editNote = acc.note || '';
       }
@@ -4605,8 +5697,41 @@
       state.accSwitchForm.timeMode = 'custom';
       state.accSwitchForm.customAt = toDatetimeLocalValue(Date.now());
       state.accSwitchForm.preview = null;
+      state.accSwitchForm.detectResult = null;
+      state.accSwitchForm.editingSwitchId = null;
       state.accSwitchForm.error = '';
       renderAccountSwitchPopover();
+      return;
+    }
+
+    if (action === 'undo-acc-switch') {
+      if (isReadOnlyMode()) return;
+      const id = Number(actionEl.dataset.id);
+      if (!Number.isFinite(id)) return;
+      const as = state.accSettings;
+      as.busy = true;
+      as.error = '';
+      as.msg = '';
+      renderSettings();
+      try {
+        const res = await postJson(`/api/accounts/switches/${encodeURIComponent(id)}/undo`, {});
+        state.dismissedNoticeIds.add(id);
+        let autoFollowedId = null;
+        if (res.state) {
+          autoFollowedId = updateAccountsState(res.state, { switchScope: 'cli' });
+        }
+        as.msg = t('accounts.undoneMsg');
+        renderAll();
+        if (autoFollowedId) {
+          await saveConfigPatch({ defaultAccountId: autoFollowedId });
+        }
+        await refreshAll(true);
+      } catch (err) {
+        as.error = err.message;
+      } finally {
+        as.busy = false;
+        renderSettings();
+      }
       return;
     }
 
@@ -4646,6 +5771,7 @@
     const createForm = tgt.closest?.('form[data-action="create-account"]');
     if (createForm) {
       if (tgt.name === 'name') as.addName = tgt.value;
+      else if (tgt.name === 'externalEmail') as.addEmail = tgt.value;
       else if (tgt.name === 'note') as.addNote = tgt.value;
       else if (tgt.name === 'renameDefaultTo') as.renameDefaultTo = tgt.value;
       return;
@@ -4653,6 +5779,7 @@
     const editForm = tgt.closest?.('form[data-action="save-acc-edit"]');
     if (editForm) {
       if (tgt.name === 'name') as.editName = tgt.value;
+      else if (tgt.name === 'externalEmail') as.editEmail = tgt.value;
       else if (tgt.name === 'note') as.editNote = tgt.value;
       return;
     }
@@ -4693,6 +5820,30 @@
       renderHeader();
       await saveConfigPatch({ sources: { [src]: tgt.checked } });
       refreshAll(true);
+      return;
+    }
+
+    if (action === 'toggle-acc-sync-desktop') {
+      if (isReadOnlyMode()) return;
+      const checked = Boolean(tgt.checked);
+      const as = state.accSettings;
+      as.busy = true;
+      as.error = '';
+      try {
+        const nextSettings = await postJson('/api/accounts/settings', {
+          syncDesktopAndCliTimeline: checked
+        });
+        if (state.accountsState) {
+          state.accountsState.settings = nextSettings;
+        }
+        await fetchSwitchProposals({ silent: true });
+        renderSwitchBanners();
+      } catch (err) {
+        as.error = err.message;
+      } finally {
+        as.busy = false;
+        renderSettings();
+      }
       return;
     }
 
@@ -4840,6 +5991,8 @@
         return;
       }
       const note = String(fd.get('note') || '').trim();
+      const externalEmail = String(fd.get('externalEmail') || as.addEmail || '').trim();
+      const tier = as.addTier || 'unknown';
       const renameDefaultTo = String(fd.get('renameDefaultTo') || '').trim();
       as.adding = true;
       as.error = '';
@@ -4850,6 +6003,8 @@
           name,
           color: as.addColor,
           note,
+          externalEmail,
+          tier,
           renameDefaultTo: renameDefaultTo || undefined
         });
         if (res.state) {
@@ -4858,6 +6013,8 @@
         }
         as.addOpen = false;
         as.addName = '';
+        as.addEmail = '';
+        as.addTier = 'unknown';
         as.addNote = '';
         as.renameDefaultTo = '';
         as.addColor = pickUnusedAccountColor();
@@ -4886,6 +6043,8 @@
         return;
       }
       const note = String(fd.get('note') || '').trim();
+      const externalEmail = String(fd.get('externalEmail') || '').trim();
+      const tier = as.editTier || 'unknown';
       as.busy = true;
       as.error = '';
       as.msg = '';
@@ -4895,7 +6054,9 @@
           id,
           name,
           color: as.editColor,
-          note
+          note,
+          externalEmail,
+          tier
         });
         if (res.state) {
           state.accountsState = res.state;
@@ -5586,6 +6747,10 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (state.proposalModal.open) {
+        closeProposalModal();
+        return;
+      }
       if (state.quotaPinnedPool) dismissQuotaDetailPopover();
       if (state.obsPinnedCell) dismissObsCellPopover();
       if (state.obsMetricMenuOpen || state.obsGapMenuOpen) {
