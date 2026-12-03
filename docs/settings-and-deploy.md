@@ -67,4 +67,11 @@ Local AGY Lens Data Dir (~/.gemini/antigravity/sidecar_data/agy-lens/lens_panel/
 ```
 
 - Plugin code and user data are physically separated; updating or reinstalling the plugin never touches your telemetry cache, account timeline, or quota anchors.
-- Optional **Auto Quota Alignment** (`enabled: false` by default) only invokes the local `agy` binary (`agy -p "/usage" --output-format json`) when explicitly enabled and gated.
+- Optional **Auto Quota Alignment** (`enabled: false` by default) defaults routine polling to `agy usage --json` (with `-p "/usage"` fallback), pairs with an on-demand Linux/macOS PTY `statusLine` identity probe and a strictly read-only passive `cli_identity.json` bridge (never auto-modifies `~/.gemini/antigravity-cli/settings.json`).
+
+## Mini Mode, UI State Persistence & 127.0.0.1 Companion Pop-Out (`v1.15.0`)
+
+- **Server-Side UI Preference Persistence (`ui_state.json`)**: `GET/PATCH /api/ui-state` persists global UI preferences (`viewMode`, `autoMiniEnabled`, `autoMiniBelowPx`, `miniModules`, `activeTab`, `analyticsRange`, `selectedAccountFilter`, `collapsedSections`) so reopening a squeezed side panel immediately restores your view — while **never persisting `conversationId`**, ensuring active session auto-follow across conversation switches.
+- **Customizable Narrow-Screen Mini Mode**: Trigger via the header toggle, `?mode=mini`, or automatic collapse below `320px`. Supports toggling 7 compact widgets (`accountHeader`, 36px clockwise `liveContextRing`, dual `7d`/`5h` `quotaDualBars`, `recent5hHealth`, `recent5hUsage`, `recent5hSpeed`, `todaySpend`) with rich hover tooltips and inline switch-proposal alerts.
+- **Loopback Companion Pop-Out Server**: Optional `127.0.0.1:<port>` HTTP server (`readOnly: true` by default, Host DNS-rebinding & Origin CSRF checks, shares the active Sidecar SQLite instance) with atomic `companion_server.json` discovery file and auto-detected remote Linux `ssh -N -L` tunnel copy helper.
+- **v1.16 MCP Global Readiness**: `boot.mjs` and `updater.mjs` pre-allow `mcp_config.json` and `mcp/`, and frontend requests route through the pluggable `api_client.js` transport seam.

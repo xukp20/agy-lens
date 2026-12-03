@@ -44,3 +44,20 @@ Available in **Settings → Auto Quota Alignment**, disabled by default until ex
 - **Jitter Tolerance & Early-Reset Splitting**: Uses precision-interval intersection so coarse countdown jitter (`e.g. 6d 23h`) merges cleanly into one cycle, while official early resets (`<= W/2`) split cleanly into disjoint cycles without false `Reset conflict` warnings.
 - **Rollover & Single-Anchor Bootstrap**: Expired cycles archive automatically while preserving the previous cycle's reference estimate; a single new-cycle snapshot can produce a conservative `100%` start bootstrap estimate (open upper CI bound) before switching smoothly to differential calibration.
 - **Orthogonal 3-Factor Calibration (`M / C / O`)**: Shares default `1.00×` base models with `pricing_defaults.json`, decouples **Model (`M`)**, **Cache-Read (`C`)**, and **Output (`O`)** multipliers across all 8 subsets via profile-grid Huber-WLS, LOOCV, and `VIF < 10`, and renders 95% confidence intervals plus residual charts.
+
+## Hierarchical Log-Space Quota Fusion & Tier Priors (`v1.15.0`)
+
+- **Opt-In Fusion Mode**: Defaults to `Legacy` (pure single-cycle estimation) for full backward compatibility; toggling to **Hierarchical Fusion** combines up to 5 precision-weighted evidence layers in log-space (`θ = ln(P)`):
+  - **L0 (Current Cycle)**: Single-cycle estimate from `quota.mjs` / `quota_calibrator.mjs`.
+  - **L1 (Same-Account History)**: Collapsed archived `ok` cycles with short exponential half-lives (`7d = 7d`, `5h = 2.5d`, ratio `r = 12d`), daily `5h` sample cap (`≤ 1.5/day`), hard cutoffs on `tierChangedAt` / pricing-reset epochs, and shared drift variance `σ_drift²` added once so precision is bounded above by `1 / σ_drift²`.
+  - **L2 (Same-Tier Cross-Account Pooling · Off by Default)**: Optional two-pass symmetric pooling across other unarchived accounts sharing the same tier (`σ_between = 0.25` added once).
+  - **One-Way Marginal `7d ↔ 5h` Linking**: Transfers ratio-projected evidence strictly from the higher-precision window to the lower-precision window (`5h → 7d` or `7d → 5h`) with zero iterative feedback loops.
+  - **L3 (Tier Benchmark Weak Priors)**: Bundled cold-start baselines in `sidecars/lens_panel/data/quota_tier_priors.json` (tagged with `pricingVersion`; unverified pools like `free`, `pro_trial`, and `ultra_20x.3p` remain strictly `null`), supporting local overrides and hardened read-only GitHub raw sync (fixed HTTPS allowlist, no redirects, `< 32 KB`, strict schema/clamping).
+- **Approximate Attribution Bar**: Detail cards and tooltips display approximate (`≈`) per-layer share breakdowns and mark prior-only estimates with a `Cold-start ref` pill.
+
+## Adaptive Auto Quota Providers & 3-Step Switch Detection (`v1.15.0`)
+
+- **Default Background Provider (`agy_cli_usage`)**: Runs official `agy usage --json` (falling back to `-p "/usage"` on older CLI builds) with a dual-condition 1970 idle-reset sentinel (`resetAt ≤ 86_400_000 && remainingPct ≥ 99.995`) and local-clock `reset_in_seconds` alignment.
+- **On-Demand Identity Probe (`agy_cli_statusline_probe`)**: Linux/macOS temporary POSIX PTY probe (`0700` temp dir, inline `--settings`, single-flight lock, `60s` TTL cache, `-pgid` cleanup, exponential backoff recovery; never edits user `settings.json`; Windows ConPTY reserved as TODO).
+- **Passive Read-Only Bridge (`agy_cli_statusline_bridge`)**: Passively reads `dataDir/cli_identity.json` using an optional user-copied wrapper snippet without modifying host configuration.
+- **3-Step Switch Detector**: Combines authoritative email matching (`S1`), unified adaptive tolerance fingerprint matching (`S2`), `IDLE_UNCERTAIN` global-reset immunity, local-clock `5h/7d` first-turn back-inference (capped at `≤ 30 min` for A-level CLI-only auto-apply with lossless undo), and a singleton B/C pending confirmation queue that pauses anchor writes until resolved.

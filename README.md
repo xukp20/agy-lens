@@ -59,8 +59,8 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
   <img src="assets/screenshots/quota-budget.png" alt="Quota Alignment and Cycle Budget annotated view" width="100%" />
 </p>
 
-- **Compact `7d` + `5h` Dual-Track Cards & Coupling**: Tracks **Gemini** (including Argon) and **Third-Party** pools independently with embedded `7d` + `5h` progress bars, rich forecast popovers (`i`), automatic `P_5h / P_7d` ratio coupling (plus manual override and unit-aligned bottleneck detection), and orthogonal `M / C / O` weight calibration.
-- **Opt-In Auto Quota Alignment & Official Global Resets**: Optionally invokes official local `agy -p "/usage" --output-format json` (`0` model tokens, `0` empty DBs; defaults to syncing `5h + 7d` behind a strict 3-condition AND gate). Also supports logging **Official Global Resets** (now or retroactive, with first-turn-triggered rollover and lossless undo) plus a multi-account MRU overview with headroom recommendations.
+- **Compact `7d` + `5h` Dual-Track Cards & Hierarchical Fusion**: Tracks **Gemini** (including Argon) and **Third-Party** pools independently with embedded `7d` + `5h` progress bars, rich forecast popovers (`i`), orthogonal `M / C / O` weight calibration, and an optional **Collapsed Hierarchical Log-Space Estimator** combining single-cycle measurements (`L0`), time-decayed same-account history (`L1`), one-way `7d ↔ 5h` marginal linking, opt-in same-tier cross-account pooling (`L2`, off by default), and editable/syncable tier benchmark priors (`L3`) with approximate source attribution bars.
+- **Adaptive Read-Only Auto Quota & Smart Switch Detection**: Defaults background polling to official `agy usage --json` (`0` model tokens, clean exit, dual-condition 1970 idle-reset guard, `-p "/usage"` fallback), pairs with an **on-demand Linux/macOS PTY `statusLine` identity probe** + strictly read-only passive bridge (`cli_identity.json`, never mutates user `settings.json`), and drives a **3-step account switch detector** (`IDLE_UNCERTAIN` global-reset immunity, local-clock `5h/7d` first-turn inference with 30m cap, CLI-only A-level auto-apply with lossless undo, and B/C confirmation proposals).
 - Deep dive: [Quota Alignment Guide](docs/quota-alignment.md)
 
 ### 4. All-Time Cost Calendar, Top Sessions & Request Speed
@@ -79,7 +79,7 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
   <img src="assets/screenshots/settings-drawer.png" alt="Settings Drawer, Safety Boundaries, and Deployment" width="100%" />
 </p>
 
-- **Zero-Clutter Multi-Account with Inline `7d` Bars**: Hidden in single-account mode; adding a 2nd account unlocks purely local switch timelines (`All` / `CLI` / `Desktop`), impact previews, aligned **mini `7d` quota bars & reset timestamps** right beside every account row in Settings, and strict per-account quota isolation.
+- **Multi-Account Tiers, Customizable Mini Mode & Pop-Out Companion**: Accounts support plan tiers (`Pro`, `Ultra 5×`, `Ultra 20×`, `Trial`, `Free`, `Custom`), unique lowercase email binding, and auto-prefill on creation. Server-side UI preference persistence (`ui_state.json`) restores view preferences without locking `conversationId`; narrow panes (`< 320px`) or `?mode=mini` collapse into a customizable **Mini Mode** strip (36px clockwise SVG context ring, dual `7d`/`5h` bars, recent 5h cache/usage/speed capsules), paired with an optional loopback `127.0.0.1` **Companion Pop-out** server and one-click SSH `-L` tunnel helper.
 - **In-Panel Auto-Update & Standalone Web**: `boot.mjs` stages & smoke-tests releases with automatic rollback after startup failures; also runs headless via `agy-lens serve --read-only` or SSH port forwarding.
 - Deep dive: [Settings, Multi-Account & Deployment Guide](docs/settings-and-deploy.md)
 
@@ -91,7 +91,7 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
 | :--- | :--- |
 | **Conversation DBs** | Opened strictly with `new DatabaseSync(path, { readOnly: true })`; never writes to Antigravity source DBs. |
 | **Credentials & RPC** | **Zero** OAuth/credential file reads, **zero** undocumented local host RPC probing. |
-| **Optional Network** | In-panel auto-update only `GET`s public GitHub Releases over strict HTTPS allowlists (`Settings → Off` for 100% offline). Pricing sync and Auto Quota Alignment (`agy -p "/usage"`) are both disabled by default. |
+| **Optional Network** | In-panel auto-update only `GET`s public GitHub Releases over strict HTTPS allowlists (`Settings → Off` for 100% offline). Pricing sync, tier-prior baseline sync (pinned raw HTTPS URL, no redirects, `< 32 KB`), and Auto Quota Alignment (`agy usage --json`) are all disabled/manual by default. |
 | **Local Data Isolation** | Cache DB, settings, pricing overrides, and quota anchors live in `~/.gemini/antigravity/sidecar_data/agy-lens/lens_panel/data/`, physically isolated from plugin code. |
 | **Issue Export** | `Copy Issue Markdown` strips workspace paths, filenames, and conversation titles automatically. |
 

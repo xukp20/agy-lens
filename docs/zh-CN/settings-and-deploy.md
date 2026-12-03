@@ -67,4 +67,11 @@ AGY Lens 独立本地数据目录（~/.gemini/antigravity/sidecar_data/agy-lens/
 ```
 
 - 插件代码目录与用户数据目录物理隔离，升级或重装插件绝不触碰本地索引、多账号记录与额度锚点。
-- 可选的 **自动额度对齐** 默认关闭，仅在主动开启并满足门控条件时调用本机官方 `agy` 可执行文件。
+- 可选的 **自动额度对齐** 默认关闭，常规同步默认调用官方 `agy usage --json`（旧版回退 `-p "/usage"`），按需辅以 Linux/macOS 临时 PTY `statusLine` 身份探针与严格只读被动 `cli_identity.json` 桥接（绝不自动改写用户 `~/.gemini/antigravity-cli/settings.json`）。
+
+## 极简监控条、UI 偏好持久化与 127.0.0.1 伴随小窗（`v1.15.0`）
+
+- **服务端 UI 偏好持久化（`ui_state.json`）**：通过 `GET/PATCH /api/ui-state` 持久化全局视图偏好（`viewMode`、`autoMiniEnabled`、`autoMiniBelowPx`、`miniModules`、`activeTab`、`analyticsRange`、`selectedAccountFilter`、`collapsedSections`），侧栏被挤掉重开即可毫秒还原，同时**严格不持久化 `conversationId`**，切会话始终自动跟随宿主当前会话。
+- **自定义窄栏极简监控条（Mini Mode）**：支持顶栏一键切换、`?mode=mini` 或宽度 `< 320px` 自动折叠，可自由勾选 7 个高密度组件（`accountHeader`、36px 顺时针 `liveContextRing` 上下文圆环、`7d`/`5h` 独立双轨 `quotaDualBars`、`recent5hHealth`、`recent5hUsage`、`recent5hSpeed`、`todaySpend`），内置悬浮详情 Tooltip 与切号提案一行提醒。
+- **127.0.0.1 独立伴随小窗服务**：可选开启仅监听本机回环的伴随 HTTP 服务（默认只读、复用同一 Sidecar SQLite 实例、防 DNS 重绑定与跨站 CSRF），自动输出 `companion_server.json` 端口发现文件，并在远程/无桌面 Linux 下自动提供一键复制的 `ssh -N -L` 端口转发命令。
+- **v1.16 MCP 全局入口前置铺路**：`boot.mjs` 与 `updater.mjs` 已提前放行 `mcp_config.json` 与 `mcp/` 白名单，前端请求已收敛至可插拔 `api_client.js` 传输层。
