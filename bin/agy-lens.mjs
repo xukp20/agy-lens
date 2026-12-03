@@ -231,6 +231,7 @@ async function runStatus(argv) {
       quotaCalibMode: cfg.quotaCalibMode || 'auto',
       quotaManualFactors: cfg.quotaManualFactors || { M: false, C: false, O: false },
       accountId,
+      dataDir: runtime.dataDir,
     });
 
     const sumTurns = (mc) => (mc?.models || []).reduce((acc, m) => acc + Number(m.turns || 0), 0);

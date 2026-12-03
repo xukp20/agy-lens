@@ -18,7 +18,14 @@ import {
   hasAccountSchema,
   listAccountsState,
   normalizeAccountIdFilter,
+  normalizeAccountTier,
 } from './accounts.mjs';
+import {
+  DEFAULT_QUOTA_ESTIMATION_SETTINGS,
+  computeHierarchicalPoolEstimate,
+  loadQuotaEstimationSettings,
+  sanitizeQuotaEstimationSettings,
+} from './quota_hierarchy.mjs';
 
 export const VALID_POOLS = ['gemini', '3p'];
 export const VALID_WINDOWS = ['5h', '7d'];
@@ -1116,9 +1123,11 @@ function computeCycleBriefAndSpend(
       ? (100 - lastRow.remaining_pct) / 100
       : 0;
 
+  const precisionStepPct = Math.max(...anchors.map((a) => Number(a.precision_step || 1)));
   let estimatedPoolUsd = null;
   let totalDeltaPct = 0;
   let status = 'calibrating';
+  let originBootstrap = false;
   if (realDeltaU > 0 && segSpend > 0) {
     estimatedPoolUsd = segSpend / realDeltaU;
     totalDeltaPct = Number((realDeltaU * 100).toFixed(4));
@@ -1127,6 +1136,7 @@ function computeCycleBriefAndSpend(
     estimatedPoolUsd = (preSpend + segSpend) / bootDeltaU;
     totalDeltaPct = Number((bootDeltaU * 100).toFixed(4));
     status = 'low_confidence';
+    originBootstrap = true;
   }
 
   return {
@@ -1136,6 +1146,8 @@ function computeCycleBriefAndSpend(
       estimatedPoolUsd,
       totalDeltaPct,
       segmentsUsed: segCount > 0 ? segCount : estimatedPoolUsd != null ? 1 : 0,
+      originBootstrap,
+      precisionStepPct,
       cycleWindowStart: cycleDesc.startMs,
       cycleResetAt: cycleDesc.endMs,
     },
@@ -1853,6 +1865,7 @@ export function computeSummaryForPair(
       totalDeltaPct,
       segmentsUsed,
       originBootstrap,
+      precisionStepPct,
     },
   };
 
@@ -2504,6 +2517,38 @@ export function linkPool5hAnd7d(
   return coupling;
 }
 
+function applyHierarchicalWindowSummary(summary, hierWin) {
+  if (!summary || !hierWin) return;
+  if (!summary.estimation) summary.estimation = emptyEstimation();
+  summary.estimation.legacyEstimate = {
+    status: summary.estimation.status,
+    estimatedPoolUsd: summary.estimation.estimatedPoolUsd,
+    ciLowUsd: summary.estimation.ciLowUsd,
+    ciHighUsd: summary.estimation.ciHighUsd,
+    impliedRemainingUsd: summary.estimation.impliedRemainingUsd,
+    originBootstrap: Boolean(summary.estimation.originBootstrap),
+  };
+  summary.estimation.hierarchical = hierWin;
+  summary.hierarchical = hierWin;
+
+  if (hierWin.poolUsd != null) {
+    summary.estimation.estimatedPoolUsd = hierWin.poolUsd;
+    summary.estimation.ciLowUsd = hierWin.ciLow;
+    summary.estimation.ciHighUsd = hierWin.ciHigh;
+    if (summary.projectedRemainingPct != null) {
+      summary.estimation.impliedRemainingUsd =
+        Math.round(hierWin.poolUsd * (summary.projectedRemainingPct / 100) * 100) / 100;
+    } else if (summary.latestAnchor?.remainingPct != null && !summary.cycleExpired) {
+      summary.estimation.impliedRemainingUsd =
+        Math.round(hierWin.poolUsd * (Number(summary.latestAnchor.remainingPct) / 100) * 100) / 100;
+    }
+    if (summary.estimation.status === 'no_data' || summary.estimation.status === 'calibrating') {
+      summary.estimation.status =
+        hierWin.isColdStartPriorOnly || hierWin.totalWeight < 16 ? 'low_confidence' : 'ok';
+    }
+  }
+}
+
 export function getQuotaStatus(
   cacheDb,
   pricingState,
@@ -2518,12 +2563,20 @@ export function getQuotaStatus(
     forceSubset = null,
     forceLevel = null,
     accountId = 'all',
+    dataDir = null,
+    estimationSettings = null,
   } = {},
   nowMs = Date.now()
 ) {
   const filterPool = pool ? normalizePool(pool) : null;
   const filterWin = windowType ? normalizeWindowType(windowType) : null;
   const accFilter = normalizeAccountIdFilter(accountId);
+  const baseEstSettings = dataDir
+    ? loadQuotaEstimationSettings(dataDir)
+    : { ...DEFAULT_QUOTA_ESTIMATION_SETTINGS };
+  const resolvedEstimationSettings = estimationSettings
+    ? sanitizeQuotaEstimationSettings(baseEstSettings, estimationSettings)
+    : baseEstSettings;
   const qaCols = cacheDb.prepare('PRAGMA table_info(quota_anchors)').all();
   const hasAccCol = qaCols.some((c) => c.name === 'account_id');
   const withAccounts = hasAccCol && hasAccountSchema(cacheDb);
@@ -2574,6 +2627,8 @@ export function getQuotaStatus(
     }
 
     const summaries = [];
+    const byPoolWin = new Map();
+    const ratiosByPool = new Map();
     const formattedAnchorById = new Map();
     const turnAccFilter = filterTurnsByAccount && withAccounts ? targetAccountId : 'all';
 
@@ -2600,6 +2655,7 @@ export function getQuotaStatus(
           officialResetTimes: matchingOfficialResetTimes(p, w),
         });
         byWin.set(w, summary);
+        byPoolWin.set(`${p}|${w}`, summary);
         summaries.push(summary);
         for (const a of summary.currentCycleAnchors || []) {
           if (a.id != null) formattedAnchorById.set(a.id, a);
@@ -2609,9 +2665,19 @@ export function getQuotaStatus(
         }
       }
       if (byWin.has('7d') && byWin.has('5h')) {
+        const rows5h = grouped.get(`${p}|5h`) || [];
+        const rows7d = grouped.get(`${p}|7d`) || [];
+        ratiosByPool.set(
+          p,
+          compute5hTo7dRatio(rows5h, rows7d, {
+            cycles5h: byWin.get('5h').cycles || [],
+            cycles7d: byWin.get('7d').cycles || [],
+            manualRatio,
+          })
+        );
         linkPool5hAnd7d(byWin.get('7d'), byWin.get('5h'), {
-          rows5h: grouped.get(`${p}|5h`) || [],
-          rows7d: grouped.get(`${p}|7d`) || [],
+          rows5h,
+          rows7d,
           cacheDb,
           pricingState,
           manualRatio,
@@ -2625,13 +2691,60 @@ export function getQuotaStatus(
       .reverse()
       .map((r) => formattedAnchorById.get(r.id) || formatAnchor(r));
 
-    return { anchors, summaries };
+    return { anchors, summaries, byPoolWin, ratiosByPool };
+  }
+
+  function findAccountMeta(targetId) {
+    if (accState && Array.isArray(accState.accounts)) {
+      const found = accState.accounts.find((a) => a.id === targetId);
+      if (found) return found;
+    }
+    if (accState && Array.isArray(accState.activeAccounts)) {
+      const found = accState.activeAccounts.find((a) => a.id === targetId);
+      if (found) return found;
+    }
+    return { id: targetId, tier: 'unknown', tierChangedAt: null };
+  }
+
+  function applyHierarchicalToAccountResult(targetAccObj, targetRes, peerList = []) {
+    if (resolvedEstimationSettings.mode !== 'hierarchical') return;
+    for (const p of pools) {
+      const sum7d = targetRes.byPoolWin.get(`${p}|7d`) || null;
+      const sum5h = targetRes.byPoolWin.get(`${p}|5h`) || null;
+      const rInfo = targetRes.ratiosByPool.get(p) || null;
+      const manualRatio =
+        quota5hRatioByPool?.[`${targetAccObj.id}:${p}`] ??
+        quota5hRatioByPool?.[p] ??
+        null;
+      const peerEntries = peerList.map((peer) => ({
+        account: peer.account,
+        summary7d: peer.byPoolWin.get(`${p}|7d`) || null,
+        summary5h: peer.byPoolWin.get(`${p}|5h`) || null,
+      }));
+      const hier = computeHierarchicalPoolEstimate({
+        pool: p,
+        summary7d: sum7d,
+        summary5h: sum5h,
+        rInfo,
+        manualRatio,
+        account: targetAccObj,
+        peerEntries,
+        dataDir,
+        settings: resolvedEstimationSettings,
+        pricingState,
+        globalResets,
+        nowMs,
+      });
+      if (sum7d) applyHierarchicalWindowSummary(sum7d, hier['7d']);
+      if (sum5h) applyHierarchicalWindowSummary(sum5h, hier['5h']);
+    }
   }
 
   // Single-account mode (or legacy DB without account schema): 100% backward compatible
   if (!withAccounts || !accState?.multiAccountActive) {
     const singleId = accFilter !== 'all' ? accFilter : DEFAULT_ACCOUNT_ID;
     const res = computeSingleAccount(singleId, { filterTurnsByAccount: false });
+    applyHierarchicalToAccountResult(findAccountMeta(singleId), res, []);
     return {
       accountId: singleId,
       primaryAccountId: singleId,
@@ -2640,12 +2753,31 @@ export function getQuotaStatus(
       summaries: res.summaries,
       globalResets,
       byAccount: null,
+      estimationSettings: resolvedEstimationSettings,
     };
   }
 
   // Multi-account mode with a specific account selected
   if (accFilter !== 'all') {
     const res = computeSingleAccount(accFilter, { filterTurnsByAccount: true });
+    if (resolvedEstimationSettings.mode === 'hierarchical') {
+      const targetAcc = findAccountMeta(accFilter);
+      const targetTier = normalizeAccountTier(targetAcc?.tier);
+      const peerList = [];
+      if (
+        resolvedEstimationSettings.useCrossAccount &&
+        targetTier !== 'unknown' &&
+        targetTier !== 'custom'
+      ) {
+        for (const otherAcc of accState.activeAccounts || []) {
+          if (otherAcc.id === accFilter) continue;
+          if (normalizeAccountTier(otherAcc.tier) !== targetTier) continue;
+          const peerRes = computeSingleAccount(otherAcc.id, { filterTurnsByAccount: true });
+          peerList.push({ account: otherAcc, byPoolWin: peerRes.byPoolWin });
+        }
+      }
+      applyHierarchicalToAccountResult(targetAcc, res, peerList);
+    }
     return {
       accountId: accFilter,
       primaryAccountId: accFilter,
@@ -2654,6 +2786,7 @@ export function getQuotaStatus(
       summaries: res.summaries,
       globalResets,
       byAccount: null,
+      estimationSettings: resolvedEstimationSettings,
     };
   }
 
@@ -2661,14 +2794,28 @@ export function getQuotaStatus(
   // Never mix anchors or turns across accounts. Compute isolated per-account views,
   // and populate top-level `anchors` / `summaries` from the primary active account
   // for strict backward compatibility with statusline & existing API consumers (M8).
-  const byAccount = accState.activeAccounts.map((acc) => {
+  const rawByAccount = accState.activeAccounts.map((acc) => {
     const res = computeSingleAccount(acc.id, { filterTurnsByAccount: true });
     return {
       account: acc,
-      anchors: res.anchors,
-      summaries: res.summaries,
+      res,
     };
   });
+
+  if (resolvedEstimationSettings.mode === 'hierarchical') {
+    for (const entry of rawByAccount) {
+      const peers = rawByAccount
+        .filter((other) => other.account.id !== entry.account.id)
+        .map((other) => ({ account: other.account, byPoolWin: other.res.byPoolWin }));
+      applyHierarchicalToAccountResult(entry.account, entry.res, peers);
+    }
+  }
+
+  const byAccount = rawByAccount.map((entry) => ({
+    account: entry.account,
+    anchors: entry.res.anchors,
+    summaries: entry.res.summaries,
+  }));
 
   const primaryId =
     accState.activeBySource?.cli || accState.activeBySource?.desktop || DEFAULT_ACCOUNT_ID;
@@ -2687,5 +2834,6 @@ export function getQuotaStatus(
     summaries: primaryEntry.summaries,
     globalResets,
     byAccount,
+    estimationSettings: resolvedEstimationSettings,
   };
 }

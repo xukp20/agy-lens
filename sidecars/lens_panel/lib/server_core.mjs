@@ -48,6 +48,10 @@ import {
   syncTierPriorsFromGitHub,
 } from './quota_priors.mjs';
 import {
+  loadQuotaEstimationSettings,
+  saveQuotaEstimationSettings,
+} from './quota_hierarchy.mjs';
+import {
   addAccountSwitch,
   createAccount,
   deleteAccountSwitch,
@@ -1081,6 +1085,7 @@ export function createLensRuntime({
         forceSubset: data?.forceSubset || null,
         forceLevel: data?.forceLevel || null,
         accountId,
+        dataDir: resolvedDataDir,
       });
     });
 
@@ -1141,6 +1146,7 @@ export function createLensRuntime({
           quotaCalibMode: config.quotaCalibMode || 'auto',
           quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
           accountId: viewAcc,
+          dataDir: resolvedDataDir,
         });
         return { syncResult, autoQuota, quota };
       })
@@ -1172,6 +1178,7 @@ export function createLensRuntime({
               quotaCalibMode: config.quotaCalibMode || 'auto',
               quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
               accountId: viewAcc,
+              dataDir: resolvedDataDir,
             }),
             nearSwitch,
           };
@@ -1198,6 +1205,7 @@ export function createLensRuntime({
             quotaCalibMode: config.quotaCalibMode || 'auto',
             quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
             accountId: viewAcc,
+            dataDir: resolvedDataDir,
           });
         } catch (err) {
           return jsonError(400, err.message);
@@ -1222,6 +1230,7 @@ export function createLensRuntime({
             quotaCalibMode: config.quotaCalibMode || 'auto',
             quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
             accountId: viewAcc,
+            dataDir: resolvedDataDir,
           });
         } catch (err) {
           return jsonError(400, err.message);
@@ -1245,6 +1254,7 @@ export function createLensRuntime({
         quota5hRatioByPool: config.quota5hRatioByPool || {},
         quotaCalibMode: config.quotaCalibMode || 'auto',
         quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
+        dataDir: resolvedDataDir,
       };
       const quota = getQuotaStatus(cacheDb, pricingState, { ...quotaOpts, accountId: viewAcc });
       let quotaOverview = Array.isArray(quota.byAccount) ? quota.byAccount : null;
@@ -1323,6 +1333,24 @@ export function createLensRuntime({
       guardWrite(async () => {
         touchActivity();
         return syncTierPriorsFromGitHub(resolvedDataDir, { fetchFn: priorsSyncFetch });
+      })
+    );
+
+    register('GET', '/api/quota/estimation-settings', () => {
+      touchActivity();
+      return loadQuotaEstimationSettings(resolvedDataDir);
+    });
+
+    register(
+      'POST',
+      '/api/quota/estimation-settings',
+      guardWrite((data) => {
+        touchActivity();
+        try {
+          return saveQuotaEstimationSettings(resolvedDataDir, data || {});
+        } catch (err) {
+          return jsonError(400, err.message);
+        }
       })
     );
 
