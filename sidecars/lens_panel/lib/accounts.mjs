@@ -9,10 +9,21 @@
  *   `account_intervals` so every telemetry & quota query shares one single SQL truth.
  */
 import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { writeJsonAtomic } from './pricing.mjs';
 
 export const DEFAULT_ACCOUNT_ID = 'default';
 export const UNATTRIBUTED_ACCOUNT_ID = 'unattributed';
 export const VALID_SWITCH_SOURCES = ['all', 'cli', 'desktop'];
+export const VALID_ACCOUNT_TIERS = ['unknown', 'free', 'pro_trial', 'pro', 'ultra_5x', 'ultra_20x', 'custom'];
+export const VALID_TIER_SOURCES = ['manual', 'auto_plan_tier'];
+export const VALID_SWITCH_ORIGINS = ['manual', 'auto_email', 'auto_fingerprint'];
+export const VALID_SWITCH_CONFIDENCES = ['exact', 'high', 'medium'];
+export const ACCOUNTS_SETTINGS_FILENAME = 'accounts_settings.json';
+export const DEFAULT_ACCOUNTS_SETTINGS = {
+  syncDesktopAndCliTimeline: false,
+};
 export const ACCOUNT_COLORS = [
   '#5b9cf6',
   '#4eb88e',
@@ -27,6 +38,85 @@ export const MAX_INTERVAL_TS = Number.MAX_SAFE_INTEGER;
 export const NEAR_SWITCH_THRESHOLD_MS = 5 * 60 * 1000;
 
 const CONVERSATION_ID_RE = /^[0-9a-f-]{8,64}$/i;
+const VALID_TIER_SET = new Set(VALID_ACCOUNT_TIERS);
+const VALID_TIER_SOURCE_SET = new Set(VALID_TIER_SOURCES);
+const VALID_ORIGIN_SET = new Set(VALID_SWITCH_ORIGINS);
+const VALID_CONFIDENCE_SET = new Set(VALID_SWITCH_CONFIDENCES);
+
+export function normalizeExternalEmail(raw) {
+  return String(raw || '').trim().toLowerCase().slice(0, 160);
+}
+
+export function normalizeAccountTier(raw) {
+  const s = String(raw || 'unknown').trim().toLowerCase();
+  return VALID_TIER_SET.has(s) ? s : 'unknown';
+}
+
+export function normalizeTierSource(raw) {
+  const s = String(raw || 'manual').trim().toLowerCase();
+  return VALID_TIER_SOURCE_SET.has(s) ? s : 'manual';
+}
+
+export function normalizeSwitchOrigin(raw) {
+  const s = String(raw || 'manual').trim().toLowerCase();
+  return VALID_ORIGIN_SET.has(s) ? s : 'manual';
+}
+
+export function normalizeSwitchConfidence(raw) {
+  const s = String(raw || 'exact').trim().toLowerCase();
+  return VALID_CONFIDENCE_SET.has(s) ? s : 'exact';
+}
+
+/**
+ * Map human-readable plan_tier strings from CLI statusLine or UI into canonical account tier enums.
+ */
+export function mapPlanTierString(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'unknown';
+  const low = s.toLowerCase();
+  if (VALID_TIER_SET.has(low)) return low;
+  if (/ultra.*20\s*[x×]|\b20\s*[x×]\b/i.test(low)) return 'ultra_20x';
+  if (/ultra.*5\s*[x×]|\b5\s*[x×]\b/i.test(low)) return 'ultra_5x';
+  if (/trial/i.test(low)) return 'pro_trial';
+  if (/\bpro\b/i.test(low)) return 'pro';
+  if (/\b(free|plus)\b/i.test(low)) return 'free';
+  return 'unknown';
+}
+
+export function sanitizeAccountsSettings(baseSettings, patchSettings) {
+  const b =
+    baseSettings && typeof baseSettings === 'object'
+      ? { ...DEFAULT_ACCOUNTS_SETTINGS, ...baseSettings }
+      : { ...DEFAULT_ACCOUNTS_SETTINGS };
+  const p = patchSettings && typeof patchSettings === 'object' ? patchSettings : {};
+  return {
+    syncDesktopAndCliTimeline:
+      typeof p.syncDesktopAndCliTimeline === 'boolean'
+        ? p.syncDesktopAndCliTimeline
+        : Boolean(b.syncDesktopAndCliTimeline),
+  };
+}
+
+export function loadAccountsSettings(dataDir) {
+  if (!dataDir) return { ...DEFAULT_ACCOUNTS_SETTINGS };
+  const filePath = join(dataDir, ACCOUNTS_SETTINGS_FILENAME);
+  try {
+    if (!existsSync(filePath)) return { ...DEFAULT_ACCOUNTS_SETTINGS };
+    const parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
+    return sanitizeAccountsSettings(DEFAULT_ACCOUNTS_SETTINGS, parsed);
+  } catch {
+    return { ...DEFAULT_ACCOUNTS_SETTINGS };
+  }
+}
+
+export function saveAccountsSettings(dataDir, patch = {}) {
+  const cur = loadAccountsSettings(dataDir);
+  const next = sanitizeAccountsSettings(cur, patch);
+  if (dataDir) {
+    writeJsonAtomic(join(dataDir, ACCOUNTS_SETTINGS_FILENAME), next, true);
+  }
+  return next;
+}
 
 export function normalizeSwitchSource(raw) {
   const s = String(raw || 'all').trim().toLowerCase();
@@ -102,6 +192,9 @@ export function ensureAccountSchema(db, nowMs = Date.now()) {
       color TEXT NOT NULL DEFAULT '#5b9cf6',
       note TEXT NOT NULL DEFAULT '',
       external_email TEXT NOT NULL DEFAULT '',
+      tier TEXT NOT NULL DEFAULT 'unknown',
+      tier_source TEXT NOT NULL DEFAULT 'manual',
+      tier_changed_at INTEGER,
       sort_order INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
       archived_at INTEGER
@@ -113,6 +206,9 @@ export function ensureAccountSchema(db, nowMs = Date.now()) {
       account_id TEXT NOT NULL,
       effective_from_ms INTEGER NOT NULL,
       note TEXT NOT NULL DEFAULT '',
+      origin TEXT NOT NULL DEFAULT 'manual',
+      confidence TEXT NOT NULL DEFAULT 'exact',
+      undo_snapshot TEXT,
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_acc_switches_time
@@ -135,10 +231,35 @@ export function ensureAccountSchema(db, nowMs = Date.now()) {
     );
   `);
 
-  // Safe migration for pre-v1.12.0 accounts missing external_email
+  // Safe migration for pre-v1.15.0 accounts missing external_email / tier metadata
   const accCols = db.prepare('PRAGMA table_info(accounts)').all();
-  if (accCols.length > 0 && !accCols.some((c) => c.name === 'external_email')) {
-    db.exec("ALTER TABLE accounts ADD COLUMN external_email TEXT NOT NULL DEFAULT ''");
+  if (accCols.length > 0) {
+    if (!accCols.some((c) => c.name === 'external_email')) {
+      db.exec("ALTER TABLE accounts ADD COLUMN external_email TEXT NOT NULL DEFAULT ''");
+    }
+    if (!accCols.some((c) => c.name === 'tier')) {
+      db.exec("ALTER TABLE accounts ADD COLUMN tier TEXT NOT NULL DEFAULT 'unknown'");
+    }
+    if (!accCols.some((c) => c.name === 'tier_source')) {
+      db.exec("ALTER TABLE accounts ADD COLUMN tier_source TEXT NOT NULL DEFAULT 'manual'");
+    }
+    if (!accCols.some((c) => c.name === 'tier_changed_at')) {
+      db.exec('ALTER TABLE accounts ADD COLUMN tier_changed_at INTEGER');
+    }
+  }
+
+  // Safe migration for pre-v1.15.0 account_switches missing origin / confidence / undo_snapshot
+  const swCols = db.prepare('PRAGMA table_info(account_switches)').all();
+  if (swCols.length > 0) {
+    if (!swCols.some((c) => c.name === 'origin')) {
+      db.exec("ALTER TABLE account_switches ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual'");
+    }
+    if (!swCols.some((c) => c.name === 'confidence')) {
+      db.exec("ALTER TABLE account_switches ADD COLUMN confidence TEXT NOT NULL DEFAULT 'exact'");
+    }
+    if (!swCols.some((c) => c.name === 'undo_snapshot')) {
+      db.exec('ALTER TABLE account_switches ADD COLUMN undo_snapshot TEXT');
+    }
   }
 
   // Safe migration for pre-v1.10.0 quota_anchors missing account_id
@@ -368,12 +489,26 @@ export function resolveConversationAccount(db, conversationId, { source = 'cli',
   return { accountId, hasOverride: false };
 }
 
+function safeParseJsonObj(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function formatAccountRow(r) {
   return {
     id: r.id,
     name: r.name,
     color: r.color || ACCOUNT_COLORS[0],
     note: r.note || '',
+    externalEmail: normalizeExternalEmail(r.external_email),
+    tier: normalizeAccountTier(r.tier),
+    tierSource: normalizeTierSource(r.tier_source),
+    tierChangedAt: r.tier_changed_at != null ? Number(r.tier_changed_at) : null,
     sortOrder: Number(r.sort_order || 0),
     createdAt: Number(r.created_at || 0),
     archivedAt: r.archived_at != null ? Number(r.archived_at) : null,
@@ -382,12 +517,17 @@ function formatAccountRow(r) {
 }
 
 function formatSwitchRow(r) {
+  const undoSnapshot = safeParseJsonObj(r.undo_snapshot);
   return {
     id: r.id,
     source: r.source,
     accountId: r.account_id,
     effectiveFromMs: Number(r.effective_from_ms),
     note: r.note || '',
+    origin: normalizeSwitchOrigin(r.origin),
+    confidence: normalizeSwitchConfidence(r.confidence),
+    hasUndoSnapshot: Boolean(undoSnapshot),
+    undoSnapshot,
     createdAt: Number(r.created_at || 0),
   };
 }
@@ -399,6 +539,10 @@ export function listAccountsState(db, nowMs = Date.now()) {
       name: 'Default',
       color: ACCOUNT_COLORS[0],
       note: '',
+      externalEmail: '',
+      tier: 'unknown',
+      tierSource: 'manual',
+      tierChangedAt: null,
       sortOrder: 0,
       createdAt: 0,
       archivedAt: null,
@@ -472,6 +616,23 @@ export function listAccountsState(db, nowMs = Date.now()) {
   };
 }
 
+export function findAccountByEmail(db, rawEmail) {
+  if (!hasAccountSchema(db)) return null;
+  const email = normalizeExternalEmail(rawEmail);
+  if (!email) return null;
+  const accCols = db.prepare('PRAGMA table_info(accounts)').all();
+  if (!accCols.some((c) => c.name === 'external_email')) return null;
+  const row = db
+    .prepare(
+      `SELECT * FROM accounts
+       WHERE LOWER(TRIM(external_email)) = ?
+       ORDER BY (archived_at IS NOT NULL) ASC, sort_order ASC, created_at ASC
+       LIMIT 1`
+    )
+    .get(email);
+  return row ? formatAccountRow(row) : null;
+}
+
 export function findAccountByIdOrName(db, rawQuery) {
   if (!hasAccountSchema(db)) return null;
   const q = String(rawQuery || '').trim();
@@ -493,9 +654,35 @@ export function createAccount(db, payload = {}, nowMs = Date.now()) {
   const rawColor = String(payload.color || '').trim();
   const note = String(payload.note || '').trim().slice(0, 160);
   const renameDefaultTo = String(payload.renameDefaultTo || '').trim().slice(0, 48);
+  const externalEmail = normalizeExternalEmail(payload.externalEmail ?? payload.external_email);
+  const tier = normalizeAccountTier(payload.tier);
+  const tierSource = normalizeTierSource(payload.tierSource ?? payload.tier_source);
+  const tierChangedAt =
+    payload.tierChangedAt !== undefined && payload.tierChangedAt !== null
+      ? Math.round(Number(payload.tierChangedAt))
+      : tier !== 'unknown'
+        ? nowMs
+        : null;
+  const reassignEmail = Boolean(payload.reassignEmail);
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    if (externalEmail) {
+      const conflict = db
+        .prepare(
+          `SELECT id, name FROM accounts
+           WHERE LOWER(TRIM(external_email)) = ?
+           LIMIT 1`
+        )
+        .get(externalEmail);
+      if (conflict) {
+        if (!reassignEmail) {
+          throw new Error(`Email "${externalEmail}" is already bound to account "${conflict.name}" (${conflict.id})`);
+        }
+        db.prepare("UPDATE accounts SET external_email = '' WHERE id = ?").run(conflict.id);
+      }
+    }
+
     const existingRows = db.prepare('SELECT color, archived_at FROM accounts').all();
     const existingCount = existingRows.length;
     const color = /^#[0-9a-f]{3,8}$/i.test(rawColor)
@@ -505,9 +692,9 @@ export function createAccount(db, payload = {}, nowMs = Date.now()) {
       db.prepare('UPDATE accounts SET name = ? WHERE id = ?').run(renameDefaultTo, DEFAULT_ACCOUNT_ID);
     }
     db.prepare(
-      `INSERT INTO accounts (id, name, color, note, sort_order, created_at, archived_at)
-       VALUES (?, ?, ?, ?, ?, ?, NULL)`
-    ).run(id, name, color, note, existingCount, nowMs);
+      `INSERT INTO accounts (id, name, color, note, external_email, tier, tier_source, tier_changed_at, sort_order, created_at, archived_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+    ).run(id, name, color, note, externalEmail, tier, tierSource, tierChangedAt, existingCount, nowMs);
     db.exec('COMMIT');
   } catch (err) {
     try {
@@ -541,6 +728,27 @@ export function updateAccount(db, payload = {}, nowMs = Date.now()) {
   const nextNote =
     payload.note !== undefined ? String(payload.note || '').trim().slice(0, 160) : existing.note;
 
+  const hasEmailPatch = payload.externalEmail !== undefined || payload.external_email !== undefined;
+  const nextEmail = hasEmailPatch
+    ? normalizeExternalEmail(payload.externalEmail ?? payload.external_email)
+    : normalizeExternalEmail(existing.external_email);
+  const reassignEmail = Boolean(payload.reassignEmail);
+
+  const existingTier = normalizeAccountTier(existing.tier);
+  const nextTier = payload.tier !== undefined ? normalizeAccountTier(payload.tier) : existingTier;
+  const nextTierSource =
+    payload.tierSource !== undefined || payload.tier_source !== undefined
+      ? normalizeTierSource(payload.tierSource ?? payload.tier_source)
+      : payload.tier !== undefined && nextTier !== existingTier
+        ? 'manual'
+        : normalizeTierSource(existing.tier_source);
+  let nextTierChangedAt = existing.tier_changed_at != null ? Number(existing.tier_changed_at) : null;
+  if (payload.tierChangedAt !== undefined) {
+    nextTierChangedAt = payload.tierChangedAt != null ? Math.round(Number(payload.tierChangedAt)) : null;
+  } else if (payload.tier !== undefined && nextTier !== existingTier) {
+    nextTierChangedAt = nowMs;
+  }
+
   let nextArchivedAt = existing.archived_at;
   if (payload.archived === true) {
     if (id === DEFAULT_ACCOUNT_ID) {
@@ -551,11 +759,38 @@ export function updateAccount(db, payload = {}, nowMs = Date.now()) {
     nextArchivedAt = null;
   }
 
-  db.prepare(
-    `UPDATE accounts
-     SET name = ?, color = ?, note = ?, archived_at = ?
-     WHERE id = ?`
-  ).run(nextName, nextColor, nextNote, nextArchivedAt, id);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (hasEmailPatch && nextEmail) {
+      const conflict = db
+        .prepare(
+          `SELECT id, name FROM accounts
+           WHERE LOWER(TRIM(external_email)) = ? AND id != ?
+           LIMIT 1`
+        )
+        .get(nextEmail, id);
+      if (conflict) {
+        if (!reassignEmail) {
+          throw new Error(`Email "${nextEmail}" is already bound to account "${conflict.name}" (${conflict.id})`);
+        }
+        db.prepare("UPDATE accounts SET external_email = '' WHERE id = ?").run(conflict.id);
+      }
+    }
+
+    db.prepare(
+      `UPDATE accounts
+       SET name = ?, color = ?, note = ?, external_email = ?, tier = ?, tier_source = ?, tier_changed_at = ?, archived_at = ?
+       WHERE id = ?`
+    ).run(nextName, nextColor, nextNote, nextEmail, nextTier, nextTierSource, nextTierChangedAt, nextArchivedAt, id);
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 
   const updated = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
   return {
@@ -713,7 +948,15 @@ export function previewSwitchImpact(
 
 export function addAccountSwitch(
   db,
-  { accountId, source = 'all', effectiveFromMs = null, note = '' } = {},
+  {
+    accountId,
+    source = 'all',
+    effectiveFromMs = null,
+    note = '',
+    origin = 'manual',
+    confidence = 'exact',
+    undoSnapshot = null,
+  } = {},
   nowMs = Date.now()
 ) {
   ensureAccountSchema(db, nowMs);
@@ -727,16 +970,25 @@ export function addAccountSwitch(
   // Server-side Date.now() when effectiveFromMs is omitted (avoids browser clock skew).
   const effMs = parseOptionalEffectiveMs(effectiveFromMs, nowMs);
   const cleanNote = String(note || '').trim().slice(0, 160);
+  const cleanOrigin = normalizeSwitchOrigin(origin);
+  const cleanConfidence = normalizeSwitchConfidence(confidence);
+  let snapshotJson = null;
+  if (undoSnapshot && typeof undoSnapshot === 'object') {
+    snapshotJson = JSON.stringify(undoSnapshot);
+  } else if (typeof undoSnapshot === 'string' && undoSnapshot.trim()) {
+    const parsed = safeParseJsonObj(undoSnapshot);
+    if (parsed) snapshotJson = JSON.stringify(parsed);
+  }
 
   let insertedId = null;
   db.exec('BEGIN IMMEDIATE');
   try {
     const info = db
       .prepare(
-        `INSERT INTO account_switches (source, account_id, effective_from_ms, note, created_at)
-         VALUES (?, ?, ?, ?, ?)`
+        `INSERT INTO account_switches (source, account_id, effective_from_ms, note, origin, confidence, undo_snapshot, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(src, accId, effMs, cleanNote, nowMs);
+      .run(src, accId, effMs, cleanNote, cleanOrigin, cleanConfidence, snapshotJson, nowMs);
     insertedId = Number(info.lastInsertRowid);
     rebuildAccountIntervals(db, { inTx: true });
     db.exec('COMMIT');
@@ -752,6 +1004,111 @@ export function addAccountSwitch(
   const row = db.prepare('SELECT * FROM account_switches WHERE id = ?').get(insertedId);
   return {
     switchEntry: formatSwitchRow(row),
+    state: listAccountsState(db, nowMs),
+  };
+}
+
+/**
+ * Losslessly undo a switch (especially auto-applied switches with `undo_snapshot`),
+ * removing the switch entry, restoring any auto-updated tier metadata, and rebuilding intervals.
+ */
+export function undoAccountSwitch(db, switchId, nowMs = Date.now()) {
+  ensureAccountSchema(db, nowMs);
+  const numId = Number(switchId);
+  if (!Number.isInteger(numId) || numId <= 0) {
+    throw new Error('Invalid switch id');
+  }
+  const existing = db.prepare('SELECT * FROM account_switches WHERE id = ?').get(numId);
+  if (!existing) {
+    throw new Error(`Switch "${numId}" not found`);
+  }
+
+  const snap = safeParseJsonObj(existing.undo_snapshot);
+  let restoredAccountTier = false;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM account_switches WHERE id = ?').run(numId);
+    if (snap?.prevAccountTier && typeof snap.prevAccountTier === 'object' && snap.prevAccountTier.accountId) {
+      const targetAcc = db.prepare('SELECT id FROM accounts WHERE id = ?').get(snap.prevAccountTier.accountId);
+      if (targetAcc) {
+        db.prepare(
+          `UPDATE accounts
+           SET tier = ?, tier_source = ?, tier_changed_at = ?
+           WHERE id = ?`
+        ).run(
+          normalizeAccountTier(snap.prevAccountTier.tier),
+          normalizeTierSource(snap.prevAccountTier.tierSource),
+          snap.prevAccountTier.tierChangedAt != null ? Math.round(Number(snap.prevAccountTier.tierChangedAt)) : null,
+          snap.prevAccountTier.accountId
+        );
+        restoredAccountTier = true;
+      }
+    }
+    rebuildAccountIntervals(db, { inTx: true });
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+
+  return {
+    undone: true,
+    switchId: numId,
+    restoredAccountTier,
+    state: listAccountsState(db, nowMs),
+  };
+}
+
+/**
+ * Promote a CLI-only switch (`source = 'cli'`) to apply to both CLI and Desktop (`source = 'all'`)
+ * upon explicit user confirmation.
+ */
+export function syncSwitchToDesktop(db, switchId, nowMs = Date.now()) {
+  ensureAccountSchema(db, nowMs);
+  const numId = Number(switchId);
+  if (!Number.isInteger(numId) || numId <= 0) {
+    throw new Error('Invalid switch id');
+  }
+  const existing = db.prepare('SELECT * FROM account_switches WHERE id = ?').get(numId);
+  if (!existing) {
+    throw new Error(`Switch "${numId}" not found`);
+  }
+  if (existing.source === 'all') {
+    return {
+      synced: false,
+      alreadyAll: true,
+      switchEntry: formatSwitchRow(existing),
+      state: listAccountsState(db, nowMs),
+    };
+  }
+  if (existing.source !== 'cli') {
+    throw new Error(`Only 'cli' switches can be synced to desktop (got '${existing.source}')`);
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare("UPDATE account_switches SET source = 'all' WHERE id = ?").run(numId);
+    rebuildAccountIntervals(db, { inTx: true });
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+
+  const updated = db.prepare('SELECT * FROM account_switches WHERE id = ?').get(numId);
+  return {
+    synced: true,
+    alreadyAll: false,
+    switchEntry: formatSwitchRow(updated),
     state: listAccountsState(db, nowMs),
   };
 }

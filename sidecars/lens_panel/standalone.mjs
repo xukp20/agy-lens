@@ -341,8 +341,30 @@ export async function startStandaloneServer(userOpts = {}) {
   });
 
   const routeMap = new Map();
+  const paramRoutes = [];
   runtime.registerRoutes((method, path, handler) => {
-    routeMap.set(`${method.toUpperCase()} ${path}`, handler);
+    const upper = method.toUpperCase();
+    if (path.includes('/:')) {
+      const paramNames = [];
+      const regexSrc = path
+        .split('/')
+        .map((seg) => {
+          if (seg.startsWith(':')) {
+            paramNames.push(seg.slice(1));
+            return '([^/]+)';
+          }
+          return seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        })
+        .join('/');
+      paramRoutes.push({
+        method: upper,
+        regex: new RegExp(`^${regexSrc}$`),
+        paramNames,
+        handler,
+      });
+    } else {
+      routeMap.set(`${upper} ${path}`, handler);
+    }
   });
 
   const preloadBody = buildStandalonePreloadJs();
@@ -532,13 +554,27 @@ export async function startStandaloneServer(userOpts = {}) {
 
       // 6. Dispatch to shared server_core route map.
       const lookupMethod = method === 'HEAD' ? 'GET' : method;
-      const handler = routeMap.get(`${lookupMethod} ${routePath}`);
+      let handler = routeMap.get(`${lookupMethod} ${routePath}`);
+      const pathParams = {};
+      if (!handler) {
+        for (const pr of paramRoutes) {
+          if (pr.method !== lookupMethod) continue;
+          const m = routePath.match(pr.regex);
+          if (m) {
+            handler = pr.handler;
+            for (let i = 0; i < pr.paramNames.length; i++) {
+              pathParams[pr.paramNames[i]] = decodeURIComponent(m[i + 1]);
+            }
+            break;
+          }
+        }
+      }
       if (!handler) {
         return sendJson(res, 404, { error: 'Not found' });
       }
 
-      // Merge query params (filtering `token`) + JSON body into flat `data` matching SidecarApp contract.
-      const data = {};
+      // Merge path params + query params (filtering `token`) + JSON body into flat `data` matching SidecarApp contract.
+      const data = { ...pathParams };
       for (const [k, v] of url.searchParams.entries()) {
         if (k === 'token') continue;
         data[k] = v;

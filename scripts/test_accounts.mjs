@@ -10,21 +10,31 @@ import vm from 'node:vm';
 
 import { startStandaloneServer } from '../sidecars/lens_panel/standalone.mjs';
 
+import { DatabaseSync } from 'node:sqlite';
 import {
   ACCOUNT_COLORS,
   DEFAULT_ACCOUNT_ID,
   UNATTRIBUTED_ACCOUNT_ID,
+  VALID_ACCOUNT_TIERS,
   addAccountSwitch,
   buildTurnAccountSql,
   computeIntervalsForSource,
   createAccount,
   deleteAccountSwitch,
+  ensureAccountSchema,
+  findAccountByEmail,
   listAccountsState,
+  loadAccountsSettings,
+  mapPlanTierString,
   mergeAccount,
+  normalizeAccountTier,
   parseSwitchAtArg,
   pickUnusedAccountColor,
   previewSwitchImpact,
+  saveAccountsSettings,
   setConversationAccountOverride,
+  syncSwitchToDesktop,
+  undoAccountSwitch,
   updateAccount,
 } from '../sidecars/lens_panel/lib/accounts.mjs';
 import {
@@ -474,4 +484,209 @@ test('resolveAutoFollowAccountOnSwitch follows old active account to new active 
 
   // 6. Single-account mode guard
   assert.equal(fn(mkState('a', 'a', false), mkState('b', 'b', true), 'a', 'all'), null);
+});
+
+test('C2: schema migrations, tier mapping, external_email uniqueness, undo snapshot, and syncSwitchToDesktop', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-c2-'));
+  try {
+    // 1. Simulate legacy pre-v1.15.0 DB missing tier/origin/confidence/undo_snapshot columns
+    const dbPath = join(dir, 'legacy.db');
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE accounts (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL DEFAULT '#5b9cf6',
+        note TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL, archived_at INTEGER
+      );
+      CREATE TABLE account_switches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, account_id TEXT NOT NULL,
+        effective_from_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
+      );
+      CREATE TABLE quota_anchors (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, pool TEXT NOT NULL, window_type TEXT NOT NULL,
+        remaining_pct REAL NOT NULL, captured_at INTEGER NOT NULL
+      );
+      INSERT INTO accounts (id, name, color, note, sort_order, created_at) VALUES ('default', 'Default', '#5b9cf6', '', 0, 1000);
+    `);
+    ensureAccountSchema(legacyDb, 2000);
+    // Calling twice must be idempotent
+    ensureAccountSchema(legacyDb, 2000);
+
+    const accCols = legacyDb.prepare('PRAGMA table_info(accounts)').all().map((c) => c.name);
+    for (const col of ['external_email', 'tier', 'tier_source', 'tier_changed_at']) {
+      assert.ok(accCols.includes(col), `accounts missing migrated column ${col}`);
+    }
+    const swCols = legacyDb.prepare('PRAGMA table_info(account_switches)').all().map((c) => c.name);
+    for (const col of ['origin', 'confidence', 'undo_snapshot']) {
+      assert.ok(swCols.includes(col), `account_switches missing migrated column ${col}`);
+    }
+
+    // 2. Tier helpers
+    assert.deepEqual(VALID_ACCOUNT_TIERS, ['unknown', 'free', 'pro_trial', 'pro', 'ultra_5x', 'ultra_20x', 'custom']);
+    assert.equal(normalizeAccountTier('PRO'), 'pro');
+    assert.equal(normalizeAccountTier('bogus'), 'unknown');
+    assert.equal(mapPlanTierString('Google AI Pro'), 'pro');
+    assert.equal(mapPlanTierString('Google AI Ultra (5x)'), 'ultra_5x');
+    assert.equal(mapPlanTierString('5x'), 'ultra_5x');
+    assert.equal(mapPlanTierString('Google AI Ultra (20x)'), 'ultra_20x');
+    assert.equal(mapPlanTierString('20x'), 'ultra_20x');
+    assert.equal(mapPlanTierString('Google AI Pro Trial'), 'pro_trial');
+    assert.equal(mapPlanTierString('Trial'), 'pro_trial');
+    assert.equal(mapPlanTierString('Free'), 'free');
+    assert.equal(mapPlanTierString('Google AI Plus'), 'free');
+    assert.equal(mapPlanTierString('Something Unknown'), 'unknown');
+
+    // 3. external_email normalization, lookup, and duplicate prevention / explicit reassignment
+    const t0 = 500_000;
+    const { account: accB } = createAccount(
+      legacyDb,
+      { name: 'Alice Pro', externalEmail: '  Alice@Example.COM  ', tier: 'pro', tierSource: 'auto_plan_tier' },
+      t0
+    );
+    assert.equal(accB.externalEmail, 'alice@example.com');
+    assert.equal(accB.tier, 'pro');
+    assert.equal(accB.tierSource, 'auto_plan_tier');
+    assert.equal(accB.tierChangedAt, t0);
+    assert.equal(findAccountByEmail(legacyDb, 'ALICE@example.com')?.id, accB.id);
+
+    assert.throws(
+      () => createAccount(legacyDb, { name: 'Dup', externalEmail: 'alice@example.com' }, t0 + 100),
+      /already bound/i
+    );
+    const { account: accC } = createAccount(
+      legacyDb,
+      { name: 'Alice Reassigned', externalEmail: 'alice@example.com', reassignEmail: true },
+      t0 + 200
+    );
+    assert.equal(findAccountByEmail(legacyDb, 'alice@example.com')?.id, accC.id);
+    assert.equal(listAccountsState(legacyDb).accounts.find((a) => a.id === accB.id).externalEmail, '');
+
+    // 4. Switch origin/confidence, lossless undoAccountSwitch, and syncSwitchToDesktop
+    const swRes = addAccountSwitch(
+      legacyDb,
+      {
+        accountId: accB.id,
+        source: 'cli',
+        effectiveFromMs: t0 + 1000,
+        origin: 'auto_email',
+        confidence: 'exact',
+        undoSnapshot: {
+          prevAccountTier: {
+            accountId: accB.id,
+            tier: 'pro',
+            tierSource: 'auto_plan_tier',
+            tierChangedAt: t0,
+          },
+        },
+      },
+      t0 + 1000
+    );
+    // Simulate auto-tier update on accB during switch
+    updateAccount(legacyDb, { id: accB.id, tier: 'ultra_5x', tierSource: 'auto_plan_tier' }, t0 + 1000);
+    assert.equal(swRes.switchEntry.origin, 'auto_email');
+    assert.equal(swRes.switchEntry.confidence, 'exact');
+    assert.equal(swRes.switchEntry.hasUndoSnapshot, true);
+    assert.equal(swRes.state.activeBySource.cli, accB.id);
+    assert.equal(swRes.state.activeBySource.desktop, DEFAULT_ACCOUNT_ID);
+
+    // Promote cli switch to desktop ('all')
+    const promoted = syncSwitchToDesktop(legacyDb, swRes.switchEntry.id, t0 + 1200);
+    assert.equal(promoted.synced, true);
+    assert.equal(promoted.switchEntry.source, 'all');
+    assert.equal(promoted.state.activeBySource.desktop, accB.id);
+
+    // Lossless undo restores accB's prior tier and removes the switch
+    const undone = undoAccountSwitch(legacyDb, swRes.switchEntry.id, t0 + 1500);
+    assert.equal(undone.undone, true);
+    assert.equal(undone.restoredAccountTier, true);
+    assert.equal(undone.state.activeBySource.cli, DEFAULT_ACCOUNT_ID);
+    assert.equal(undone.state.activeBySource.desktop, DEFAULT_ACCOUNT_ID);
+    const accBAfterUndo = undone.state.accounts.find((a) => a.id === accB.id);
+    assert.equal(accBAfterUndo.tier, 'pro');
+    assert.equal(accBAfterUndo.tierChangedAt, t0);
+
+    // 5. accounts_settings.json persistence
+    assert.equal(loadAccountsSettings(dir).syncDesktopAndCliTimeline, false);
+    const savedSettings = saveAccountsSettings(dir, { syncDesktopAndCliTimeline: true });
+    assert.equal(savedSettings.syncDesktopAndCliTimeline, true);
+    assert.equal(loadAccountsSettings(dir).syncDesktopAndCliTimeline, true);
+
+    legacyDb.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C2: HTTP routes expose tier, settings, switches/:id/undo, switches/:id/sync-desktop, and read-only guards', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-c2-http-'));
+  const srv = await startStandaloneServer({ host: '127.0.0.1', port: 0, dataDir: dir });
+  try {
+    const created = await httpCall({
+      port: srv.port,
+      method: 'POST',
+      path: '/api/accounts',
+      body: { name: 'Pro Acct', externalEmail: 'Pro@Example.com', tier: 'pro' },
+    });
+    assert.equal(created.status, 200);
+    assert.equal(created.json.account.tier, 'pro');
+    assert.equal(created.json.account.externalEmail, 'pro@example.com');
+    const accId = created.json.account.id;
+
+    // Settings GET/POST
+    const s0 = await httpCall({ port: srv.port, path: '/api/accounts/settings' });
+    assert.equal(s0.status, 200);
+    assert.equal(s0.json.syncDesktopAndCliTimeline, false);
+    const s1 = await httpCall({
+      port: srv.port,
+      method: 'POST',
+      path: '/api/accounts/settings',
+      body: { syncDesktopAndCliTimeline: true },
+    });
+    assert.equal(s1.status, 200);
+    assert.equal(s1.json.syncDesktopAndCliTimeline, true);
+
+    // Create cli switch and promote via :id/sync-desktop, then undo via :id/undo
+    const sw = await httpCall({
+      port: srv.port,
+      method: 'POST',
+      path: '/api/accounts/switch',
+      body: { accountId: accId, source: 'cli', origin: 'auto_email', confidence: 'exact' },
+    });
+    assert.equal(sw.status, 200);
+    const swId = sw.json.switchEntry.id;
+    assert.equal(sw.json.switchEntry.origin, 'auto_email');
+
+    const syncRes = await httpCall({
+      port: srv.port,
+      method: 'POST',
+      path: `/api/accounts/switches/${swId}/sync-desktop`,
+      body: {},
+    });
+    assert.equal(syncRes.status, 200);
+    assert.equal(syncRes.json.synced, true);
+    assert.equal(syncRes.json.state.activeBySource.desktop, accId);
+
+    const undoRes = await httpCall({
+      port: srv.port,
+      method: 'POST',
+      path: `/api/accounts/switches/${swId}/undo`,
+      body: {},
+    });
+    assert.equal(undoRes.status, 200);
+    assert.equal(undoRes.json.undone, true);
+    assert.equal(undoRes.json.state.activeBySource.cli, 'default');
+  } finally {
+    await srv.close();
+  }
+
+  const roSrv = await startStandaloneServer({ host: '127.0.0.1', port: 0, dataDir: dir, readOnly: true });
+  try {
+    for (const p of ['/api/accounts/settings', '/api/accounts/switches/1/undo', '/api/accounts/switches/1/sync-desktop']) {
+      const r = await httpCall({ port: roSrv.port, method: 'POST', path: p, body: {} });
+      assert.equal(r.status, 403, `Expected 403 in --read-only for POST ${p}`);
+    }
+  } finally {
+    await roSrv.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

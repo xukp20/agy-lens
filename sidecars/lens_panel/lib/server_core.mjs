@@ -46,11 +46,15 @@ import {
   createAccount,
   deleteAccountSwitch,
   listAccountsState,
+  loadAccountsSettings,
   mergeAccount,
   normalizeAccountIdFilter,
   previewSwitchImpact,
   resolveActiveAccountAt,
+  saveAccountsSettings,
   setConversationAccountOverride,
+  syncSwitchToDesktop,
+  undoAccountSwitch,
   updateAccount,
 } from './accounts.mjs';
 import {
@@ -710,8 +714,29 @@ export function createLensRuntime({
 
     register('GET', '/api/accounts', () => {
       touchActivity();
-      return listAccountsState(cacheDb);
+      return {
+        ...listAccountsState(cacheDb),
+        settings: loadAccountsSettings(resolvedDataDir),
+      };
     });
+
+    register('GET', '/api/accounts/settings', () => {
+      touchActivity();
+      return loadAccountsSettings(resolvedDataDir);
+    });
+
+    register(
+      'POST',
+      '/api/accounts/settings',
+      guardWrite((data) => {
+        touchActivity();
+        try {
+          return saveAccountsSettings(resolvedDataDir, data || {});
+        } catch (err) {
+          return jsonError(400, err.message);
+        }
+      })
+    );
 
     register(
       'POST',
@@ -799,6 +824,26 @@ export function createLensRuntime({
         }
       })
     );
+
+    const handleUndoSwitch = guardWrite((data) => {
+      try {
+        return undoAccountSwitch(cacheDb, data?.id ?? data?.switchId);
+      } catch (err) {
+        return jsonError(400, err.message);
+      }
+    });
+    register('POST', '/api/accounts/switch/undo', handleUndoSwitch);
+    register('POST', '/api/accounts/switches/:id/undo', handleUndoSwitch);
+
+    const handleSyncSwitchDesktop = guardWrite((data) => {
+      try {
+        return syncSwitchToDesktop(cacheDb, data?.id ?? data?.switchId);
+      } catch (err) {
+        return jsonError(400, err.message);
+      }
+    });
+    register('POST', '/api/accounts/switch/sync-desktop', handleSyncSwitchDesktop);
+    register('POST', '/api/accounts/switches/:id/sync-desktop', handleSyncSwitchDesktop);
 
     register(
       'POST',
