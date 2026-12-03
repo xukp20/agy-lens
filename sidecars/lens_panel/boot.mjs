@@ -30,8 +30,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..', '..');
 
 const LOCK_STALE_MS = 3 * 60 * 1000;
-const ALLOWED_ROOT_FILES = new Set(['plugin.json', 'package.json', 'README.md', 'README.zh-CN.md', 'LICENSE']);
-const ALLOWED_ROOT_DIRS = ['sidecars/', 'assets/', 'skills/', 'rules/', 'agents/', 'bin/'];
+const ALLOWED_ROOT_FILES = new Set(['plugin.json', 'package.json', 'README.md', 'README.zh-CN.md', 'LICENSE', 'mcp_config.json']);
+const ALLOWED_ROOT_DIRS = ['sidecars/', 'assets/', 'skills/', 'rules/', 'agents/', 'bin/', 'mcp/'];
 
 function resolveDataDir() {
   const dir =

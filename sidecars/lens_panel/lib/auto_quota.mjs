@@ -30,10 +30,11 @@ import { addQuotaAnchor, getQuotaStatus } from './quota.mjs';
 const execFileAsync = promisify(execFile);
 
 const STATE_FILENAME = 'auto_quota_state.json';
-const VALID_PROVIDERS = new Set(['agy_cli']);
+const VALID_PROVIDERS = new Set(['agy_cli', 'agy_cli_usage']);
 const VALID_ACCOUNT_MODES = new Set(['timeline', 'fixed']);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const VERSION_RE = /\b(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)\b/;
+const EPOCH_IDLE_CUTOFF_MS = 86_400_000;
 
 export const DEFAULT_AUTO_QUOTA_CONFIG = {
   enabled: false,
@@ -46,6 +47,85 @@ export const DEFAULT_AUTO_QUOTA_CONFIG = {
   accountMode: 'timeline', // 'timeline' | 'fixed'
   accountId: '',
 };
+
+/**
+ * Return metadata registry for all quota alignment providers.
+ */
+export function listAutoQuotaProviders({ platform = process.platform } = {}) {
+  const isPosix = platform !== 'win32';
+  return [
+    {
+      id: 'agy_cli_usage',
+      aliases: ['agy_cli'],
+      name: 'Official CLI (agy usage --json)',
+      description: 'Runs `agy usage --json` (with `-p "/usage"` fallback on older CLI versions) using 0 model tokens and exits cleanly.',
+      riskNotice: 'Safe default for background polling. Does not launch TUI, MCP servers, or hooks; does not expose account email in current CLI builds.',
+      capabilities: {
+        quota: true,
+        email: false,
+        planTier: false,
+        backgroundDefault: true,
+        onDemandOnly: false,
+        passiveReadOnly: false,
+        zeroToken: true,
+      },
+      platformSupport: {
+        linux: true,
+        darwin: true,
+        win32: true,
+      },
+      available: true,
+      defaultForBackground: true,
+    },
+    {
+      id: 'agy_cli_statusline_probe',
+      aliases: [],
+      name: 'On-Demand PTY Identity Probe (statusLine)',
+      description: 'Spawns an isolated temporary POSIX PTY with inline `--settings` statusLine hook to read account email, plan_tier, and quota, then terminates.',
+      riskNotice: 'On-demand only (manual detect, S2 anomaly, or <=1/hr check). Briefly initializes CLI session runtime (MCP/hooks) inside a 0700 temp dir; never modifies user settings.json.',
+      capabilities: {
+        quota: true,
+        email: true,
+        planTier: true,
+        backgroundDefault: false,
+        onDemandOnly: true,
+        passiveReadOnly: false,
+        zeroToken: true,
+      },
+      platformSupport: {
+        linux: true,
+        darwin: true,
+        win32: false,
+        windowsNote: 'TODO(windows-conpty)',
+      },
+      available: isPosix,
+      defaultForBackground: false,
+    },
+    {
+      id: 'agy_cli_statusline_bridge',
+      aliases: [],
+      name: 'Passive Read-Only StatusLine Bridge',
+      description: 'Passively reads user-written `cli_identity.json` inside AGY Lens data directory without modifying host CLI configuration.',
+      riskNotice: 'Strictly read-only. Requires you to manually wire the provided wrapper command into your CLI statusLine setting if desired.',
+      capabilities: {
+        quota: true,
+        email: true,
+        planTier: true,
+        backgroundDefault: false,
+        onDemandOnly: false,
+        passiveReadOnly: true,
+        zeroToken: true,
+      },
+      platformSupport: {
+        linux: true,
+        darwin: true,
+        win32: true,
+      },
+      available: true,
+      defaultForBackground: false,
+    },
+  ];
+}
 
 export function sanitizeAutoQuotaConfig(baseCfg, patchCfg) {
   const b =
@@ -298,8 +378,71 @@ function shouldRetryWithoutAllProxy(env, err, stdout, stderr) {
   return /eof|socks|proxy/i.test(combined);
 }
 
+function isUnsupportedUsageJsonFailure(err, stdout = '', stderr = '') {
+  const combined = `${stderr || ''}\n${stdout || ''}\n${err?.stderr || ''}\n${err?.message || ''}`;
+  return /unknown command|unknown flag|unknown shorthand|unrecognized|invalid flag|flag provided but not defined|no such command|Usage:\s*agy|Usage of agy/i.test(
+    combined
+  );
+}
+
+async function execCliWithProxyRetry(
+  resolved,
+  args,
+  { timeoutMs = 45000, env = process.env, platform = process.platform, execFileFn = execFileAsync } = {}
+) {
+  try {
+    const res = await execCliBinary(resolved, args, {
+      timeoutMs,
+      env,
+      platform,
+      execFileFn,
+    });
+    return {
+      ok: true,
+      stdout: String(res?.stdout || ''),
+      stderr: String(res?.stderr || ''),
+    };
+  } catch (err) {
+    const out1 = String(err?.stdout || '');
+    const err1 = String(err?.stderr || '');
+    if (shouldRetryWithoutAllProxy(env, err, out1, err1)) {
+      const retryEnv = { ...env };
+      delete retryEnv.ALL_PROXY;
+      delete retryEnv.all_proxy;
+      try {
+        const res2 = await execCliBinary(resolved, args, {
+          timeoutMs,
+          env: retryEnv,
+          platform,
+          execFileFn,
+        });
+        return {
+          ok: true,
+          stdout: String(res2?.stdout || ''),
+          stderr: String(res2?.stderr || ''),
+        };
+      } catch (err2) {
+        return {
+          ok: false,
+          err: err2,
+          stdout: String(err2?.stdout || ''),
+          stderr: String(err2?.stderr || ''),
+        };
+      }
+    }
+    return {
+      ok: false,
+      err,
+      stdout: out1,
+      stderr: err1,
+    };
+  }
+}
+
 /**
- * Execute `agy -p "/usage" --output-format json --print-timeout 35s` safely.
+ * Execute `agy usage --json` first (0 model tokens, natural exit),
+ * falling back cleanly to legacy `agy -p "/usage" --output-format json --print-timeout 35s`
+ * if `usage --json` is unsupported on older CLI versions.
  */
 export async function fetchAgyUsageRaw({
   cliPath = '',
@@ -321,66 +464,67 @@ export async function fetchAgyUsageRaw({
     };
   }
 
-  const args = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '35s'];
-  try {
-    const res = await execCliBinary(resolved, args, {
-      timeoutMs: 45000,
-      env,
-      platform,
-      execFileFn,
-    });
-    return {
-      ok: true,
-      code: 'ok',
-      cliPath: resolved,
-      stdout: String(res?.stdout || ''),
-      stderr: String(res?.stderr || ''),
-      error: '',
-    };
-  } catch (err) {
-    const out1 = String(err?.stdout || '');
-    const err1 = String(err?.stderr || '');
-    if (shouldRetryWithoutAllProxy(env, err, out1, err1)) {
-      const retryEnv = { ...env };
-      delete retryEnv.ALL_PROXY;
-      delete retryEnv.all_proxy;
-      try {
-        const res2 = await execCliBinary(resolved, args, {
-          timeoutMs: 45000,
-          env: retryEnv,
-          platform,
-          execFileFn,
-        });
-        return {
-          ok: true,
-          code: 'ok',
-          cliPath: resolved,
-          stdout: String(res2?.stdout || ''),
-          stderr: String(res2?.stderr || ''),
-          error: '',
-        };
-      } catch (err2) {
-        const classified = classifyCliError(err2, err2?.stdout, err2?.stderr);
-        return {
-          ok: false,
-          code: classified.code,
-          cliPath: resolved,
-          stdout: String(err2?.stdout || ''),
-          stderr: String(err2?.stderr || ''),
-          error: classified.message,
-        };
-      }
+  const primary = await execCliWithProxyRetry(resolved, ['usage', '--json'], {
+    timeoutMs: 30000,
+    env,
+    platform,
+    execFileFn,
+  });
+
+  if (primary.ok) {
+    const hasJson = Boolean(extractJsonObject(primary.stdout));
+    const looksLikeHelp = /^\s*Usage(?:\s+of\s+agy)?:/im.test(primary.stdout);
+    if (hasJson || (!looksLikeHelp && primary.stdout.trim().length > 0)) {
+      return {
+        ok: true,
+        code: 'ok',
+        cliPath: resolved,
+        stdout: primary.stdout,
+        stderr: primary.stderr,
+        error: '',
+        usedCommand: 'usage_json',
+      };
     }
-    const classified = classifyCliError(err, out1, err1);
+  } else if (!isUnsupportedUsageJsonFailure(primary.err, primary.stdout, primary.stderr)) {
+    const classified = classifyCliError(primary.err, primary.stdout, primary.stderr);
     return {
       ok: false,
       code: classified.code,
       cliPath: resolved,
-      stdout: out1,
-      stderr: err1,
+      stdout: primary.stdout,
+      stderr: primary.stderr,
       error: classified.message,
     };
   }
+
+  // Fallback for older CLI builds that only support `-p "/usage"`.
+  const legacyArgs = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '35s'];
+  const fallback = await execCliWithProxyRetry(resolved, legacyArgs, {
+    timeoutMs: 45000,
+    env,
+    platform,
+    execFileFn,
+  });
+  if (fallback.ok) {
+    return {
+      ok: true,
+      code: 'ok',
+      cliPath: resolved,
+      stdout: fallback.stdout,
+      stderr: fallback.stderr,
+      error: '',
+      usedCommand: 'print_usage',
+    };
+  }
+  const classified = classifyCliError(fallback.err, fallback.stdout, fallback.stderr);
+  return {
+    ok: false,
+    code: classified.code,
+    cliPath: resolved,
+    stdout: fallback.stdout,
+    stderr: fallback.stderr,
+    error: classified.message,
+  };
 }
 
 // =========================================================================
@@ -423,28 +567,80 @@ function parseDurationToResetMs(text, nowMs) {
   };
 }
 
-function parseResetField(bucket, nowMs) {
+/**
+ * Check whether a quota bucket represents an unstarted idle 100% window.
+ */
+export function isIdleFullBucket(bucket) {
+  if (!bucket || typeof bucket !== 'object') return false;
+  const pct = Number(bucket.remainingPct);
+  return Number.isFinite(pct) && pct >= 99.995 && bucket.resetAt == null;
+}
+
+function parseResetField(bucket, nowMs, remainingPct = null) {
   const isoCandidate =
     bucket?.reset_time ?? bucket?.resetTime ?? bucket?.refreshes_at ?? bucket?.refreshesAt ?? null;
+  let parsedIsoMs = null;
   if (typeof isoCandidate === 'string' && isoCandidate.trim()) {
     const parsed = Date.parse(isoCandidate.trim());
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return { resetAt: Math.round(parsed), resetPrecisionMs: 1000 };
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      parsedIsoMs = Math.round(parsed);
     }
-  } else if (typeof isoCandidate === 'number' && Number.isFinite(isoCandidate) && isoCandidate > 1e12) {
-    return { resetAt: Math.round(isoCandidate), resetPrecisionMs: 1000 };
+  } else if (typeof isoCandidate === 'number' && Number.isFinite(isoCandidate)) {
+    if (isoCandidate > 1e12 || (isoCandidate >= 0 && isoCandidate <= EPOCH_IDLE_CUTOFF_MS)) {
+      parsedIsoMs = Math.round(isoCandidate);
+    }
   }
 
   const secCandidate = bucket?.reset_in_seconds ?? bucket?.resetInSeconds;
-  if (secCandidate !== undefined && secCandidate !== null && Number.isFinite(Number(secCandidate))) {
-    const sec = Number(secCandidate);
-    if (sec > 0) {
-      return { resetAt: Math.round(nowMs + sec * 1000), resetPrecisionMs: 60_000 };
+  const hasSec =
+    secCandidate !== undefined &&
+    secCandidate !== null &&
+    secCandidate !== '' &&
+    Number.isFinite(Number(secCandidate)) &&
+    Number(secCandidate) >= 0;
+  const sec = hasSec ? Number(secCandidate) : null;
+  const isFull = remainingPct != null && Number.isFinite(Number(remainingPct)) && Number(remainingPct) >= 99.995;
+
+  // Dual-condition 1970 epoch idle-reset normalization:
+  // ONLY normalize to null when BOTH parsedResetMs <= 86_400_000 AND remainingPct >= 99.995.
+  if (parsedIsoMs != null && parsedIsoMs <= EPOCH_IDLE_CUTOFF_MS && isFull) {
+    return { resetAt: null, resetPrecisionMs: null, localResetAt: null, serverResetAt: null };
+  }
+
+  // When official JSON gives reset_in_seconds (>= 0), compute local-clock-aligned resetAt.
+  // Do NOT null a depleted (< 99.995%) bucket whose reset_in_seconds === 0!
+  if (hasSec) {
+    if (sec === 0 && isFull && (parsedIsoMs == null || parsedIsoMs <= EPOCH_IDLE_CUTOFF_MS)) {
+      return { resetAt: null, resetPrecisionMs: null, localResetAt: null, serverResetAt: null };
     }
+    const localResetAt = Math.round(nowMs + sec * 1000);
+    const serverResetAt = parsedIsoMs != null && parsedIsoMs > EPOCH_IDLE_CUTOFF_MS ? parsedIsoMs : null;
+    return {
+      resetAt: localResetAt,
+      localResetAt,
+      serverResetAt,
+      resetPrecisionMs: serverResetAt != null ? 1000 : 60_000,
+    };
+  }
+
+  if (parsedIsoMs != null && parsedIsoMs > EPOCH_IDLE_CUTOFF_MS) {
+    return {
+      resetAt: parsedIsoMs,
+      localResetAt: parsedIsoMs,
+      serverResetAt: parsedIsoMs,
+      resetPrecisionMs: 1000,
+    };
   }
 
   if (typeof bucket?.description === 'string' && bucket.description) {
-    return parseDurationToResetMs(bucket.description, nowMs);
+    const dur = parseDurationToResetMs(bucket.description, nowMs);
+    if (dur) {
+      return {
+        ...dur,
+        localResetAt: dur.resetAt,
+        serverResetAt: null,
+      };
+    }
   }
   return null;
 }
@@ -710,6 +906,21 @@ export function parseAgyUsageOutput(stdout, stderr = '', nowMs = Date.now()) {
 
     const email = extractEmailFromObject(json);
     const extracted = [];
+    const pushJsonBucket = (pool, windowType, b, rem) => {
+      if (!pool || !windowType || !rem) return;
+      const resetInfo = parseResetField(b, nowMs, rem.remainingPct);
+      extracted.push({
+        pool,
+        windowType,
+        remainingPct: rem.remainingPct,
+        precisionStep: rem.precisionStep,
+        resetAt: resetInfo?.resetAt ?? null,
+        localResetAt: resetInfo?.localResetAt ?? resetInfo?.resetAt ?? null,
+        serverResetAt: resetInfo?.serverResetAt ?? null,
+        resetPrecisionMs: resetInfo?.resetPrecisionMs ?? null,
+        sourceLayer: 'json',
+      });
+    };
 
     // Path 1: groups[].buckets[] (current official schema: command.data.groups)
     const groups =
@@ -725,17 +936,7 @@ export function parseAgyUsageOutput(stdout, stderr = '', nowMs = Date.now()) {
           const pool = normalizePoolHint(`${b?.id || ''} ${b?.pool || ''}`) || grpPool;
           const windowType = normalizeWindowHint(`${b?.window || ''} ${b?.id || ''} ${b?.name || ''}`);
           const rem = parseRemainingField(b);
-          if (!pool || !windowType || !rem) continue;
-          const resetInfo = parseResetField(b, nowMs);
-          extracted.push({
-            pool,
-            windowType,
-            remainingPct: rem.remainingPct,
-            precisionStep: rem.precisionStep,
-            resetAt: resetInfo?.resetAt ?? null,
-            resetPrecisionMs: resetInfo?.resetPrecisionMs ?? null,
-            sourceLayer: 'json',
-          });
+          pushJsonBucket(pool, windowType, b, rem);
         }
       }
     }
@@ -747,39 +948,20 @@ export function parseAgyUsageOutput(stdout, stderr = '', nowMs = Date.now()) {
         const pool = normalizePoolHint(`${b?.id || ''} ${b?.pool || ''} ${b?.group || ''} ${b?.name || ''}`);
         const windowType = normalizeWindowHint(`${b?.window || ''} ${b?.id || ''} ${b?.name || ''}`);
         const rem = parseRemainingField(b);
-        if (!pool || !windowType || !rem) continue;
-        const resetInfo = parseResetField(b, nowMs);
-        extracted.push({
-          pool,
-          windowType,
-          remainingPct: rem.remainingPct,
-          precisionStep: rem.precisionStep,
-          resetAt: resetInfo?.resetAt ?? null,
-          resetPrecisionMs: resetInfo?.resetPrecisionMs ?? null,
-          sourceLayer: 'json',
-        });
+        pushJsonBucket(pool, windowType, b, rem);
       }
     }
 
-    // Path 3: keyed quota map (e.g. `{ "gemini-weekly": { remaining_fraction, reset_time } }`)
-    const quotaMap = json?.command?.data?.quota ?? json?.quota ?? null;
+    // Path 3: keyed quota map (e.g. `{ "gemini-weekly": { remaining_fraction, reset_time, reset_in_seconds } }`)
+    const hasTopLevelBucketKeys = Object.keys(json).some((k) => /^(?:gemini|3p|claude|gpt)[-_]/i.test(k));
+    const quotaMap = json?.command?.data?.quota ?? json?.data?.quota ?? json?.quota ?? (hasTopLevelBucketKeys ? json : null);
     if (extracted.length === 0 && quotaMap && typeof quotaMap === 'object' && !Array.isArray(quotaMap)) {
       for (const [k, b] of Object.entries(quotaMap)) {
         if (!b || typeof b !== 'object') continue;
         const pool = normalizePoolHint(`${k} ${b?.pool || ''}`);
         const windowType = normalizeWindowHint(`${k} ${b?.window || ''}`);
         const rem = parseRemainingField(b);
-        if (!pool || !windowType || !rem) continue;
-        const resetInfo = parseResetField(b, nowMs);
-        extracted.push({
-          pool,
-          windowType,
-          remainingPct: rem.remainingPct,
-          precisionStep: rem.precisionStep,
-          resetAt: resetInfo?.resetAt ?? null,
-          resetPrecisionMs: resetInfo?.resetPrecisionMs ?? null,
-          sourceLayer: 'json',
-        });
+        pushJsonBucket(pool, windowType, b, rem);
       }
     }
 
@@ -1061,11 +1243,7 @@ export function applyParsedQuotaBuckets(
     if (!allowedWindows.has(bucket.windowType)) continue;
 
     // Guard 0: Skip unstarted 5h windows reporting 100% with no resetAt timestamp.
-    if (
-      bucket.windowType === '5h' &&
-      bucket.remainingPct >= 99.995 &&
-      bucket.resetAt == null
-    ) {
+    if (bucket.windowType === '5h' && isIdleFullBucket(bucket)) {
       skipped.push({
         pool: bucket.pool,
         windowType: bucket.windowType,
@@ -1081,8 +1259,7 @@ export function applyParsedQuotaBuckets(
     // (either after natural expiry or an official global reset), so we don't prematurely lock a cycle start.
     if (
       bucket.windowType === '7d' &&
-      bucket.remainingPct >= 99.995 &&
-      bucket.resetAt == null &&
+      isIdleFullBucket(bucket) &&
       sum?.cycleExpired &&
       sum?.cycleState === 'awaiting_activity'
     ) {

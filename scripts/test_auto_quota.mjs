@@ -15,6 +15,8 @@ import {
   getInstallGuidance,
   fetchAgyUsageRaw,
   parseAgyUsageOutput,
+  isIdleFullBucket,
+  listAutoQuotaProviders,
   evaluateAutoQuotaGate,
   applyParsedQuotaBuckets,
   createAutoQuotaManager,
@@ -955,4 +957,121 @@ test('applyParsedQuotaBuckets skips unstarted 7d 100% reading without resetAt wh
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('C1: dual-condition 1970 idle-reset guard, 0% reset_in_seconds:0, localResetAt clock-skew, and isIdleFullBucket', () => {
+  const nowMs = Date.parse('2026-12-03T08:00:00Z');
+  const payload = JSON.stringify({
+    status: 'SUCCESS',
+    num_turns: 0,
+    quota: {
+      // 1. Idle-full with 1970 epoch sentinel -> normalized to null
+      'gemini-5h': { remaining_fraction: 1, reset_time: '1970-01-01T08:00:00Z', reset_in_seconds: 0 },
+      // 2. Depleted 0% with reset_in_seconds === 0 (and 1970 sentinel) -> MUST NOT be nulled!
+      '3p-5h': { remaining_fraction: 0, reset_time: '1970-01-01T00:00:00Z', reset_in_seconds: 0 },
+      // 3. 100% with real future reset_time -> keep resetAt (dual condition requires <= 86_400_000)
+      '3p-weekly': { remaining_fraction: 0.99996, reset_time: '2026-12-10T08:00:00Z' },
+      // 4. Local-clock alignment with reset_in_seconds > 0 when server clock is skewed +90s
+      'gemini-weekly': { remaining_fraction: 0.42, reset_time: '2026-12-08T08:01:30Z', reset_in_seconds: 5 * 86400 },
+    },
+  });
+  const parsed = parseAgyUsageOutput(payload, '', nowMs);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.buckets.length, 4);
+
+  const g5 = parsed.buckets.find((b) => b.pool === 'gemini' && b.windowType === '5h');
+  assert.equal(g5.remainingPct, 100);
+  assert.equal(g5.resetAt, null);
+  assert.equal(g5.resetPrecisionMs, null);
+  assert.equal(isIdleFullBucket(g5), true);
+
+  const p5 = parsed.buckets.find((b) => b.pool === '3p' && b.windowType === '5h');
+  assert.equal(p5.remainingPct, 0);
+  assert.equal(p5.resetAt, nowMs);
+  assert.equal(p5.localResetAt, nowMs);
+  assert.equal(isIdleFullBucket(p5), false);
+
+  const p7 = parsed.buckets.find((b) => b.pool === '3p' && b.windowType === '7d');
+  assert.equal(p7.remainingPct, 100);
+  assert.equal(p7.resetAt, Date.parse('2026-12-10T08:00:00Z'));
+  assert.equal(isIdleFullBucket(p7), false);
+
+  const g7 = parsed.buckets.find((b) => b.pool === 'gemini' && b.windowType === '7d');
+  assert.equal(g7.localResetAt, nowMs + 5 * 86400 * 1000);
+  assert.equal(g7.resetAt, nowMs + 5 * 86400 * 1000);
+  assert.equal(g7.serverResetAt, Date.parse('2026-12-08T08:01:30Z'));
+  assert.equal(isIdleFullBucket(g7), false);
+});
+
+test('C1: fetchAgyUsageRaw tries agy usage --json first and falls back to legacy -p /usage on older CLI', async () => {
+  const seenCalls = [];
+  // Case 1: primary `agy usage --json` succeeds
+  const res1 = await fetchAgyUsageRaw({
+    cliPath: '/usr/local/bin/agy',
+    platform: 'linux',
+    fileExistsFn: () => true,
+    execFileFn: async (_cmd, args) => {
+      seenCalls.push(args);
+      return {
+        stdout: JSON.stringify({
+          status: 'SUCCESS',
+          num_turns: 0,
+          quota: {
+            'gemini-weekly': { remaining_fraction: 0.75, reset_in_seconds: 86400 },
+            'gemini-5h': { remaining_fraction: 0.9, reset_in_seconds: 3600 },
+            '3p-weekly': { remaining_fraction: 1, reset_in_seconds: 0 },
+            '3p-5h': { remaining_fraction: 1, reset_in_seconds: 0 },
+          },
+        }),
+        stderr: '',
+      };
+    },
+  });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.usedCommand, 'usage_json');
+  assert.deepEqual(seenCalls[0], ['usage', '--json']);
+
+  // Case 2: older CLI returns unknown command for `usage --json`, falls back cleanly to `-p /usage`
+  const fallbackCalls = [];
+  const res2 = await fetchAgyUsageRaw({
+    cliPath: '/usr/local/bin/agy',
+    platform: 'linux',
+    fileExistsFn: () => true,
+    execFileFn: async (_cmd, args) => {
+      fallbackCalls.push(args);
+      if (args[0] === 'usage') {
+        const err = new Error('unknown command "usage" for "agy"');
+        err.stderr = 'Error: unknown command "usage" for "agy"';
+        throw err;
+      }
+      return {
+        stdout: 'Gemini weekly 80% 2026-12-08T00:00:00Z',
+        stderr: '',
+      };
+    },
+  });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.usedCommand, 'print_usage');
+  assert.equal(fallbackCalls.length, 2);
+  assert.deepEqual(fallbackCalls[0], ['usage', '--json']);
+  assert.deepEqual(fallbackCalls[1], ['-p', '/usage', '--output-format', 'json', '--print-timeout', '35s']);
+});
+
+test('C1: listAutoQuotaProviders exposes provider metadata, capabilities, and platform support', () => {
+  const linuxProviders = listAutoQuotaProviders({ platform: 'linux' });
+  assert.equal(linuxProviders.length, 3);
+  const ids = linuxProviders.map((p) => p.id);
+  assert.deepEqual(ids, ['agy_cli_usage', 'agy_cli_statusline_probe', 'agy_cli_statusline_bridge']);
+  for (const p of linuxProviders) {
+    assert.ok(p.name && p.description && p.riskNotice);
+    assert.ok(p.capabilities && p.platformSupport);
+  }
+  const probeLinux = linuxProviders.find((p) => p.id === 'agy_cli_statusline_probe');
+  assert.equal(probeLinux.available, true);
+  assert.equal(probeLinux.platformSupport.win32, false);
+
+  const winProviders = listAutoQuotaProviders({ platform: 'win32' });
+  const probeWin = winProviders.find((p) => p.id === 'agy_cli_statusline_probe');
+  assert.equal(probeWin.available, false);
+  assert.match(probeWin.platformSupport.windowsNote, /TODO\(windows-conpty\)/);
 });
