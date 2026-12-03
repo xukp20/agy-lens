@@ -800,3 +800,51 @@ test('C8 UI: i18n ZH/EN parity, CSP compliance, API wiring, attribution bar & ti
     }
   }
 });
+
+test('C7 polish: two-pass multi-account L2 pooling is symmetric and order-independent when accountId=all', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-hier-twopass-'));
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    const pricing = loadPricingState(dir);
+    const now = Date.parse('2026-12-03T12:00:00Z');
+    const reset7d = now + 4 * DAY_MS;
+
+    const { account: accB } = createAccount(db, { name: 'Pro B', tier: 'pro' }, now - 10 * DAY_MS);
+    updateAccount(db, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 10 * DAY_MS);
+
+    // Give Default and Pro B identical single-cycle measured evidence (different pool sizes: ~$80 vs ~$140)
+    // Default turns & anchors
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 2000000, 0, 0, 0, 500000, 500000, ?, ?)`
+    ).run('conv-a', now - 2 * 3600_000, now - 2 * 3600_000);
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 100, capturedAt: now - 3 * 3600_000, resetAt: reset7d }, now);
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 80, capturedAt: now - 1 * 3600_000, resetAt: reset7d }, now);
+
+    // Switch to B and add turns & anchors for B
+    addAccountSwitch(db, { accountId: accB.id, source: 'cli', effectiveFromMs: now - 45 * 60_000 }, now);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 2000000, 0, 0, 0, 500000, 500000, ?, ?)`
+    ).run('conv-b', now - 20 * 60_000, now - 20 * 60_000);
+    addQuotaAnchor(db, { accountId: accB.id, pool: 'gemini', windowType: '7d', remainingPct: 100, capturedAt: now - 30 * 60_000, resetAt: reset7d + 3600_000 }, now);
+    addQuotaAnchor(db, { accountId: accB.id, pool: 'gemini', windowType: '7d', remainingPct: 90, capturedAt: now - 10 * 60_000, resetAt: reset7d + 3600_000 }, now);
+
+    const estCfg = { mode: 'hierarchical', useHistory: false, useCrossWindow: false, useCrossAccount: true, useTierPriors: false };
+    const statusAll = getQuotaStatus(db, pricing, { accountId: 'all', dataDir: dir, estimationSettings: estCfg }, now);
+    const statusSingleB = getQuotaStatus(db, pricing, { accountId: accB.id, dataDir: dir, estimationSettings: estCfg }, now);
+
+    const bInAll = statusAll.byAccount.find((e) => e.account.id === accB.id)?.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    const bSingle = statusSingleB.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+
+    assert.ok(bInAll?.hierarchical && bSingle?.hierarchical);
+    assert.equal(
+      bInAll.hierarchical.poolUsd,
+      bSingle.hierarchical.poolUsd,
+      'account B L2 estimate in accountId=all must match isolated accountId=B (no pass-1 mutation contamination!)'
+    );
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

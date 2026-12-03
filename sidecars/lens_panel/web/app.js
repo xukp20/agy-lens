@@ -1298,11 +1298,18 @@
         }
         <div class="field">
           <label>${esc(t('companion.miniUrlLabel'))}</label>
-          <div class="popout-url-row">
-            <a class="popout-url-code mono truncate" href="${esc(miniUrl)}" target="_blank" rel="noopener noreferrer">${esc(miniUrl)}</a>
-            <button type="button" class="btn-xs" data-action="popout-copy-url" data-url="${esc(miniUrl)}">${esc(po.copyUrlStatus || t('companion.copyUrlBtn'))}</button>
-            <a class="btn-xs primary" href="${esc(miniUrl)}" target="_blank" rel="noopener noreferrer">${esc(t('companion.openMiniLink'))}</a>
-          </div>
+          ${
+            running || isStandaloneMode()
+              ? `<div class="popout-url-row">
+                   <a class="popout-url-code mono truncate" href="${esc(miniUrl)}" target="_blank" rel="noopener noreferrer">${esc(miniUrl)}</a>
+                   <button type="button" class="btn-xs" data-action="popout-copy-url" data-url="${esc(miniUrl)}">${esc(po.copyUrlStatus || t('companion.copyUrlBtn'))}</button>
+                   <a class="btn-xs primary" href="${esc(miniUrl)}" target="_blank" rel="noopener noreferrer">${esc(t('companion.openMiniLink'))}</a>
+                 </div>`
+              : `<div class="popout-stopped-box">
+                   <span class="muted-note" style="font-size:11px">${esc(t('companion.stoppedUrlHint'))}</span>
+                   ${!ro ? `<button type="button" class="btn-sm primary" data-action="popout-quick-start" ${po.saving ? 'disabled' : ''}>${esc(t('companion.quickStartBtn'))}</button>` : ''}
+                 </div>`
+          }
         </div>
         <div class="set-fold-block">
           <button type="button" class="set-fold-toggle is-full ${showSsh ? 'open' : ''}" data-action="popout-toggle-ssh" aria-expanded="${showSsh}">
@@ -2719,9 +2726,11 @@
       : Array.isArray(state.quotaData?.summaries)
         ? state.quotaData.summaries
         : [];
-    const liveBuckets = Array.isArray(state.accSwitchForm?.detectResult?.buckets)
-      ? state.accSwitchForm.detectResult.buckets
-      : [];
+    const liveBuckets = Array.isArray(prop?.observedBuckets) && prop.observedBuckets.length > 0
+      ? prop.observedBuckets
+      : Array.isArray(state.accSwitchForm?.detectResult?.buckets)
+        ? state.accSwitchForm.detectResult.buckets
+        : [];
 
     const rows = Object.entries(fp).map(([key, obsReset]) => {
       const [pool, win] = key.split('|');
@@ -3801,6 +3810,18 @@
         }, 1800);
         return;
       }
+      if (action === 'popout-quick-start') {
+        if (isReadOnlyMode()) return;
+        const rawPort = Number(state.popout.portDraft);
+        const port = Number.isFinite(rawPort) ? Math.max(1024, Math.min(65535, Math.round(rawPort))) : 19415;
+        state.popout.portDraft = String(port);
+        await saveCompanionConfig({
+          enabled: true,
+          port,
+          readOnly: Boolean(state.popout.readOnlyDraft),
+        });
+        return;
+      }
       if (action === 'popout-apply-settings') {
         if (isReadOnlyMode()) return;
         const rawPort = Number(state.popout.portDraft);
@@ -3852,6 +3873,38 @@
         openPopoutModal();
       } else if (action === 'mini-expand') {
         toggleMiniMode('standard');
+      } else if (action === 'mini-open-account-switch') {
+        e.stopPropagation();
+        if (typeof toggleAccountSwitchPopover === 'function') {
+          toggleAccountSwitchPopover(actionEl);
+        } else {
+          state.accSwitchOpen = !state.accSwitchOpen;
+          renderAccountSwitchPopover();
+          positionAccountSwitchPopover();
+        }
+      } else if (action === 'open-proposal-modal') {
+        openProposalModal(actionEl.dataset.mode || '');
+      } else if (action === 'notice-undo') {
+        const swId = Number(actionEl.dataset.switchId || state.switchProposals?.notice?.switchId || 0);
+        if (swId > 0 && !isReadOnlyMode() && !state.noticeBusy) {
+          state.noticeBusy = true;
+          renderAll();
+          postJson(`/api/accounts/switches/${encodeURIComponent(swId)}/undo`, {})
+            .then((res) => {
+              state.dismissedNoticeIds.add(swId);
+              if (res?.state) updateAccountsState(res.state, { switchScope: 'cli' });
+              renderAll();
+              return refreshAll(true);
+            })
+            .catch((err) => {
+              state.globalError = err.message;
+              renderHeader();
+            })
+            .finally(() => {
+              state.noticeBusy = false;
+              renderAll();
+            });
+        }
       }
     });
     dom.miniShell.addEventListener('change', (e) => {

@@ -193,8 +193,14 @@ export function saveCompanionSettings(dataDir, patch) {
   return next;
 }
 
-export function detectRemoteHostInfo({ env = process.env, hostnameOverride = null } = {}) {
+export function detectRemoteHostInfo({
+  env = process.env,
+  hostnameOverride = null,
+  platform = process.platform,
+} = {}) {
   const host = String(hostnameOverride || osHostname() || 'localhost').trim() || 'localhost';
+  const isHeadlessLinux =
+    platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY && !env.AGY_LENS_LOCAL_DESKTOP;
   const isRemoteHost = Boolean(
     env.SSH_CONNECTION ||
       env.SSH_CLIENT ||
@@ -202,7 +208,8 @@ export function detectRemoteHostInfo({ env = process.env, hostnameOverride = nul
       env.REMOTE_CONTAINERS ||
       env.CODESPACES ||
       env.VSCODE_IPC_HOOK_CLI ||
-      env.ANTIGRAVITY_SSH_CONNECTION
+      env.ANTIGRAVITY_SSH_CONNECTION ||
+      isHeadlessLinux
   );
   return { isRemoteHost, hostname: host };
 }

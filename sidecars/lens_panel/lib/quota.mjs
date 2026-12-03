@@ -2706,8 +2706,9 @@ export function getQuotaStatus(
     return { id: targetId, tier: 'unknown', tierChangedAt: null };
   }
 
-  function applyHierarchicalToAccountResult(targetAccObj, targetRes, peerList = []) {
-    if (resolvedEstimationSettings.mode !== 'hierarchical') return;
+  function computeHierarchicalForAccountResult(targetAccObj, targetRes, peerList = []) {
+    if (resolvedEstimationSettings.mode !== 'hierarchical') return [];
+    const computed = [];
     for (const p of pools) {
       const sum7d = targetRes.byPoolWin.get(`${p}|7d`) || null;
       const sum5h = targetRes.byPoolWin.get(`${p}|5h`) || null;
@@ -2735,6 +2736,14 @@ export function getQuotaStatus(
         globalResets,
         nowMs,
       });
+      computed.push({ sum7d, sum5h, hier });
+    }
+    return computed;
+  }
+
+  function applyHierarchicalToAccountResult(targetAccObj, targetRes, peerList = []) {
+    const computed = computeHierarchicalForAccountResult(targetAccObj, targetRes, peerList);
+    for (const { sum7d, sum5h, hier } of computed) {
       if (sum7d) applyHierarchicalWindowSummary(sum7d, hier['7d']);
       if (sum5h) applyHierarchicalWindowSummary(sum5h, hier['5h']);
     }
@@ -2803,11 +2812,19 @@ export function getQuotaStatus(
   });
 
   if (resolvedEstimationSettings.mode === 'hierarchical') {
-    for (const entry of rawByAccount) {
+    // Two-pass computation prevents in-place mutation of earlier accounts from
+    // contaminating later accounts' L2 peer pooling (order-independent, zero double-counting).
+    const stagedHier = rawByAccount.map((entry) => {
       const peers = rawByAccount
         .filter((other) => other.account.id !== entry.account.id)
         .map((other) => ({ account: other.account, byPoolWin: other.res.byPoolWin }));
-      applyHierarchicalToAccountResult(entry.account, entry.res, peers);
+      return computeHierarchicalForAccountResult(entry.account, entry.res, peers);
+    });
+    for (const computedList of stagedHier) {
+      for (const { sum7d, sum5h, hier } of computedList) {
+        if (sum7d) applyHierarchicalWindowSummary(sum7d, hier['7d']);
+        if (sum5h) applyHierarchicalWindowSummary(sum5h, hier['5h']);
+      }
     }
   }
 

@@ -220,8 +220,10 @@ test('C4 IDLE_UNCERTAIN: global reset emits zero false C-level alerts and accept
       buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 72, resetAt: resetB }],
       nowMs: nowMs + 35 * MIN,
     });
-    assert.equal(d4.level, 'B');
+    assert.equal(d4.level, 'C');
     assert.equal(d4.proposal.suggestedAccountId, accB.id);
+    assert.ok(Array.isArray(d4.proposal.observedBuckets) && d4.proposal.observedBuckets.length === 1);
+    assert.equal(d4.proposal.observedBuckets[0].remainingPct, 72);
 
     db.close();
   } finally {
@@ -356,7 +358,7 @@ test('C4 Pending Queue & pauseAnchorWrite: singleton dedup, stronger replacement
     assert.equal(p2.action, 'pending_deduped');
     assert.equal(p2.proposal.id, p1.proposal.id);
 
-    // 3. Stronger evidence (new_email) replaces singleton proposal
+    // 3. Stronger evidence (new_email) replaces singleton proposal (still C-level since unbound email)
     const p3 = evaluateAccountSwitchDetection(db, pricing, {
       dataDir: dir,
       email: 'newuser@example.com',
@@ -364,7 +366,7 @@ test('C4 Pending Queue & pauseAnchorWrite: singleton dedup, stronger replacement
       buckets: cBuckets,
       nowMs: base + 6 * MIN,
     });
-    assert.equal(p3.level, 'B');
+    assert.equal(p3.level, 'C');
     assert.equal(p3.action, 'pending_replaced');
     assert.equal(p3.proposal.email, 'newuser@example.com');
     assert.equal(p3.proposal.suggestedTier, 'ultra_5x');

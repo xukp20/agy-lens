@@ -1251,10 +1251,13 @@ const I18N = {
       tip5hHealth: '近 5h ({turns} 轮): 加权缓存命中 {hit} · 边界截断 {trunc} 次',
       capsule5hUsage: '{turns} req · {cost}',
       tip5hUsage: '近 5h 用量: {turns} 次请求 · API 等价花费 {cost}',
-      capsule5hSpeed: 'TTFT {ttft} · {tps} t/s',
+      capsule5hSpeed: 'TTFT {ttft} · {tps}',
       tip5hSpeed: '近 5h 速度均值: 首字 {ttft} · 纯生成 {tps}',
       capsuleTodaySpend: '今日 {cost}',
-      tipTodaySpend: '今日累计: {turns} 次请求 · API 等价花费 {cost}'
+      tipTodaySpend: '今日累计: {turns} 次请求 · API 等价花费 {cost}',
+      alertProposal: '切号提案待确认 · 点击处理',
+      alertAutoSwitch: '已自动切至 {acc} · 撤销',
+      switchAccHint: '点击切换活跃账号'
     },
     companion: {
       sectionTitle: '独立小窗与 127.0.0.1 伴随服务',
@@ -1271,6 +1274,8 @@ const I18N = {
       toggleServerLabel: '127.0.0.1 伴随 HTTP 服务',
       miniUrlLabel: '极简监控页直达链接',
       openMiniLink: '浏览器打开',
+      quickStartBtn: '一键启用并启动 127.0.0.1 服务',
+      stoppedUrlHint: '请先启用本地伴随服务，启用后即可一键在独立窗口打开。',
       copyUrlBtn: '复制链接',
       remoteAccordionTitle: '远程 Linux / SSH 端口转发命令',
       remoteDetectedBadge: '检测到远程会话 ({host})',
@@ -2528,10 +2533,13 @@ const I18N = {
       tip5hHealth: 'Recent 5h ({turns} turns): Weighted cache hit {hit} · Boundary cuts {trunc}',
       capsule5hUsage: '{turns} req · {cost}',
       tip5hUsage: 'Recent 5h usage: {turns} requests · API equivalent {cost}',
-      capsule5hSpeed: 'TTFT {ttft} · {tps} t/s',
+      capsule5hSpeed: 'TTFT {ttft} · {tps}',
       tip5hSpeed: 'Recent 5h speed: Avg TTFT {ttft} · Decode {tps}',
       capsuleTodaySpend: 'Today {cost}',
-      tipTodaySpend: 'Today total: {turns} requests · API equivalent {cost}'
+      tipTodaySpend: 'Today total: {turns} requests · API equivalent {cost}',
+      alertProposal: 'Switch proposal pending · Review',
+      alertAutoSwitch: 'Auto-switched to {acc} · Undo',
+      switchAccHint: 'Click to switch active account'
     },
     companion: {
       sectionTitle: 'Pop-out & 127.0.0.1 Companion Server',
@@ -2548,6 +2556,8 @@ const I18N = {
       toggleServerLabel: '127.0.0.1 Companion HTTP Server',
       miniUrlLabel: 'Direct Mini Mode URL',
       openMiniLink: 'Open in Browser',
+      quickStartBtn: 'Enable & Start 127.0.0.1 Server',
+      stoppedUrlHint: 'Enable the local companion server first to open the pop-out window.',
       copyUrlBtn: 'Copy URL',
       remoteAccordionTitle: 'Remote Linux / SSH Tunnel Command',
       remoteDetectedBadge: 'Remote host ({host})',

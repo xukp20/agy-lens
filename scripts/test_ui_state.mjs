@@ -23,6 +23,7 @@ import {
   injectAssetCacheBust,
 } from '../sidecars/lens_panel/lib/server_core.mjs';
 import { startStandaloneServer } from '../sidecars/lens_panel/standalone.mjs';
+import { detectRemoteHostInfo } from '../sidecars/lens_panel/lib/companion_web.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = join(__dirname, '..');
@@ -595,11 +596,31 @@ test('C9 UI: WEB_MODULE_FILES, cache-bust, ZH/EN i18n parity, CSP, api_client & 
     assert.ok(html.includes('Hit 91%'));
     assert.ok(html.includes('✂ 0'));
 
-    // Dual bars + bottleneck + tooltips
+    // Dual bars + bottleneck + tooltips (and zero double native title+data-tip overlap!)
     assert.ok(html.includes('data-pool="gemini"'));
     assert.ok(html.includes('data-pool="3p"'));
+    assert.ok(html.includes('mini-q-win mono">7d<'));
+    assert.ok(html.includes('mini-q-win mono">5h<'));
     assert.ok(html.includes('is-bottleneck'));
     assert.ok(html.includes('data-tip="'));
+    assert.equal(
+      /data-tip="[^"]*"[^>]*\btitle="/.test(html) || /\btitle="[^"]*"[^>]*data-tip="/.test(html),
+      false,
+      'mini_ui elements with custom data-tip must not also carry native title= (prevents double tooltips)'
+    );
+
+    // Mini switch proposal alert bar surfaces inside mini-shell
+    state.switchProposals = { proposal: { id: 'p1', level: 'C', kind: 'new_email', email: 'new@example.com' } };
+    const alertHtml = miniUi.renderMiniShell();
+    assert.ok(alertHtml.includes('mini-alert-bar is-warn'));
+    assert.ok(alertHtml.includes('new@example.com'));
+    state.switchProposals = {};
+
+    // Headless Linux auto-detects remote host for SSH tunnel hint
+    const headlessRemote = detectRemoteHostInfo({ env: {}, platform: 'linux', hostnameOverride: 'gpu-box' });
+    assert.equal(headlessRemote.isRemoteHost, true);
+    const localDesktopLinux = detectRemoteHostInfo({ env: { DISPLAY: ':0' }, platform: 'linux', hostnameOverride: 'workstation' });
+    assert.equal(localDesktopLinux.isRemoteHost, false);
 
     // Capsules
     assert.ok(html.includes('5h: Hit 86% · ✂ 1'));

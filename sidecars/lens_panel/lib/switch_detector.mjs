@@ -852,8 +852,10 @@ export function evaluateAccountSwitchDetection(
     };
   }
 
-  // B-level or C-level -> Singleton Pending Proposal with dedup/replacement + 24h TTL + pauseAnchorWrite
-  const level = step1.kind === 'anomaly_unknown' ? 'C' : 'B';
+  // B-level (account clear: email_match / fingerprint_high, timestamp ambiguous)
+  // vs C-level (new_email / fingerprint_medium / anomaly_unknown)
+  const level =
+    step1.kind === 'email_match' || step1.kind === 'fingerprint_high' ? 'B' : 'C';
   const rank = SIGNAL_RANK[step1.kind] ?? 0;
 
   if (existingPending && !readOnly) {
@@ -889,6 +891,15 @@ export function evaluateAccountSwitchDetection(
     }
   }
 
+  const observedBuckets = (buckets || [])
+    .filter((b) => b && b.pool && b.windowType && Number.isFinite(Number(b.remainingPct)))
+    .map((b) => ({
+      pool: b.pool,
+      windowType: b.windowType,
+      remainingPct: Number(b.remainingPct),
+      resetAt: b.localResetAt ?? b.resetAt ?? null,
+    }));
+
   const proposal = {
     id: `prop_${nowMs}`,
     level,
@@ -906,6 +917,7 @@ export function evaluateAccountSwitchDetection(
     downgradedOver30m: Boolean(step2.downgradedOver30m),
     candidates: step2.candidates,
     observedFingerprint: fpNow,
+    observedBuckets,
     createdAt: existingPending?.createdAt || nowMs,
     updatedAt: nowMs,
     expiresAt: nowMs + PENDING_PROPOSAL_TTL_MS,

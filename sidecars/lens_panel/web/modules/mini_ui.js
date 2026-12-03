@@ -180,15 +180,23 @@
       const tierText = formatShortTier(meta.tier);
       const ro = isReadOnlyMode();
       const custOpen = Boolean(state.miniCustomizeOpen);
+      const canSwitchAcc = isMultiAccountActive();
+      const accTip = canSwitchAcc ? `${meta.tip}\n${t('mini.switchAccHint')}` : meta.tip;
+
+      const accInner = `
+        <span class="acc-dot ${meta.isAll ? 'all' : ''}" ${meta.isAll ? '' : `style="background:${meta.color}"`} aria-hidden="true"></span>
+        <span class="mini-acc-name truncate">${esc(meta.name)}</span>
+        ${tierText ? `<span class="pill xs outline mini-tier-badge">${esc(tierText)}</span>` : ''}
+        ${ro ? `<span class="pill xs warn mini-ro-badge">${esc(t('header.readonlyBadge'))}</span>` : ''}
+      `;
+
+      const accEl = canSwitchAcc
+        ? `<button type="button" class="mini-acc-id is-clickable" data-action="mini-open-account-switch" data-tip="${esc(accTip)}" data-tip-anchor="1">${accInner}</button>`
+        : `<div class="mini-acc-id" data-tip="${esc(accTip)}" data-tip-anchor="1">${accInner}</div>`;
 
       return `
         <div class="mini-header-bar" data-mini-widget="accountHeader">
-          <div class="mini-acc-id" data-tip="${esc(meta.tip)}" data-tip-anchor="1" title="${esc(meta.tip)}">
-            <span class="acc-dot ${meta.isAll ? 'all' : ''}" ${meta.isAll ? '' : `style="background:${meta.color}"`} aria-hidden="true"></span>
-            <span class="mini-acc-name truncate">${esc(meta.name)}</span>
-            ${tierText ? `<span class="pill xs outline mini-tier-badge">${esc(tierText)}</span>` : ''}
-            ${ro ? `<span class="pill xs warn mini-ro-badge">${esc(t('header.readonlyBadge'))}</span>` : ''}
-          </div>
+          ${accEl}
           <div class="mini-header-actions">
             <button type="button" class="icon-btn mini-icon-btn ${state.refreshing ? 'spinning' : ''}" data-action="mini-refresh" title="${esc(t('mini.btnRefresh'))}" aria-label="${esc(t('mini.btnRefresh'))}">
               <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65M13.5 2.5v2.75h-2.75"/></svg>
@@ -207,13 +215,44 @@
       `;
     }
 
+    function renderMiniSwitchAlert() {
+      const prop = state.switchProposals?.proposal || null;
+      if (prop) {
+        const badge = esc(prop.level || 'B');
+        const label = prop.email
+          ? `${prop.email} · ${t('mini.alertProposal')}`
+          : t('mini.alertProposal');
+        return `
+          <button type="button" class="mini-alert-bar is-warn" data-action="open-proposal-modal" data-mode="${prop.kind === 'new_email' ? 'create' : 'pick'}">
+            <span class="pill xs warn">${badge}</span>
+            <span class="mini-alert-text truncate">${esc(label)}</span>
+          </button>
+        `;
+      }
+      const notice = state.switchProposals?.notice || null;
+      const dismissed =
+        state.dismissedNoticeIds && typeof state.dismissedNoticeIds.has === 'function'
+          ? state.dismissedNoticeIds.has(notice?.switchId)
+          : false;
+      if (notice && notice.switchId && !dismissed) {
+        const accName = getAccountDisplayName(notice.toAccountId) || notice.toAccountName || notice.toAccountId || '';
+        return `
+          <button type="button" class="mini-alert-bar is-info" data-action="notice-undo" data-switch-id="${esc(String(notice.switchId))}">
+            <span class="pill xs accent">A</span>
+            <span class="mini-alert-text truncate">${esc(t('mini.alertAutoSwitch', { acc: accName }))}</span>
+          </button>
+        `;
+      }
+      return '';
+    }
+
     function renderLiveContextRingWidget() {
       const s = state.session;
       const lc = s?.found ? s.liveContext : null;
       if (!lc) {
         const emptyTip = t('ctx.noData');
         return `
-          <div class="mini-card mini-ctx-card" data-mini-widget="liveContextRing" data-tip="${esc(emptyTip)}" data-tip-anchor="1" title="${esc(emptyTip)}">
+          <div class="mini-card mini-ctx-card" data-mini-widget="liveContextRing" data-tip="${esc(emptyTip)}" data-tip-anchor="1">
             <svg class="mini-ring-svg" viewBox="0 0 36 36" width="36" height="36" aria-hidden="true">
               <circle class="mini-ring-track" cx="18" cy="18" r="${RING_RADIUS}" fill="none" stroke-width="3.2"/>
               <text class="mini-ring-text num" x="18" y="18" text-anchor="middle" dominant-baseline="central">—</text>
@@ -285,7 +324,7 @@
       const tip = tipLines.join('\n');
 
       return `
-        <div class="mini-card mini-ctx-card" data-mini-widget="liveContextRing" data-tip="${esc(tip)}" data-tip-anchor="1" title="${esc(tip)}">
+        <div class="mini-card mini-ctx-card" data-mini-widget="liveContextRing" data-tip="${esc(tip)}" data-tip-anchor="1">
           <svg class="mini-ring-svg" viewBox="0 0 36 36" width="36" height="36" role="img" aria-label="${esc(`${pct.toFixed(0)}%`)}">
             <circle class="mini-ring-track" cx="18" cy="18" r="${RING_RADIUS}" fill="none" stroke-width="3.2"/>
             <circle class="mini-ring-fill ${tone}" cx="18" cy="18" r="${RING_RADIUS}" fill="none" stroke-width="3.2"
@@ -298,9 +337,10 @@
           <div class="mini-ctx-info">
             <div class="mini-ctx-row1">
               <span class="mini-ctx-tok mono num">${esc(fmtTokens(used))} / ${esc(limit ? fmtTokens(limit) : '—')}</span>
-              <span class="mini-ctx-meta truncate">${durStr ? `<span class="mono num">${esc(durStr)}</span> · ` : ''}${esc(modelShort)}</span>
+              <span class="mini-ctx-meta truncate">${esc(modelShort)}</span>
             </div>
             <div class="mini-ctx-row2 num">
+              ${durStr ? `<span class="mono">${esc(durStr)}</span><span class="mini-dot-sep">·</span>` : ''}
               <span class="mini-ctx-hit ${lastCold ? 'warn' : ''}">${esc(hitStr)}</span>
               <span class="mini-dot-sep">·</span>
               <span class="mini-ctx-trunc ${truncCount > 0 ? 'warn' : ''}">✂ ${truncCount}</span>
@@ -388,18 +428,16 @@
           const tone7 = toneOf(m7.rem);
           const tone5 = m5.idle ? 'idle' : toneOf(m5.rem);
 
-          // Primary displayed % prefers limiting window if 5h is bottleneck, else 7d (or 5h if 7d missing)
-          const focusWin = limitingWin === '5h' && m5.rem != null ? m5 : m7.rem != null ? m7 : m5;
-          const shownPct =
-            focusWin.rem != null
-              ? `${Math.round(mode === 'used' ? 100 - focusWin.rem : focusWin.rem)}%`
+          const shown7Pct = m7.rem != null ? `${Math.round(pctFromRem(m7.rem))}%` : '—';
+          const shown5Pct = m5.rem != null ? `${Math.round(pctFromRem(m5.rem))}%` : '—';
+          const reset7Str = m7.resetAt
+            ? fmtCountdownCompact(m7.resetAt, nowMs)
+            : m7.idle
+              ? t('mini.idleShort')
               : '—';
-
-          const resetMs =
-            (limitingWin === '5h' && m5.resetAt) ? m5.resetAt : m7.resetAt || m5.resetAt || null;
-          const resetStr = resetMs
-            ? fmtCountdownCompact(resetMs, nowMs)
-            : focusWin.idle
+          const reset5Str = m5.resetAt
+            ? fmtCountdownCompact(m5.resetAt, nowMs)
+            : m5.idle
               ? t('mini.idleShort')
               : '—';
 
@@ -407,6 +445,8 @@
             globalBottleneckPool === ps.key ||
             (ps.minRem != null && ps.minRem <= 25);
           const dotTone = toneOf(ps.minRem);
+          const focus7 = limitingWin === '7d' || (!limitingWin && m7.rem != null);
+          const focus5 = limitingWin === '5h';
 
           const tipParts = [`${ps.label}`];
           if (m7.rem != null) {
@@ -431,15 +471,25 @@
           const tip = tipParts.join('\n');
 
           return `
-            <div class="mini-q-row" data-pool="${esc(ps.key)}" data-tip="${esc(tip)}" data-tip-anchor="1" title="${esc(tip)}">
-              <span class="mini-bottleneck-dot ${dotTone}${isBottleneck ? ' is-bottleneck' : ''}" aria-hidden="true"></span>
-              <span class="mini-q-tag mono">${esc(ps.short)}</span>
-              <div class="mini-q-bars">
-                <div class="mini-q-track primary"><div class="mini-q-fill ${tone7}" style="width:${clamp(w7, 0, 100).toFixed(1)}%"></div></div>
-                <div class="mini-q-track sub"><div class="mini-q-fill ${tone5}" style="width:${clamp(w5, 0, 100).toFixed(1)}%"></div></div>
+            <div class="mini-q-row" data-pool="${esc(ps.key)}" data-tip="${esc(tip)}" data-tip-anchor="1">
+              <div class="mini-q-lead">
+                <span class="mini-bottleneck-dot ${dotTone}${isBottleneck ? ' is-bottleneck' : ''}" aria-hidden="true"></span>
+                <span class="mini-q-tag mono">${esc(ps.short)}</span>
               </div>
-              <span class="mini-q-pct mono num ${toneOf(focusWin.rem)}">${esc(shownPct)}</span>
-              <span class="mini-q-reset mono num">${esc(resetStr)}</span>
+              <div class="mini-q-lines">
+                <div class="mini-q-line primary${focus7 ? ' is-focus' : ''}">
+                  <span class="mini-q-win mono">7d</span>
+                  <div class="mini-q-track primary"><div class="mini-q-fill ${tone7}" style="width:${clamp(w7, 0, 100).toFixed(1)}%"></div></div>
+                  <span class="mini-q-pct mono num ${tone7}">${esc(shown7Pct)}</span>
+                  <span class="mini-q-reset mono num">${esc(reset7Str)}</span>
+                </div>
+                <div class="mini-q-line sub${focus5 ? ' is-focus' : ''}">
+                  <span class="mini-q-win mono">5h</span>
+                  <div class="mini-q-track sub"><div class="mini-q-fill ${tone5}" style="width:${clamp(w5, 0, 100).toFixed(1)}%"></div></div>
+                  <span class="mini-q-pct mono num ${m5.idle ? 'muted' : toneOf(m5.rem)}">${esc(shown5Pct)}</span>
+                  <span class="mini-q-reset mono num">${esc(reset5Str)}</span>
+                </div>
+              </div>
             </div>
           `;
         })
@@ -476,7 +526,7 @@
         trunc: truncs,
       });
       return `
-        <div class="mini-capsule ${tone}" data-mini-widget="recent5hHealth" data-tip="${esc(tip)}" data-tip-anchor="1" title="${esc(tip)}">
+        <div class="mini-capsule ${tone}" data-mini-widget="recent5hHealth" data-tip="${esc(tip)}" data-tip-anchor="1">
           <span class="mini-cap-dot ${tone}" aria-hidden="true"></span>
           <span class="mini-cap-text num">${esc(label)}</span>
         </div>
@@ -496,7 +546,7 @@
         cost: fmtUsd(costUsd),
       });
       return `
-        <div class="mini-capsule" data-mini-widget="recent5hUsage" data-tip="${esc(tip)}" data-tip-anchor="1" title="${esc(tip)}">
+        <div class="mini-capsule" data-mini-widget="recent5hUsage" data-tip="${esc(tip)}" data-tip-anchor="1">
           <span class="mini-cap-text mono num">${esc(label)}</span>
         </div>
       `;
@@ -505,11 +555,11 @@
     function renderRecent5hSpeedWidget() {
       const r5 = state.miniSummary?.recent5h;
       const ttft = r5?.avgTtftMs != null ? fmtLatencyMs(r5.avgTtftMs) : '—';
-      const tps = r5?.decodeTps != null ? fmtTps(r5.decodeTps) : '—';
+      const tps = r5?.decodeTps != null && Number(r5.decodeTps) > 0 ? `${fmtTps(r5.decodeTps)} t/s` : '—';
       const label = t('mini.capsule5hSpeed', { ttft, tps });
       const tip = t('mini.tip5hSpeed', { ttft, tps });
       return `
-        <div class="mini-capsule" data-mini-widget="recent5hSpeed" data-tip="${esc(tip)}" data-tip-anchor="1" title="${esc(tip)}">
+        <div class="mini-capsule" data-mini-widget="recent5hSpeed" data-tip="${esc(tip)}" data-tip-anchor="1">
           <span class="mini-cap-text mono num">${esc(label)}</span>
         </div>
       `;
@@ -525,7 +575,7 @@
         cost: fmtUsd(costUsd),
       });
       return `
-        <div class="mini-capsule" data-mini-widget="todaySpend" data-tip="${esc(tip)}" data-tip-anchor="1" title="${esc(tip)}">
+        <div class="mini-capsule" data-mini-widget="todaySpend" data-tip="${esc(tip)}" data-tip-anchor="1">
           <span class="mini-cap-text mono num">${esc(label)}</span>
         </div>
       `;
@@ -551,6 +601,7 @@
           </div>
         `;
 
+      const alertHtml = renderMiniSwitchAlert();
       const customizeHtml = renderMiniCustomizePopover(activeSet);
       const blocks = [];
       if (activeSet.has('liveContextRing')) blocks.push(renderLiveContextRingWidget());
@@ -569,6 +620,7 @@
       return `
         <div class="mini-shell-inner">
           ${headerHtml}
+          ${alertHtml}
           ${customizeHtml}
           <div class="mini-body">
             ${blocks.join('')}
