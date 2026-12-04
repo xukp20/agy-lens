@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 
 import {
@@ -660,7 +662,7 @@ test('compatibility & EXPLAIN QUERY PLAN: true --read-only zero-write on legacy 
   try {
     // 1. Seed a v1.15.1-style DB (without idx_turns_pool_completed_src)
     const { db } = openTelemetryCacheDb(dir);
-    const nowMs = Date.UTC(2026, 11, 4, 12, 0, 0);
+    const nowMs = Date.now();
     const accB = createAccount(db, { name: 'KeepMe', tier: 'ultra_5x' }, nowMs - 86_400_000).account;
     addAccountSwitch(db, { accountId: accB.id, source: 'all', effectiveFromMs: nowMs - 3600_000 }, nowMs - 3600_000);
     addQuotaAnchor(db, { accountId: accB.id, pool: 'gemini', windowType: '7d', remainingPct: 80, capturedAt: nowMs - 1800_000 }, nowMs);
@@ -730,6 +732,140 @@ test('compatibility & EXPLAIN QUERY PLAN: true --read-only zero-write on legacy 
       rwDb.close();
     }
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Astra review regressions: >200 overrides + workspace isolation, duplicate sources dedup, physically read-only WAL snapshot (0444/0555), and custom spendFn segment semantics', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-astra-reg-'));
+  try {
+    const { db, dbPath } = openTelemetryCacheDb(dir);
+    const pricingState = loadPricingState(dir);
+    const nowMs = Date.now();
+    const accB = createAccount(db, { name: 'Acc B', tier: 'ultra_5x' }, nowMs - 86_400_000).account;
+
+    // 1. >200 overridden conversations in workspace W + 1 in workspace X -> must NOT leak X into W
+    const insFile = db.prepare(
+      `INSERT INTO indexed_files (db_path, conversation_id, source, db_mtime_ms, db_size, wal_mtime_ms, wal_size, title, workspace, last_activity_ms, indexed_at)
+       VALUES (?, ?, 'cli', ?, 100, 0, 0, ?, ?, ?, ?)`
+    );
+    const insOv = db.prepare(
+      'INSERT INTO conversation_account_overrides (conversation_id, account_id, updated_at) VALUES (?, ?, ?)'
+    );
+    db.exec('BEGIN IMMEDIATE');
+    for (let i = 0; i < 201; i++) {
+      const cid = `11110000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      insFile.run(`/w/${cid}.db`, cid, nowMs, `W${i}`, 'ws-W', nowMs, nowMs);
+      insOv.run(cid, accB.id, nowMs);
+    }
+    const cidX = '22220000-0000-4000-8000-000000000001';
+    insFile.run(`/x/${cidX}.db`, cidX, nowMs, 'X0', 'ws-X', nowMs, nowMs);
+    insOv.run(cidX, accB.id, nowMs);
+
+    const insTurn = db.prepare(
+      `INSERT INTO turns (
+        conversation_id, step_idx, source, created_at_ms, completed_at_ms,
+        canonical_model_id, raw_model_id, display_name, pool,
+        uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out
+      ) VALUES (?, 1, 'cli', ?, ?, 'gemini-4-neon', 'gemini-4-neon', 'Neon', 'gemini', 1000000, 0, 0, 0, 0, 0)`
+    );
+    // 1 turn ($3) in ws-W, 1 turn ($3) in ws-X
+    insTurn.run('11110000-0000-4000-8000-000000000000', nowMs - 2000, nowMs - 1000);
+    insTurn.run(cidX, nowMs - 2000, nowMs - 1000);
+    db.exec('COMMIT');
+
+    const anW = getAnalytics(db, pricingState, {
+      range: '7d',
+      sources: ['cli'],
+      modules: new Set(['io-flow', 'calendar-trends']),
+      workspace: 'ws-W',
+      accountId: accB.id,
+    });
+    assert.equal(anW.ioFlow.turns, 1, '>200 overrides + workspace W must isolate ioFlow to ws-W only');
+    assertClose(anW.ioFlow.costUsd, 3.0, '>200 overrides + workspace W ioFlow cost');
+    assert.equal(anW.calendarTrends.days.length, 1);
+    assert.equal(anW.calendarTrends.days[0].turns, 1, '>200 overrides + workspace W must isolate calendarTrends to ws-W only');
+    assertClose(anW.calendarTrends.days[0].costUsd, 3.0, '>200 overrides + workspace W calendarTrends cost');
+
+    // 2. Duplicate sources ['cli', 'cli'] must NOT double-count in analytics or request_speed
+    const anDup = getAnalytics(db, pricingState, {
+      range: '7d',
+      sources: ['cli', 'cli'],
+      modules: new Set(['io-flow', 'calendar-trends']),
+      accountId: accB.id,
+    });
+    assert.equal(anDup.ioFlow.turns, 2, 'duplicate sources must not double-count ioFlow');
+    assert.equal(anDup.calendarTrends.days[0].turns, 2, 'duplicate sources must not double-count calendarTrends');
+
+    const reqTime = queryRequestsPage(db, pricingState, {
+      fromMs: nowMs - 86_400_000,
+      toMs: nowMs + 1000,
+      sources: ['cli', 'cli'],
+      accountId: accB.id,
+      sort: 'time',
+    });
+    const reqCost = queryRequestsPage(db, pricingState, {
+      fromMs: nowMs - 86_400_000,
+      toMs: nowMs + 1000,
+      sources: ['cli', 'cli'],
+      accountId: accB.id,
+      sort: 'cost',
+    });
+    assert.equal(reqTime.total, 2);
+    assert.equal(reqCost.total, 2, 'duplicate sources must not double-count sort=cost requests page');
+
+    // 3. Custom spendFn-only injection must preserve per-segment call semantics (90->80->70 with spendFn=()=>1 => $10 pool)
+    const expEnd = nowMs - 2 * 86_400_000;
+    const customAnchors = [
+      { id: 1, pool: 'gemini', window_type: '7d', remaining_pct: 90, precision_step: 1, captured_at: expEnd - 3 * 3600_000, reset_at: expEnd, reset_source: 'explicit', reset_precision_ms: 1000 },
+      { id: 2, pool: 'gemini', window_type: '7d', remaining_pct: 80, precision_step: 1, captured_at: expEnd - 2 * 3600_000, reset_at: expEnd, reset_source: 'explicit', reset_precision_ms: 1000 },
+      { id: 3, pool: 'gemini', window_type: '7d', remaining_pct: 70, precision_step: 1, captured_at: expEnd - 1 * 3600_000, reset_at: expEnd, reset_source: 'explicit', reset_precision_ms: 1000 },
+    ];
+    const customRes = computeSummaryForPair(null, pricingState, 'gemini', '7d', customAnchors, nowMs, {
+      spendFn: () => 1,
+    });
+    assertClose(customRes.previousCycleEstimation.estimatedPoolUsd, 10, 'custom spendFn must still be invoked per segment');
+
+    db.close();
+
+    // 4. Physically read-only single-file WAL snapshot (0444 file in 0555 dir) queried as non-root user
+    assert.equal(existsSync(`${dbPath}-wal`), false, 'closed DB should leave a sealed single-file WAL snapshot');
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    const libTmpDir = isRoot ? mkdtempSync(join(tmpdir(), 'agy-lens-ro-lib-')) : null;
+    chmodSync(dbPath, 0o444);
+    chmodSync(dir, 0o555);
+    try {
+      let indexerHref = new URL('../sidecars/lens_panel/lib/indexer.mjs', import.meta.url).href;
+      if (isRoot && libTmpDir) {
+        const srcLibDir = fileURLToPath(new URL('../sidecars/lens_panel/lib', import.meta.url));
+        cpSync(srcLibDir, join(libTmpDir, 'lib'), { recursive: true });
+        chmodSync(libTmpDir, 0o755);
+        chmodSync(join(libTmpDir, 'lib'), 0o755);
+        indexerHref = pathToFileURL(join(libTmpDir, 'lib', 'indexer.mjs')).href;
+      }
+      const probeScript = `
+        import { openTelemetryCacheDb } from ${JSON.stringify(indexerHref)};
+        const { db } = openTelemetryCacheDb(${JSON.stringify(dir)}, { readOnly: true });
+        const cnt = db.prepare('SELECT COUNT(*) AS c FROM turns').get().c;
+        db.close();
+        process.stdout.write(String(cnt));
+      `;
+      const execOpts = {
+        cwd: tmpdir(),
+        encoding: 'utf-8',
+        ...(isRoot ? { uid: 65534, gid: 65534 } : {}),
+      };
+      const out = execFileSync(process.execPath, ['--input-type=module', '-e', probeScript], execOpts).trim();
+      assert.equal(out, '2', 'physically read-only 0444/0555 WAL snapshot must open and query cleanly');
+      assert.equal(existsSync(`${dbPath}-wal`), false, 'read-only snapshot open must not create -wal');
+      assert.equal(existsSync(`${dbPath}-shm`), false, 'read-only snapshot open must not create -shm');
+    } finally {
+      chmodSync(dir, 0o755);
+      chmodSync(dbPath, 0o644);
+      if (libTmpDir) rmSync(libTmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    try { chmodSync(dir, 0o755); } catch {}
     rmSync(dir, { recursive: true, force: true });
   }
 });

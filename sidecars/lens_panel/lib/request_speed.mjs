@@ -457,9 +457,13 @@ export function queryRequestsPage(
     pageSize = 20,
   } = {}
 ) {
-  const activeSources = (Array.isArray(sources) ? sources : ['desktop', 'cli']).filter(
-    (s) => s === 'desktop' || s === 'cli'
-  );
+  const activeSources = [
+    ...new Set(
+      (Array.isArray(sources) ? sources : ['desktop', 'cli']).filter(
+        (s) => s === 'desktop' || s === 'cli'
+      )
+    ),
+  ];
   const effectiveSources =
     sourceFilter === 'cli' || sourceFilter === 'desktop'
       ? activeSources.filter((s) => s === sourceFilter)
@@ -766,9 +770,13 @@ export function computeSessionCacheFreshness(
     gapBreakpointsSec = DEFAULT_GAP_BREAKPOINTS_SEC,
   } = {}
 ) {
-  const activeSources = (Array.isArray(sources) ? sources : ['desktop', 'cli']).filter(
-    (s) => s === 'desktop' || s === 'cli'
-  );
+  const activeSources = [
+    ...new Set(
+      (Array.isArray(sources) ? sources : ['desktop', 'cli']).filter(
+        (s) => s === 'desktop' || s === 'cli'
+      )
+    ),
+  ];
   const spec = buildGapBucketSpec(gapBreakpointsSec);
   const thresholdsSec = spec.breakpointsSec;
 

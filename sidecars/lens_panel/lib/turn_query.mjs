@@ -243,6 +243,12 @@ export function loadAccountQueryContext(db) {
  * query range `(startExcl, endIncl]` (or `[startIncl, endIncl]` by passing `startIncl - 1`).
  * Enforces `ts > 0` for interval attribution (rows with `ts <= 0` and no override are `'unattributed'`).
  */
+function normalizeUniqueSources(allowedSources) {
+  if (!Array.isArray(allowedSources) || allowedSources.length === 0) return null;
+  const uniq = [...new Set(allowedSources.filter((s) => typeof s === 'string' && s.length > 0))];
+  return uniq.length > 0 ? uniq : null;
+}
+
 export function clipAccountSpans(
   accCtx,
   accountId,
@@ -253,8 +259,7 @@ export function clipAccountSpans(
   const out = [];
   if (!accCtx?.hasAcc || endIncl <= startExcl) return out;
   const target = normalizeAccountIdFilter(accountId);
-  const sources =
-    Array.isArray(allowedSources) && allowedSources.length > 0 ? allowedSources : KNOWN_SOURCES;
+  const sources = normalizeUniqueSources(allowedSources) || KNOWN_SOURCES;
   for (const src of sources) {
     const list = accCtx.intervalsBySource.get(src);
     if (!list || list.length === 0) continue;
@@ -413,6 +418,7 @@ export function queryAggregatedSpend(
   }
 
   return withReadSnapshot(db, () => {
+    const uniqSources = normalizeUniqueSources(allowedSources);
     const tableMeta = getTurnsTableMeta(db);
     const resolvedAccCtx = accCtx || loadAccountQueryContext(db);
     const target = normalizeAccountIdFilter(accountId);
@@ -508,16 +514,15 @@ export function queryAggregatedSpend(
 
     // Fallback path for `unattributed` or unknown sources on `default`
     const needFallback =
-      useAcc && shouldFallbackToAccountJoin(resolvedAccCtx, target, allowedSources);
+      useAcc && shouldFallbackToAccountJoin(resolvedAccCtx, target, uniqSources);
 
     if (needFallback) {
       const accSql = buildTurnAccountSql('t');
-      const srcList =
-        Array.isArray(allowedSources) && allowedSources.length > 0
-          ? allowedSources
-          : allowedConvPairs
-            ? [...new Set([...allowedConvPairs].map((k) => k.slice(0, k.indexOf(':'))).filter(Boolean))]
-            : [null];
+      const srcList = uniqSources
+        ? uniqSources
+        : allowedConvPairs
+          ? [...new Set([...allowedConvPairs].map((k) => k.slice(0, k.indexOf(':'))).filter(Boolean))]
+          : [null];
 
       for (const src of srcList) {
         const chunks = buildConvChunksBySource(src);
@@ -566,10 +571,10 @@ export function queryAggregatedSpend(
       }
     } else if (!useAcc) {
       // No account filter: direct range scan on turns.
-      // When not workspace-filtered, combine allowedSources into ONE IN(...) query so SQLite aggregates
+      // When not workspace-filtered, combine uniqSources into ONE IN(...) query so SQLite aggregates
       // cli+desktop together in a single pass instead of doubling returned buckets.
-      if (!allowedConvPairs && Array.isArray(allowedSources) && allowedSources.length > 0) {
-        const srcPh = allowedSources.map(() => '?').join(', ');
+      if (!allowedConvPairs && uniqSources) {
+        const srcPh = uniqSources.map(() => '?').join(', ');
         for (const pv of poolVariants) {
           const pc = buildPoolClause(pv);
           const baseConds = [];
@@ -579,7 +584,7 @@ export function queryAggregatedSpend(
             baseParams.push(...pc.params);
           }
           baseConds.push(`t.source IN (${srcPh})`);
-          baseParams.push(...allowedSources);
+          baseParams.push(...uniqSources);
 
           runAggQuery(
             't.completed_at_ms',
@@ -601,8 +606,7 @@ export function queryAggregatedSpend(
           }
         }
       } else {
-        const sourcesList =
-          Array.isArray(allowedSources) && allowedSources.length > 0 ? allowedSources : [null];
+        const sourcesList = uniqSources || [null];
         for (const pv of poolVariants) {
           const pc = buildPoolClause(pv);
           for (const src of sourcesList) {
@@ -746,8 +750,7 @@ export function queryAggregatedSpend(
       // Set B: turns explicitly overridden to `target` over full (startExcl, endIncl]
       const targetOvIds = resolvedAccCtx.overrideConvIdsByAcc.get(target) || [];
       if (targetOvIds.length > 0) {
-        const srcList =
-          Array.isArray(allowedSources) && allowedSources.length > 0 ? allowedSources : [null];
+        const srcList = uniqSources || [null];
         for (const pv of poolVariants) {
           const pc = buildPoolClause(pv);
           for (const src of srcList) {
@@ -760,43 +763,56 @@ export function queryAggregatedSpend(
               );
               if (effOvIds.length === 0) continue;
             }
-            const baseConds = [];
-            const baseParams = [];
-            if (pc) {
-              baseConds.push(pc.clause);
-              baseParams.push(...pc.params);
-            }
-            if (src) {
-              baseConds.push('t.source = ?');
-              baseParams.push(src);
-            }
-            if (effOvIds.length <= MAX_INLINE_OVERRIDE_IDS) {
-              baseConds.push(`t.conversation_id IN (${effOvIds.map(() => '?').join(', ')})`);
-              baseParams.push(...effOvIds);
+            // When workspace-filtered (`allowedConvPairs` set), ALWAYS chunk `effOvIds` so the
+            // workspace conversation set is never dropped even if > MAX_INLINE_OVERRIDE_IDS overrides match.
+            const ovChunks = [];
+            if (allowedConvPairs || effOvIds.length <= MAX_INLINE_OVERRIDE_IDS) {
+              for (let i = 0; i < effOvIds.length; i += MAX_INLINE_OVERRIDE_IDS) {
+                ovChunks.push(effOvIds.slice(i, i + MAX_INLINE_OVERRIDE_IDS));
+              }
             } else {
-              baseConds.push(
-                'EXISTS (SELECT 1 FROM conversation_account_overrides _cao WHERE _cao.conversation_id = t.conversation_id AND _cao.account_id = ?)'
-              );
-              baseParams.push(target);
+              ovChunks.push(null); // Use EXISTS on account_id when unfiltered and >200 overrides
             }
 
-            runAggQuery(
-              't.completed_at_ms',
-              [...baseConds, 't.completed_at_ms > ?', 't.completed_at_ms <= ?'].join(' AND '),
-              [...baseParams, startExcl, endIncl]
-            );
+            for (const ovChunk of ovChunks) {
+              const baseConds = [];
+              const baseParams = [];
+              if (pc) {
+                baseConds.push(pc.clause);
+                baseParams.push(...pc.params);
+              }
+              if (src) {
+                baseConds.push('t.source = ?');
+                baseParams.push(src);
+              }
+              if (ovChunk) {
+                baseConds.push(`t.conversation_id IN (${ovChunk.map(() => '?').join(', ')})`);
+                baseParams.push(...ovChunk);
+              } else {
+                baseConds.push(
+                  'EXISTS (SELECT 1 FROM conversation_account_overrides _cao WHERE _cao.conversation_id = t.conversation_id AND _cao.account_id = ?)'
+                );
+                baseParams.push(target);
+              }
 
-            if (hasNull) {
               runAggQuery(
-                'COALESCE(t.created_at_ms, 0)',
-                [
-                  ...baseConds,
-                  't.completed_at_ms IS NULL',
-                  'COALESCE(t.created_at_ms, 0) > ?',
-                  'COALESCE(t.created_at_ms, 0) <= ?',
-                ].join(' AND '),
+                't.completed_at_ms',
+                [...baseConds, 't.completed_at_ms > ?', 't.completed_at_ms <= ?'].join(' AND '),
                 [...baseParams, startExcl, endIncl]
               );
+
+              if (hasNull) {
+                runAggQuery(
+                  'COALESCE(t.created_at_ms, 0)',
+                  [
+                    ...baseConds,
+                    't.completed_at_ms IS NULL',
+                    'COALESCE(t.created_at_ms, 0) > ?',
+                    'COALESCE(t.created_at_ms, 0) <= ?',
+                  ].join(' AND '),
+                  [...baseParams, startExcl, endIncl]
+                );
+              }
             }
           }
         }
@@ -858,6 +874,7 @@ export function queryRawTurnsInRange(
   if (!db || endIncl <= startExcl) return [];
 
   return withReadSnapshot(db, () => {
+    const uniqSources = normalizeUniqueSources(allowedSources);
     const tableMeta = getTurnsTableMeta(db);
     const resolvedAccCtx = accCtx || loadAccountQueryContext(db);
     const target = normalizeAccountIdFilter(accountId);
@@ -901,16 +918,15 @@ export function queryRawTurnsInRange(
     };
 
     const needFallback =
-      useAcc && shouldFallbackToAccountJoin(resolvedAccCtx, target, allowedSources);
+      useAcc && shouldFallbackToAccountJoin(resolvedAccCtx, target, uniqSources);
 
     if (needFallback) {
       const accSql = buildTurnAccountSql('t');
-      const srcList =
-        Array.isArray(allowedSources) && allowedSources.length > 0
-          ? allowedSources
-          : allowedConvPairs
-            ? [...new Set([...allowedConvPairs].map((k) => k.slice(0, k.indexOf(':'))).filter(Boolean))]
-            : [null];
+      const srcList = uniqSources
+        ? uniqSources
+        : allowedConvPairs
+          ? [...new Set([...allowedConvPairs].map((k) => k.slice(0, k.indexOf(':'))).filter(Boolean))]
+          : [null];
 
       for (const src of srcList) {
         const chunks = buildConvChunksBySource(src);
@@ -957,8 +973,7 @@ export function queryRawTurnsInRange(
         }
       }
     } else if (!useAcc) {
-      const srcList =
-        Array.isArray(allowedSources) && allowedSources.length > 0 ? allowedSources : [null];
+      const srcList = uniqSources || [null];
       for (const pv of poolVariants) {
         for (const src of srcList) {
           const chunks = buildConvChunksBySource(src);
@@ -1055,8 +1070,7 @@ export function queryRawTurnsInRange(
 
       const targetOvIds = resolvedAccCtx.overrideConvIdsByAcc.get(target) || [];
       if (targetOvIds.length > 0) {
-        const srcList =
-          Array.isArray(allowedSources) && allowedSources.length > 0 ? allowedSources : [null];
+        const srcList = uniqSources || [null];
         for (const pv of poolVariants) {
           for (const src of srcList) {
             let effOvIds = targetOvIds;
@@ -1068,44 +1082,55 @@ export function queryRawTurnsInRange(
               );
               if (effOvIds.length === 0) continue;
             }
-            const baseConds = [];
-            const baseParams = [];
-            if (pv) {
-              baseConds.push('t.pool = ?');
-              baseParams.push(pv);
-            }
-            if (src) {
-              baseConds.push('t.source = ?');
-              baseParams.push(src);
-            }
-            if (effOvIds.length <= MAX_INLINE_OVERRIDE_IDS) {
-              baseConds.push(`t.conversation_id IN (${effOvIds.map(() => '?').join(', ')})`);
-              baseParams.push(...effOvIds);
+            const ovChunks = [];
+            if (allowedConvPairs || effOvIds.length <= MAX_INLINE_OVERRIDE_IDS) {
+              for (let i = 0; i < effOvIds.length; i += MAX_INLINE_OVERRIDE_IDS) {
+                ovChunks.push(effOvIds.slice(i, i + MAX_INLINE_OVERRIDE_IDS));
+              }
             } else {
-              baseConds.push(
-                'EXISTS (SELECT 1 FROM conversation_account_overrides _cao WHERE _cao.conversation_id = t.conversation_id AND _cao.account_id = ?)'
-              );
-              baseParams.push(target);
+              ovChunks.push(null);
             }
 
-            pushRows(
-              `SELECT ${colsSql} FROM turns t
-               WHERE ${[...baseConds, 't.completed_at_ms > ?', 't.completed_at_ms <= ?'].join(' AND ')}
-               ORDER BY t.completed_at_ms ASC`,
-              [...baseParams, startExcl, endIncl]
-            );
-            if (hasNull) {
+            for (const ovChunk of ovChunks) {
+              const baseConds = [];
+              const baseParams = [];
+              if (pv) {
+                baseConds.push('t.pool = ?');
+                baseParams.push(pv);
+              }
+              if (src) {
+                baseConds.push('t.source = ?');
+                baseParams.push(src);
+              }
+              if (ovChunk) {
+                baseConds.push(`t.conversation_id IN (${ovChunk.map(() => '?').join(', ')})`);
+                baseParams.push(...ovChunk);
+              } else {
+                baseConds.push(
+                  'EXISTS (SELECT 1 FROM conversation_account_overrides _cao WHERE _cao.conversation_id = t.conversation_id AND _cao.account_id = ?)'
+                );
+                baseParams.push(target);
+              }
+
               pushRows(
                 `SELECT ${colsSql} FROM turns t
-                 WHERE ${[
-                   ...baseConds,
-                   't.completed_at_ms IS NULL',
-                   'COALESCE(t.created_at_ms, 0) > ?',
-                   'COALESCE(t.created_at_ms, 0) <= ?',
-                 ].join(' AND ')}
-                 ORDER BY COALESCE(t.created_at_ms, 0) ASC`,
+                 WHERE ${[...baseConds, 't.completed_at_ms > ?', 't.completed_at_ms <= ?'].join(' AND ')}
+                 ORDER BY t.completed_at_ms ASC`,
                 [...baseParams, startExcl, endIncl]
               );
+              if (hasNull) {
+                pushRows(
+                  `SELECT ${colsSql} FROM turns t
+                   WHERE ${[
+                     ...baseConds,
+                     't.completed_at_ms IS NULL',
+                     'COALESCE(t.created_at_ms, 0) > ?',
+                     'COALESCE(t.created_at_ms, 0) <= ?',
+                   ].join(' AND ')}
+                   ORDER BY COALESCE(t.created_at_ms, 0) ASC`,
+                  [...baseParams, startExcl, endIncl]
+                );
+              }
             }
           }
         }

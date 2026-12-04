@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } f
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import {
   normalizeWorkspaceUri,
   parseGenMetadata,
@@ -41,11 +42,13 @@ export function isValidConversationId(id) {
   return typeof id === 'string' && CONVERSATION_ID_RE.test(id.trim());
 }
 
-export function resolveDataDir() {
+export function resolveDataDir({ create = true } = {}) {
   const dir =
     process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR ||
     join(homedir(), '.gemini', 'antigravity', 'sidecar_data', 'agy-lens', 'lens_panel', 'data');
-  mkdirSync(dir, { recursive: true });
+  if (create) {
+    mkdirSync(dir, { recursive: true });
+  }
   return dir;
 }
 
@@ -74,11 +77,36 @@ export function openTelemetryCacheDb(dataDir, { readOnly = false } = {}) {
   const dbPath = join(dataDir, 'telemetry_cache.db');
   if (readOnly) {
     if (existsSync(dbPath)) {
-      const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 8000 });
+      let db = new DatabaseSync(dbPath, { readOnly: true, timeout: 8000 });
       try {
         db.exec('PRAGMA busy_timeout = 8000;');
       } catch {
         // Ignore PRAGMA errors on strictly read-only snapshots.
+      }
+      try {
+        // Probe read access: a single-file WAL-mode DB inside a read-only directory (0555)
+        // cannot create -shm and fails with SQLITE_READONLY_DIRECTORY (1544).
+        // When NO active -wal file exists (sealed snapshot), safely reopen with immutable=1
+        // so we never create sidecar files and never ignore uncheckpointed WAL data.
+        db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+      } catch (probeErr) {
+        if (!existsSync(dbPath + '-wal')) {
+          try {
+            db.close();
+          } catch {
+            // ignore close error
+          }
+          const immutableUri = `${pathToFileURL(dbPath).href}?immutable=1`;
+          db = new DatabaseSync(immutableUri, { readOnly: true, timeout: 8000 });
+          db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+        } else {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          throw probeErr;
+        }
       }
       readOnlyTelemetryDbs.add(db);
       return { db, dbPath, readOnly: true };
@@ -1618,7 +1646,7 @@ export function getAnalytics(
   } = {}
 ) {
   const nowMs = Date.now();
-  const activeSources = sources.filter((s) => s === 'desktop' || s === 'cli');
+  const activeSources = [...new Set(sources.filter((s) => s === 'desktop' || s === 'cli'))];
   const accFilter = normalizeAccountIdFilter(accountId);
   const indexStats = runIncrementalIndex(cacheDb, { sources: activeSources });
   const rangeObj = resolveTimeRange(range, from, to, nowMs);
@@ -2093,7 +2121,7 @@ export function getDayDetail(
   if (!bounds) {
     return { date: date || '', totals: { turns: 0, totalTokens: 0, costUsd: 0 }, conversations: [], models: [] };
   }
-  const activeSources = sources.filter((s) => s === 'desktop' || s === 'cli');
+  const activeSources = [...new Set(sources.filter((s) => s === 'desktop' || s === 'cli'))];
   const accFilter = normalizeAccountIdFilter(accountId);
   runIncrementalIndex(cacheDb, { sources: activeSources });
 

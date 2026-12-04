@@ -513,7 +513,7 @@ export function createLensRuntime({
   companionOptions = null,
 } = {}) {
   const isStandalone = mode === 'standalone';
-  const resolvedDataDir = dataDir ? resolve(dataDir) : resolveDataDir();
+  const resolvedDataDir = dataDir ? resolve(dataDir) : resolveDataDir({ create: !readOnly });
   if (!readOnly) {
     mkdirSync(resolvedDataDir, { recursive: true });
   }

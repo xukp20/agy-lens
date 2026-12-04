@@ -1251,7 +1251,7 @@ function computeCycleBriefAndSpend(
 
   let segSpend = 0;
   let segCount = 0;
-  if (preferSumSpend || !turnsFn) {
+  if (preferSumSpend) {
     for (let i = 1; i < anchors.length; i++) {
       const a0 = anchors[i - 1];
       const a1 = anchors[i];
@@ -1266,7 +1266,9 @@ function computeCycleBriefAndSpend(
       const a0 = anchors[i - 1];
       const a1 = anchors[i];
       if (a1.captured_at <= a0.captured_at) continue;
-      const spend = sumTurnsSpend(turnsFn(pool, a0.captured_at, a1.captured_at) || [], pricingState);
+      const spend = turnsFn
+        ? sumTurnsSpend(turnsFn(pool, a0.captured_at, a1.captured_at) || [], pricingState)
+        : sumSpend(pool, a0.captured_at, a1.captured_at);
       segSpend += spend;
       if (a0.remaining_pct > a1.remaining_pct) segCount++;
     }
