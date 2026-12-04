@@ -271,6 +271,31 @@ export function clipAccountSpans(
   return out;
 }
 
+export function mergeIdenticalSpans(spans) {
+  if (!Array.isArray(spans) || spans.length <= 1) {
+    return (spans || []).map((sp) => ({
+      sources: [sp.source],
+      loExcl: sp.loExcl,
+      hiIncl: sp.hiIncl,
+      accountId: sp.accountId,
+    }));
+  }
+  const byRange = new Map();
+  const out = [];
+  for (const sp of spans) {
+    const key = `${sp.loExcl}:${sp.hiIncl}`;
+    let entry = byRange.get(key);
+    if (!entry) {
+      entry = { sources: [sp.source], loExcl: sp.loExcl, hiIncl: sp.hiIncl, accountId: sp.accountId };
+      byRange.set(key, entry);
+      out.push(entry);
+    } else if (!entry.sources.includes(sp.source)) {
+      entry.sources.push(sp.source);
+    }
+  }
+  return out;
+}
+
 /**
  * Pure function: resolve a single turn's accountId in memory identically to `buildTurnAccountSql`.
  */
@@ -414,27 +439,48 @@ export function queryAggregatedSpend(
     });
 
     const useCustomTimeBucket = bucketDivisorMs !== 86_400_000;
+    const customBucketDividesDay =
+      useCustomTimeBucket && bucketDivisorMs > 0 && 86_400_000 % bucketDivisorMs === 0;
+    const bucketsPerDay = customBucketDividesDay ? 86_400_000 / bucketDivisorMs : 1;
     const rawRows = [];
 
     const runAggQuery = (tsColExpr, extraWhere, extraParams, extraJoin = '') => {
-      const dayExpr =
-        startExcl >= 0
-          ? `CAST(${tsColExpr} / 86400000 AS INTEGER)`
-          : buildFloorDivSql(tsColExpr, 86_400_000);
-      const timeBucketSelect = useCustomTimeBucket
-        ? `${startExcl >= 0 ? `CAST(${tsColExpr} / ${bucketDivisorMs} AS INTEGER)` : buildFloorDivSql(tsColExpr, bucketDivisorMs)} AS time_bucket, `
-        : '';
-      const groupByCols = useCustomTimeBucket ? '1, 2, 3, 4' : '1, 2, 3';
-      const sql = `
-        SELECT ${timeBucketSelect}${pb.modelKeySql} AS cid,
-               ${dayExpr} AS day_bucket,
-               ${pb.lcExprSql} AS lc_band,
-               ${pb.sumColsSql}
-        FROM turns t
-        ${extraJoin}
-        WHERE ${extraWhere}
-        GROUP BY ${groupByCols}
-      `;
+      let sql;
+      if (customBucketDividesDay) {
+        const tbExpr =
+          startExcl >= 0
+            ? `CAST(${tsColExpr} / ${bucketDivisorMs} AS INTEGER)`
+            : buildFloorDivSql(tsColExpr, bucketDivisorMs);
+        sql = `
+          SELECT ${tbExpr} AS time_bucket,
+                 ${pb.modelKeySql} AS cid,
+                 ${pb.lcExprSql} AS lc_band,
+                 ${pb.sumColsSql}
+          FROM turns t
+          ${extraJoin}
+          WHERE ${extraWhere}
+          GROUP BY 1, 2, 3
+        `;
+      } else {
+        const dayExpr =
+          startExcl >= 0
+            ? `CAST(${tsColExpr} / 86400000 AS INTEGER)`
+            : buildFloorDivSql(tsColExpr, 86_400_000);
+        const timeBucketSelect = useCustomTimeBucket
+          ? `${startExcl >= 0 ? `CAST(${tsColExpr} / ${bucketDivisorMs} AS INTEGER)` : buildFloorDivSql(tsColExpr, bucketDivisorMs)} AS time_bucket, `
+          : '';
+        const groupByCols = useCustomTimeBucket ? '1, 2, 3, 4' : '1, 2, 3';
+        sql = `
+          SELECT ${timeBucketSelect}${pb.modelKeySql} AS cid,
+                 ${dayExpr} AS day_bucket,
+                 ${pb.lcExprSql} AS lc_band,
+                 ${pb.sumColsSql}
+          FROM turns t
+          ${extraJoin}
+          WHERE ${extraWhere}
+          GROUP BY ${groupByCols}
+        `;
+      }
       const rows = getCachedStmt(db, sql).all(...pb.lcParams, ...extraParams);
       for (const r of rows) rawRows.push(r);
     };
@@ -519,46 +565,82 @@ export function queryAggregatedSpend(
         }
       }
     } else if (!useAcc) {
-      // No account filter: direct range scan on turns
-      const sourcesList =
-        Array.isArray(allowedSources) && allowedSources.length > 0 ? allowedSources : [null];
-      for (const pv of poolVariants) {
-        const pc = buildPoolClause(pv);
-        for (const src of sourcesList) {
-          const chunks = buildConvChunksBySource(src);
-          for (const chunk of chunks) {
-            const baseConds = [];
-            const baseParams = [];
-            if (pc) {
-              baseConds.push(pc.clause);
-              baseParams.push(...pc.params);
-            }
-            if (src) {
-              baseConds.push('t.source = ?');
-              baseParams.push(src);
-            }
-            if (chunk) {
-              baseConds.push(`t.conversation_id IN (${chunk.map(() => '?').join(', ')})`);
-              baseParams.push(...chunk);
-            }
+      // No account filter: direct range scan on turns.
+      // When not workspace-filtered, combine allowedSources into ONE IN(...) query so SQLite aggregates
+      // cli+desktop together in a single pass instead of doubling returned buckets.
+      if (!allowedConvPairs && Array.isArray(allowedSources) && allowedSources.length > 0) {
+        const srcPh = allowedSources.map(() => '?').join(', ');
+        for (const pv of poolVariants) {
+          const pc = buildPoolClause(pv);
+          const baseConds = [];
+          const baseParams = [];
+          if (pc) {
+            baseConds.push(pc.clause);
+            baseParams.push(...pc.params);
+          }
+          baseConds.push(`t.source IN (${srcPh})`);
+          baseParams.push(...allowedSources);
 
+          runAggQuery(
+            't.completed_at_ms',
+            [...baseConds, 't.completed_at_ms > ?', 't.completed_at_ms <= ?'].join(' AND '),
+            [...baseParams, startExcl, endIncl]
+          );
+
+          if (hasNull) {
             runAggQuery(
-              't.completed_at_ms',
-              [...baseConds, 't.completed_at_ms > ?', 't.completed_at_ms <= ?'].join(' AND '),
+              'COALESCE(t.created_at_ms, 0)',
+              [
+                ...baseConds,
+                't.completed_at_ms IS NULL',
+                'COALESCE(t.created_at_ms, 0) > ?',
+                'COALESCE(t.created_at_ms, 0) <= ?',
+              ].join(' AND '),
               [...baseParams, startExcl, endIncl]
             );
+          }
+        }
+      } else {
+        const sourcesList =
+          Array.isArray(allowedSources) && allowedSources.length > 0 ? allowedSources : [null];
+        for (const pv of poolVariants) {
+          const pc = buildPoolClause(pv);
+          for (const src of sourcesList) {
+            const chunks = buildConvChunksBySource(src);
+            for (const chunk of chunks) {
+              const baseConds = [];
+              const baseParams = [];
+              if (pc) {
+                baseConds.push(pc.clause);
+                baseParams.push(...pc.params);
+              }
+              if (src) {
+                baseConds.push('t.source = ?');
+                baseParams.push(src);
+              }
+              if (chunk) {
+                baseConds.push(`t.conversation_id IN (${chunk.map(() => '?').join(', ')})`);
+                baseParams.push(...chunk);
+              }
 
-            if (hasNull) {
               runAggQuery(
-                'COALESCE(t.created_at_ms, 0)',
-                [
-                  ...baseConds,
-                  't.completed_at_ms IS NULL',
-                  'COALESCE(t.created_at_ms, 0) > ?',
-                  'COALESCE(t.created_at_ms, 0) <= ?',
-                ].join(' AND '),
+                't.completed_at_ms',
+                [...baseConds, 't.completed_at_ms > ?', 't.completed_at_ms <= ?'].join(' AND '),
                 [...baseParams, startExcl, endIncl]
               );
+
+              if (hasNull) {
+                runAggQuery(
+                  'COALESCE(t.created_at_ms, 0)',
+                  [
+                    ...baseConds,
+                    't.completed_at_ms IS NULL',
+                    'COALESCE(t.created_at_ms, 0) > ?',
+                    'COALESCE(t.created_at_ms, 0) <= ?',
+                  ].join(' AND '),
+                  [...baseParams, startExcl, endIncl]
+                );
+              }
             }
           }
         }
@@ -576,23 +658,25 @@ export function queryAggregatedSpend(
         ? 'NOT EXISTS (SELECT 1 FROM conversation_account_overrides _cao WHERE _cao.conversation_id = t.conversation_id)'
         : null;
 
-      // Set A: interval-attributed turns not overridden
-      for (const pv of poolVariants) {
-        const pc = buildPoolClause(pv);
-        for (const sp of spans) {
-          const chunks = buildConvChunksBySource(sp.source);
-          for (const chunk of chunks) {
+      // Set A: interval-attributed turns not overridden.
+      // When not workspace-filtered, merge identical (loExcl, hiIncl) spans across cli/desktop into one index pass!
+      if (!allowedConvPairs) {
+        const mergedSpans = mergeIdenticalSpans(spans);
+        for (const pv of poolVariants) {
+          const pc = buildPoolClause(pv);
+          for (const sp of mergedSpans) {
             const baseConds = [];
             const baseParams = [];
             if (pc) {
               baseConds.push(pc.clause);
               baseParams.push(...pc.params);
             }
-            baseConds.push('t.source = ?');
-            baseParams.push(sp.source);
-            if (chunk) {
-              baseConds.push(`t.conversation_id IN (${chunk.map(() => '?').join(', ')})`);
-              baseParams.push(...chunk);
+            if (sp.sources.length === 1) {
+              baseConds.push('t.source = ?');
+              baseParams.push(sp.sources[0]);
+            } else {
+              baseConds.push(`t.source IN (${sp.sources.map(() => '?').join(', ')})`);
+              baseParams.push(...sp.sources);
             }
             if (excludeOvSql) baseConds.push(excludeOvSql);
 
@@ -613,6 +697,47 @@ export function queryAggregatedSpend(
                 ].join(' AND '),
                 [...baseParams, sp.loExcl, sp.hiIncl]
               );
+            }
+          }
+        }
+      } else {
+        for (const pv of poolVariants) {
+          const pc = buildPoolClause(pv);
+          for (const sp of spans) {
+            const chunks = buildConvChunksBySource(sp.source);
+            for (const chunk of chunks) {
+              const baseConds = [];
+              const baseParams = [];
+              if (pc) {
+                baseConds.push(pc.clause);
+                baseParams.push(...pc.params);
+              }
+              baseConds.push('t.source = ?');
+              baseParams.push(sp.source);
+              if (chunk) {
+                baseConds.push(`t.conversation_id IN (${chunk.map(() => '?').join(', ')})`);
+                baseParams.push(...chunk);
+              }
+              if (excludeOvSql) baseConds.push(excludeOvSql);
+
+              runAggQuery(
+                't.completed_at_ms',
+                [...baseConds, 't.completed_at_ms > ?', 't.completed_at_ms <= ?'].join(' AND '),
+                [...baseParams, sp.loExcl, sp.hiIncl]
+              );
+
+              if (hasNull) {
+                runAggQuery(
+                  'COALESCE(t.created_at_ms, 0)',
+                  [
+                    ...baseConds,
+                    't.completed_at_ms IS NULL',
+                    'COALESCE(t.created_at_ms, 0) > ?',
+                    'COALESCE(t.created_at_ms, 0) <= ?',
+                  ].join(' AND '),
+                  [...baseParams, sp.loExcl, sp.hiIncl]
+                );
+              }
             }
           }
         }
@@ -682,6 +807,9 @@ export function queryAggregatedSpend(
     let turnsCount = 0;
     const buckets = [];
     for (const r of rawRows) {
+      if (customBucketDividesDay && r.day_bucket === undefined) {
+        r.day_bucket = Math.floor(Number(r.time_bucket) / bucketsPerDay);
+      }
       const cnt = Number(r.cnt || 0);
       turnsCount += cnt;
       const evalRes = evaluatePricingBucketRow(r, pricingState, pb.thresholdsByModel);
@@ -695,11 +823,9 @@ export function queryAggregatedSpend(
         }
       }
       if (useCustomTimeBucket || includeRawTokens) {
-        buckets.push({
-          ...r,
-          costUsd: evalRes.unpriced ? 0 : evalRes.costUsd,
-          unpriced: evalRes.unpriced,
-        });
+        r.costUsd = evalRes.unpriced ? 0 : evalRes.costUsd;
+        r.unpriced = evalRes.unpriced;
+        buckets.push(r);
       }
     }
 

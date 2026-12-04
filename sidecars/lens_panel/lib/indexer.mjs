@@ -25,6 +25,13 @@ import {
   normalizeAccountIdFilter,
   resolveConversationAccount,
 } from './accounts.mjs';
+import {
+  loadAccountQueryContext,
+  loadCanonicalIndexedFilesMap,
+  queryAggregatedSpend,
+  queryRawTurnsInRange,
+  withReadSnapshot,
+} from './turn_query.mjs';
 
 const MAX_GEN_METADATA_BYTES = 2097152; // 2 MB cap
 const UUID_DB_RE = /^([0-9a-f-]{8,})\.db$/i;
@@ -1545,39 +1552,52 @@ function buildCalendarCacheKey(cacheDb, pricingState, { sources, workspace, acco
   return JSON.stringify([sources, workspace, accountId, localDateKey(nowMs), tzOff, dbPart, pricingFp]);
 }
 
+function buildWorkspaceConvPairs(canonicalFilesMap, workspace, sources) {
+  if (!workspace) return null;
+  const srcSet = new Set(sources || []);
+  const pairs = new Set();
+  for (const [key, info] of canonicalFilesMap.entries()) {
+    if (srcSet.size > 0 && !srcSet.has(info.source)) continue;
+    if (info.workspace === workspace) {
+      pairs.add(key);
+    }
+  }
+  return pairs;
+}
+
 function queryTurnsWithWorkspace(
   cacheDb,
   { sources, fromMs, toMs, workspace = '', accountId = 'all' }
 ) {
   if (!sources || sources.length === 0) return [];
-  const placeholders = sources.map(() => '?').join(',');
-  const accFilter = normalizeAccountIdFilter(accountId);
-  const hasAcc = hasAccountSchema(cacheDb);
-  const useAcc = accFilter !== 'all' && hasAcc;
-  const accSql = hasAcc ? buildTurnAccountSql('t') : null;
-  const tsExpr = hasAcc ? accSql.tsExprSql : 'COALESCE(t.completed_at_ms, t.created_at_ms, 0)';
-  let sql = `
-    SELECT t.*, COALESCE(f.workspace, '') AS workspace, COALESCE(f.title, '') AS title,
-           ${hasAcc ? `(${accSql.exprSql})` : "'default'"} AS resolved_acc
-    FROM turns t
-    LEFT JOIN ${CANONICAL_INDEXED_FILES_SQL} f ON f.conversation_id = t.conversation_id AND f.source = t.source
-    ${hasAcc ? accSql.joinSql : ''}
-    WHERE t.source IN (${placeholders})
-      AND ${tsExpr} > 0
-      AND ${tsExpr} >= ?
-      AND ${tsExpr} <= ?
-  `;
-  const params = [...sources, fromMs, toMs];
-  if (workspace) {
-    sql += ' AND f.workspace = ?';
-    params.push(workspace);
-  }
-  if (useAcc) {
-    sql += ` AND (${accSql.exprSql}) = ?`;
-    params.push(accFilter);
-  }
-  sql += ' ORDER BY t.completed_at_ms ASC';
-  return cacheDb.prepare(sql).all(...params);
+  const startExcl = Math.max(0, Math.ceil(Number(fromMs) || 0) - 1);
+  const endIncl = Math.floor(Number(toMs));
+  if (endIncl <= startExcl) return [];
+
+  return withReadSnapshot(cacheDb, () => {
+    const canonicalFilesMap = loadCanonicalIndexedFilesMap(cacheDb);
+    const allowedConvPairs = buildWorkspaceConvPairs(canonicalFilesMap, workspace, sources);
+    if (allowedConvPairs && allowedConvPairs.size === 0) return [];
+
+    const accCtx = loadAccountQueryContext(cacheDb);
+    const rows = queryRawTurnsInRange(cacheDb, {
+      accCtx,
+      accountId,
+      startExcl,
+      endIncl,
+      allowedSources: sources,
+      includeNullCompleted: true,
+      selectColsAliased: 't.*',
+      enrichAccount: true,
+      allowedConvPairs,
+    });
+    for (const r of rows) {
+      const f = canonicalFilesMap.get(`${r.source || ''}:${r.conversation_id || ''}`);
+      r.workspace = f?.workspace || '';
+      r.title = f?.title || '';
+    }
+    return rows;
+  });
 }
 
 /**
@@ -1875,34 +1895,114 @@ export function getAnalytics(
     if (cachedCal) {
       calendarTrends = cachedCal;
     } else {
-      const calTurns = queryTurnsWithWorkspace(cacheDb, {
-        sources: activeSources,
-        fromMs: 0,
-        toMs: nowMs,
-        workspace,
-        accountId: accFilter,
-      });
       const dayMap = new Map();
       const hourDayMatrix = Array.from({ length: 7 }, () => Array(24).fill(0));
+      const CAL_BUCKET_MS = 900_000; // 15-min UTC bucket (exact for all standard/fractional-hour TZ)
 
-      for (const t of calTurns) {
-        if (!t.completed_at_ms) continue;
-        const cost = calculateTurnCost(t, pricingState);
-        const dk = localDateKey(t.completed_at_ms);
-        let d = dayMap.get(dk);
-        if (!d) {
-          d = { date: dk, turns: 0, totalTokens: 0, costUsd: 0, cacheRead: 0, uncachedIn: 0, cacheCreate: 0 };
-          dayMap.set(dk, d);
-        }
-        d.turns++;
-        d.totalTokens += t.uncached_in + t.cache_read + t.cache_create + t.total_out;
-        d.costUsd += cost.costUsd;
-        d.cacheRead += t.cache_read;
-        d.uncachedIn += t.uncached_in;
-        d.cacheCreate += t.cache_create;
+      if (activeSources.length > 0 && nowMs > 0) {
+        withReadSnapshot(cacheDb, () => {
+          let allowedConvPairs = null;
+          if (workspace) {
+            const canonicalFilesMap = loadCanonicalIndexedFilesMap(cacheDb);
+            allowedConvPairs = buildWorkspaceConvPairs(canonicalFilesMap, workspace, activeSources);
+            if (allowedConvPairs.size === 0) return;
+          }
+          const accCtx = loadAccountQueryContext(cacheDb);
+          const agg = queryAggregatedSpend(cacheDb, pricingState, {
+            accCtx,
+            accountId: accFilter,
+            startExcl: 0,
+            endIncl: Math.floor(nowMs),
+            allowedSources: activeSources,
+            includeNullCompleted: false,
+            includeRawTokens: true,
+            bucketDivisorMs: CAL_BUCKET_MS,
+            allowedConvPairs,
+          });
 
-        const dt = new Date(t.completed_at_ms);
-        hourDayMatrix[dt.getDay()][dt.getHours()] += cost.costUsd;
+          const bucketSlotCache = new Map();
+          const splitBuckets = new Set();
+
+          for (const b of agg.buckets) {
+            const tb = Number(b.time_bucket);
+            if (!Number.isFinite(tb)) continue;
+            let slot = bucketSlotCache.get(tb);
+            if (slot === undefined) {
+              const bStart = Math.max(1, tb * CAL_BUCKET_MS);
+              const bEnd = Math.min(Math.floor(nowMs), tb * CAL_BUCKET_MS + (CAL_BUCKET_MS - 1));
+              const dtStart = new Date(bStart);
+              const dtEnd = new Date(bEnd);
+              const dkStart = localDateKey(bStart);
+              const dkEnd = localDateKey(bEnd);
+              if (
+                dkStart === dkEnd &&
+                dtStart.getDay() === dtEnd.getDay() &&
+                dtStart.getHours() === dtEnd.getHours()
+              ) {
+                slot = { dk: dkStart, dow: dtStart.getDay(), hr: dtStart.getHours() };
+              } else {
+                // Rare mid-15-min historical timezone/DST transition: fall back to exact row-level loop for this single bucket.
+                slot = null;
+                splitBuckets.add(tb);
+              }
+              bucketSlotCache.set(tb, slot);
+            }
+            if (!slot) continue;
+
+            const cnt = Number(b.cnt || 0);
+            if (cnt <= 0) continue;
+            const rawUi = Number(b.raw_ui || 0);
+            const rawCr = Number(b.raw_cr || 0);
+            const rawCc = Number(b.raw_cc || 0);
+            const rawTotOut = Number(b.raw_tot_out || 0);
+            const costUsd = Number(b.costUsd || 0);
+
+            let d = dayMap.get(slot.dk);
+            if (!d) {
+              d = { date: slot.dk, turns: 0, totalTokens: 0, costUsd: 0, cacheRead: 0, uncachedIn: 0, cacheCreate: 0 };
+              dayMap.set(slot.dk, d);
+            }
+            d.turns += cnt;
+            d.totalTokens += rawUi + rawCr + rawCc + rawTotOut;
+            d.costUsd += costUsd;
+            d.cacheRead += rawCr;
+            d.uncachedIn += rawUi;
+            d.cacheCreate += rawCc;
+            hourDayMatrix[slot.dow][slot.hr] += costUsd;
+          }
+
+          for (const tb of splitBuckets) {
+            const bStart = Math.max(1, tb * CAL_BUCKET_MS);
+            const bEnd = Math.min(Math.floor(nowMs), tb * CAL_BUCKET_MS + (CAL_BUCKET_MS - 1));
+            const rawTurns = queryRawTurnsInRange(cacheDb, {
+              accCtx,
+              accountId: accFilter,
+              startExcl: Math.max(0, bStart - 1),
+              endIncl: bEnd,
+              allowedSources: activeSources,
+              includeNullCompleted: false,
+              allowedConvPairs,
+            });
+            for (const t of rawTurns) {
+              if (!t.completed_at_ms) continue;
+              const cost = calculateTurnCost(t, pricingState);
+              const dk = localDateKey(t.completed_at_ms);
+              let d = dayMap.get(dk);
+              if (!d) {
+                d = { date: dk, turns: 0, totalTokens: 0, costUsd: 0, cacheRead: 0, uncachedIn: 0, cacheCreate: 0 };
+                dayMap.set(dk, d);
+              }
+              d.turns++;
+              d.totalTokens += t.uncached_in + t.cache_read + t.cache_create + t.total_out;
+              d.costUsd += cost.costUsd;
+              d.cacheRead += t.cache_read;
+              d.uncachedIn += t.uncached_in;
+              d.cacheCreate += t.cache_create;
+              const dt = new Date(t.completed_at_ms);
+              hourDayMatrix[dt.getDay()][dt.getHours()] += cost.costUsd;
+            }
+          }
+        });
       }
 
       const days = [...dayMap.values()]

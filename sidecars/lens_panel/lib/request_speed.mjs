@@ -16,6 +16,18 @@ import {
   buildGapBucketSpec,
   classifyGapBucket,
 } from './cache_observatory.mjs';
+import {
+  MAX_INLINE_PAGINATION_SPANS,
+  clipAccountSpans,
+  dbHasNullCompletedAtTurns,
+  getCachedStmt,
+  getTurnsTableMeta,
+  loadAccountQueryContext,
+  loadCanonicalIndexedFilesMap,
+  queryRawTurnsInRange,
+  resolveTurnAccountInMemory,
+  withReadSnapshot,
+} from './turn_query.mjs';
 
 export const MIN_TPS_DURATION_MS = 50; // Guard against 1-chunk <50ms gen_ms outliers blowing up per-turn TPS
 export const SLOW_TTFT_THRESHOLD_MS = 15_000;
@@ -456,7 +468,9 @@ export function queryRequestsPage(
   const safePageSize = Math.max(10, Math.min(100, Math.round(Number(pageSize) || 20)));
   const safePage = Math.max(1, Math.round(Number(page) || 1));
 
-  if (effectiveSources.length === 0) {
+  const startExcl = Math.max(0, Math.ceil(Number(fromMs) || 0) - 1);
+  const endIncl = Math.floor(Number(toMs));
+  if (effectiveSources.length === 0 || endIncl <= startExcl) {
     return {
       total: 0,
       page: 1,
@@ -467,121 +481,213 @@ export function queryRequestsPage(
     };
   }
 
-  const placeholders = effectiveSources.map(() => '?').join(',');
-  const accFilter = normalizeAccountIdFilter(accountId);
-  const hasAcc = hasAccountSchema(cacheDb);
-  const accSql = hasAcc ? buildTurnAccountSql('t') : null;
-  const tsExpr = hasAcc ? accSql.tsExprSql : 'COALESCE(t.completed_at_ms, t.created_at_ms, 0)';
+  return withReadSnapshot(cacheDb, () => {
+    const placeholders = effectiveSources.map(() => '?').join(',');
+    const accFilter = normalizeAccountIdFilter(accountId);
+    const accCtx = loadAccountQueryContext(cacheDb);
+    const useAcc = accCtx.hasAcc && accFilter !== 'all';
+    const tableMeta = getTurnsTableMeta(cacheDb);
+    const hasNull = tableMeta.hasCreatedAt && dbHasNullCompletedAtTurns(cacheDb);
+    const tsSortExpr = hasNull ? 'COALESCE(t.completed_at_ms, t.created_at_ms, 0)' : 't.completed_at_ms';
 
-  const baseWhere = `
-    WHERE t.source IN (${placeholders})
-      AND ${tsExpr} > 0
-      AND ${tsExpr} >= ?
-      AND ${tsExpr} <= ?
-      ${hasAcc && accFilter !== 'all' ? `AND (${accSql.exprSql}) = ?` : ''}
-  `;
-  const baseParams = [...effectiveSources, fromMs, toMs];
-  if (hasAcc && accFilter !== 'all') baseParams.push(accFilter);
+    const modelFilter = typeof model === 'string' && model.trim() && model !== 'all' ? model.trim() : null;
+    const flagFilter = flag === 'cold' || flag === 'slow' ? flag : 'all';
+    const sortKey = ['time', 'cost', 'ttft', 'tps', 'e2eTps', 'tokens'].includes(sort) ? sort : 'time';
+    const sortDir = dir === 'asc' ? 'ASC' : 'DESC';
 
-  const modelFilter = typeof model === 'string' && model.trim() && model !== 'all' ? model.trim() : null;
-  const flagFilter = flag === 'cold' || flag === 'slow' ? flag : 'all';
-  const sortKey = ['time', 'cost', 'ttft', 'tps', 'e2eTps', 'tokens'].includes(sort) ? sort : 'time';
-  const sortDir = dir === 'asc' ? 'ASC' : 'DESC';
+    const buildTimeRangeCond = (loExcl, hiIncl) => {
+      if (!hasNull) {
+        return { sql: '(t.completed_at_ms > ? AND t.completed_at_ms <= ?)', params: [loExcl, hiIncl] };
+      }
+      return {
+        sql: '((t.completed_at_ms > ? AND t.completed_at_ms <= ?) OR (t.completed_at_ms IS NULL AND COALESCE(t.created_at_ms, 0) > ? AND COALESCE(t.created_at_ms, 0) <= ?))',
+        params: [loExcl, hiIncl, loExcl, hiIncl],
+      };
+    };
 
-  // Fast SQL-paginated path for SQL-sortable keys (`time`, `ttft`, `tokens`):
-  // avoids formatting/costing all N rows on every page navigation!
-  if (sortKey === 'time' || sortKey === 'ttft' || sortKey === 'tokens') {
-    const modelRows = cacheDb
-      .prepare(
+    const enrichRows = (rows) => {
+      if (!rows || rows.length === 0) return rows;
+      const canonicalFilesMap = loadCanonicalIndexedFilesMap(cacheDb);
+      for (const r of rows) {
+        const f = canonicalFilesMap.get(`${r.source || ''}:${r.conversation_id || ''}`);
+        r.workspace = f?.workspace || '';
+        r.title = f?.title || '';
+        if (r.resolved_acc === undefined) {
+          r.resolved_acc = useAcc ? accFilter : resolveTurnAccountInMemory(r, accCtx);
+        }
+      }
+      return rows;
+    };
+
+    // Fast SQL-paginated path for SQL-sortable keys (`time`, `ttft`, `tokens`):
+    // avoids formatting/costing all N rows on every page navigation!
+    if (sortKey === 'time' || sortKey === 'ttft' || sortKey === 'tokens') {
+      let joinSql = '';
+      let baseWhereSql = '';
+      let baseParams = [];
+
+      if (!useAcc) {
+        const tc = buildTimeRangeCond(startExcl, endIncl);
+        baseWhereSql = `WHERE t.source IN (${placeholders}) AND ${tc.sql}`;
+        baseParams = [...effectiveSources, ...tc.params];
+      } else {
+        const spans = clipAccountSpans(accCtx, accFilter, startExcl, endIncl, effectiveSources);
+        const targetOvIds = accCtx.overrideConvIdsByAcc.get(accFilter) || [];
+        if (accFilter === 'unattributed' || spans.length > MAX_INLINE_PAGINATION_SPANS) {
+          const accSql = buildTurnAccountSql('t');
+          joinSql = accSql.joinSql;
+          const tc = buildTimeRangeCond(startExcl, endIncl);
+          baseWhereSql = `WHERE t.source IN (${placeholders}) AND ${tc.sql} AND (${accSql.exprSql}) = ?`;
+          baseParams = [...effectiveSources, ...tc.params, accFilter];
+        } else if (spans.length === 0 && targetOvIds.length === 0) {
+          return {
+            total: 0,
+            page: 1,
+            pageSize: safePageSize,
+            totalPages: 1,
+            availableModels: [],
+            items: [],
+          };
+        } else {
+          const orBranches = [];
+          const params = [];
+          if (spans.length > 0) {
+            const spanConds = [];
+            const spanParams = [];
+            for (const sp of spans) {
+              const tc = buildTimeRangeCond(sp.loExcl, sp.hiIncl);
+              spanConds.push(`(t.source = ? AND ${tc.sql})`);
+              spanParams.push(sp.source, ...tc.params);
+            }
+            const spanUnion = `(${spanConds.join(' OR ')})`;
+            if (accCtx.hasOverrides) {
+              orBranches.push(
+                `(${spanUnion} AND NOT EXISTS (SELECT 1 FROM conversation_account_overrides _cao WHERE _cao.conversation_id = t.conversation_id))`
+              );
+            } else {
+              orBranches.push(spanUnion);
+            }
+            params.push(...spanParams);
+          }
+          if (targetOvIds.length > 0) {
+            const tc = buildTimeRangeCond(startExcl, endIncl);
+            if (targetOvIds.length <= 200) {
+              const ph = targetOvIds.map(() => '?').join(', ');
+              orBranches.push(
+                `(t.source IN (${placeholders}) AND ${tc.sql} AND t.conversation_id IN (${ph}))`
+              );
+              params.push(...effectiveSources, ...tc.params, ...targetOvIds);
+            } else {
+              orBranches.push(
+                `(t.source IN (${placeholders}) AND ${tc.sql} AND EXISTS (SELECT 1 FROM conversation_account_overrides _cao WHERE _cao.conversation_id = t.conversation_id AND _cao.account_id = ?))`
+              );
+              params.push(...effectiveSources, ...tc.params, accFilter);
+            }
+          }
+          baseWhereSql = `WHERE (${orBranches.join(' OR ')})`;
+          baseParams = params;
+        }
+      }
+
+      const modelRows = getCachedStmt(
+        cacheDb,
         `SELECT COALESCE(NULLIF(t.canonical_model_id, ''), NULLIF(t.raw_model_id, ''), 'unknown') AS cid,
                 MAX(COALESCE(NULLIF(t.display_name, ''), NULLIF(t.canonical_model_id, ''), 'unknown')) AS dname,
                 COUNT(*) AS cnt
          FROM turns t
-         ${hasAcc ? accSql.joinSql : ''}
-         ${baseWhere}
+         ${joinSql}
+         ${baseWhereSql}
          GROUP BY cid
          ORDER BY cnt DESC, cid ASC`
-      )
-      .all(...baseParams);
-    const availableModels = modelRows.map((r) => ({
-      canonicalId: r.cid,
-      displayName: r.dname || r.cid,
-      count: Number(r.cnt || 0),
-    }));
+      ).all(...baseParams);
+      const availableModels = modelRows.map((r) => ({
+        canonicalId: r.cid,
+        displayName: r.dname || r.cid,
+        count: Number(r.cnt || 0),
+      }));
 
-    const extraConds = [];
-    const extraParams = [];
-    if (modelFilter) {
-      extraConds.push("COALESCE(NULLIF(t.canonical_model_id, ''), NULLIF(t.raw_model_id, ''), 'unknown') = ?");
-      extraParams.push(modelFilter);
-    }
-    if (flagFilter === 'cold') {
-      extraConds.push('t.cache_read = 0 AND (t.uncached_in + t.cache_read + t.cache_create) > 0');
-    } else if (flagFilter === 'slow') {
-      extraConds.push(`t.ttft_ms IS NOT NULL AND t.ttft_ms >= ${SLOW_TTFT_THRESHOLD_MS}`);
-    }
-    const fullWhere = extraConds.length ? `${baseWhere} AND ${extraConds.join(' AND ')}` : baseWhere;
-    const fullParams = [...baseParams, ...extraParams];
+      const extraConds = [];
+      const extraParams = [];
+      if (modelFilter) {
+        extraConds.push("COALESCE(NULLIF(t.canonical_model_id, ''), NULLIF(t.raw_model_id, ''), 'unknown') = ?");
+        extraParams.push(modelFilter);
+      }
+      if (flagFilter === 'cold') {
+        extraConds.push('t.cache_read = 0 AND (t.uncached_in + t.cache_read + t.cache_create) > 0');
+      } else if (flagFilter === 'slow') {
+        extraConds.push(`t.ttft_ms IS NOT NULL AND t.ttft_ms >= ${SLOW_TTFT_THRESHOLD_MS}`);
+      }
+      const fullWhere = extraConds.length ? `${baseWhereSql} AND ${extraConds.join(' AND ')}` : baseWhereSql;
+      const fullParams = [...baseParams, ...extraParams];
 
-    const total = Number(
-      cacheDb
-        .prepare(
-          `SELECT COUNT(*) AS cnt
-           FROM turns t
-           ${hasAcc ? accSql.joinSql : ''}
-           ${fullWhere}`
-        )
-        .get(...fullParams)?.cnt || 0
+      const total =
+        extraConds.length === 0
+          ? availableModels.reduce((sum, m) => sum + m.count, 0)
+          : Number(
+              getCachedStmt(
+                cacheDb,
+                `SELECT COUNT(*) AS cnt
+                 FROM turns t
+                 ${joinSql}
+                 ${fullWhere}`
+              ).get(...fullParams)?.cnt || 0
+            );
+      const totalPages = Math.max(1, Math.ceil(total / safePageSize));
+      const clampedPage = Math.min(safePage, totalPages);
+      const offset = (clampedPage - 1) * safePageSize;
+
+      const orderExpr =
+        sortKey === 'ttft'
+          ? `COALESCE(t.ttft_ms, -1) ${sortDir}, ${tsSortExpr} DESC, t.step_idx DESC`
+          : sortKey === 'tokens'
+            ? `(t.uncached_in + t.cache_read + t.cache_create + t.total_out) ${sortDir}, ${tsSortExpr} DESC, t.step_idx DESC`
+            : `${tsSortExpr} ${sortDir}, t.step_idx ${sortDir}`;
+
+      const pageRows =
+        total === 0
+          ? []
+          : enrichRows(
+              getCachedStmt(
+                cacheDb,
+                `SELECT t.*
+                 FROM turns t
+                 ${joinSql}
+                 ${fullWhere}
+                 ORDER BY ${orderExpr}
+                 LIMIT ? OFFSET ?`
+              ).all(...fullParams, safePageSize, offset)
+            );
+
+      return {
+        total,
+        page: clampedPage,
+        pageSize: safePageSize,
+        totalPages,
+        availableModels,
+        items: pageRows.map((r) => formatRequestRow(r, pricingState)),
+      };
+    }
+
+    // Computed-metric sort path (`cost`, `tps`, `e2eTps`)
+    const rawRows = enrichRows(
+      queryRawTurnsInRange(cacheDb, {
+        accCtx,
+        accountId: accFilter,
+        startExcl,
+        endIncl,
+        allowedSources: effectiveSources,
+        includeNullCompleted: true,
+        hasNullCompleted: hasNull,
+        selectColsAliased: 't.*',
+        enrichAccount: true,
+      })
     );
-    const totalPages = Math.max(1, Math.ceil(total / safePageSize));
-    const clampedPage = Math.min(safePage, totalPages);
-    const offset = (clampedPage - 1) * safePageSize;
-
-    const orderExpr =
-      sortKey === 'ttft'
-        ? `COALESCE(t.ttft_ms, -1) ${sortDir}, ${tsExpr} DESC, t.step_idx DESC`
-        : sortKey === 'tokens'
-          ? `(t.uncached_in + t.cache_read + t.cache_create + t.total_out) ${sortDir}, ${tsExpr} DESC, t.step_idx DESC`
-          : `${tsExpr} ${sortDir}, t.step_idx ${sortDir}`;
-
-    const pageRows = cacheDb
-      .prepare(
-        `SELECT t.*,
-                COALESCE(f.workspace, '') AS workspace,
-                COALESCE(f.title, '') AS title,
-                ${hasAcc ? `(${accSql.exprSql})` : "'default'"} AS resolved_acc
-         FROM turns t
-         LEFT JOIN ${CANONICAL_INDEXED_FILES_SQL} f ON f.conversation_id = t.conversation_id AND f.source = t.source
-         ${hasAcc ? accSql.joinSql : ''}
-         ${fullWhere}
-         ORDER BY ${orderExpr}
-         LIMIT ? OFFSET ?`
-      )
-      .all(...fullParams, safePageSize, offset);
-
-    return {
-      total,
-      page: clampedPage,
-      pageSize: safePageSize,
-      totalPages,
-      availableModels,
-      items: pageRows.map((r) => formatRequestRow(r, pricingState)),
-    };
-  }
-
-  // Computed-metric sort path (`cost`, `tps`, `e2eTps`)
-  const sql = `
-    SELECT t.*,
-           COALESCE(f.workspace, '') AS workspace,
-           COALESCE(f.title, '') AS title,
-           ${hasAcc ? `(${accSql.exprSql})` : "'default'"} AS resolved_acc
-    FROM turns t
-    LEFT JOIN ${CANONICAL_INDEXED_FILES_SQL} f ON f.conversation_id = t.conversation_id AND f.source = t.source
-    ${hasAcc ? accSql.joinSql : ''}
-    ${baseWhere}
-    ORDER BY ${tsExpr} DESC, t.step_idx DESC
-  `;
-  const rawRows = cacheDb.prepare(sql).all(...baseParams);
+    rawRows.sort((a, b) => {
+      const ta = Number(a.completed_at_ms ?? a.created_at_ms ?? 0);
+      const tb = Number(b.completed_at_ms ?? b.created_at_ms ?? 0);
+      if (tb !== ta) return tb - ta;
+      return Number(b.step_idx || 0) - Number(a.step_idx || 0);
+    });
 
   const modelCounts = new Map();
   for (const r of rawRows) {
@@ -631,14 +737,15 @@ export function queryRequestsPage(
   const offset = (clampedPage - 1) * safePageSize;
   const items = rows.slice(offset, offset + safePageSize);
 
-  return {
-    total,
-    page: clampedPage,
-    pageSize: safePageSize,
-    totalPages,
-    availableModels,
-    items,
-  };
+    return {
+      total,
+      page: clampedPage,
+      pageSize: safePageSize,
+      totalPages,
+      availableModels,
+      items,
+    };
+  });
 }
 
 /**
