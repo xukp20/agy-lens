@@ -26,6 +26,15 @@ import {
   loadQuotaEstimationSettings,
   sanitizeQuotaEstimationSettings,
 } from './quota_hierarchy.mjs';
+import {
+  dbHasLegacyArgonPool,
+  dbHasNullCompletedAtTurns as tqHasNullCompletedAtTurns,
+  findFirstTurnTimestampAfter,
+  loadAccountQueryContext,
+  queryAggregatedSpend,
+  queryRawTurnsInRange,
+  withReadSnapshot,
+} from './turn_query.mjs';
 
 export const VALID_POOLS = ['gemini', '3p'];
 export const VALID_WINDOWS = ['5h', '7d'];
@@ -1138,6 +1147,86 @@ function formatAnchor(row, effectiveResetAt = null) {
   };
 }
 
+function createScopedQuotaQueryFns(cacheDb, pricingState, accountId, sharedCtx = null) {
+  if (!cacheDb) return null;
+  const accCtx = sharedCtx?.accCtx || loadAccountQueryContext(cacheDb);
+  const accFilter = normalizeAccountIdFilter(accountId);
+  const includeNullCompleted = Boolean(accCtx.hasAcc && accFilter !== 'all');
+  const hasNullCompleted =
+    sharedCtx?.hasNullCompleted !== undefined
+      ? sharedCtx.hasNullCompleted
+      : includeNullCompleted
+        ? tqHasNullCompletedAtTurns(cacheDb)
+        : false;
+  const hasLegacyArgon =
+    sharedCtx?.hasLegacyArgon !== undefined
+      ? sharedCtx.hasLegacyArgon
+      : dbHasLegacyArgonPool(cacheDb);
+
+  return {
+    sumSpendSql(pool, startExclusiveMs, endInclusiveMs, modelSpendMap = null) {
+      if (endInclusiveMs <= startExclusiveMs) return 0;
+      const res = queryAggregatedSpend(cacheDb, pricingState, {
+        accCtx,
+        pool,
+        accountId: accFilter,
+        startExcl: startExclusiveMs,
+        endIncl: endInclusiveMs,
+        includeNullCompleted,
+        hasNullCompleted,
+        hasLegacyArgon,
+        modelSpendMap,
+      });
+      return res.spendUsd;
+    },
+    firstTurnAfter(pool, startExclusiveMs, endInclusiveMs) {
+      if (endInclusiveMs <= startExclusiveMs) return null;
+      return findFirstTurnTimestampAfter(cacheDb, {
+        accCtx,
+        pool,
+        accountId: accFilter,
+        startExcl: startExclusiveMs,
+        endIncl: endInclusiveMs,
+        hasLegacyArgon,
+      });
+    },
+    getRawTurns(pool, startExclusiveMs, endInclusiveMs) {
+      if (endInclusiveMs <= startExclusiveMs) return [];
+      return queryRawTurnsInRange(cacheDb, {
+        accCtx,
+        pool,
+        accountId: accFilter,
+        startExcl: startExclusiveMs,
+        endIncl: endInclusiveMs,
+        includeNullCompleted,
+        hasNullCompleted,
+        hasLegacyArgon,
+      });
+    },
+  };
+}
+
+function sliceSortedTurnsRange(turns, tsArr, startExclusiveMs, endInclusiveMs) {
+  if (!turns || turns.length === 0 || endInclusiveMs <= startExclusiveMs) return [];
+  const n = tsArr.length;
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (tsArr[mid] <= startExclusiveMs) lo = mid + 1;
+    else hi = mid;
+  }
+  const startIdx = lo;
+  if (startIdx >= n || tsArr[startIdx] > endInclusiveMs) return [];
+  hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (tsArr[mid] <= endInclusiveMs) lo = mid + 1;
+    else hi = mid;
+  }
+  return turns.slice(startIdx, lo);
+}
+
 function computeCycleBriefAndSpend(
   cycleDesc,
   pool,
@@ -1145,7 +1234,8 @@ function computeCycleBriefAndSpend(
   turnsFn,
   sumSpend,
   nowMs,
-  nextCycleBoundaryMs = null
+  nextCycleBoundaryMs = null,
+  { preferSumSpend = false } = {}
 ) {
   const anchors = cycleDesc.anchors;
   const firstRow = anchors[0];
@@ -1161,31 +1251,42 @@ function computeCycleBriefAndSpend(
 
   let segSpend = 0;
   let segCount = 0;
-  for (let i = 1; i < anchors.length; i++) {
-    const a0 = anchors[i - 1];
-    const a1 = anchors[i];
-    if (a1.captured_at <= a0.captured_at) continue;
-    const spend = turnsFn
-      ? sumTurnsSpend(turnsFn(pool, a0.captured_at, a1.captured_at) || [], pricingState)
-      : sumSpend(pool, a0.captured_at, a1.captured_at);
-    segSpend += spend;
-    if (a0.remaining_pct > a1.remaining_pct) segCount++;
+  if (preferSumSpend || !turnsFn) {
+    for (let i = 1; i < anchors.length; i++) {
+      const a0 = anchors[i - 1];
+      const a1 = anchors[i];
+      if (a1.captured_at <= a0.captured_at) continue;
+      if (a0.remaining_pct > a1.remaining_pct) segCount++;
+    }
+    if (anchors.length >= 2 && lastRow.captured_at > firstRow.captured_at) {
+      segSpend = sumSpend(pool, firstRow.captured_at, lastRow.captured_at);
+    }
+  } else {
+    for (let i = 1; i < anchors.length; i++) {
+      const a0 = anchors[i - 1];
+      const a1 = anchors[i];
+      if (a1.captured_at <= a0.captured_at) continue;
+      const spend = sumTurnsSpend(turnsFn(pool, a0.captured_at, a1.captured_at) || [], pricingState);
+      segSpend += spend;
+      if (a0.remaining_pct > a1.remaining_pct) segCount++;
+    }
   }
 
   let preSpend = 0;
   if (cycleDesc.startHi != null) {
     const preStart = Math.min(cycleDesc.startHi, firstRow.captured_at);
     if (firstRow.captured_at > preStart) {
-      preSpend = turnsFn
-        ? sumTurnsSpend(turnsFn(pool, preStart, firstRow.captured_at) || [], pricingState)
-        : sumSpend(pool, preStart, firstRow.captured_at);
+      preSpend =
+        !preferSumSpend && turnsFn
+          ? sumTurnsSpend(turnsFn(pool, preStart, firstRow.captured_at) || [], pricingState)
+          : sumSpend(pool, preStart, firstRow.captured_at);
     }
   }
 
   const tailEnd = Math.max(lastRow.captured_at, upperEndMs);
   const tailSpend =
     tailEnd > lastRow.captured_at
-      ? turnsFn
+      ? !preferSumSpend && turnsFn
         ? sumTurnsSpend(turnsFn(pool, lastRow.captured_at, tailEnd) || [], pricingState)
         : sumSpend(pool, lastRow.captured_at, tailEnd)
       : 0;
@@ -1235,7 +1336,16 @@ function computeCycleBriefAndSpend(
  * after expiry without an explicit resetAt (Path B / B1).
  * Also computes earliest (fixed-cadence) vs latest (first-turn) reset bounds (I5).
  */
-function inferRolloverWindow(expiryBoundaryMs, windowMs, pool, pricingState, turnsFn, sumSpend, upperMs) {
+function inferRolloverWindow(
+  expiryBoundaryMs,
+  windowMs,
+  pool,
+  pricingState,
+  turnsFn,
+  sumSpend,
+  upperMs,
+  { firstTurnAfterFn = null } = {}
+) {
   const mixMap = new Map();
   let inferredStart = null;
   let inferredEnd = null;
@@ -1245,7 +1355,36 @@ function inferRolloverWindow(expiryBoundaryMs, windowMs, pool, pricingState, tur
   let cycleState = 'awaiting_activity';
   const multiWindowInferred = windowMs > 0 && upperMs > expiryBoundaryMs + windowMs;
 
-  if (turnsFn) {
+  if (firstTurnAfterFn) {
+    let prevBoundary = expiryBoundaryMs;
+    let s = firstTurnAfterFn(pool, expiryBoundaryMs, upperMs);
+    if (s != null && windowMs > 0) {
+      let r = s + windowMs;
+      while (upperMs > r) {
+        prevBoundary = r;
+        const nextS = firstTurnAfterFn(pool, r, upperMs);
+        if (nextS == null) {
+          s = null;
+          r = null;
+          break;
+        }
+        s = nextS;
+        r = s + windowMs;
+      }
+      if (s != null) {
+        inferredStart = s;
+        inferredEnd = r;
+        inferredEndEarliest = r;
+        inferredEndLatest = r;
+        cycleState = 'expired_inferred';
+        cycleSpendUsd = sumSpend(pool, Math.max(prevBoundary, s - 1), upperMs, mixMap);
+      }
+    } else if (s != null) {
+      inferredStart = s;
+      cycleState = 'expired_inferred';
+      cycleSpendUsd = sumSpend(pool, Math.max(expiryBoundaryMs, s - 1), upperMs, mixMap);
+    }
+  } else if (turnsFn) {
     const postTurns = turnsFn(pool, expiryBoundaryMs, upperMs) || [];
     if (postTurns.length > 0 && windowMs > 0) {
       let s = Number(postTurns[0].completed_at_ms);
@@ -1359,9 +1498,18 @@ export function computeSummaryForPair(
       : optionsOrSpendFn || {};
   const spendFn = opts.spendFn || null;
   const accountId = normalizeAccountIdFilter(opts.accountId || 'all');
+  const hasCustomOverride = Boolean(spendFn || opts.turnsFn);
+  const queryEngine =
+    !hasCustomOverride && cacheDb
+      ? opts.queryEngine || createScopedQuotaQueryFns(cacheDb, pricingState, accountId)
+      : null;
   const turnsFn =
     opts.turnsFn ||
-    (!spendFn && cacheDb ? (p, s, e) => getPoolTurnsInInterval(cacheDb, p, s, e, accountId) : null);
+    (queryEngine
+      ? queryEngine.getRawTurns
+      : !spendFn && cacheDb
+        ? (p, s, e) => getPoolTurnsInInterval(cacheDb, p, s, e, accountId)
+        : null);
   const preferredAnchor = opts.preferredAnchor || null;
   const quotaCalibMode = opts.quotaCalibMode || 'auto';
   const quotaManualFactors = opts.quotaManualFactors || null;
@@ -1376,7 +1524,12 @@ export function computeSummaryForPair(
   ].sort((a, b) => a - b);
 
   const sumSpend =
-    spendFn || ((p, s, e, m) => sumPoolSpendInInterval(cacheDb, pricingState, p, s, e, m, accountId));
+    spendFn ||
+    (queryEngine
+      ? queryEngine.sumSpendSql
+      : (p, s, e, m) => sumPoolSpendInInterval(cacheDb, pricingState, p, s, e, m, accountId));
+  const preferSqlAgg = Boolean(queryEngine);
+  const firstTurnAfterFn = queryEngine ? queryEngine.firstTurnAfter : null;
   const windowMs = getWindowDurationMs(windowType);
   const descriptors = buildCycleDescriptorsWithResets(orderedAnchors, windowType, activeOfficialResets);
 
@@ -1446,7 +1599,8 @@ export function computeSummaryForPair(
           turnsFn,
           sumSpend,
           nowMs,
-          nextBoundary
+          nextBoundary,
+          { preferSumSpend: preferSqlAgg }
         );
         return {
           key: makeCycleKey(pool, windowType, d.startMs, d.endMs, d.anchors),
@@ -1497,7 +1651,8 @@ export function computeSummaryForPair(
       pricingState,
       turnsFn,
       sumSpend,
-      nowMs
+      nowMs,
+      { firstTurnAfterFn }
     );
     const {
       inferredStart,
@@ -1619,7 +1774,8 @@ export function computeSummaryForPair(
       pricingState,
       turnsFn,
       sumSpend,
-      latestCycle[0].captured_at
+      latestCycle[0].captured_at,
+      { firstTurnAfterFn }
     );
     const hasActivityOrDrop = inferred.inferredStart != null || latestCycle[0].remaining_pct < 99.995;
     if (hasActivityOrDrop) {
@@ -1650,6 +1806,23 @@ export function computeSummaryForPair(
 
   const modelSpendMap = new Map();
   const rawSegments = [];
+  const endMs = cycleResetHi != null && nowMs > cycleResetHi ? cycleResetHi : nowMs;
+
+  // For the single active current cycle (at most 5h or 7d), fetch raw turns in ONE span-clipped query
+  // covering (latestCycle[0].captured_at, max(latestRow.captured_at, endMs)] and binary-slice in memory
+  // so calibrateQuotaCycle receives bit-for-bit identical rawSegments + tailTurns without per-anchor SQL loops.
+  let activeSliceFn = null;
+  if (preferSqlAgg && turnsFn) {
+    const activeStartExcl = latestCycle[0].captured_at;
+    const activeEndIncl = Math.max(latestRow.captured_at, endMs);
+    if (activeEndIncl > activeStartExcl) {
+      const batchTurns = turnsFn(pool, activeStartExcl, activeEndIncl) || [];
+      const tsArr = batchTurns.map((t) => Number(t.completed_at_ms ?? t.created_at_ms ?? 0));
+      activeSliceFn = (s, e) => sliceSortedTurnsRange(batchTurns, tsArr, s, e);
+    } else {
+      activeSliceFn = () => [];
+    }
+  }
 
   for (let i = 1; i < latestCycle.length; i++) {
     const a0 = latestCycle[i - 1];
@@ -1660,7 +1833,10 @@ export function computeSummaryForPair(
     let turns = [];
     let spendUsd = 0;
     if (a1.captured_at > a0.captured_at) {
-      if (turnsFn) {
+      if (activeSliceFn) {
+        turns = activeSliceFn(a0.captured_at, a1.captured_at);
+        spendUsd = sumTurnsSpend(turns, pricingState, modelSpendMap);
+      } else if (turnsFn) {
         turns = turnsFn(pool, a0.captured_at, a1.captured_at) || [];
         spendUsd = sumTurnsSpend(turns, pricingState, modelSpendMap);
       } else {
@@ -1691,7 +1867,9 @@ export function computeSummaryForPair(
     const rawPreStart = cycleInferred ? cycleWindowStartHi - 1 : cycleWindowStartHi;
     const preStart = Math.min(rawPreStart, latestCycle[0].captured_at);
     if (latestCycle[0].captured_at > preStart) {
-      if (turnsFn) {
+      if (preferSqlAgg) {
+        preFirstAnchorSpendUsd = sumSpend(pool, preStart, latestCycle[0].captured_at, preModelMap);
+      } else if (turnsFn) {
         const preTurns = turnsFn(pool, preStart, latestCycle[0].captured_at) || [];
         preFirstAnchorSpendUsd = sumTurnsSpend(preTurns, pricingState, preModelMap);
       } else {
@@ -1700,12 +1878,14 @@ export function computeSummaryForPair(
     }
   }
 
-  const endMs = cycleResetHi != null && nowMs > cycleResetHi ? cycleResetHi : nowMs;
   const tailModelMap = new Map();
   let tailTurns = [];
   let spendSinceLastUsd = 0;
   if (endMs > latestRow.captured_at) {
-    if (turnsFn) {
+    if (activeSliceFn) {
+      tailTurns = activeSliceFn(latestRow.captured_at, endMs);
+      spendSinceLastUsd = sumTurnsSpend(tailTurns, pricingState, tailModelMap);
+    } else if (turnsFn) {
       tailTurns = turnsFn(pool, latestRow.captured_at, endMs) || [];
       spendSinceLastUsd = sumTurnsSpend(tailTurns, pricingState, tailModelMap);
     } else {
@@ -1954,7 +2134,8 @@ export function computeSummaryForPair(
         turnsFn,
         sumSpend,
         nowMs,
-        nextBoundary
+        nextBoundary,
+        { preferSumSpend: preferSqlAgg }
       );
       return {
         key: makeCycleKey(pool, windowType, d.startMs, d.endMs, d.anchors),
@@ -2667,164 +2848,6 @@ function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() }
   }
 }
 
-function buildQuotaTurnsIndex(cacheDb, withAccounts, { pools = VALID_POOLS, minTsMs = 0 } = {}) {
-  if (!cacheDb) return null;
-  const byAccPool = new Map();
-  const byAllPool = new Map();
-  const addRow = (map, key, ts, row) => {
-    let bucket = map.get(key);
-    if (!bucket) {
-      bucket = { rows: [], ts: [] };
-      map.set(key, bucket);
-    }
-    bucket.rows.push(row);
-    bucket.ts.push(ts);
-  };
-
-  const sqlPools = [];
-  for (const p of pools) {
-    if (p === 'gemini') sqlPools.push('gemini', 'argon');
-    else if (p === '3p') sqlPools.push('3p');
-  }
-  const uniqueSqlPools = [...new Set(sqlPools)];
-  if (uniqueSqlPools.length === 0) {
-    return { getTurns: () => [] };
-  }
-  const poolPlaceholders = uniqueSqlPools.map(() => '?').join(', ');
-  const minBound = Number.isFinite(Number(minTsMs)) && Number(minTsMs) > 0 ? Math.floor(Number(minTsMs)) : 0;
-  const cols = getQuotaTurnSelectCols(cacheDb);
-  const selectColsNoAlias = cols.plain;
-  const selectColsAliased = cols.aliased;
-
-  if (withAccounts) {
-    const { joinSql, exprSql } = buildTurnAccountSql('t');
-    const hasNullCompletedAt = cols.hasCreatedAt && dbHasNullCompletedAtTurns(cacheDb);
-    const whereClauses = [`t.pool IN (${poolPlaceholders})`];
-    const params = [...uniqueSqlPools];
-    if (minBound > 0) {
-      // Always use idx_turns_completed for normal non-NULL rows; query the tiny NULL partition separately.
-      whereClauses.push('t.completed_at_ms >= ?');
-      params.push(minBound);
-    } else {
-      whereClauses.push('t.completed_at_ms IS NOT NULL');
-    }
-    const rows = cacheDb
-      .prepare(
-        `SELECT ${selectColsAliased},
-                t.completed_at_ms AS _qts, (${exprSql}) AS _qacc
-         FROM turns t
-         ${joinSql}
-         WHERE ${whereClauses.join(' AND ')}
-         ORDER BY t.completed_at_ms ASC`
-      )
-      .all(...params);
-    if (hasNullCompletedAt) {
-      const nullWhere = [`t.pool IN (${poolPlaceholders})`, 't.completed_at_ms IS NULL'];
-      const nullParams = [...uniqueSqlPools];
-      if (minBound > 0) {
-        nullWhere.push('COALESCE(t.created_at_ms, 0) >= ?');
-        nullParams.push(minBound);
-      }
-      const nullRows = cacheDb
-        .prepare(
-          `SELECT ${selectColsAliased},
-                  COALESCE(t.created_at_ms, 0) AS _qts, (${exprSql}) AS _qacc
-           FROM turns t
-           ${joinSql}
-           WHERE ${nullWhere.join(' AND ')}
-           ORDER BY COALESCE(t.created_at_ms, 0) ASC`
-        )
-        .all(...nullParams);
-      if (nullRows.length > 0) {
-        rows.push(...nullRows);
-        rows.sort((a, b) => Number(a._qts || 0) - Number(b._qts || 0));
-      }
-    }
-    for (const r of rows) {
-      const ts = Number(r._qts || 0);
-      const normPool = r.pool === 'argon' ? 'gemini' : r.pool;
-      const acc = r._qacc || 'default';
-      addRow(byAccPool, `${acc}|${normPool}`, ts, r);
-      addRow(byAllPool, normPool, Number(r.completed_at_ms || 0), r);
-    }
-    // byAllPool uses completed_at_ms ordering to match non-account SQL query
-    for (const bucket of byAllPool.values()) {
-      let sorted = true;
-      for (let i = 1; i < bucket.ts.length; i++) {
-        if (bucket.ts[i] < bucket.ts[i - 1]) {
-          sorted = false;
-          break;
-        }
-      }
-      if (!sorted) {
-        const idx = bucket.rows.map((_, i) => i).sort((a, b) => bucket.ts[a] - bucket.ts[b]);
-        bucket.rows = idx.map((i) => bucket.rows[i]);
-        bucket.ts = idx.map((i) => bucket.ts[i]);
-      }
-    }
-  } else {
-    const whereClauses = [`pool IN (${poolPlaceholders})`];
-    const params = [...uniqueSqlPools];
-    if (minBound > 0) {
-      whereClauses.push('completed_at_ms >= ?');
-      params.push(minBound);
-    }
-    const rows = cacheDb
-      .prepare(
-        `SELECT ${selectColsNoAlias}
-         FROM turns
-         WHERE ${whereClauses.join(' AND ')}
-         ORDER BY completed_at_ms ASC`
-      )
-      .all(...params);
-    for (const r of rows) {
-      const ts = Number(r.completed_at_ms || 0);
-      const normPool = r.pool === 'argon' ? 'gemini' : r.pool;
-      addRow(byAllPool, normPool, ts, r);
-    }
-  }
-
-  const sliceRange = (bucket, startExclusiveMs, endInclusiveMs) => {
-    if (!bucket || endInclusiveMs <= startExclusiveMs || bucket.rows.length === 0) return [];
-    const tsArr = bucket.ts;
-    const n = tsArr.length;
-    // First index with ts > startExclusiveMs
-    let lo = 0;
-    let hi = n;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (tsArr[mid] <= startExclusiveMs) lo = mid + 1;
-      else hi = mid;
-    }
-    const startIdx = lo;
-    if (startIdx >= n || tsArr[startIdx] > endInclusiveMs) return [];
-    // First index with ts > endInclusiveMs
-    hi = n;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (tsArr[mid] <= endInclusiveMs) lo = mid + 1;
-      else hi = mid;
-    }
-    return bucket.rows.slice(startIdx, lo);
-  };
-
-  return {
-    minTsMs: minBound,
-    getTurns(pool, startExclusiveMs, endInclusiveMs, accountId = 'all') {
-      const normPool = pool === 'argon' ? 'gemini' : pool;
-      const accFilter = normalizeAccountIdFilter(accountId);
-      if (minBound > 0 && startExclusiveMs < minBound) {
-        return getPoolTurnsInInterval(cacheDb, normPool, startExclusiveMs, endInclusiveMs, accFilter);
-      }
-      const bucket =
-        accFilter !== 'all' && withAccounts
-          ? byAccPool.get(`${accFilter}|${normPool}`)
-          : byAllPool.get(normPool);
-      return sliceRange(bucket, startExclusiveMs, endInclusiveMs);
-    },
-  };
-}
-
 export function getQuotaStatus(
   cacheDb,
   pricingState,
@@ -2844,52 +2867,31 @@ export function getQuotaStatus(
   } = {},
   nowMs = Date.now()
 ) {
-  const filterPool = pool ? normalizePool(pool) : null;
-  const filterWin = windowType ? normalizeWindowType(windowType) : null;
-  const accFilter = normalizeAccountIdFilter(accountId);
-  const baseEstSettings = dataDir
-    ? loadQuotaEstimationSettings(dataDir)
-    : { ...DEFAULT_QUOTA_ESTIMATION_SETTINGS, mode: 'legacy' };
-  const resolvedEstimationSettings = estimationSettings
-    ? sanitizeQuotaEstimationSettings(baseEstSettings, estimationSettings)
-    : baseEstSettings;
-  const qaCols = cacheDb.prepare('PRAGMA table_info(quota_anchors)').all();
-  const hasAccCol = qaCols.some((c) => c.name === 'account_id');
-  const withAccounts = hasAccCol && hasAccountSchema(cacheDb);
-  const accState = withAccounts ? listAccountsState(cacheDb, nowMs) : null;
-  const globalResets = listQuotaGlobalResets(cacheDb);
-  const pools = filterPool ? [filterPool] : VALID_POOLS;
-  // Always compute both 5h and 7d windows together so cross-window L1 fusion & ratio
-  // coupling stay invariant whether the caller requests window=5h, window=7d, or all;
-  // apply filterWin only to the returned payload.
-  const computeWindows = VALID_WINDOWS;
-  // Determine anchor presence & earliest needed timestamp BEFORE scanning turns so
-  // large historical DBs with no anchors (or only recent anchors) skip unnecessary full-table loads.
-  const anchorScopeClauses = [`pool IN (${pools.map(() => '?').join(', ')})`];
-  const anchorScopeParams = [...pools];
-  const anchorSpan = cacheDb
-    .prepare(
-      `SELECT COUNT(*) AS cnt,
-              MIN(captured_at) AS min_ts,
-              MAX(CASE WHEN window_type = '7d' THEN 1 ELSE 0 END) AS has_7d
-       FROM quota_anchors
-       WHERE ${anchorScopeClauses.join(' AND ')}`
-    )
-    .get(...anchorScopeParams);
-  const anchorCount = Number(anchorSpan?.cnt || 0);
-  // Sparse anchors (both single- and multi-account with < 8 anchors) are much faster via
-  // direct per-interval idx_turns_completed range seeks than materializing all turns in JS.
-  const useBatchIndex = anchorCount >= 8;
-  const lookbackWindowMs = Number(anchorSpan?.has_7d || 0) > 0 ? 8 * 86_400_000 : 8 * 3600_000;
-  const turnsIndex = useBatchIndex
-    ? buildQuotaTurnsIndex(cacheDb, withAccounts, {
-        pools,
-        minTsMs:
-          anchorSpan?.min_ts != null
-            ? Math.max(0, Number(anchorSpan.min_ts) - lookbackWindowMs)
-            : 0,
-      })
-    : null;
+  return withReadSnapshot(cacheDb, () => {
+    const filterPool = pool ? normalizePool(pool) : null;
+    const filterWin = windowType ? normalizeWindowType(windowType) : null;
+    const accFilter = normalizeAccountIdFilter(accountId);
+    const baseEstSettings = dataDir
+      ? loadQuotaEstimationSettings(dataDir)
+      : { ...DEFAULT_QUOTA_ESTIMATION_SETTINGS, mode: 'legacy' };
+    const resolvedEstimationSettings = estimationSettings
+      ? sanitizeQuotaEstimationSettings(baseEstSettings, estimationSettings)
+      : baseEstSettings;
+    const qaCols = cacheDb.prepare('PRAGMA table_info(quota_anchors)').all();
+    const hasAccCol = qaCols.some((c) => c.name === 'account_id');
+    const withAccounts = hasAccCol && hasAccountSchema(cacheDb);
+    const accState = withAccounts ? listAccountsState(cacheDb, nowMs) : null;
+    const globalResets = listQuotaGlobalResets(cacheDb);
+    const pools = filterPool ? [filterPool] : VALID_POOLS;
+    // Always compute both 5h and 7d windows together so cross-window L1 fusion & ratio
+    // coupling stay invariant whether the caller requests window=5h, window=7d, or all;
+    // apply filterWin only to the returned payload.
+    const computeWindows = VALID_WINDOWS;
+    const sharedQueryCtx = {
+      accCtx: loadAccountQueryContext(cacheDb),
+      hasNullCompleted: tqHasNullCompletedAtTurns(cacheDb),
+      hasLegacyArgon: dbHasLegacyArgonPool(cacheDb),
+    };
 
   function matchingOfficialResetTimes(p, w) {
     if (!globalResets || globalResets.length === 0) return [];
@@ -2933,12 +2935,12 @@ export function getQuotaStatus(
     const ratiosByPool = new Map();
     const formattedAnchorById = new Map();
     const turnAccFilter = filterTurnsByAccount && withAccounts ? targetAccountId : 'all';
-    const fastTurnsFn = turnsIndex
-      ? (p, s, e) => turnsIndex.getTurns(p, s, e, turnAccFilter)
-      : null;
-    const fastSpendFn = fastTurnsFn
-      ? (p, s, e, m) => sumTurnsSpend(fastTurnsFn(p, s, e), pricingState, m)
-      : null;
+    const scopedQueryEngine = createScopedQuotaQueryFns(
+      cacheDb,
+      pricingState,
+      turnAccFilter,
+      sharedQueryCtx
+    );
 
     for (const p of pools) {
       const preferredAnchor =
@@ -2960,8 +2962,7 @@ export function getQuotaStatus(
           forceSubset,
           forceLevel,
           accountId: turnAccFilter,
-          turnsFn: fastTurnsFn,
-          spendFn: fastSpendFn,
+          queryEngine: scopedQueryEngine,
           officialResetTimes: matchingOfficialResetTimes(p, w),
         });
         byWin.set(w, summary);
@@ -2995,7 +2996,7 @@ export function getQuotaStatus(
             pricingState,
             manualRatio,
             accountId: turnAccFilter,
-            turnsFn: fastTurnsFn,
+            turnsFn: scopedQueryEngine ? scopedQueryEngine.getRawTurns : null,
             nowMs,
           });
         }
@@ -3277,4 +3278,5 @@ export function getQuotaStatus(
     byAccount,
     estimationSettings: resolvedEstimationSettings,
   };
+  });
 }
