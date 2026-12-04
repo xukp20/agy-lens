@@ -520,9 +520,12 @@ export function createLensRuntime({
   const settingsFile = join(resolvedDataDir, 'settings.json');
   const logoPath = join(pluginRoot, 'assets', 'logo.svg');
   const runningVersion = getRunningVersion(pluginRoot);
-  const { db: cacheDb, dbPath: cacheDbPath } = openTelemetryCacheDb(resolvedDataDir, {
+  const openedCacheDb = openTelemetryCacheDb(resolvedDataDir, {
     readOnly: Boolean(readOnly),
   });
+  let cacheDb = openedCacheDb.db;
+  const cacheDbPath = openedCacheDb.dbPath;
+  let cacheDbIsEphemeralMemory = Boolean(openedCacheDb.ephemeralMemory);
   const autoQuotaMgr = createAutoQuotaManager({
     dataDir: resolvedDataDir,
     readOnly,
@@ -608,7 +611,60 @@ export function createLensRuntime({
   let lastSeenDbDataVersion = getDbDataVersion();
   let lastSeenAccountsSig = getAccountsTableSig();
 
+  function maybeAttachDiskCacheDb() {
+    if (!readOnly || !cacheDbIsEphemeralMemory) return false;
+    if (!existsSync(cacheDbPath)) return false;
+    let reopened = null;
+    try {
+      reopened = openTelemetryCacheDb(resolvedDataDir, { readOnly: true });
+      if (reopened.ephemeralMemory) {
+        try {
+          reopened.db.close();
+        } catch {
+          // ignore
+        }
+        return false;
+      }
+      // Wait until the writer has finished creating the core schema before switching over.
+      const hasTurns = reopened.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns' LIMIT 1")
+        .get();
+      if (!hasTurns) {
+        try {
+          reopened.db.close();
+        } catch {
+          // ignore
+        }
+        return false;
+      }
+    } catch {
+      if (reopened?.db) {
+        try {
+          reopened.db.close();
+        } catch {
+          // ignore
+        }
+      }
+      return false;
+    }
+    const prevDb = cacheDb;
+    cacheDb = reopened.db;
+    cacheDbIsEphemeralMemory = false;
+    try {
+      prevDb.close();
+    } catch {
+      // ignore
+    }
+    lastSeenDbDataVersion = getDbDataVersion();
+    lastSeenAccountsSig = getAccountsTableSig();
+    stateRevs.data += 1;
+    stateRevs.accounts += 1;
+    invalidateReadCache();
+    return true;
+  }
+
   function syncExternalDiskRevs() {
+    maybeAttachDiskCacheDb();
     const curSettingsSig = statFileSig(settingsFile);
     if (curSettingsSig !== lastSeenSettingsSig) {
       lastSeenSettingsSig = curSettingsSig;
@@ -724,6 +780,7 @@ export function createLensRuntime({
   }
 
   function touchActivity() {
+    maybeAttachDiskCacheDb();
     if (typeof onActivity === 'function') onActivity();
   }
 
@@ -820,6 +877,7 @@ export function createLensRuntime({
       runtime: {
         mode: isStandalone ? 'standalone' : 'sidecar',
         readOnly: Boolean(readOnly),
+        cacheSource: cacheDbIsEphemeralMemory ? 'memory' : 'disk',
         basePath,
       },
       config,
@@ -839,6 +897,7 @@ export function createLensRuntime({
   }
 
   function buildPricingPayload(config) {
+    maybeAttachDiskCacheDb();
     const state = loadPricingState(resolvedDataDir);
     const observedModelIds = collectObservedModelIds(cacheDb);
     const listed = listPricingModels(state, Date.now(), { observedModelIds });
@@ -890,6 +949,9 @@ export function createLensRuntime({
 
   function registerRoutes(register) {
     const getCachedRead = (cacheKey, computeFn) => {
+      if (readOnly) {
+        syncExternalDiskRevs();
+      }
       const now = Date.now();
       const hit = readCache.get(cacheKey);
       if (hit && hit.mutationRev === mutationRev && now - hit.at < READ_CACHE_TTL_MS) {
@@ -983,6 +1045,7 @@ export function createLensRuntime({
       revs: getStateRevs(),
       mode: isStandalone ? 'standalone' : 'sidecar',
       readOnly: Boolean(readOnly),
+      cacheSource: cacheDbIsEphemeralMemory ? 'memory' : 'disk',
       pid: process.pid,
     }));
 
@@ -1345,8 +1408,8 @@ export function createLensRuntime({
       const workspace = typeof data?.workspace === 'string' ? data.workspace : '';
       runIncrementalIndex(cacheDb, { sources });
       const idxRev = getDbIndexRevision(cacheDb);
-      const dataRev = stateRevs.data;
-      const cacheKey = `analytics|${idxRev}|${range}|${fromParam || ''}|${toParam || ''}|${sources.join(',')}|${[...modules].sort().join(',')}|${accountId}|${workspace}|${JSON.stringify(config.obsGapBreakpointsSec || [])}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
+      const modulesKey = modules ? [...modules].sort().join(',') : '*';
+      const cacheKey = `analytics|${idxRev}|${range}|${fromParam || ''}|${toParam || ''}|${sources.join(',')}|${modulesKey}|${accountId}|${workspace}|${JSON.stringify(config.obsGapBreakpointsSec || [])}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
       const res = getCachedRead(cacheKey, () =>
         getAnalytics(cacheDb, pricingState, {
           range,
@@ -1359,7 +1422,7 @@ export function createLensRuntime({
           accountId,
         })
       );
-      return res && typeof res === 'object' ? { ...res, dataRev } : res;
+      return res && typeof res === 'object' ? { ...res, dataRev: stateRevs.data } : res;
     });
 
     register('GET', '/api/day', (data) => {
@@ -1469,7 +1532,6 @@ export function createLensRuntime({
       const calibMode = data?.quotaCalibMode || config.quotaCalibMode || 'auto';
       const forceSubset = data?.forceSubset || null;
       const forceLevel = data?.forceLevel || null;
-      const dataRev = stateRevs.data;
       const cacheKey = `quota|${idxRev}|${accountId}|${poolParam || ''}|${winParam || ''}|${anchorModelParam || ''}|${calibMode}|${forceSubset || ''}|${forceLevel || ''}|${JSON.stringify(config.quotaAnchorsByPool || {})}|${JSON.stringify(config.quota5hRatioByPool || {})}|${JSON.stringify(config.quotaManualFactors || {})}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
       const res = getCachedRead(cacheKey, () =>
         getQuotaStatus(cacheDb, pricingState, {
@@ -1486,7 +1548,7 @@ export function createLensRuntime({
           dataDir: resolvedDataDir,
         })
       );
-      return res && typeof res === 'object' ? { ...res, dataRev } : res;
+      return res && typeof res === 'object' ? { ...res, dataRev: stateRevs.data } : res;
     });
 
     register('GET', '/api/auto-quota/status', async (data, ctx) => {
@@ -1955,7 +2017,12 @@ export function createLensRuntime({
     dataDir: resolvedDataDir,
     pluginRoot,
     runningVersion,
-    cacheDb,
+    get cacheDb() {
+      return cacheDb;
+    },
+    get cacheSource() {
+      return cacheDbIsEphemeralMemory ? 'memory' : 'disk';
+    },
     cacheDbPath,
     loadConfig,
     saveConfig,

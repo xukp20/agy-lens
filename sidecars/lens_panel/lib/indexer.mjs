@@ -68,9 +68,14 @@ export function resolveSourceDirs() {
 }
 
 const readOnlyTelemetryDbs = new WeakSet();
+const ephemeralMemoryTelemetryDbs = new WeakSet();
 
 export function isReadOnlyTelemetryDb(db) {
   return Boolean(db && readOnlyTelemetryDbs.has(db));
+}
+
+export function isEphemeralMemoryTelemetryDb(db) {
+  return Boolean(db && ephemeralMemoryTelemetryDbs.has(db));
 }
 
 export function openTelemetryCacheDb(dataDir, { readOnly = false, timeout = 8000 } = {}) {
@@ -125,9 +130,10 @@ export function openTelemetryCacheDb(dataDir, { readOnly = false, timeout = 8000
         }
       }
       readOnlyTelemetryDbs.add(db);
-      return { db, dbPath, readOnly: true };
+      return { db, dbPath, readOnly: true, ephemeralMemory: false };
     }
-    // Empty dataDir in --read-only mode: provide an empty in-memory schema without writing to disk.
+    // Empty dataDir in --read-only mode: provide an ephemeral in-memory schema without writing to disk.
+    // Indexing into this in-memory DB never writes to disk and avoids false-zero reports when source DBs exist.
     const db = new DatabaseSync(':memory:');
     db.exec(`
       CREATE TABLE indexed_files (
@@ -171,6 +177,10 @@ export function openTelemetryCacheDb(dataDir, { readOnly = false, timeout = 8000
         compact_limit INTEGER,
         PRIMARY KEY (conversation_id, step_idx)
       );
+      CREATE INDEX idx_turns_completed ON turns(completed_at_ms);
+      CREATE INDEX idx_turns_source_completed ON turns(source, completed_at_ms);
+      CREATE INDEX idx_turns_conv_src_step ON turns(conversation_id, source, step_idx);
+      CREATE INDEX idx_turns_pool_completed_src ON turns(pool, completed_at_ms, source);
       CREATE TABLE model_enums (
         model_enum INTEGER PRIMARY KEY,
         raw_model_id TEXT NOT NULL,
@@ -191,6 +201,7 @@ export function openTelemetryCacheDb(dataDir, { readOnly = false, timeout = 8000
         note TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL
       );
+      CREATE INDEX idx_quota_pool_win ON quota_anchors(pool, window_type, captured_at);
       CREATE TABLE quota_global_resets (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         reset_at INTEGER NOT NULL,
@@ -199,10 +210,12 @@ export function openTelemetryCacheDb(dataDir, { readOnly = false, timeout = 8000
         note TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL
       );
+      CREATE INDEX idx_quota_global_resets_time ON quota_global_resets(reset_at ASC, id ASC);
     `);
     ensureAccountSchema(db);
     readOnlyTelemetryDbs.add(db);
-    return { db, dbPath, readOnly: true };
+    ephemeralMemoryTelemetryDbs.add(db);
+    return { db, dbPath, readOnly: true, ephemeralMemory: true };
   }
 
   mkdirSync(dataDir, { recursive: true });
@@ -791,7 +804,8 @@ export function getDbIndexRevision(cacheDb) {
 }
 
 export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'], force = false } = {}) {
-  if (isReadOnlyTelemetryDb(cacheDb)) {
+  const isMemoryDb = isEphemeralMemoryTelemetryDb(cacheDb);
+  if (isReadOnlyTelemetryDb(cacheDb) && !isMemoryDb) {
     return { scannedDbs: 0, changedDbs: 0, elapsedMs: 0, readOnly: true };
   }
   const t0 = Date.now();

@@ -256,6 +256,7 @@ async function runStatus(argv) {
 
     const payload = {
       version: runtime.runningVersion,
+      cacheSource: runtime.cacheSource,
       sources,
       accountId,
       today: {
