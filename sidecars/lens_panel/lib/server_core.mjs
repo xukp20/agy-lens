@@ -1198,10 +1198,34 @@ export function createLensRuntime({
       guardWrite((data) => {
         touchActivity();
         try {
-          return resolvePendingProposal(cacheDb, resolvedDataDir, {
+          const res = resolvePendingProposal(cacheDb, resolvedDataDir, {
             ...(data && typeof data === 'object' ? data : {}),
             decision: 'confirm',
           });
+          if (res?.ok && res.decision === 'confirmed' && res.accountId) {
+            const propSnap = res.proposalSnapshot;
+            const obsBuckets = Array.isArray(propSnap?.observedBuckets) ? propSnap.observedBuckets : [];
+            const sampleAt = Number(propSnap?.observedAt || propSnap?.updatedAt || propSnap?.createdAt || 0);
+            const effMs = Number(res.effectiveFromMs || 0);
+            if (obsBuckets.length > 0 && sampleAt > 0 && (!effMs || sampleAt >= effMs - 10 * 60_000)) {
+              const config = loadConfig();
+              const pricingState = loadPricingState(resolvedDataDir);
+              const quotaSync = autoQuotaMgr.commitProposalBuckets(cacheDb, pricingState, config.autoQuota, {
+                accountId: res.accountId,
+                buckets: obsBuckets,
+                observedAtMs: sampleAt,
+                email: propSnap?.email || '',
+              });
+              res.quotaSync = quotaSync;
+              if (quotaSync?.inserted?.length > 0) {
+                bumpStateRev('data');
+              }
+            }
+          }
+          if (res && typeof res === 'object' && 'proposalSnapshot' in res) {
+            delete res.proposalSnapshot;
+          }
+          return res;
         } catch (err) {
           return jsonError(400, err.message);
         }

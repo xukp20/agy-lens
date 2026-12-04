@@ -1679,6 +1679,7 @@ export function createAutoQuotaManager({
       let probeEmail = '';
       let probePlanTier = '';
       let probePrimaryFresh = false;
+      let probePrimaryCapturedAt = null;
 
       if (usePtyPrimary) {
         const probePrimary = await probeIdentityOnDemand({
@@ -1697,6 +1698,10 @@ export function createAutoQuotaManager({
           probePrimaryFresh = !probePrimary.cached;
           probeEmail = probePrimary.email || '';
           probePlanTier = probePrimary.plan_tier || '';
+          probePrimaryCapturedAt =
+            Number.isFinite(Number(probePrimary.capturedAt)) && Number(probePrimary.capturedAt) > 0
+              ? Math.round(Number(probePrimary.capturedAt))
+              : null;
           if (probePrimary.cached) {
             // Never write stale cached PTY quota buckets as fresh anchors with a new timestamp,
             // and never strip cached email while letting its quota slip into a switched account.
@@ -1714,6 +1719,7 @@ export function createAutoQuotaManager({
                 buckets: probePrimary.quota,
                 email: cachedEmailNorm,
                 planTier: probePlanTier || '',
+                observedAtMs: probePrimaryCapturedAt || nowMs,
                 readOnly,
                 nowMs,
               });
@@ -1903,6 +1909,7 @@ export function createAutoQuotaManager({
           buckets: parsed.buckets,
           email: emailFromLiveOrFreshProbe ? email : '',
           planTier: emailFromLiveOrFreshProbe ? planTier : '',
+          observedAtMs: probePrimaryFresh && probePrimaryCapturedAt ? probePrimaryCapturedAt : nowMs,
           readOnly,
           nowMs,
         });
@@ -2201,11 +2208,94 @@ export function createAutoQuotaManager({
     return true;
   }
 
+  function commitProposalBuckets(
+    cacheDb,
+    pricingState,
+    autoCfg,
+    { accountId = '', buckets = [], observedAtMs = null, email = '', nowMs = Date.now() } = {}
+  ) {
+    if (readOnly) return { ok: false, skipped: true, reason: 'read_only', inserted: [] };
+    const targetAccId = String(accountId || '').trim();
+    if (!targetAccId || !Array.isArray(buckets) || buckets.length === 0) {
+      return { ok: false, skipped: true, reason: 'empty_buckets', inserted: [] };
+    }
+    const cfg = sanitizeAutoQuotaConfig(autoCfg);
+    const sampleAtRaw = Number(observedAtMs);
+    const sampleAt =
+      Number.isFinite(sampleAtRaw) && sampleAtRaw > 0
+        ? Math.min(nowMs, Math.round(sampleAtRaw))
+        : nowMs;
+    const normBuckets = buckets
+      .filter((b) => b && b.pool && b.windowType && Number.isFinite(Number(b.remainingPct)))
+      .map((b) => {
+        const resetAt = b.localResetAt ?? b.resetAt ?? null;
+        const stepNum = Number(b.precisionStep);
+        const resetPrecNum = Number(b.resetPrecisionMs);
+        return {
+          pool: b.pool,
+          windowType: b.windowType,
+          remainingPct: Number(b.remainingPct),
+          precisionStep: Number.isFinite(stepNum) && stepNum > 0 ? stepNum : 0.01,
+          resetAt,
+          resetPrecisionMs:
+            Number.isFinite(resetPrecNum) && resetPrecNum > 0
+              ? resetPrecNum
+              : resetAt != null
+                ? 1000
+                : null,
+        };
+      });
+    if (normBuckets.length === 0) {
+      return { ok: false, skipped: true, reason: 'empty_buckets', inserted: [] };
+    }
+    const applied = applyParsedQuotaBuckets(
+      cacheDb,
+      pricingState,
+      cfg,
+      { email: email || '', buckets: normBuckets },
+      { nowMs: sampleAt, trigger: 'manual', forceAccountId: targetAccId }
+    );
+    const summary = normBuckets
+      .filter((b) => (cfg.include5h ? true : b.windowType === '7d'))
+      .map((b) => ({
+        pool: b.pool,
+        windowType: b.windowType,
+        remainingPct: b.remainingPct,
+        precisionStep: b.precisionStep,
+        resetAt: b.resetAt,
+      }));
+    const status = applied.inserted.length > 0 ? 'synced' : 'unchanged';
+    const nextByAcc = buildLastSyncByAccountMap(state);
+    nextByAcc[targetAccId] = Math.max(Number(nextByAcc[targetAccId] || 0), sampleAt);
+    persistState({
+      lastSyncAt: Math.max(Number(state.lastSyncAt || 0), sampleAt),
+      lastSyncAtByAccount: nextByAcc,
+      lastStatus: status,
+      lastErrorCode: '',
+      lastError: '',
+      consecutiveFailures: 0,
+      lastSummary: summary,
+      lastAccountId: targetAccId,
+      lastTrigger: 'proposal_confirm',
+    });
+    return {
+      ok: true,
+      code: status,
+      status,
+      accountId: targetAccId,
+      inserted: applied.inserted,
+      skipped: applied.skipped,
+      summary,
+      syncedAt: sampleAt,
+    };
+  }
+
   return {
     probe,
     getStatus,
     syncNow,
     detectAccountSwitch,
+    commitProposalBuckets,
     migrateAccountId,
     maybeTriggerBackgroundSync,
   };

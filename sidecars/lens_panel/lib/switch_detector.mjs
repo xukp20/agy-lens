@@ -709,6 +709,7 @@ export function evaluateAccountSwitchDetection(
     planTier = '',
     lastConfirmedAtMs = null,
     observedJitterMs = null,
+    observedAtMs = null,
     readOnly = false,
     nowMs = Date.now(),
   } = {}
@@ -925,12 +926,29 @@ export function evaluateAccountSwitchDetection(
 
   const observedBuckets = (buckets || [])
     .filter((b) => b && b.pool && b.windowType && Number.isFinite(Number(b.remainingPct)))
-    .map((b) => ({
-      pool: b.pool,
-      windowType: b.windowType,
-      remainingPct: Number(b.remainingPct),
-      resetAt: b.localResetAt ?? b.resetAt ?? null,
-    }));
+    .map((b) => {
+      const resetAt = b.localResetAt ?? b.resetAt ?? null;
+      const stepNum = Number(b.precisionStep);
+      const resetPrecNum = Number(b.resetPrecisionMs);
+      return {
+        pool: b.pool,
+        windowType: b.windowType,
+        remainingPct: Number(b.remainingPct),
+        precisionStep: Number.isFinite(stepNum) && stepNum > 0 ? stepNum : 0.01,
+        resetAt,
+        resetPrecisionMs:
+          Number.isFinite(resetPrecNum) && resetPrecNum > 0
+            ? resetPrecNum
+            : resetAt != null
+              ? 1000
+              : null,
+      };
+    });
+
+  const observedAt =
+    Number.isFinite(Number(observedAtMs)) && Number(observedAtMs) > 0
+      ? Math.round(Number(observedAtMs))
+      : nowMs;
 
   const proposal = {
     id: `prop_${nowMs}`,
@@ -950,6 +968,7 @@ export function evaluateAccountSwitchDetection(
     candidates: step2.candidates,
     observedFingerprint: fpNow,
     observedBuckets,
+    observedAt,
     createdAt: existingPending?.createdAt || nowMs,
     updatedAt: nowMs,
     expiresAt: nowMs + PENDING_PROPOSAL_TTL_MS,
@@ -1114,9 +1133,12 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
     ok: true,
     resolved: true,
     decision: 'confirmed',
+    accountId: targetAccountId,
+    effectiveFromMs: effMs,
     switchEntry: swRes.switchEntry,
     createdAccount,
     proposal: null,
+    proposalSnapshot: proposal || null,
     state: listAccountsState(db, nowMs),
   };
 }

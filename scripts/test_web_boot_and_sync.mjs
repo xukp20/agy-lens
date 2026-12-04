@@ -1701,3 +1701,116 @@ test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite rev
     fs.rmSync(tmpQ, { recursive: true, force: true });
   }
 });
+
+test('Mini Mode expired 7d cycle alignment, proposal confirm commits captured anchors, and stale pause msg clears', async () => {
+  // 1. Mini Mode resolveMiniSummaryRem must NEVER fall back to an expired cycle's stale latestAnchor
+  const miniSrc = fs.readFileSync(path.join(WEB_DIR, 'modules', 'mini_ui.js'), 'utf8');
+  const fmtSrc = fs.readFileSync(path.join(WEB_DIR, 'modules', 'format.js'), 'utf8');
+  const i18nSrc = fs.readFileSync(path.join(WEB_DIR, 'modules', 'i18n.js'), 'utf8');
+  const miniCtx = { console, window: {}, Date, Math, Number, String, Array, Object, Set, Map };
+  miniCtx.window = miniCtx;
+  vm.createContext(miniCtx);
+  vm.runInContext(i18nSrc, miniCtx, { filename: 'i18n.js' });
+  vm.runInContext(fmtSrc, miniCtx, { filename: 'format.js' });
+  vm.runInContext(miniSrc, miniCtx, { filename: 'mini_ui.js' });
+
+  const miniState = {
+    viewportWidth: 300,
+    accountId: 'acc_b',
+    config: { quotaDisplayMode: 'remaining' },
+    uiState: { viewMode: 'mini', miniModules: ['quotaDualBars'] },
+    accountsState: {
+      multiAccountActive: true,
+      accounts: [{ id: 'acc_b', name: 'AccB', color: '#4eb88e', archivedAt: null }],
+      activeAccounts: [{ id: 'acc_b', name: 'AccB', color: '#4eb88e', archivedAt: null }],
+      activeBySource: { cli: 'acc_b', desktop: 'acc_b' },
+    },
+    quotaData: {
+      summaries: [
+        {
+          pool: 'gemini',
+          windowType: '7d',
+          cycleState: 'expired_inferred',
+          cycleExpired: true,
+          projectedRemainingPct: null,
+          cycleResetAt: Date.now() + 6 * 86_400_000,
+          latestAnchor: { remainingPct: 4.6 },
+        },
+        {
+          pool: '3p',
+          windowType: '7d',
+          cycleState: 'expired_inferred',
+          cycleExpired: true,
+          projectedRemainingPct: null,
+          cycleWindowStart: Date.now() - 3600_000,
+          cycleSpendUsd: 20,
+          previousCycleEstimation: { estimatedPoolUsd: 100 },
+          cycleResetAt: Date.now() + 6 * 86_400_000,
+          latestAnchor: { remainingPct: 3.2 },
+        },
+      ],
+    },
+  };
+  const { t } = miniCtx.__AGY_LENS_MODULES__.i18n.createI18n({ state: miniState, normalizeLang: (x) => x });
+  const fmt = miniCtx.__AGY_LENS_MODULES__.format.createFormatHelpers({
+    state: miniState,
+    DEFAULT_CONFIG: miniState.config,
+    t,
+  });
+  const miniUi = miniCtx.__AGY_LENS_MODULES__.miniUi.createMiniUi({
+    state: miniState,
+    t: (k) => k,
+    isReadOnlyMode: () => false,
+    fmt,
+  });
+  const miniHtml = miniUi.renderMiniShell();
+  assert.ok(!miniHtml.includes('>5%<') && !miniHtml.includes('4.6%'), 'expired 7d cycle with no prevCap must NOT render stale 4.6% anchor');
+  assert.ok(miniHtml.includes('>80%<'), 'expired 7d cycle with prevCap ($100) and spend ($20) must align with Standard Mode at 80%');
+
+  // 2. Confirming a pending switch proposal automatically commits its captured same-sample buckets & bumps revs.data
+  const tmpP = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-prop-commit-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmpP, mode: 'sidecar', readOnly: false });
+    const r = new Map();
+    rt.registerRoutes((m, p, h) => r.set(`${m} ${p}`, h));
+    const { createAccount } = await import('../sidecars/lens_panel/lib/accounts.mjs');
+    const { evaluateAccountSwitchDetection } = await import('../sidecars/lens_panel/lib/switch_detector.mjs');
+    const now = Date.now();
+    const accB = createAccount(rt.cacheDb, { name: 'AccB' }, now - 60_000).account;
+    const det = evaluateAccountSwitchDetection(rt.cacheDb, rt.loadPricingState ? rt.loadPricingState() : null, {
+      dataDir: tmpP,
+      activeAccountId: accB.id,
+      email: 'accb@example.com',
+      observedAtMs: now - 5_000,
+      buckets: [
+        { pool: 'gemini', windowType: '7d', remainingPct: 99.96, precisionStep: 0.01, resetAt: now + 6 * 86_400_000 },
+        { pool: 'gemini', windowType: '5h', remainingPct: 100, precisionStep: 0.01, resetAt: now + 5 * 3600_000 },
+      ],
+      nowMs: now,
+    });
+    assert.equal(det.pauseAnchorWrite, true);
+    assert.ok(det.proposal?.id, 'new unbound email in multi-account mode must create a pending proposal');
+    assert.equal(det.proposal.observedAt, now - 5_000);
+
+    const beforeDataRev = (await r.get('GET /api/health')()).revs.data;
+    const confirmRes = await r.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: det.proposal.id,
+      accountId: accB.id,
+      bindEmail: 'accb@example.com',
+      effectiveFromMs: now - 10_000,
+      source: 'all',
+    });
+    assert.equal(confirmRes.ok, true);
+    assert.equal(confirmRes.quotaSync?.ok, true);
+    assert.equal(confirmRes.quotaSync.inserted.length, 2, 'confirming proposal must commit captured quota buckets immediately');
+    assert.ok((await r.get('GET /api/health')()).revs.data > beforeDataRev, 'committing proposal anchors must bump revs.data');
+
+    const qStatus = await r.get('GET /api/quota/anchors')({ account: accB.id });
+    const g7 = qStatus.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    assert.equal(g7?.latestAnchor?.remainingPct, 99.96, 'confirmed account must immediately reflect captured 99.96% anchor');
+    assert.equal(g7?.latestAnchor?.capturedAt, now - 5_000, 'anchor capturedAt must match exact sample observedAt');
+    rt.close();
+  } finally {
+    fs.rmSync(tmpP, { recursive: true, force: true });
+  }
+});

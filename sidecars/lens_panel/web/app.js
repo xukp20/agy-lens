@@ -2074,12 +2074,12 @@
       }
 
       {
-        const prevPropSig = `${state.switchProposals?.proposal?.id || ''}|${state.switchProposals?.notice?.id || ''}|${state.switchProposals?.detectorState || ''}`;
+        const prevPropSig = `${state.switchProposals?.proposal?.id || ''}|${state.switchProposals?.notice?.id || ''}|${state.switchProposals?.detectorState || ''}|${state.autoQuota?.msg || ''}`;
         pushSecondary(
           getJson('/api/accounts/switch-proposals')
             .then((d) => {
               if (applySwitchProposalsPayload(d)) {
-                const nextPropSig = `${state.switchProposals?.proposal?.id || ''}|${state.switchProposals?.notice?.id || ''}|${state.switchProposals?.detectorState || ''}`;
+                const nextPropSig = `${state.switchProposals?.proposal?.id || ''}|${state.switchProposals?.notice?.id || ''}|${state.switchProposals?.detectorState || ''}|${state.autoQuota?.msg || ''}`;
                 if (nextPropSig !== prevPropSig) bgUiDirty = true;
               }
             })
@@ -2847,6 +2847,39 @@
     }
   }
 
+  function clearStaleProposalAutoQuotaMsg() {
+    const aq = state.autoQuota;
+    if (!aq || !aq.msg) return;
+    if (aq.msg === t('autoQuota.syncPausedPendingSwitch')) {
+      aq.msg = '';
+      aq.msgTone = '';
+    }
+  }
+
+  function applyProposalConfirmQuotaFeedback(res) {
+    const aq = state.autoQuota;
+    if (!aq) return;
+    const qs = res?.quotaSync;
+    if (qs && qs.ok) {
+      const n = Array.isArray(qs.inserted) ? qs.inserted.length : 0;
+      if (isMultiAccountActive() && qs.accountId) {
+        const accName = getAccountDisplayName(qs.accountId);
+        aq.msg =
+          n > 0
+            ? t('autoQuota.syncOkInsertedAcc', { n, acc: accName })
+            : t('autoQuota.syncOkUnchangedAcc', { acc: accName });
+      } else {
+        aq.msg = n > 0 ? t('autoQuota.syncOkInserted', { n }) : t('autoQuota.syncOkUnchanged');
+      }
+      aq.msgTone = 'ok';
+      if (typeof fetchAutoQuotaStatus === 'function') {
+        void fetchAutoQuotaStatus({ silent: true });
+      }
+    } else {
+      clearStaleProposalAutoQuotaMsg();
+    }
+  }
+
   function applySwitchProposalsPayload(d) {
     if (!d || typeof d !== 'object') return false;
     state.switchProposals = {
@@ -2856,6 +2889,9 @@
       detectorState: d.detectorState || 'NORMAL',
       lastFetchedAt: Date.now()
     };
+    if (!d.proposal) {
+      clearStaleProposalAutoQuotaMsg();
+    }
     if (d.latestIdentity?.email) {
       state.lastDetectedIdentity = d.latestIdentity;
     }
@@ -5487,6 +5523,7 @@
       if (!targetId || state.switchProposals?.proposal?.id === targetId) {
         state.switchProposals.proposal = null;
       }
+      clearStaleProposalAutoQuotaMsg();
       if (res?.state) {
         updateAccountsState(res.state);
       }
@@ -5628,10 +5665,15 @@
             source: 'cli'
           });
           state.switchProposals.proposal = null;
+          let autoFollowedId = null;
           if (res?.state) {
-            updateAccountsState(res.state, { switchScope: 'cli' });
+            autoFollowedId = updateAccountsState(res.state, { switchScope: 'cli' });
           }
+          applyProposalConfirmQuotaFeedback(res);
           renderAll();
+          if (autoFollowedId) {
+            await saveConfigPatch({ defaultAccountId: autoFollowedId });
+          }
           await refreshAll(true);
         } catch (err) {
           state.globalError = err.message;
@@ -5817,6 +5859,7 @@
         if (res?.state) {
           autoFollowedId = updateAccountsState(res.state, { switchScope: payload.source });
         }
+        applyProposalConfirmQuotaFeedback(res);
         closeProposalModal();
         renderAll();
         if (autoFollowedId) {

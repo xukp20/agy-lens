@@ -518,14 +518,47 @@
     }
 
     function resolveMiniSummaryRem(s) {
-      if (!s) return { rem: null, idle: false, hasData: false, resetAt: null };
+      if (!s) return { rem: null, idle: false, hasData: false, resetAt: null, expired: false };
+      const isExpired = Boolean(s.cycleExpired);
       const isIdle5h =
         s.windowType === '5h' &&
-        Boolean(s.cycleExpired) &&
+        isExpired &&
         s.cycleState === 'awaiting_activity' &&
         s.projectedRemainingPct == null;
       if (isIdle5h) {
-        return { rem: 100, idle: true, hasData: true, resetAt: null };
+        return { rem: 100, idle: true, hasData: true, resetAt: null, expired: true };
+      }
+      if (isExpired) {
+        if (s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct))) {
+          return {
+            rem: clamp(Number(s.projectedRemainingPct), 0, 100),
+            idle: s.cycleState === 'awaiting_activity',
+            hasData: true,
+            resetAt: s.cycleResetAt || null,
+            expired: true,
+          };
+        }
+        if (s.cycleState === 'awaiting_activity') {
+          return { rem: 100, idle: true, hasData: true, resetAt: s.cycleResetAt || null, expired: true };
+        }
+        const prevCap =
+          s.previousCycleEstimation?.estimatedPoolUsd != null &&
+          Number(s.previousCycleEstimation.estimatedPoolUsd) > 0
+            ? Number(s.previousCycleEstimation.estimatedPoolUsd)
+            : null;
+        const cycleSpend =
+          s.cycleWindowStart != null ? num(s.cycleSpendUsd, 0) : num(s.spendSinceLastUsd, 0);
+        if (prevCap != null && cycleSpend > 0) {
+          return {
+            rem: clamp(100 - (cycleSpend / prevCap) * 100, 0, 100),
+            idle: false,
+            hasData: true,
+            resetAt: s.cycleResetAt || null,
+            expired: true,
+          };
+        }
+        // Never fall back to an expired previous cycle's latestAnchor; stay aligned with Standard Mode.
+        return { rem: null, idle: false, hasData: false, resetAt: s.cycleResetAt || null, expired: true };
       }
       if (s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct))) {
         return {
@@ -533,6 +566,7 @@
           idle: s.cycleState === 'awaiting_activity',
           hasData: true,
           resetAt: s.cycleResetAt || null,
+          expired: false,
         };
       }
       if (s.latestAnchor && s.latestAnchor.remainingPct != null) {
@@ -541,12 +575,13 @@
           idle: false,
           hasData: true,
           resetAt: s.cycleResetAt || null,
+          expired: false,
         };
       }
       if (s.cycleState === 'awaiting_activity') {
-        return { rem: 100, idle: true, hasData: true, resetAt: s.cycleResetAt || null };
+        return { rem: 100, idle: true, hasData: true, resetAt: s.cycleResetAt || null, expired: false };
       }
-      return { rem: null, idle: false, hasData: false, resetAt: s.cycleResetAt || null };
+      return { rem: null, idle: false, hasData: false, resetAt: s.cycleResetAt || null, expired: false };
     }
 
     function renderQuotaDualBarsWidget(rail) {
