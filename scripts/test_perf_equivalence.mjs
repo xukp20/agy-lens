@@ -853,16 +853,48 @@ test('Astra review regressions: >200 overrides + workspace isolation, duplicate 
       const execOpts = {
         cwd: tmpdir(),
         encoding: 'utf-8',
+        stdio: 'pipe',
         ...(isRoot ? { uid: 65534, gid: 65534 } : {}),
       };
       const out = execFileSync(process.execPath, ['--input-type=module', '-e', probeScript], execOpts).trim();
       assert.equal(out, '2', 'physically read-only 0444/0555 WAL snapshot must open and query cleanly');
       assert.equal(existsSync(`${dbPath}-wal`), false, 'read-only snapshot open must not create -wal');
       assert.equal(existsSync(`${dbPath}-shm`), false, 'read-only snapshot open must not create -shm');
+
+      // 5. An owner-writable (0644) WAL DB in a 0755 dir must NOT silently fall back to immutable=1 for another uid
+      if (isRoot) {
+        chmodSync(dir, 0o755);
+        chmodSync(dbPath, 0o644);
+        assert.throws(
+          () => execFileSync(process.execPath, ['--input-type=module', '-e', probeScript], execOpts),
+          'owner-writable 0644 DB must not silently open with immutable=1 for unprivileged reader'
+        );
+      }
     } finally {
       chmodSync(dir, 0o755);
       chmodSync(dbPath, 0o644);
       if (libTmpDir) rmSync(libTmpDir, { recursive: true, force: true });
+    }
+
+    // 6. SQLITE_BUSY (5) under BEGIN EXCLUSIVE on rollback-journal DB must NEVER fall back to immutable=1
+    const lockDir = mkdtempSync(join(tmpdir(), 'agy-lens-lock-ro-'));
+    try {
+      const lockDbPath = join(lockDir, 'telemetry_cache.db');
+      const writer = new DatabaseSync(lockDbPath);
+      writer.exec('PRAGMA journal_mode = DELETE; CREATE TABLE turns(x INT); INSERT INTO turns VALUES (1);');
+      writer.exec('BEGIN EXCLUSIVE; UPDATE turns SET x = 2;');
+      try {
+        assert.throws(
+          () => openTelemetryCacheDb(lockDir, { readOnly: true, timeout: 50 }),
+          (err) => Number(err?.errcode) === 5,
+          'openTelemetryCacheDb(readOnly) must rethrow SQLITE_BUSY (5) and never fall back to immutable=1'
+        );
+      } finally {
+        writer.exec('ROLLBACK');
+        writer.close();
+      }
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
     }
   } finally {
     try { chmodSync(dir, 0o755); } catch {}

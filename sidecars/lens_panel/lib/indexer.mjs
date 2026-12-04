@@ -73,38 +73,54 @@ export function isReadOnlyTelemetryDb(db) {
   return Boolean(db && readOnlyTelemetryDbs.has(db));
 }
 
-export function openTelemetryCacheDb(dataDir, { readOnly = false } = {}) {
+export function openTelemetryCacheDb(dataDir, { readOnly = false, timeout = 8000 } = {}) {
   const dbPath = join(dataDir, 'telemetry_cache.db');
+  const busyTimeout = Number.isFinite(timeout) && timeout >= 0 ? Math.trunc(timeout) : 8000;
   if (readOnly) {
     if (existsSync(dbPath)) {
-      let db = new DatabaseSync(dbPath, { readOnly: true, timeout: 8000 });
+      let db = new DatabaseSync(dbPath, { readOnly: true, timeout: busyTimeout });
       try {
-        db.exec('PRAGMA busy_timeout = 8000;');
+        db.exec(`PRAGMA busy_timeout = ${busyTimeout};`);
       } catch {
         // Ignore PRAGMA errors on strictly read-only snapshots.
       }
       try {
-        // Probe read access: a single-file WAL-mode DB inside a read-only directory (0555)
+        // Probe read access: a sealed single-file WAL-mode DB inside a read-only directory (0555)
         // cannot create -shm and fails with SQLITE_READONLY_DIRECTORY (1544).
-        // When NO active -wal file exists (sealed snapshot), safely reopen with immutable=1
-        // so we never create sidecar files and never ignore uncheckpointed WAL data.
+        // Only fall back to immutable=1 when ALL 3 safety guards hold:
+        // 1. Exact error is SQLITE_READONLY_DIRECTORY (1544) (never bypass SQLITE_BUSY / locking errors).
+        // 2. No active -wal or -journal sidecar exists (never ignore uncheckpointed writes).
+        // 3. The DB file itself has no write permission bits (mode & 0o222 === 0, genuinely sealed snapshot).
         db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
       } catch (probeErr) {
-        if (!existsSync(dbPath + '-wal')) {
+        const isReadonlyDirErr = Number(probeErr?.errcode) === 1544;
+        let isSealedReadOnlyFile = false;
+        if (isReadonlyDirErr && !existsSync(dbPath + '-wal') && !existsSync(dbPath + '-journal')) {
           try {
-            db.close();
+            isSealedReadOnlyFile = (statSync(dbPath).mode & 0o222) === 0;
           } catch {
-            // ignore close error
+            isSealedReadOnlyFile = false;
           }
+        }
+        try {
+          db.close();
+        } catch {
+          // ignore close error
+        }
+        if (isSealedReadOnlyFile) {
           const immutableUri = `${pathToFileURL(dbPath).href}?immutable=1`;
-          db = new DatabaseSync(immutableUri, { readOnly: true, timeout: 8000 });
-          db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
-        } else {
+          db = new DatabaseSync(immutableUri, { readOnly: true, timeout: busyTimeout });
           try {
-            db.close();
-          } catch {
-            // ignore
+            db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+          } catch (immErr) {
+            try {
+              db.close();
+            } catch {
+              // ignore close error
+            }
+            throw immErr;
           }
+        } else {
           throw probeErr;
         }
       }
