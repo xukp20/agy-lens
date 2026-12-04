@@ -1595,9 +1595,12 @@ test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite rev
     const autoCfg = { enabled: true, provider: 'agy_cli_statusline_probe', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' };
     const pricing = { defaults: { version: 'v1', models: {} }, overrides: {}, remote: { models: {} } };
     const rCached = await aq.syncNow(rt.cacheDb, pricing, autoCfg, { trigger: 'auto' });
-    assert.equal(rCached.code, 'pending_switch', 'cached PTY from A on active B must pause instead of writing to B');
+    assert.equal(rCached.code, 'cached_skipped', 'cached PTY from A on active B must skip without mutating timeline or anchors');
     const anchorsAfterCached = rt.cacheDb.prepare('SELECT * FROM quota_anchors').all();
     assert.equal(anchorsAfterCached.length, 0, 'zero anchors may be written from cached A snapshot');
+    const switchesAfterCached = rt.cacheDb.prepare('SELECT * FROM account_switches').all();
+    assert.equal(switchesAfterCached.length, 1, 'cached PTY snapshot must NEVER auto-switch B back to A');
+    assert.equal(switchesAfterCached[0].account_id, accB.id, 'active timeline must remain on B after cached A snapshot');
 
     // Positive control: manual fresh PTY for B writes cleanly onto B
     const rFresh = await aq.syncNow(rt.cacheDb, pricing, autoCfg, { trigger: 'manual' });
@@ -1644,10 +1647,12 @@ test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite rev
     fs.rmSync(tmpCross, { recursive: true, force: true });
   }
 
-  // 3. Official usage --json empty output and auth error with Usage: footer must NOT fall back to legacy -p /usage
+  // 3. Official usage --json empty output, generic error with Usage: agy footer, help-only exit 0, and auth error must NOT fall back to legacy -p /usage
   const { fetchAgyUsageRaw } = await import('../sidecars/lens_panel/lib/auto_quota.mjs');
   for (const [label, fn, expectedCode] of [
     ['empty', async () => ({ stdout: '', stderr: '' }), 'empty_output'],
+    ['help_only_exit0', async () => ({ stdout: 'Usage: agy [command]\n  usage  Show usage', stderr: '' }), 'cli_error'],
+    ['config_err_with_usage_footer', async () => { throw Object.assign(new Error('Cannot read local configuration'), { stdout: '', stderr: 'Cannot read local configuration\nUsage: agy [command]' }); }, 'cli_error'],
     ['auth', async () => { throw Object.assign(new Error('not logged in'), { stdout: '', stderr: 'Usage: agy' }); }, 'not_authenticated'],
   ]) {
     const calls = [];
@@ -1662,6 +1667,22 @@ test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite rev
     });
     assert.equal(calls.length, 1, `${label} failure must never silently invoke legacy -p /usage`);
     assert.equal(res.code, expectedCode);
+  }
+  // Background auto-sync (`allowLegacyFallback: false`) must never invoke legacy -p /usage even on unknown command
+  {
+    const calls = [];
+    const res = await fetchAgyUsageRaw({
+      cliPath: '/fake/agy',
+      platform: 'linux',
+      allowLegacyFallback: false,
+      fileExistsFn: () => true,
+      execFileFn: async (_c, args) => {
+        calls.push(args);
+        throw Object.assign(new Error('unknown command usage'), { stdout: '', stderr: 'unknown command "usage"' });
+      },
+    });
+    assert.equal(calls.length, 1, 'allowLegacyFallback:false must never invoke legacy -p /usage');
+    assert.equal(res.ok, false);
   }
 
   // 4. Manual 5h/7d ratio aligns limitingWindow & window=5h preserves cross-window estimation; NULL row keeps index query plan
@@ -1686,6 +1707,20 @@ test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite rev
     const s5Only = only5Res.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
     assert.equal(s5Only.coupling.limitingWindow, '5h', 'window=5h filter must preserve 7d cross-window coupling');
     assert.equal(s5Only.estimation.estimatedPoolUsd, s5Both.estimation.estimatedPoolUsd);
+
+    // Reverse symmetry: window=7d must ALSO preserve cross-window estimation derived from strong 5h evidence
+    rt.cacheDb.prepare(
+      `INSERT INTO turns (conversation_id, source, step_idx, canonical_model_id, raw_model_id, pool, created_at_ms, completed_at_ms, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out)
+       VALUES ('c-5h-strong', 'cli', 1, 'gemini-4-neon', 'gemini-4-neon', 'gemini', ?, ?, 2000000, 0, 0, 0, 100000, 100000)`
+    ).run(now - 8_000, now - 7_500);
+    await r.get('POST /api/quota/anchors')({ accountId: 'default', pool: 'gemini', windowType: '5h', remainingPct: 60, capturedAt: now - 5_000, resetAt: now + 5 * 3600_000 });
+    const bothRes2 = await r.get('GET /api/quota/anchors')({ account: 'default' });
+    const only7Res = await r.get('GET /api/quota/anchors')({ account: 'default', window: '7d' });
+    assert.equal(only7Res.summaries.every((s) => s.windowType === '7d'), true);
+    const s7Both = bothRes2.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    const s7Only = only7Res.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    assert.equal(s7Only.estimation.estimatedPoolUsd, s7Both.estimation.estimatedPoolUsd, 'window=7d filter must preserve 5h->7d cross-window estimation');
+    assert.notEqual(s7Only.estimation.estimatedPoolUsd, 100, '5h evidence must actually influence 7d estimate in this test');
 
     // NULL completed_at_ms row must NOT trigger full-table SCAN t
     rt.cacheDb.prepare(
@@ -1791,6 +1826,18 @@ test('Mini Mode expired 7d cycle alignment, proposal confirm commits captured an
     assert.equal(det.pauseAnchorWrite, true);
     assert.ok(det.proposal?.id, 'new unbound email in multi-account mode must create a pending proposal');
     assert.equal(det.proposal.observedAt, now - 5_000);
+    assert.equal(det.proposal.suggestedAccountId, accB.id, 'new_email must recommend unbound active account instead of skipping it');
+
+    // Reject binding onto an already-bound account with a different email instead of silently ignoring bindEmail
+    const { updateAccount: updAcc } = await import('../sidecars/lens_panel/lib/accounts.mjs');
+    updAcc(rt.cacheDb, { id: 'default', externalEmail: 'other@example.com' }, now - 50_000);
+    const conflictRes = await r.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: det.proposal.id,
+      accountId: 'default',
+      bindEmail: 'accb@example.com',
+      effectiveFromMs: now - 10_000,
+    });
+    assert.equal(conflictRes.status, 400, 'confirming bindEmail onto an account already bound to a different email must return 400');
 
     const beforeDataRev = (await r.get('GET /api/health')()).revs.data;
     const confirmRes = await r.get('POST /api/accounts/switch-proposals/confirm')({
@@ -1798,9 +1845,10 @@ test('Mini Mode expired 7d cycle alignment, proposal confirm commits captured an
       accountId: accB.id,
       bindEmail: 'accb@example.com',
       effectiveFromMs: now - 10_000,
-      source: 'all',
     });
     assert.equal(confirmRes.ok, true);
+    assert.equal(confirmRes.state.activeBySource.cli, accB.id, 'confirm defaults to switching CLI');
+    assert.equal(confirmRes.state.activeBySource.desktop, accB.id, 'confirm defaults to switching Desktop as well (both sides)');
     assert.equal(confirmRes.quotaSync?.ok, true);
     assert.equal(confirmRes.quotaSync.inserted.length, 2, 'confirming proposal must commit captured quota buckets immediately');
     assert.ok((await r.get('GET /api/health')()).revs.data > beforeDataRev, 'committing proposal anchors must bump revs.data');
@@ -1812,5 +1860,358 @@ test('Mini Mode expired 7d cycle alignment, proposal confirm commits captured an
     rt.close();
   } finally {
     fs.rmSync(tmpP, { recursive: true, force: true });
+  }
+});
+
+test('Codex audit regressions: P0 same-sample detect, P1 email dedup/atomic create/future ts/desktop conflict/flag regex, P2 cli-only confirm notice', async () => {
+  const { fetchAgyUsageRaw } = await import('../sidecars/lens_panel/lib/auto_quota.mjs');
+  const { createAccount, updateAccount, saveAccountsSettings } = await import('../sidecars/lens_panel/lib/accounts.mjs');
+  const { evaluateAccountSwitchDetection, resolvePendingProposal } = await import('../sidecars/lens_panel/lib/switch_detector.mjs');
+
+  // P1-6: Unrelated flag errors (including same-line help hints like `--bad (see --json for usage)`) must NOT fall back to legacy -p /usage
+  for (const badMsg of [
+    'Error: unknown flag: --log-level\nUsage: agy [command]',
+    'Error: unknown flag: --json-format\nUsage: agy [command]',
+    'Error: unknown flag: --usage-info\nUsage: agy [command]',
+    'Error: unknown flag: --bad (see --json for usage)',
+  ]) {
+    const calls = [];
+    const res = await fetchAgyUsageRaw({
+      cliPath: '/fake/agy',
+      platform: 'linux',
+      fileExistsFn: () => true,
+      execFileFn: async (_c, args) => {
+        calls.push(args);
+        throw Object.assign(new Error(badMsg), {
+          stdout: '',
+          stderr: badMsg,
+        });
+      },
+    });
+    assert.equal(calls.length, 1, `unrelated flag diagnostic (${badMsg}) must never invoke legacy -p /usage`);
+    assert.equal(res.ok, false);
+  }
+
+  // P0 (both detectAccountSwitch AND manual syncNow): NEVER splice usage --json A buckets (17%) with fresh PTY B email (83%)
+  const tmpP0 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-codex-p0-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmpP0, mode: 'sidecar', readOnly: false });
+    const now = Date.now();
+    createAccount(rt.cacheDb, { name: 'Other' }, now - 60_000);
+    const aq = createAutoQuotaManager({
+      dataDir: tmpP0,
+      readOnly: false,
+      platform: 'linux',
+      fileExistsFn: () => true,
+      execFileFn: async () => ({
+        stdout: JSON.stringify({
+          quota: { 'gemini-weekly': { remaining_fraction: 0.17, reset_in_seconds: 86400 } },
+        }),
+        stderr: '',
+      }),
+      ptyRunnerFn: async () => ({
+        ok: true,
+        stdout: JSON.stringify({
+          conversation_id: '',
+          email: 'newb@example.com',
+          plan_tier: 'Google AI Pro',
+          quota: { 'gemini-weekly': { remaining_fraction: 0.83, reset_in_seconds: 172800 } },
+        }),
+      }),
+    });
+    const pricing = { defaults: { version: 'v1', models: {} }, overrides: {}, remote: { models: {} } };
+    const detRes = await aq.detectAccountSwitch(rt.cacheDb, pricing, { enabled: true, cliPath: '/fake/agy' }, { forceProbe: true });
+    assert.equal(detRes.proposal?.email, 'newb@example.com');
+    const b7 = detRes.proposal?.observedBuckets?.find((b) => b.pool === 'gemini' && b.windowType === '7d');
+    assert.equal(b7?.remainingPct, 83, 'detectAccountSwitch must take buckets from the SAME PTY sample (83%), never splice 17% from usage --json');
+
+    // Also test manual syncNow with provider='agy_cli' (not usePtyPrimary): manual identity probe must replace buckets atomically
+    fs.rmSync(path.join(tmpP0, 'pending_switch_proposal.json'), { force: true });
+    const syncRes = await aq.syncNow(
+      rt.cacheDb,
+      pricing,
+      { enabled: true, provider: 'agy_cli', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' },
+      { trigger: 'manual' }
+    );
+    assert.equal(syncRes.pauseAnchorWrite, true);
+    const sb7 = syncRes.proposal?.observedBuckets?.find((b) => b.pool === 'gemini' && b.windowType === '7d');
+    assert.equal(sb7?.remainingPct, 83, 'manual syncNow must take buckets from fresh PTY probe (83%), never splice 17% from usage --json');
+
+    // Direct write isolation: when active account B has identity-only PTY (no quota, no plan_tier) and usage --json
+    // returns email-less A buckets (17%), syncNow must NOT write 17% onto B and must NOT inherit cached A plan_tier!
+    fs.rmSync(path.join(tmpP0, 'pending_switch_proposal.json'), { force: true });
+    fs.writeFileSync(
+      path.join(tmpP0, 'statusline_probe_cache.json'),
+      JSON.stringify({ email: 'old-a@example.com', plan_tier: 'Ultra 5x', capturedAt: now - 120_000 }),
+      'utf8'
+    );
+    const accB = createAccount(rt.cacheDb, { name: 'BoundB', externalEmail: 'bound-b@example.com', tier: 'unknown' }, now - 30_000).account;
+    addAccountSwitch(rt.cacheDb, { accountId: accB.id, source: 'all', effectiveFromMs: now - 20_000 }, now - 20_000);
+    const aqIdOnly = createAutoQuotaManager({
+      dataDir: tmpP0,
+      readOnly: false,
+      platform: 'linux',
+      fileExistsFn: () => true,
+      execFileFn: async () => ({
+        stdout: JSON.stringify({
+          quota: { 'gemini-weekly': { remaining_fraction: 0.17, reset_in_seconds: 86400 } },
+        }),
+        stderr: '',
+      }),
+      ptyRunnerFn: async () => ({
+        ok: true,
+        stdout: JSON.stringify({ conversation_id: '', email: 'bound-b@example.com', plan_tier: '' }),
+      }),
+    });
+    const rIdOnly = await aqIdOnly.syncNow(
+      rt.cacheDb,
+      pricing,
+      { enabled: true, provider: 'agy_cli_statusline_probe', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' },
+      { trigger: 'manual' }
+    );
+    assert.equal(rIdOnly.code, 'no_quota_buckets');
+    assert.equal(rIdOnly.inserted.length, 0, 'identity-only PTY must NOT write email-less usage --json buckets onto B');
+    assert.equal(rIdOnly.syncedAt, null, 'no_quota_buckets must NOT stamp syncedAt/cooldown');
+    assert.equal(rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM quota_anchors').get().n, 0);
+    assert.equal(rt.cacheDb.prepare('SELECT tier FROM accounts WHERE id = ?').get(accB.id).tier, 'unknown', 'fresh probe with empty plan_tier must never inherit cached Ultra 5x');
+    assert.equal((await aqIdOnly.getStatus(rt.cacheDb, pricing, { enabled: true })).lastSyncAt, null, 'lastSyncAt must stay unset when no quota buckets were written');
+
+    // 5h-only bucket when include5h=false must also return no_quota_buckets without stamping lastSyncAt
+    const aq5hOnly = createAutoQuotaManager({
+      dataDir: tmpP0,
+      readOnly: false,
+      platform: 'linux',
+      fileExistsFn: () => true,
+      execFileFn: async () => ({
+        stdout: JSON.stringify({
+          email: 'bound-b@example.com',
+          quota: { 'gemini-5h': { remaining_fraction: 0.72, reset_in_seconds: 7200 } },
+        }),
+        stderr: '',
+      }),
+      ptyRunnerFn: async () => ({
+        ok: true,
+        stdout: JSON.stringify({ conversation_id: '', email: 'bound-b@example.com', plan_tier: '' }),
+      }),
+    });
+    const r5hOnly = await aq5hOnly.syncNow(
+      rt.cacheDb,
+      pricing,
+      { enabled: true, provider: 'agy_cli_statusline_probe', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' },
+      { trigger: 'manual' }
+    );
+    assert.equal(r5hOnly.code, 'no_quota_buckets');
+    assert.equal(r5hOnly.syncedAt, null);
+    assert.equal((await aq5hOnly.getStatus(rt.cacheDb, pricing, { enabled: true })).lastSyncAt, null);
+
+    // Positive control: identity-only PTY (B) + usage --json carrying B's SAME matching email & 17% MUST write 17% to B!
+    const aqSameEmail = createAutoQuotaManager({
+      dataDir: tmpP0,
+      readOnly: false,
+      platform: 'linux',
+      fileExistsFn: () => true,
+      execFileFn: async () => ({
+        stdout: JSON.stringify({
+          email: 'bound-b@example.com',
+          quota: { 'gemini-weekly': { remaining_fraction: 0.17, reset_in_seconds: 86400 } },
+        }),
+        stderr: '',
+      }),
+      ptyRunnerFn: async () => ({
+        ok: true,
+        stdout: JSON.stringify({ conversation_id: '', email: 'bound-b@example.com', plan_tier: '' }),
+      }),
+    });
+    const rSameEmail = await aqSameEmail.syncNow(
+      rt.cacheDb,
+      pricing,
+      { enabled: true, provider: 'agy_cli_statusline_probe', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' },
+      { trigger: 'manual' }
+    );
+    assert.equal(rSameEmail.code, 'synced');
+    assert.equal(rSameEmail.inserted.length, 1);
+    assert.equal(rSameEmail.inserted[0].remainingPct, 17);
+    rt.close();
+  } finally {
+    fs.rmSync(tmpP0, { recursive: true, force: true });
+  }
+
+  // P1-1, P1-4, P1-5, P2-2: switch_detector invariants
+  const tmpDet = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-codex-det-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmpDet, mode: 'sidecar', readOnly: false });
+    const r = new Map();
+    rt.registerRoutes((m, p, h) => r.set(`${m} ${p}`, h));
+    const pricing = { defaults: { version: 'v1', models: {} }, overrides: {}, remote: { models: {} } };
+    const now = Date.now();
+    const accB = createAccount(rt.cacheDb, { name: 'AccB', externalEmail: 'b@example.com' }, now - 3600_000).account;
+    const sharedReset = now + 5 * 86_400_000;
+
+    // P1-1: Two different authoritative emails with identical reset fingerprint must NOT dedup
+    const p1 = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmpDet,
+      email: 'first@example.com',
+      buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 24, resetAt: sharedReset }],
+      nowMs: now - 10_000,
+    });
+    const p2 = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmpDet,
+      email: 'second@example.com',
+      buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 81, resetAt: sharedReset }],
+      nowMs: now - 5_000,
+    });
+    assert.equal(p2.action, 'pending_replaced');
+    assert.equal(p2.proposal.email, 'second@example.com');
+    assert.equal(p2.proposal.observedBuckets[0].remainingPct, 81);
+    assert.notEqual(p2.proposal.id, p1.proposal.id);
+
+    // P1-1b: Weaker email-less fingerprint sample must NEVER replace an existing stronger authoritative email proposal
+    const pWeak = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmpDet,
+      email: '',
+      buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 79, resetAt: sharedReset }],
+      nowMs: now - 4_000,
+    });
+    assert.equal(pWeak.proposal.id, p2.proposal.id, 'weaker email-less sample must preserve existing authoritative email proposal');
+    assert.equal(pWeak.proposal.email, 'second@example.com');
+
+    // P1-4a: Failing createAccount email mismatch AND empty-email conflict must NOT leave orphaned accounts or switches
+    const countBefore = rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM accounts').get().n;
+    const swBefore = rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM account_switches').get().n;
+    const badCreate = await r.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: p2.proposal.id,
+      createAccount: { name: 'WrongEmailAcc', externalEmail: 'different@example.com' },
+      effectiveFromMs: now - 5_000,
+    });
+    assert.equal(badCreate.status, 400);
+    assert.equal(rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM accounts').get().n, countBefore, 'failed confirm must leave zero orphaned accounts');
+
+    const accTmpOwner = createAccount(rt.cacheDb, { name: 'EmailOwner', externalEmail: 'second@example.com' }, now - 4_000).account;
+    const countWithOwner = rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM accounts').get().n;
+    const badEmptyCreate = await r.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: p2.proposal.id,
+      createAccount: { name: 'EmptyEmailAcc', externalEmail: '' },
+      effectiveFromMs: now - 5_000,
+    });
+    assert.equal(badEmptyCreate.status, 400, 'createAccount with empty email must reject upfront when proposal email is already bound');
+    assert.equal(rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM accounts').get().n, countWithOwner, 'empty-email create conflict must leave zero orphaned accounts');
+    assert.equal(rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM account_switches').get().n, swBefore, 'empty-email create conflict must leave zero orphaned switches');
+    updateAccount(rt.cacheDb, { id: accTmpOwner.id, externalEmail: '' }, now - 3_000);
+
+    // P1-4b: Future effectiveFromMs (+1h) must be rejected even when target account is already active (no-op switch branch)
+    const badFuture = await r.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: p2.proposal.id,
+      accountId: 'default',
+      bindEmail: 'second@example.com',
+      effectiveFromMs: now + 3600_000,
+    });
+    assert.equal(badFuture.status, 400, 'future timestamp +1h must be rejected even on already-active account');
+    assert.equal(rt.cacheDb.prepare("SELECT external_email FROM accounts WHERE id = 'default'").get().external_email, '');
+
+    // Dismiss p2 before testing P1-5 and P2-2
+    await r.get('POST /api/accounts/switch-proposals/dismiss')({ proposalId: p2.proposal.id });
+
+    // P1-5: Newer Desktop switch (5m ago) vs backdated CLI turn (18m ago) must downgrade A-level to B-level AND put detect_time FIRST so default confirm switches BOTH sides
+    const accC = createAccount(rt.cacheDb, { name: 'AccC', externalEmail: 'c@example.com' }, now - 3600_000).account;
+    addAccountSwitch(rt.cacheDb, { accountId: accC.id, source: 'desktop', effectiveFromMs: now - 5 * 60_000 }, now - 5 * 60_000);
+    const turnK = now - 18 * 60_000;
+    rt.cacheDb.prepare(
+      `INSERT INTO turns (conversation_id, source, step_idx, canonical_model_id, raw_model_id, pool, created_at_ms, completed_at_ms, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out)
+       VALUES ('c-p15', 'cli', 1, 'gemini-4-neon', 'gemini-4-neon', 'gemini', ?, ?, 250000, 0, 0, 0, 30000, 30000)`
+    ).run(turnK, turnK);
+    const detConflict = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmpDet,
+      email: 'b@example.com',
+      lastConfirmedAtMs: now - 40 * 60_000,
+      buckets: [{ pool: 'gemini', windowType: '5h', remainingPct: 88, resetAt: turnK + 5 * 3600_000, localResetAt: turnK + 5 * 3600_000 }],
+      nowMs: now,
+    });
+    assert.equal(detConflict.level, 'B', 'newer Desktop switch must downgrade A-level all-source backdate to B-level proposal');
+    assert.equal(detConflict.action, 'pending_created');
+    assert.equal(detConflict.proposal.candidates[0].kind, 'detect_time', 'conflict proposal must put detect_time FIRST so default confirm covers both CLI & Desktop');
+    assert.equal(detConflict.proposal.candidates[0].ts, now);
+
+    // P2-2: With syncDesktopAndCliTimeline=false, confirming B/C proposal writes cli switch AND returns offerDesktopSync notice
+    saveAccountsSettings(tmpDet, { syncDesktopAndCliTimeline: false });
+    const confCli = await r.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: detConflict.proposal.id,
+      accountId: accB.id,
+      effectiveFromMs: now,
+    });
+    assert.equal(confCli.ok, true);
+    assert.equal(confCli.switchEntry?.source, 'cli');
+    assert.equal(confCli.offerDesktopSync, true);
+    assert.equal(confCli.notice?.offerDesktopSync, true);
+    assert.equal(confCli.state?.settings?.syncDesktopAndCliTimeline, false, 'confirm response state must preserve settings');
+    const propsAfter = await r.get('GET /api/accounts/switch-proposals')({});
+    assert.equal(propsAfter.notice?.switchId, confCli.switchEntry.id, 'top-bar notice must be persisted for Sync Desktop action');
+    rt.close();
+  } finally {
+    fs.rmSync(tmpDet, { recursive: true, force: true });
+  }
+
+  // New features: email local-part <-> account name text similarity recommendation & non-mutating /api/accounts/probe-identity
+  const tmpSim = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-email-sim-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmpSim, mode: 'sidecar', readOnly: false });
+    const pricing = { defaults: { version: 'v1', models: {} }, overrides: {}, remote: { models: {} } };
+    const now = Date.now();
+    const { scoreEmailLocalVsAccountName } = await import('../sidecars/lens_panel/lib/switch_detector.mjs');
+    assert.ok(scoreEmailLocalVsAccountName('alice.063@example.com', '063') >= 75);
+    assert.ok(scoreEmailLocalVsAccountName('devuser200112@example.com', '0112') >= 75);
+    assert.ok(scoreEmailLocalVsAccountName('alex.work@example.com', 'Alex') >= 85);
+    assert.equal(scoreEmailLocalVsAccountName('completelyunrelated@example.com', '063'), 0);
+
+    const acc063 = createAccount(rt.cacheDb, { name: '063' }, now - 60_000).account;
+    createAccount(rt.cacheDb, { name: 'TeamAccount' }, now - 50_000);
+    // Active account is 'default' (unbound), yet email local-part matches '063' -> recommends '063' via email_name_match!
+    const detSim = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmpSim,
+      activeAccountId: 'default',
+      email: 'demo.user063@example.com',
+      buckets: [],
+      nowMs: now,
+    });
+    assert.equal(detSim.proposal.suggestedAccountId, acc063.id);
+    assert.equal(detSim.proposal.suggestedReason, 'email_name_match');
+
+    // Non-mutating probeAccountIdentityOnly suggests clean name without touching switches or pending proposals
+    const aqProbe = createAutoQuotaManager({
+      dataDir: tmpSim,
+      readOnly: false,
+      platform: 'linux',
+      fileExistsFn: () => true,
+      ptyRunnerFn: async () => ({
+        ok: true,
+        stdout: JSON.stringify({
+          conversation_id: '',
+          email: 'alex.dev+work@example.com',
+          plan_tier: 'Google AI Pro',
+        }),
+      }),
+    });
+    const probeOnly = await aqProbe.probeAccountIdentityOnly(rt.cacheDb, { enabled: true, cliPath: '/fake/agy' }, { force: true });
+    assert.equal(probeOnly.ok, true);
+    assert.equal(probeOnly.email, 'alex.dev+work@example.com');
+    assert.equal(probeOnly.tier, 'pro');
+    assert.equal(probeOnly.suggestedName, 'Alex.dev');
+    assert.equal(probeOnly.alreadyBoundAccount, null);
+    assert.equal(probeOnly.cached, false);
+    assert.equal(rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM account_switches').get().n, 0, 'probe-identity must never write switches');
+
+    // Forced probe failure must return ok:false instead of silently serving stale cached identity as ok:true
+    const aqProbeFail = createAutoQuotaManager({
+      dataDir: tmpSim,
+      readOnly: false,
+      platform: 'linux',
+      fileExistsFn: () => true,
+      ptyRunnerFn: async () => ({ ok: false, code: 'timeout', error: 'probe failed' }),
+    });
+    const probeFailed = await aqProbeFail.probeAccountIdentityOnly(rt.cacheDb, { enabled: true, cliPath: '/fake/agy' }, { force: true });
+    assert.equal(probeFailed.ok, false, 'forced probe failure must return ok:false instead of stale cache');
+    assert.equal(probeFailed.email, '');
+    rt.close();
+  } finally {
+    fs.rmSync(tmpSim, { recursive: true, force: true });
   }
 });

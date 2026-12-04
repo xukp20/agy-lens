@@ -1225,6 +1225,9 @@ export function createLensRuntime({
           if (res && typeof res === 'object' && 'proposalSnapshot' in res) {
             delete res.proposalSnapshot;
           }
+          if (res?.state && typeof res.state === 'object' && !res.state.settings) {
+            res.state.settings = loadAccountsSettings(resolvedDataDir);
+          }
           return res;
         } catch (err) {
           return jsonError(400, err.message);
@@ -1238,14 +1241,32 @@ export function createLensRuntime({
       guardWrite((data) => {
         touchActivity();
         try {
-          return resolvePendingProposal(cacheDb, resolvedDataDir, {
+          const res = resolvePendingProposal(cacheDb, resolvedDataDir, {
             ...(data && typeof data === 'object' ? data : {}),
             decision: 'dismiss',
           });
+          if (res?.state && typeof res.state === 'object' && !res.state.settings) {
+            res.state.settings = loadAccountsSettings(resolvedDataDir);
+          }
+          return res;
         } catch (err) {
           return jsonError(400, err.message);
         }
       }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/accounts/probe-identity',
+      async (data, ctx) => {
+        if (isReqReadOnly(ctx)) {
+          return jsonError(403, 'Read-only mode: identity probe is disabled');
+        }
+        touchActivity();
+        const config = loadConfig();
+        const force = data?.force !== false;
+        return autoQuotaMgr.probeAccountIdentityOnly(cacheDb, config.autoQuota, { force });
+      }
     );
 
     register(
@@ -1258,7 +1279,11 @@ export function createLensRuntime({
         runIncrementalIndex(cacheDb, { sources });
         const pricingState = loadPricingState(resolvedDataDir);
         const forceProbe = data?.force !== false;
-        return autoQuotaMgr.detectAccountSwitch(cacheDb, pricingState, config.autoQuota, { forceProbe });
+        const res = await autoQuotaMgr.detectAccountSwitch(cacheDb, pricingState, config.autoQuota, { forceProbe });
+        if (res?.state && typeof res.state === 'object' && !res.state.settings) {
+          res.state.settings = loadAccountsSettings(resolvedDataDir);
+        }
+        return res;
       }, { domain: 'accounts' })
     );
 

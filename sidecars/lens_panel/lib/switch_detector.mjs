@@ -224,6 +224,88 @@ function resolveLastConfirmedAtMs(db, activeAccountId, nowMs) {
 }
 
 /**
+ * Score textual similarity between an email local-part (before `@`, stripping `+tag` & domain)
+ * and an unbound account's display name (e.g., `alice063@example.com` <-> `063`,
+ * `dev200112@example.com` <-> `0112`, `alex.work@example.com` <-> `Alex`).
+ * Returns 0..100 (0 = no meaningful match).
+ */
+export function scoreEmailLocalVsAccountName(email, accountName) {
+  const rawLocal = String(email || '').trim().toLowerCase().split('@')[0] || '';
+  const localBase = (rawLocal.split('+')[0] || rawLocal).trim();
+  const rawName = String(accountName || '').trim().toLowerCase();
+  if (!localBase || !rawName) return 0;
+  if (rawName === localBase) return 100;
+
+  const localCompact = localBase.replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+  const nameCompact = rawName.replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+  if (!localCompact || !nameCompact) return 0;
+  if (nameCompact === localCompact) return 100;
+  // Avoid noisy 1-character false matches (e.g., "a" matching every email)
+  if (nameCompact.length < 2 || localCompact.length < 2) return 0;
+
+  // Split local-part by separators AND letter<->digit boundaries (e.g. "alice063" -> ["alice", "063"])
+  const sepTokens = localBase
+    .split(/[._\-\s]+/)
+    .map((s) => s.replace(/[^a-z0-9\u4e00-\u9fff]+/g, ''))
+    .filter(Boolean);
+  const splitTokens = new Set();
+  for (const tok of sepTokens) {
+    splitTokens.add(tok);
+    const pieces = tok.match(/[a-z]+|[0-9]+|[\u4e00-\u9fff]+/g) || [];
+    for (const p of pieces) {
+      if (p.length >= 2) splitTokens.add(p);
+    }
+  }
+  if (splitTokens.has(nameCompact)) {
+    return 88 + Math.min(8, nameCompact.length);
+  }
+
+  // Clean prefix or suffix match (e.g. "0112" suffix of "dev200112", "al" prefix of "alicework")
+  if (
+    localCompact.endsWith(nameCompact) ||
+    localCompact.startsWith(nameCompact) ||
+    nameCompact.endsWith(localCompact) ||
+    nameCompact.startsWith(localCompact)
+  ) {
+    const overlapLen = Math.min(nameCompact.length, localCompact.length);
+    return 72 + Math.min(12, overlapLen * 2);
+  }
+
+  // Internal substring match (require >= 3 chars so short random pairs don't collide)
+  if (
+    (nameCompact.length >= 3 && localCompact.includes(nameCompact)) ||
+    (localCompact.length >= 3 && nameCompact.includes(localCompact))
+  ) {
+    return 62;
+  }
+
+  // Character bigram Dice similarity for near-matches / typos (require >= 3 chars each)
+  if (nameCompact.length >= 3 && localCompact.length >= 3) {
+    const bigrams = (s) => {
+      const m = new Map();
+      for (let i = 0; i < s.length - 1; i++) {
+        const bg = s.slice(i, i + 2);
+        m.set(bg, (m.get(bg) || 0) + 1);
+      }
+      return m;
+    };
+    const b1 = bigrams(nameCompact);
+    const b2 = bigrams(localCompact);
+    let inter = 0;
+    for (const [bg, c1] of b1.entries()) {
+      const c2 = b2.get(bg) || 0;
+      if (c2 > 0) inter += Math.min(c1, c2);
+    }
+    const dice = (2 * inter) / (nameCompact.length - 1 + (localCompact.length - 1));
+    if (dice >= 0.45) {
+      return Math.round(dice * 55);
+    }
+  }
+
+  return 0;
+}
+
+/**
  * Step 1: Identify account via S1 (authoritative email) or S2 (reset_time fingerprint).
  */
 export function evaluateStep1(
@@ -302,12 +384,80 @@ export function evaluateStep1(
       };
     }
 
+    // Suggest the best matching unbound existing account (never an already-bound account):
+    // 1) Unique 7d reset-time fingerprint match among unbound active accounts (including activeAcc)
+    // 2) Unique email local-part <-> account name text similarity match among non-conflicting unbound accounts
+    // 3) Otherwise, activeAcc itself if unbound and not conflicting with its active 7d reset fingerprint
+    let suggestedAcc = null;
+    let suggestedReason = null;
+    const unboundActive = (accState.activeAccounts || []).filter((a) => !a.externalEmail && a.archivedAt == null);
+    if (unboundActive.length > 0) {
+      const obs7dForNew = nonIdleBuckets.filter((b) => b.windowType === '7d' && (b.localResetAt ?? b.resetAt) != null);
+      const nonConflictingUnbound = [];
+      const fpMatches = [];
+      for (const candAcc of unboundActive) {
+        let matched7d = 0;
+        let conflicted = false;
+        if (obs7dForNew.length > 0) {
+          const candQuota = getQuotaStatus(db, pricingState, { accountId: candAcc.id }, nowMs);
+          for (const ob of obs7dForNew) {
+            const obReset = ob.localResetAt ?? ob.resetAt;
+            const cs = (candQuota.summaries || []).find((s) => s.pool === ob.pool && s.windowType === '7d');
+            if (cs && cs.cycleResetAt != null && !cs.cycleExpired && cs.cycleResetAt > nowMs - tolMs) {
+              if (Math.abs(obReset - cs.cycleResetAt) <= tolMs) matched7d += 1;
+              else {
+                conflicted = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!conflicted) {
+          nonConflictingUnbound.push(candAcc);
+          if (matched7d > 0) {
+            fpMatches.push({ account: candAcc, matched7d, isActive: candAcc.id === activeAccountId });
+          }
+        }
+      }
+      if (fpMatches.length > 0) {
+        fpMatches.sort((a, b) => b.matched7d - a.matched7d || Number(b.isActive) - Number(a.isActive));
+        if (fpMatches.length === 1 || (fpMatches.length > 1 && fpMatches[0].matched7d > fpMatches[1].matched7d)) {
+          suggestedAcc = fpMatches[0].account;
+          suggestedReason = 'fingerprint_match';
+        }
+      }
+      if (!suggestedAcc && nonConflictingUnbound.length > 0) {
+        const nameMatches = nonConflictingUnbound
+          .map((acc) => ({
+            account: acc,
+            score: scoreEmailLocalVsAccountName(cleanEmail, acc.name),
+            isActive: acc.id === activeAccountId,
+          }))
+          .filter((x) => x.score >= 40)
+          .sort((a, b) => b.score - a.score || Number(b.isActive) - Number(a.isActive));
+        if (
+          nameMatches.length === 1 ||
+          (nameMatches.length > 1 &&
+            (nameMatches[0].score > nameMatches[1].score ||
+              (nameMatches[0].score === nameMatches[1].score && nameMatches[0].isActive && !nameMatches[1].isActive)))
+        ) {
+          suggestedAcc = nameMatches[0].account;
+          suggestedReason = 'email_name_match';
+        }
+      }
+      if (!suggestedAcc && activeAcc && nonConflictingUnbound.some((a) => a.id === activeAcc.id)) {
+        suggestedAcc = activeAcc;
+        suggestedReason = 'active_unbound';
+      }
+    }
+
     return {
       kind: 'new_email',
       origin: 'auto_email',
       confidence: 'exact',
-      targetAccountId: null,
-      targetAccount: null,
+      targetAccountId: suggestedAcc?.id || null,
+      targetAccount: suggestedAcc || null,
+      suggestedReason,
       email: cleanEmail,
       planTier,
       tolMs,
@@ -526,7 +676,13 @@ export function evaluateStep1(
 export function evaluateStep2(
   db,
   pricingState,
-  { step1, activeAccountId = DEFAULT_ACCOUNT_ID, nowMs = Date.now(), lastConfirmedAtMs = null } = {}
+  {
+    step1,
+    activeAccountId = DEFAULT_ACCOUNT_ID,
+    nowMs = Date.now(),
+    lastConfirmedAtMs = null,
+    includeDesktopSwitches = false,
+  } = {}
 ) {
   const tDetect = Math.round(nowMs);
   const rawLo =
@@ -626,21 +782,25 @@ export function evaluateStep2(
     if (spendUsd <= 0 && totalTokens <= 0) continue;
 
     const backdateMs = tDetect - turnKTs;
-    // P1 #3 guard: auto-inferred switch time must strictly follow the latest recorded CLI/all switch
-    let latestCliSwitchMs = 0;
+    // Auto-inferred switch time must strictly follow the latest recorded switch on covered timelines
+    // (include Desktop switches when default both-sides sync is enabled so a newer Desktop switch isn't silently bypassed).
+    let latestSwitchMs = 0;
     try {
+      const srcFilter = includeDesktopSwitches
+        ? "source IN ('cli', 'all', 'desktop')"
+        : "(source = 'cli' OR source = 'all')";
       const swRow = db
         .prepare(
           `SELECT MAX(effective_from_ms) AS max_sw
            FROM account_switches
-           WHERE (source = 'cli' OR source = 'all') AND effective_from_ms <= ?`
+           WHERE ${srcFilter} AND effective_from_ms <= ?`
         )
         .get(tDetect);
-      latestCliSwitchMs = Number(swRow?.max_sw || 0);
+      latestSwitchMs = Number(swRow?.max_sw || 0);
     } catch {
-      latestCliSwitchMs = 0;
+      latestSwitchMs = 0;
     }
-    const crossesExistingSwitch = latestCliSwitchMs > 0 && turnKTs <= latestCliSwitchMs;
+    const crossesExistingSwitch = latestSwitchMs > 0 && turnKTs <= latestSwitchMs;
 
     if (backdateMs <= MAX_AUTO_BACKDATE_MS && !crossesExistingSwitch) {
       return {
@@ -658,20 +818,29 @@ export function evaluateStep2(
       };
     }
 
-    // Safety cap (> 30 min): downgrade to ambiguous (B-level) for user confirmation
+    // Safety cap (> 30 min) or switch-timeline conflict: downgrade to ambiguous (B-level) for user confirmation.
+    // When `crossesExistingSwitch` triggered the downgrade (e.g., Desktop already has a newer switch),
+    // place `detect_time` FIRST so default confirm covers both timelines cleanly while keeping `first_turn` selectable.
+    const candidates = crossesExistingSwitch
+      ? [
+          { kind: 'detect_time', ts: tDetect, label: 'detect_time' },
+          { kind: 'first_turn', ts: turnKTs, hasTurns: true, label: 'first_turn_in_window' },
+        ]
+      : [
+          { kind: 'first_turn', ts: turnKTs, hasTurns: true, label: 'first_turn_in_window' },
+          { kind: 'detect_time', ts: tDetect, label: 'detect_time' },
+        ];
     return {
       tSwitch: null,
       tLo,
       tDetect,
       timeConfidence: 'ambiguous',
-      method: 'over_30m_downgrade',
+      method: crossesExistingSwitch ? 'switch_conflict_downgrade' : 'over_30m_downgrade',
       inferredBucket: { pool: b.pool, windowType: b.windowType },
       inferredTurnTs: turnKTs,
-      downgradedOver30m: true,
-      candidates: [
-        { kind: 'first_turn', ts: turnKTs, hasTurns: true, label: 'first_turn_in_window' },
-        { kind: 'detect_time', ts: tDetect, label: 'detect_time' },
-      ],
+      downgradedOver30m: !crossesExistingSwitch,
+      crossesExistingSwitch,
+      candidates,
     };
   }
 
@@ -784,16 +953,32 @@ export function evaluateAccountSwitchDetection(
     };
   }
 
+  const accSettingsForStep2 = loadAccountsSettings(dataDir);
+  const autoSourcePlan = accSettingsForStep2.syncDesktopAndCliTimeline ? 'all' : 'cli';
+
   // Step 2: timestamp inference
   const step2 = evaluateStep2(db, pricingState, {
     step1,
     activeAccountId: currentCliId,
     nowMs,
     lastConfirmedAtMs,
+    includeDesktopSwitches: autoSourcePlan === 'all',
   });
+
+  // Guard: when auto-applying to both timelines ('all'), if Desktop already has a switch newer than step2.tSwitch
+  // pointing to a different account, downgrade to a B-level confirmation proposal instead of silently leaving Desktop behind.
+  const desktopLatestSw = accState.activeSwitchBySource?.desktop || null;
+  const desktopNewerConflict = Boolean(
+    autoSourcePlan === 'all' &&
+      step2.tSwitch != null &&
+      desktopLatestSw &&
+      Number(desktopLatestSw.effectiveFromMs) > Number(step2.tSwitch) &&
+      desktopLatestSw.accountId !== step1.targetAccountId
+  );
 
   // Step 3: A-level vs B/C-level
   const isALevel =
+    !desktopNewerConflict &&
     step1.kind === 'email_match' &&
     Boolean(step1.targetAccountId) &&
     (step2.timeConfidence === 'exact' ||
@@ -807,8 +992,13 @@ export function evaluateAccountSwitchDetection(
     const shouldAutoUpdateTier =
       mappedTier !== 'unknown' && (!targetAcc?.tier || targetAcc.tier === 'unknown');
 
+    const accSettings = loadAccountsSettings(dataDir);
+    const autoSource = accSettings.syncDesktopAndCliTimeline ? 'all' : 'cli';
     const undoSnapshot = {
       prevActiveCliAccountId: currentCliId,
+      ...(autoSource === 'all'
+        ? { prevActiveDesktopAccountId: accState.activeBySource?.desktop || DEFAULT_ACCOUNT_ID }
+        : {}),
       ...(shouldAutoUpdateTier
         ? {
             prevAccountTier: {
@@ -825,7 +1015,7 @@ export function evaluateAccountSwitchDetection(
       db,
       {
         accountId: targetAcc.id,
-        source: 'cli',
+        source: autoSource,
         effectiveFromMs: step2.tSwitch,
         note: `Auto-detected (${step1.email})`,
         origin: 'auto_email',
@@ -843,8 +1033,7 @@ export function evaluateAccountSwitchDetection(
       );
     }
 
-    const accSettings = loadAccountsSettings(dataDir);
-    const offerDesktopSync = Boolean(accSettings.syncDesktopAndCliTimeline);
+    const offerDesktopSync = autoSource === 'cli';
     const notice = {
       switchId: swRes.switchEntry.id,
       fromAccountId: currentCliId,
@@ -900,9 +1089,17 @@ export function evaluateAccountSwitchDetection(
     const sameIdentity =
       (existingPending.email || '') === (step1.email || '') &&
       (existingPending.suggestedAccountId || null) === (step1.targetAccountId || null);
+    // Only treat email as differing when BOTH samples carry an authoritative email and they disagree;
+    // a weaker email-less fingerprint sample must NEVER replace an existing stronger authoritative email proposal.
+    const emailDiffers = Boolean(
+      step1.email &&
+        existingPending.email &&
+        normalizeExternalEmail(step1.email) !== normalizeExternalEmail(existingPending.email)
+    );
 
-    // Avoid duplicate spam AND never weaken a higher-rank pending proposal on the same fingerprint
-    if (rank <= oldRank && (sameFp || (sameIdentity && Object.keys(fpNow).length === 0))) {
+    // Avoid duplicate spam AND never weaken a higher-rank pending proposal on the same fingerprint,
+    // while always replacing when two different authoritative emails are observed.
+    if (!emailDiffers && rank <= oldRank && (sameFp || (sameIdentity && Object.keys(fpNow).length === 0))) {
       saveDetectorState(dataDir, {
         ...prevDetState,
         ...step1.nextDetectorState,
@@ -950,6 +1147,13 @@ export function evaluateAccountSwitchDetection(
       ? Math.round(Number(observedAtMs))
       : nowMs;
 
+  const proposalCandidates = desktopNewerConflict
+    ? [
+        ...(step2.candidates || []).filter((c) => c.kind === 'detect_time'),
+        ...(step2.candidates || []).filter((c) => c.kind !== 'detect_time'),
+      ]
+    : step2.candidates;
+
   const proposal = {
     id: `prop_${nowMs}`,
     level,
@@ -959,13 +1163,14 @@ export function evaluateAccountSwitchDetection(
     fromAccountId: currentCliId,
     suggestedAccountId: step1.targetAccountId || null,
     suggestedAccountName: step1.targetAccount?.name || null,
+    suggestedReason: step1.suggestedReason || null,
     email: step1.email || '',
     planTier: planTier || '',
     suggestedTier: mapPlanTierString(planTier),
     tolMs: step1.tolMs,
     timeConfidence: step2.timeConfidence,
     downgradedOver30m: Boolean(step2.downgradedOver30m),
-    candidates: step2.candidates,
+    candidates: proposalCandidates,
     observedFingerprint: fpNow,
     observedBuckets,
     observedAt,
@@ -1033,48 +1238,107 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
     throw new Error('Proposal action decision must be "confirm" or "dismiss"');
   }
 
-  let targetAccountId = String(action.accountId || proposal?.suggestedAccountId || '').trim();
-  let createdAccount = null;
+  // Validate effectiveFromMs UPFRONT before any DB mutation (including createAccount or no-op switch skip)
+  // so invalid or future timestamps (> nowMs + 5m) always fail atomically with zero partial writes.
+  const rawEff =
+    action.effectiveFromMs != null && action.effectiveFromMs !== ''
+      ? action.effectiveFromMs
+      : proposal?.candidates?.[0]?.ts ?? nowMs;
+  if (typeof rawEff === 'boolean' || Array.isArray(rawEff)) {
+    throw new Error('Invalid effectiveFromMs');
+  }
+  const effNum = Number(rawEff);
+  if (!Number.isFinite(effNum) || effNum < 0) {
+    throw new Error('Invalid effectiveFromMs');
+  }
+  const effMs = Math.round(effNum);
+  if (effMs > nowMs + 5 * 60 * 1000) {
+    throw new Error('Switch timestamp cannot be more than 5 minutes in the future');
+  }
 
-  if (!targetAccountId && action.createAccount && typeof action.createAccount === 'object') {
+  const accSettings = loadAccountsSettings(dataDir);
+  const defaultSource = accSettings.syncDesktopAndCliTimeline ? 'all' : 'cli';
+  const source =
+    action.source === 'all' || action.source === 'cli' || action.source === 'desktop'
+      ? action.source
+      : defaultSource;
+
+  let targetAccountId = String(action.accountId || '').trim();
+  const isCreateMode = !targetAccountId && Boolean(action.createAccount && typeof action.createAccount === 'object');
+  if (!targetAccountId && !isCreateMode) {
+    targetAccountId = String(proposal?.suggestedAccountId || '').trim();
+  }
+  if (!targetAccountId && !isCreateMode) {
+    throw new Error('accountId or createAccount is required to confirm switch proposal');
+  }
+
+  let accState = listAccountsState(db, nowMs);
+  let targetAcc = null;
+  let createdAccount = null;
+  let emailToBind = '';
+
+  if (isCreateMode) {
+    const createEmailNorm = normalizeExternalEmail(action.createAccount.externalEmail ?? '');
+    const propEmailNorm = normalizeExternalEmail(proposal?.email);
+    // Reject BEFORE creating the account if caller edited createAccount.externalEmail to contradict the proposal email
+    if (propEmailNorm && createEmailNorm && createEmailNorm !== propEmailNorm && action.bindEmail !== '') {
+      throw new Error(
+        `New account email "${createEmailNorm}" does not match detected proposal email "${propEmailNorm}"`
+      );
+    }
+    // Resolve the final email to bind upfront (even when createAccount.externalEmail is "") and validate
+    // uniqueness BEFORE any DB write so a conflict never leaves behind an orphaned account or switch row.
+    const effectiveCreateEmail = createEmailNorm || (action.bindEmail === '' ? '' : propEmailNorm);
+    if (effectiveCreateEmail) {
+      const emailOwner = findAccountByEmail(db, effectiveCreateEmail);
+      if (emailOwner) {
+        throw new Error(
+          `Email "${effectiveCreateEmail}" is already bound to account "${emailOwner.name}" (${emailOwner.id})`
+        );
+      }
+    }
     const createPayload = {
-      name: action.createAccount.name || action.createAccount.externalEmail || proposal?.email || 'New Account',
+      name: action.createAccount.name || effectiveCreateEmail || 'New Account',
       color: action.createAccount.color,
-      externalEmail: action.createAccount.externalEmail ?? proposal?.email ?? '',
+      externalEmail: effectiveCreateEmail,
       tier: action.createAccount.tier || proposal?.suggestedTier || 'unknown',
       tierSource: action.createAccount.tier ? 'manual' : proposal?.suggestedTier && proposal.suggestedTier !== 'unknown' ? 'auto_plan_tier' : 'manual',
     };
     const res = createAccount(db, createPayload, nowMs);
     createdAccount = res.account;
     targetAccountId = res.account.id;
-  }
-
-  if (!targetAccountId) {
-    throw new Error('accountId or createAccount is required to confirm switch proposal');
-  }
-
-  const accState = listAccountsState(db, nowMs);
-  const targetAcc = accState.accounts.find((a) => a.id === targetAccountId);
-  if (!targetAcc) {
-    throw new Error(`Account "${targetAccountId}" not found`);
-  }
-
-  const effMs =
-    action.effectiveFromMs != null && action.effectiveFromMs !== ''
-      ? Math.round(Number(action.effectiveFromMs))
-      : proposal?.candidates?.[0]?.ts ?? nowMs;
-  const source = action.source === 'all' || action.source === 'desktop' ? action.source : 'cli';
-
-  const emailToBind = normalizeExternalEmail(action.bindEmail ?? proposal?.email);
-  // Pre-validate email binding BEFORE committing the switch so a conflict never leaves a half-committed switch!
-  if (emailToBind && !targetAcc.externalEmail) {
-    const emailOwner = findAccountByEmail(db, emailToBind);
-    if (emailOwner && emailOwner.id !== targetAccountId) {
-      throw new Error(
-        `Email "${emailToBind}" is already bound to account "${emailOwner.name}" (${emailOwner.id})`
-      );
+    accState = res.state;
+    targetAcc = accState.accounts.find((a) => a.id === targetAccountId);
+    emailToBind = '';
+  } else {
+    targetAcc = accState.accounts.find((a) => a.id === targetAccountId);
+    if (!targetAcc) {
+      throw new Error(`Account "${targetAccountId}" not found`);
+    }
+    if (targetAcc.archivedAt != null) {
+      throw new Error('Cannot switch to an archived account');
+    }
+    emailToBind = normalizeExternalEmail(action.bindEmail ?? proposal?.email);
+    // Pre-validate email binding BEFORE committing the switch so a conflict never leaves a half-committed switch
+    // and never silently ignores a bind request onto an account already bound to a different email.
+    if (emailToBind) {
+      const targetEmailNorm = normalizeExternalEmail(targetAcc.externalEmail);
+      if (targetEmailNorm && targetEmailNorm !== emailToBind) {
+        throw new Error(
+          `Account "${targetAcc.name}" is already bound to "${targetAcc.externalEmail}"`
+        );
+      }
+      if (!targetEmailNorm) {
+        const emailOwner = findAccountByEmail(db, emailToBind);
+        if (emailOwner && emailOwner.id !== targetAccountId) {
+          throw new Error(
+            `Email "${emailToBind}" is already bound to account "${emailOwner.name}" (${emailOwner.id})`
+          );
+        }
+      }
     }
   }
+
   const tierToApply =
     proposal?.suggestedTier && proposal.suggestedTier !== 'unknown' && targetAcc.tier === 'unknown'
       ? proposal.suggestedTier
@@ -1082,6 +1346,9 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
 
   const undoSnapshot = {
     prevActiveCliAccountId: proposal?.fromAccountId || accState.activeBySource?.cli || DEFAULT_ACCOUNT_ID,
+    ...(source === 'all' || source === 'desktop'
+      ? { prevActiveDesktopAccountId: accState.activeBySource?.desktop || DEFAULT_ACCOUNT_ID }
+      : {}),
     ...(tierToApply
       ? {
           prevAccountTier: {
@@ -1094,19 +1361,31 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
       : {}),
   };
 
-  const swRes = addAccountSwitch(
-    db,
-    {
-      accountId: targetAccountId,
-      source,
-      effectiveFromMs: effMs,
-      note: action.note || (proposal?.email ? `Confirmed (${proposal.email})` : 'Confirmed switch proposal'),
-      origin: proposal?.origin || 'auto_fingerprint',
-      confidence: proposal?.confidence || 'medium',
-      undoSnapshot,
-    },
-    nowMs
-  );
+  // Avoid inserting a redundant no-op switch when targetAccountId is already active across every covered
+  // source at or before effMs (e.g. user manually switched to an unbound account and is now binding its email).
+  const coveredSources = source === 'all' ? ['cli', 'desktop'] : [source];
+  const alreadyActiveForAllCovered = coveredSources.every((src) => {
+    if (accState.activeBySource?.[src] !== targetAccountId) return false;
+    const latestSw = accState.activeSwitchBySource?.[src] || null;
+    const latestEff = Number(latestSw?.effectiveFromMs ?? 0);
+    return effMs >= latestEff;
+  });
+
+  const swRes = alreadyActiveForAllCovered
+    ? { switchEntry: null }
+    : addAccountSwitch(
+        db,
+        {
+          accountId: targetAccountId,
+          source,
+          effectiveFromMs: effMs,
+          note: action.note || (proposal?.email ? `Confirmed (${proposal.email})` : 'Confirmed switch proposal'),
+          origin: proposal?.origin || 'auto_fingerprint',
+          confidence: proposal?.confidence || 'medium',
+          undoSnapshot,
+        },
+        nowMs
+      );
 
   if ((emailToBind && !targetAcc.externalEmail) || tierToApply) {
     updateAccount(
@@ -1120,6 +1399,26 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
     );
   }
 
+  const offerDesktopSync = Boolean(
+    swRes.switchEntry &&
+      swRes.switchEntry.source === 'cli' &&
+      accState.activeBySource?.desktop !== targetAccountId
+  );
+  const confirmNotice = offerDesktopSync
+    ? {
+        switchId: swRes.switchEntry.id,
+        fromAccountId: proposal?.fromAccountId || accState.activeBySource?.cli || DEFAULT_ACCOUNT_ID,
+        toAccountId: targetAcc.id,
+        toAccountName: targetAcc.name,
+        email: emailToBind || targetAcc.externalEmail || proposal?.email || '',
+        effectiveFromMs: effMs,
+        timeConfidence: proposal?.timeConfidence || 'exact',
+        method: 'proposal_confirmed',
+        offerDesktopSync: true,
+        createdAt: nowMs,
+      }
+    : null;
+
   clearPendingProposal(dataDir);
   const prevDet = loadDetectorState(dataDir);
   saveDetectorState(dataDir, {
@@ -1127,6 +1426,7 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
     state: 'NORMAL',
     sinceMs: nowMs,
     prevAccountId: null,
+    ...(confirmNotice ? { lastAutoSwitchNotice: confirmNotice } : {}),
   });
 
   return {
@@ -1137,6 +1437,8 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
     effectiveFromMs: effMs,
     switchEntry: swRes.switchEntry,
     createdAccount,
+    offerDesktopSync,
+    notice: confirmNotice,
     proposal: null,
     proposalSnapshot: proposal || null,
     state: listAccountsState(db, nowMs),

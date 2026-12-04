@@ -413,7 +413,9 @@ function shouldRetryWithoutAllProxy(env, err, stdout, stderr) {
 
 function isUnsupportedUsageJsonFailure(err, stdout = '', stderr = '') {
   const combined = `${stderr || ''}\n${stdout || ''}\n${err?.stderr || ''}\n${err?.message || ''}`;
-  return /unknown command|unknown flag|unknown shorthand|unrecognized (?:command|subcommand|flag|option|argument)|invalid flag|flag provided but not defined|no such command|Usage:\s*agy|Usage of agy/i.test(
+  // Anchor the offending subcommand/flag token IMMEDIATELY after the error phrase so same-line help
+  // hints like `unknown flag: --bad (see --json for usage)` can never match.
+  return /(?:unknown command|no such command|unrecognized (?:command|subcommand))[: \t"'`]+usage(?![\w-:])|(?:unknown (?:flag|option|shorthand)|unrecognized (?:flag|option|argument)|invalid (?:flag|option)|flag provided but not defined|unexpected argument)[: \t"'`]+(?:--?json(?![\w-])|usage(?![\w-:]))/i.test(
     combined
   );
 }
@@ -484,6 +486,7 @@ export async function fetchAgyUsageRaw({
   homeDir = os.homedir(),
   fileExistsFn = isExecutableFile,
   execFileFn = execFileAsync,
+  allowLegacyFallback = true,
 } = {}) {
   const resolved = resolveAgyCliPath({ cliPath, env, platform, homeDir, fileExistsFn });
   if (!resolved) {
@@ -506,8 +509,9 @@ export async function fetchAgyUsageRaw({
 
   if (primary.ok) {
     const hasJson = Boolean(extractJsonObject(primary.stdout));
-    const looksLikeHelp = /^\s*Usage(?:\s+of\s+agy)?:/im.test(primary.stdout);
-    if (hasJson || (!looksLikeHelp && primary.stdout.trim().length > 0)) {
+    const trimmedOut = primary.stdout.trim();
+    const looksLikeHelp = /^\s*Usage(?:\s+of\s+agy)?:/im.test(trimmedOut);
+    if (hasJson || (!looksLikeHelp && trimmedOut.length > 0)) {
       return {
         ok: true,
         code: 'ok',
@@ -518,24 +522,25 @@ export async function fetchAgyUsageRaw({
         usedCommand: 'usage_json',
       };
     }
-    // Empty stdout on exit 0 is NOT "unsupported command" — return an explicit error instead
-    // of silently falling back to legacy `-p /usage` (which can invoke a model turn).
-    if (!looksLikeHelp) {
-      return {
-        ok: false,
-        code: 'empty_output',
-        cliPath: resolved,
-        stdout: primary.stdout,
-        stderr: primary.stderr,
-        error: 'agy usage --json returned empty output',
-        usedCommand: 'usage_json',
-      };
-    }
+    // Empty stdout or generic help text on exit 0 must NOT silently invoke legacy `-p /usage`
+    // (which can trigger a model turn). Return an explicit error instead.
+    return {
+      ok: false,
+      code: looksLikeHelp ? 'cli_error' : 'empty_output',
+      cliPath: resolved,
+      stdout: primary.stdout,
+      stderr: primary.stderr,
+      error: looksLikeHelp
+        ? 'agy usage --json returned help text instead of usage data'
+        : 'agy usage --json returned empty output',
+      usedCommand: 'usage_json',
+    };
   } else {
     const classified = classifyCliError(primary.err, primary.stdout, primary.stderr);
-    // Auth, timeout, and network failures must never silently fall back to legacy `-p /usage`,
-    // even if CLI error output also prints a `Usage: agy` footer.
+    // Auth, timeout, and network failures — or background auto-syncs when legacy fallback is disabled —
+    // must never silently fall back to legacy `-p /usage`.
     if (
+      !allowLegacyFallback ||
       classified.code === 'not_authenticated' ||
       classified.code === 'timeout' ||
       classified.code === 'network_error' ||
@@ -1524,6 +1529,20 @@ export function applyParsedQuotaBuckets(
 // Persistent State & Single-Flight Manager
 // =========================================================================
 
+function buildSuggestedAccountNameFromEmail(email, existingNamesLower = new Set()) {
+  const localRaw = String(email || '').split('@')[0] || '';
+  const withoutPlus = localRaw.split('+')[0] || localRaw;
+  const cleaned = withoutPlus.replace(/[^a-zA-Z0-9._-]+/g, ' ').trim();
+  if (!cleaned) return 'CLI Account';
+  const base = (cleaned.charAt(0).toUpperCase() + cleaned.slice(1)).slice(0, 32);
+  if (!existingNamesLower.has(base.toLowerCase())) return base;
+  for (let i = 2; i <= 20; i++) {
+    const cand = `${base.slice(0, 28)} ${i}`;
+    if (!existingNamesLower.has(cand.toLowerCase())) return cand;
+  }
+  return base;
+}
+
 function readStateFile(statePath) {
   try {
     if (!existsSync(statePath)) return {};
@@ -1703,45 +1722,10 @@ export function createAutoQuotaManager({
               ? Math.round(Number(probePrimary.capturedAt))
               : null;
           if (probePrimary.cached) {
-            // Never write stale cached PTY quota buckets as fresh anchors with a new timestamp,
-            // and never strip cached email while letting its quota slip into a switched account.
-            const cachedEmailNorm = normalizeExternalEmail(probeEmail);
+            // A cached PTY snapshot is display-only: it must NEVER write quota anchors,
+            // NEVER auto-switch accounts in account_switches, and NEVER mutate pending proposals.
+            // Any account switch or anchor write requires a fresh identity + quota sample.
             const explicitManualAccEarly = trigger === 'manual' ? accountId : '';
-            if (
-              !explicitManualAccEarly &&
-              cfg.accountMode !== 'fixed' &&
-              cachedEmailNorm &&
-              Array.isArray(probePrimary.quota) &&
-              probePrimary.quota.length > 0
-            ) {
-              const cachedDet = evaluateAccountSwitchDetection(cacheDb, pricingState, {
-                dataDir,
-                buckets: probePrimary.quota,
-                email: cachedEmailNorm,
-                planTier: probePlanTier || '',
-                observedAtMs: probePrimaryCapturedAt || nowMs,
-                readOnly,
-                nowMs,
-              });
-              if (cachedDet.pauseAnchorWrite) {
-                const pauseCode = cachedDet.action === 'idle_uncertain' ? 'idle_uncertain' : 'pending_switch';
-                return {
-                  ok: true,
-                  code: pauseCode,
-                  status: pauseCode,
-                  pauseAnchorWrite: true,
-                  layer: 'statusline_pty',
-                  accountId: cachedDet.accountId,
-                  matchedBy: cachedDet.step1?.origin || 'detector',
-                  proposal: cachedDet.proposal || null,
-                  detection: cachedDet,
-                  inserted: [],
-                  skipped: [{ reason: pauseCode }],
-                  summary: [],
-                  syncedAt: null,
-                };
-              }
-            }
             const accSnap = hasAccountSchema(cacheDb) ? listAccountsState(cacheDb, nowMs) : null;
             const skipAccId =
               explicitManualAccEarly ||
@@ -1781,6 +1765,7 @@ export function createAutoQuotaManager({
           homeDir,
           fileExistsFn,
           execFileFn,
+          allowLegacyFallback: trigger === 'manual',
         });
         if (!raw.ok) {
           persistState({
@@ -1819,10 +1804,32 @@ export function createAutoQuotaManager({
       let email = '';
       let planTier = '';
       let emailFromLiveOrFreshProbe = false;
+      // Always keep detection buckets & observedAt strictly paired with the exact same sample that
+      // produced `email` (never splice a PTY probe email onto buckets from an earlier `usage --json` call).
+      let detectionBuckets = Array.isArray(parsed.buckets) ? parsed.buckets : [];
+      let detectionObservedAt =
+        parsed.layer === 'statusline_pty' && probePrimaryFresh && probePrimaryCapturedAt
+          ? probePrimaryCapturedAt
+          : nowMs;
       if (probePrimaryFresh && probeEmail) {
         email = normalizeExternalEmail(probeEmail);
         planTier = probePlanTier || '';
         emailFromLiveOrFreshProbe = Boolean(email);
+        if (parsed.layer !== 'statusline_pty') {
+          const parsedEmailNorm = liveCliEmail ? normalizeExternalEmail(parsed.email) : '';
+          if (parsedEmailNorm && parsedEmailNorm === email) {
+            // `usage --json` itself returned a complete sample carrying the EXACT SAME matching email:
+            // keep its same-sample quota buckets intact.
+            detectionBuckets = Array.isArray(parsed.buckets) ? parsed.buckets : [];
+            detectionObservedAt = nowMs;
+          } else {
+            // probePrimary returned identity ONLY without quota, and `usage --json` had no email or a different email.
+            // Never mix identity from probePrimary with buckets from a separate unverified sample.
+            detectionBuckets = [];
+            detectionObservedAt = probePrimaryCapturedAt || nowMs;
+            parsed = { ...parsed, email, buckets: [], layer: 'statusline_pty' };
+          }
+        }
       } else if (liveCliEmail) {
         email = normalizeExternalEmail(parsed.email);
         planTier = '';
@@ -1834,6 +1841,23 @@ export function createAutoQuotaManager({
         planTier = probePlanTier || identitySnap?.plan_tier || '';
         emailFromLiveOrFreshProbe = false;
       }
+
+      const applyFreshProbeBundle = (probe) => {
+        email = normalizeExternalEmail(probe.email || '');
+        // Never inherit a previous cached account's planTier when the fresh probe omits plan_tier.
+        planTier = probe.plan_tier || '';
+        emailFromLiveOrFreshProbe = Boolean(email);
+        const probeBuckets = Array.isArray(probe.quota) && probe.quota.length > 0 ? probe.quota : [];
+        const probeObservedAt =
+          Number.isFinite(Number(probe.capturedAt)) && Number(probe.capturedAt) > 0
+            ? Math.round(Number(probe.capturedAt))
+            : nowMs;
+        detectionBuckets = probeBuckets;
+        detectionObservedAt = probeObservedAt;
+        // Replace `parsed.buckets` atomically even when probeBuckets is empty so direct anchor writes
+        // can NEVER persist buckets from a separate earlier `usage --json` sample under the new identity.
+        parsed = { ...parsed, email, buckets: probeBuckets, layer: 'statusline_pty' };
+      };
 
       // If user explicitly runs manual sync and the target account has no bound email yet,
       // opportunistically run on-demand PTY identity probe on Linux/macOS to auto-identify & bind it.
@@ -1860,9 +1884,7 @@ export function createAutoQuotaManager({
           ptyRunnerFn,
         });
         if (probeManual.ok && !probeManual.cached && (probeManual.email || probeManual.plan_tier)) {
-          email = normalizeExternalEmail(probeManual.email || '');
-          planTier = probeManual.plan_tier || planTier;
-          emailFromLiveOrFreshProbe = Boolean(email);
+          applyFreshProbeBundle(probeManual);
         }
       }
 
@@ -1896,9 +1918,7 @@ export function createAutoQuotaManager({
                 ptyRunnerFn,
               });
               if (freshProbe.ok && !freshProbe.cached && (freshProbe.email || freshProbe.plan_tier)) {
-                email = normalizeExternalEmail(freshProbe.email || '');
-                planTier = freshProbe.plan_tier || '';
-                emailFromLiveOrFreshProbe = Boolean(email);
+                applyFreshProbeBundle(freshProbe);
               }
             }
           }
@@ -1906,10 +1926,10 @@ export function createAutoQuotaManager({
 
         detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
           dataDir,
-          buckets: parsed.buckets,
+          buckets: detectionBuckets,
           email: emailFromLiveOrFreshProbe ? email : '',
           planTier: emailFromLiveOrFreshProbe ? planTier : '',
-          observedAtMs: probePrimaryFresh && probePrimaryCapturedAt ? probePrimaryCapturedAt : nowMs,
+          observedAtMs: detectionObservedAt,
           readOnly,
           nowMs,
         });
@@ -1928,14 +1948,13 @@ export function createAutoQuotaManager({
             ptyRunnerFn,
           });
           if (probeRes.ok && !probeRes.cached && (probeRes.email || probeRes.plan_tier)) {
-            email = normalizeExternalEmail(probeRes.email || '');
-            planTier = probeRes.plan_tier || '';
-            emailFromLiveOrFreshProbe = Boolean(email);
+            applyFreshProbeBundle(probeRes);
             detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
               dataDir,
-              buckets: parsed.buckets,
+              buckets: detectionBuckets,
               email,
               planTier,
+              observedAtMs: detectionObservedAt,
               readOnly,
               nowMs,
             });
@@ -2014,6 +2033,29 @@ export function createAutoQuotaManager({
             // ignore
           }
         }
+      }
+
+      const eligibleBuckets = (Array.isArray(parsed.buckets) ? parsed.buckets : []).filter((b) =>
+        cfg.include5h ? true : b.windowType === '7d'
+      );
+      if (eligibleBuckets.length === 0) {
+        // No usable quota buckets remained after config window filtering (e.g. identity-only PTY probe
+        // or 5h-only output when include5h is disabled). Preserve previous `lastSyncAt` so auto-sync
+        // is NOT pushed into cooldown.
+        return {
+          ok: true,
+          code: 'no_quota_buckets',
+          status: 'unchanged',
+          layer: parsed.layer,
+          accountId: detectedForceAcc || targetCliId,
+          matchedBy: detection?.level === 'A' ? 'auto_email' : 'identity_only',
+          inserted: [],
+          skipped: [{ reason: 'no_quota_buckets' }],
+          summary: [],
+          syncedAt: null,
+          ...(autoBoundIdentity ? { autoBoundIdentity } : {}),
+          ...(detection ? { detection, switchNotice: detection.notice || null } : {}),
+        };
       }
 
       const applied = applyParsedQuotaBuckets(cacheDb, pricingState, cfg, parsed, {
@@ -2104,6 +2146,7 @@ export function createAutoQuotaManager({
       homeDir,
       fileExistsFn,
       execFileFn,
+      allowLegacyFallback: false,
     });
     const usageParsed = usageRaw.ok
       ? parseAgyUsageOutput(usageRaw.stdout, usageRaw.stderr, nowMs)
@@ -2133,25 +2176,45 @@ export function createAutoQuotaManager({
     const latestSnap = getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs);
     const probeFresh = Boolean(probeRes?.ok && !probeRes.cached);
     const liveUsageEmail = Boolean(usageParsed.ok && usageParsed.email);
-    // Only live usage or a freshly executed PTY probe may drive persistent switch detection;
-    // stale cached snapshots must never trigger auto_applied switches when fresh probing fails.
-    const email = liveUsageEmail
-      ? normalizeExternalEmail(usageParsed.email)
-      : probeFresh
-        ? normalizeExternalEmail(probeRes?.email || '')
-        : '';
-    const planTier = !liveUsageEmail && probeFresh ? probeRes?.plan_tier || '' : '';
-    const buckets = usageParsed.ok && usageParsed.buckets.length > 0
-      ? usageParsed.buckets
-      : probeFresh && Array.isArray(probeRes?.quota)
-        ? probeRes.quota
-        : [];
+    const probeFreshEmail = Boolean(probeFresh && probeRes?.email);
+    // Only live usage or a freshly executed PTY probe may drive persistent switch detection,
+    // AND identity + quota buckets + observedAtMs MUST come from the exact same single sample
+    // so confirming a proposal can never write account A's quota into account B.
+    let email = '';
+    let planTier = '';
+    let buckets = [];
+    let observedAtMs = nowMs;
+    if (probeFreshEmail) {
+      email = normalizeExternalEmail(probeRes.email);
+      planTier = probeRes.plan_tier || '';
+      buckets = Array.isArray(probeRes.quota) ? probeRes.quota : [];
+      observedAtMs =
+        Number.isFinite(Number(probeRes.capturedAt)) && Number(probeRes.capturedAt) > 0
+          ? Math.round(Number(probeRes.capturedAt))
+          : nowMs;
+    } else if (liveUsageEmail) {
+      email = normalizeExternalEmail(usageParsed.email);
+      planTier = '';
+      buckets = Array.isArray(usageParsed.buckets) ? usageParsed.buckets : [];
+      observedAtMs = nowMs;
+    } else if (usageParsed.ok && usageParsed.buckets.length > 0) {
+      buckets = usageParsed.buckets;
+      observedAtMs = nowMs;
+    } else if (probeFresh && Array.isArray(probeRes?.quota) && probeRes.quota.length > 0) {
+      planTier = probeRes.plan_tier || '';
+      buckets = probeRes.quota;
+      observedAtMs =
+        Number.isFinite(Number(probeRes.capturedAt)) && Number(probeRes.capturedAt) > 0
+          ? Math.round(Number(probeRes.capturedAt))
+          : nowMs;
+    }
 
     const detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
       dataDir,
       buckets,
       email,
       planTier,
+      observedAtMs,
       readOnly,
       nowMs,
     });
@@ -2290,11 +2353,84 @@ export function createAutoQuotaManager({
     };
   }
 
+  /**
+   * Non-mutating identity discovery for the "Add Account" form:
+   * probes the currently logged-in CLI identity without modifying account_switches or pending proposals,
+   * and generates a clean recommended account name derived from the email local-part.
+   */
+  async function probeAccountIdentityOnly(cacheDb, autoCfg, { force = true } = {}) {
+    const cfg = sanitizeAutoQuotaConfig(autoCfg);
+    const nowMs = Date.now();
+    const hasPtyRunner =
+      Boolean(ptyRunnerFn) ||
+      Boolean(resolvePosixHelperBinary('python3', env, fileExistsFn)) ||
+      Boolean(resolvePosixHelperBinary('script', env, fileExistsFn));
+
+    let probeRes = null;
+    const canRunPtyProbe = !readOnly && allowOnDemandProbe && platform !== 'win32' && hasPtyRunner;
+    if (canRunPtyProbe) {
+      probeRes = await probeIdentityOnDemand({
+        dataDir,
+        force,
+        reason: 'add_account_prefill',
+        cliPath: cfg.cliPath,
+        env,
+        platform,
+        homeDir,
+        fileExistsFn,
+        execFileFn,
+        ptyRunnerFn,
+      });
+    }
+    const latestSnap = getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs);
+    // When caller explicitly requested a forced fresh probe and it failed, return ok: false
+    // instead of disguising a stale cached snapshot as a successful fresh identity probe.
+    if (force && canRunPtyProbe && (!probeRes || !probeRes.ok)) {
+      return {
+        ok: false,
+        code: probeRes?.code || 'probe_failed',
+        error: probeRes?.error || 'Failed to probe current CLI identity',
+        email: '',
+        planTier: '',
+        tier: 'unknown',
+        suggestedName: '',
+        alreadyBoundAccount: null,
+        capturedAt: null,
+        cached: false,
+        cachedEmail: normalizeExternalEmail(latestSnap?.email || ''),
+      };
+    }
+    const usedFreshProbe = Boolean(probeRes?.ok && !probeRes.cached && probeRes.email);
+    const snap = probeRes?.ok && probeRes.email ? probeRes : !force ? latestSnap : null;
+    const email = normalizeExternalEmail(snap?.email || '');
+    const planTier = snap?.plan_tier || snap?.planTier || '';
+    const tier = mapPlanTierString(planTier || snap?.tier || '');
+
+    const existingAccs = hasAccountSchema(cacheDb) ? listAccountsState(cacheDb, nowMs).accounts || [] : [];
+    const boundAcc = email ? findAccountByEmail(cacheDb, email) : null;
+    const existingNamesLower = new Set(existingAccs.map((a) => String(a.name || '').trim().toLowerCase()));
+    const suggestedName = email ? buildSuggestedAccountNameFromEmail(email, existingNamesLower) : '';
+
+    return {
+      ok: Boolean(email),
+      code: email ? 'ok' : probeRes?.code || (platform === 'win32' ? 'unsupported_platform' : 'no_identity'),
+      error: email ? '' : probeRes?.error || '',
+      email,
+      planTier,
+      tier,
+      suggestedName,
+      alreadyBoundAccount: boundAcc ? { id: boundAcc.id, name: boundAcc.name } : null,
+      capturedAt: email ? Number(snap?.capturedAt || nowMs) : null,
+      cached: Boolean(email && !usedFreshProbe),
+    };
+  }
+
   return {
     probe,
     getStatus,
     syncNow,
     detectAccountSwitch,
+    probeAccountIdentityOnly,
     commitProposalBuckets,
     migrateAccountId,
     maybeTriggerBackgroundSync,

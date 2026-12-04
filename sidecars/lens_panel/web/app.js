@@ -504,7 +504,7 @@
       open: false,
       mode: 'pick', // 'pick' | 'create' | 'bind'
       accountId: '',
-      source: 'cli',
+      source: 'all',
       candKey: '0',
       customAt: '',
       createName: '',
@@ -531,6 +531,13 @@
       addNote: '',
       renameDefaultTo: '',
       adding: false,
+      probingIdentity: false,
+      probeInfo: '',
+      addNameVer: 0,
+      addEmailVer: 0,
+      addTierVer: 0,
+      addSessionSeq: 0,
+      pendingReprobe: null,
       editingId: null,
       editName: '',
       editEmail: '',
@@ -3139,8 +3146,12 @@
 
   function updateAccountsState(nextSt, { switchScope = null } = {}) {
     const prevSt = state.accountsState;
-    const followId = resolveAutoFollowAccountOnSwitch(prevSt, nextSt, state.accountId, switchScope);
-    state.accountsState = nextSt;
+    const mergedSt =
+      nextSt && typeof nextSt === 'object' && !nextSt.settings && prevSt?.settings
+        ? { ...nextSt, settings: prevSt.settings }
+        : nextSt;
+    const followId = resolveAutoFollowAccountOnSwitch(prevSt, mergedSt, state.accountId, switchScope);
+    state.accountsState = mergedSt;
     if (followId && followId !== state.accountId) {
       setAccountFilterLocal(followId);
     }
@@ -3654,15 +3665,20 @@
           ? t('accounts.confMedium')
           : t('accounts.confExact');
 
+    const propIdAttr = prop.id ? ` data-proposal-id="${esc(prop.id)}"` : '';
     const actionsHtml = ro
       ? ''
       : isNewEmail
-        ? `<button type="button" class="btn-xs primary" data-action="open-proposal-modal" data-mode="create">${esc(t('switchProposal.bannerCreateBindBtn', { email: prop.email }))}</button>
-           <button type="button" class="btn-xs" data-action="open-proposal-modal" data-mode="bind">${esc(t('switchProposal.bannerBindExistingBtn'))}</button>
-           <button type="button" class="btn-xs" data-action="dismiss-proposal">${esc(t('switchProposal.bannerDismissBtn'))}</button>`
-        : `<button type="button" class="btn-xs primary" data-action="open-proposal-modal" data-mode="pick">${esc(t('switchProposal.bannerReviewBtn'))}</button>
-           ${prop.suggestedAccountId ? `<button type="button" class="btn-xs" data-action="confirm-proposal-quick">${esc(t('switchProposal.bannerConfirmQuickBtn'))}</button>` : ''}
-           <button type="button" class="btn-xs" data-action="dismiss-proposal">${esc(t('switchProposal.bannerDismissBtn'))}</button>`;
+        ? prop.suggestedAccountId
+          ? `<button type="button" class="btn-xs primary" data-action="open-proposal-modal" data-mode="bind"${propIdAttr}>${esc(t('switchProposal.bannerBindExistingBtn'))} (${esc(getAccountDisplayName(prop.suggestedAccountId) || prop.suggestedAccountName || prop.suggestedAccountId)})</button>
+             <button type="button" class="btn-xs" data-action="open-proposal-modal" data-mode="create"${propIdAttr}>${esc(t('switchProposal.bannerCreateBindBtn', { email: prop.email }))}</button>
+             <button type="button" class="btn-xs" data-action="dismiss-proposal"${propIdAttr}>${esc(t('switchProposal.bannerDismissBtn'))}</button>`
+          : `<button type="button" class="btn-xs primary" data-action="open-proposal-modal" data-mode="create"${propIdAttr}>${esc(t('switchProposal.bannerCreateBindBtn', { email: prop.email }))}</button>
+             <button type="button" class="btn-xs" data-action="open-proposal-modal" data-mode="bind"${propIdAttr}>${esc(t('switchProposal.bannerBindExistingBtn'))}</button>
+             <button type="button" class="btn-xs" data-action="dismiss-proposal"${propIdAttr}>${esc(t('switchProposal.bannerDismissBtn'))}</button>`
+        : `<button type="button" class="btn-xs primary" data-action="open-proposal-modal" data-mode="pick"${propIdAttr}>${esc(t('switchProposal.bannerReviewBtn'))}</button>
+           ${prop.suggestedAccountId ? `<button type="button" class="btn-xs" data-action="confirm-proposal-quick"${propIdAttr}>${esc(t('switchProposal.bannerConfirmQuickBtn'))}</button>` : ''}
+           <button type="button" class="btn-xs" data-action="dismiss-proposal"${propIdAttr}>${esc(t('switchProposal.bannerDismissBtn'))}</button>`;
 
     el.innerHTML = `
       <div class="switch-banner-main">
@@ -3812,10 +3828,37 @@
   }
 
   function suggestNameFromEmail(email) {
-    const local = String(email || '').split('@')[0] || '';
-    const clean = local.replace(/[^a-zA-Z0-9._-]+/g, ' ').trim();
+    const localRaw = String(email || '').split('@')[0] || '';
+    const withoutPlus = localRaw.split('+')[0] || localRaw;
+    const clean = withoutPlus.replace(/[^a-zA-Z0-9._-]+/g, ' ').trim();
     if (!clean) return 'CLI Account';
     return clean.charAt(0).toUpperCase() + clean.slice(1).slice(0, 32);
+  }
+
+  function resolveDefaultProposalScope() {
+    return state.accountsState?.settings?.syncDesktopAndCliTimeline === false ? 'cli' : 'all';
+  }
+
+  function resolveProposalBindAccountId(prop, activeAccounts) {
+    const emailNorm = String(prop?.email || '').trim().toLowerCase();
+    const isBindable = (a) => {
+      if (!a) return false;
+      if (!emailNorm) return true;
+      const cur = String(a.externalEmail || '').trim().toLowerCase();
+      return !cur || cur === emailNorm;
+    };
+    const byId = (id) => activeAccounts.find((a) => a.id === id) || null;
+    if (prop?.suggestedAccountId) {
+      const rec = byId(prop.suggestedAccountId);
+      if (isBindable(rec)) return rec.id;
+    }
+    if (prop?.kind === 'new_email' && prop?.fromAccountId) {
+      const cur = byId(prop.fromAccountId);
+      if (isBindable(cur)) return cur.id;
+    }
+    const firstBindable = activeAccounts.find((a) => isBindable(a));
+    if (firstBindable) return firstBindable.id;
+    return '';
   }
 
   function openProposalModal(requestedMode = '') {
@@ -3831,13 +3874,17 @@
       requestedMode === 'create' || requestedMode === 'bind' || requestedMode === 'pick'
         ? requestedMode
         : isNewEmail
-          ? 'create'
+          ? prop.suggestedAccountId
+            ? 'bind'
+            : 'create'
           : 'pick';
     pm.accountId =
-      prop.suggestedAccountId && activeAccounts.some((a) => a.id === prop.suggestedAccountId)
-        ? prop.suggestedAccountId
-        : (activeAccounts.find((a) => a.id !== prop.fromAccountId) || activeAccounts[0])?.id || 'default';
-    pm.source = 'cli';
+      pm.mode === 'bind' || isNewEmail
+        ? resolveProposalBindAccountId(prop, activeAccounts)
+        : prop.suggestedAccountId && activeAccounts.some((a) => a.id === prop.suggestedAccountId)
+          ? prop.suggestedAccountId
+          : (activeAccounts.find((a) => a.id !== prop.fromAccountId) || activeAccounts[0])?.id || 'default';
+    pm.source = resolveDefaultProposalScope();
     pm.candKey = '0';
     pm.customAt = toDatetimeLocalValue(prop.candidates?.[0]?.ts || Date.now());
     pm.createEmail = prop.email || '';
@@ -4013,9 +4060,12 @@
              <div class="acc-target-picker">
                ${activeAccounts
                  .map((a) => {
-                   const selected = pm.accountId === a.id;
-                   const isRec = a.id === prop.suggestedAccountId;
-                   return `<button type="button" class="acc-target-chip ${selected ? 'active' : ''} ${isRec ? 'recommended' : ''}" data-action="set-prop-target" data-account-id="${esc(a.id)}">
+                   const propEmailNorm = String(prop.email || '').trim().toLowerCase();
+                   const accEmailNorm = String(a.externalEmail || '').trim().toLowerCase();
+                   const emailConflict = Boolean(pm.mode === 'bind' && propEmailNorm && accEmailNorm && accEmailNorm !== propEmailNorm);
+                   const selected = !emailConflict && pm.accountId === a.id;
+                   const isRec = !emailConflict && a.id === prop.suggestedAccountId;
+                   return `<button type="button" class="acc-target-chip ${selected ? 'active' : ''} ${isRec ? 'recommended' : ''}" data-action="set-prop-target" data-account-id="${esc(a.id)}" ${emailConflict ? 'disabled' : ''}>
                      <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
                      <span class="truncate">${esc(a.name)}</span>
                      ${a.externalEmail ? `<span class="muted-note mono" style="font-size:9.5px">${esc(a.externalEmail)}</span>` : ''}
@@ -4073,8 +4123,8 @@
         <div class="field">
           <label>${esc(t('switchProposal.modalScopeLabel'))}</label>
           <div class="seg" style="width:100%">
-            <button type="button" style="flex:1" class="${pm.source === 'cli' ? 'active' : ''}" data-action="set-prop-scope" data-scope="cli">${esc(t('accounts.scopeCli'))}</button>
             <button type="button" style="flex:1" class="${pm.source === 'all' ? 'active' : ''}" data-action="set-prop-scope" data-scope="all">${esc(t('accounts.scopeAll'))}</button>
+            <button type="button" style="flex:1" class="${pm.source === 'cli' ? 'active' : ''}" data-action="set-prop-scope" data-scope="cli">${esc(t('accounts.scopeCli'))}</button>
           </div>
         </div>
         ${
@@ -5317,7 +5367,11 @@
             };
           }
           if (res.state) {
-            updateAccountsState(res.state, { switchScope: 'cli' });
+            const actualScope = res?.detection?.switchEntry?.source || null;
+            const autoFollowedId = updateAccountsState(res.state, { switchScope: actualScope });
+            if (autoFollowedId) {
+              void saveConfigPatch({ defaultAccountId: autoFollowedId });
+            }
           }
           if (res.proposal !== undefined || res.notice !== undefined) {
             state.switchProposals = {
@@ -5330,18 +5384,19 @@
           const det = res.detection;
           const step1 = det?.step1;
           const step2 = det?.step2;
+          const defaultScope = resolveDefaultProposalScope();
           if (step1?.targetAccountId && step1.kind !== 'same_account') {
             f.accountId = step1.targetAccountId;
-            f.source = 'cli';
+            f.source = defaultScope;
           }
           if (step2?.tSwitch != null && step1?.kind !== 'same_account') {
             f.timeMode = 'custom';
             f.customAt = toDatetimeLocalValue(step2.tSwitch);
-            f.source = 'cli';
+            f.source = defaultScope;
           } else if (step2?.candidates?.[0]?.ts && step1?.kind !== 'same_account' && det?.level !== 'none') {
             f.timeMode = 'custom';
             f.customAt = toDatetimeLocalValue(step2.candidates[0].ts);
-            f.source = 'cli';
+            f.source = defaultScope;
           }
           f.preview = null;
           renderSwitchBanners();
@@ -5643,14 +5698,25 @@
       }
 
       if (action === 'dismiss-proposal') {
-        await dismissPendingProposal();
+        const renderedId = actionEl.dataset.proposalId || '';
+        const liveProp = state.switchProposals?.proposal || null;
+        if (renderedId && (!liveProp || liveProp.id !== renderedId)) {
+          renderSwitchBanners();
+          return;
+        }
+        await dismissPendingProposal(renderedId || liveProp?.id || '');
         return;
       }
 
       if (action === 'confirm-proposal-quick') {
+        const renderedId = actionEl.dataset.proposalId || '';
         const prop = state.switchProposals?.proposal;
         if (state.query.previewBanners) {
           openProposalModal('pick');
+          return;
+        }
+        if (renderedId && (!prop || prop.id !== renderedId)) {
+          renderSwitchBanners();
           return;
         }
         if (!prop || !prop.suggestedAccountId) {
@@ -5658,16 +5724,18 @@
           return;
         }
         try {
+          const quickScope = resolveDefaultProposalScope();
           const res = await postJson('/api/accounts/switch-proposals/confirm', {
             proposalId: prop.id,
             accountId: prop.suggestedAccountId,
             effectiveFromMs: prop.candidates?.[0]?.ts ?? Date.now(),
-            source: 'cli'
+            source: quickScope
           });
           state.switchProposals.proposal = null;
+          if (res?.notice) state.switchProposals.notice = res.notice;
           let autoFollowedId = null;
           if (res?.state) {
-            autoFollowedId = updateAccountsState(res.state, { switchScope: 'cli' });
+            autoFollowedId = updateAccountsState(res.state, { switchScope: res?.switchEntry?.source || quickScope });
           }
           applyProposalConfirmQuotaFeedback(res);
           renderAll();
@@ -5713,6 +5781,16 @@
 
       if (action === 'set-prop-mode') {
         pm.mode = actionEl.dataset.mode === 'bind' ? 'bind' : 'create';
+        if (pm.mode === 'bind') {
+          const prop = pm.proposalSnapshot || state.switchProposals?.proposal || null;
+          const activeAccounts = getActiveAccountsList();
+          const curAcc = activeAccounts.find((a) => a.id === pm.accountId) || null;
+          const propEmailNorm = String(prop?.email || '').trim().toLowerCase();
+          const curEmailNorm = String(curAcc?.externalEmail || '').trim().toLowerCase();
+          if (!curAcc || (propEmailNorm && curEmailNorm && curEmailNorm !== propEmailNorm)) {
+            pm.accountId = resolveProposalBindAccountId(prop, activeAccounts);
+          }
+        }
         pm.error = '';
         renderSwitchProposalModal();
         return;
@@ -5855,9 +5933,10 @@
       try {
         const res = await postJson('/api/accounts/switch-proposals/confirm', payload);
         state.switchProposals.proposal = null;
+        if (res?.notice) state.switchProposals.notice = res.notice;
         let autoFollowedId = null;
         if (res?.state) {
-          autoFollowedId = updateAccountsState(res.state, { switchScope: payload.source });
+          autoFollowedId = updateAccountsState(res.state, { switchScope: res?.switchEntry?.source || payload.source });
         }
         applyProposalConfirmQuotaFeedback(res);
         closeProposalModal();
@@ -7847,33 +7926,124 @@
       return;
     }
 
+    const probeIdentityForAddAccount = async ({ force = true, overwrite = false } = {}) => {
+      const as = state.accSettings;
+      if (isReadOnlyMode()) return;
+      if (as.probingIdentity) {
+        as.pendingReprobe = { force, overwrite, sessionSeq: as.addSessionSeq || 0 };
+        return;
+      }
+      const mySeq = as.addSessionSeq || 0;
+      // Snapshot per-field edit versions so any manual typing during the in-flight probe is NEVER overwritten.
+      const snapNameVer = as.addNameVer || 0;
+      const snapEmailVer = as.addEmailVer || 0;
+      const snapTierVer = as.addTierVer || 0;
+      as.probingIdentity = true;
+      as.probeInfo = '';
+      renderSettingsIfNotEditing();
+      try {
+        const res = await postJson('/api/accounts/probe-identity', { force });
+        if (!as.addOpen || (as.addSessionSeq || 0) !== mySeq) return;
+        // Never auto-prefill stale cached snapshots as fresh login identity.
+        if (res?.ok && res.email && !res.cached) {
+          state.lastDetectedIdentity = {
+            email: res.email,
+            plan_tier: res.planTier || '',
+            tier: res.tier || 'unknown',
+            capturedAt: res.capturedAt || Date.now(),
+          };
+          if (res.alreadyBoundAccount) {
+            as.probeInfo = t('accounts.probeAddAlreadyBound', {
+              email: res.email,
+              acc: res.alreadyBoundAccount.name || res.alreadyBoundAccount.id,
+            });
+          } else {
+            if ((as.addEmailVer || 0) === snapEmailVer && (overwrite || !String(as.addEmail || '').trim())) {
+              as.addEmail = res.email;
+            }
+            if ((as.addNameVer || 0) === snapNameVer && (overwrite || !String(as.addName || '').trim())) {
+              as.addName = res.suggestedName || suggestNameFromEmail(res.email);
+            }
+            if (
+              (as.addTierVer || 0) === snapTierVer &&
+              (overwrite || !as.addTier || as.addTier === 'unknown') &&
+              res.tier &&
+              res.tier !== 'unknown'
+            ) {
+              as.addTier = res.tier;
+            }
+            as.probeInfo = t('accounts.probeAddFilled', { email: res.email });
+          }
+        } else {
+          as.probeInfo = t('accounts.probeAddNotFound');
+        }
+      } catch {
+        if (as.addOpen && (as.addSessionSeq || 0) === mySeq) as.probeInfo = t('accounts.probeAddNotFound');
+      } finally {
+        as.probingIdentity = false;
+        const queued = as.pendingReprobe;
+        as.pendingReprobe = null;
+        if (queued && as.addOpen && queued.sessionSeq === (as.addSessionSeq || 0)) {
+          void probeIdentityForAddAccount({ force: queued.force, overwrite: queued.overwrite });
+        } else if (as.addOpen && (as.addSessionSeq || 0) === mySeq) {
+          const active = document.activeElement;
+          const isTypingInAdd =
+            active &&
+            (active.id === 'set-acc-add-name' ||
+              active.id === 'set-acc-add-email' ||
+              active.id === 'set-acc-add-note');
+          if (!isTypingInAdd) {
+            renderSettings();
+          } else {
+            // Sync filled fields, tier dropdown label, probe status text, and button directly without stealing focus
+            const nameEl = dom.settingsBody.querySelector('#set-acc-add-name');
+            const emailEl = dom.settingsBody.querySelector('#set-acc-add-email');
+            if (nameEl && (as.addNameVer || 0) === snapNameVer && as.addName) nameEl.value = as.addName;
+            if (emailEl && (as.addEmailVer || 0) === snapEmailVer && as.addEmail) emailEl.value = as.addEmail;
+            const tierBtn = dom.settingsBody.querySelector('[data-action="toggle-custom-dd"][data-dd="set-acc-add-tier"]');
+            if (tierBtn) {
+              const lblEl = tierBtn.querySelector('.truncate');
+              const tierKey = `accounts.tiers.${as.addTier || 'unknown'}`;
+              const tierLbl = t(tierKey);
+              if (lblEl && tierLbl && tierLbl !== tierKey) lblEl.textContent = tierLbl;
+            }
+            const infoEl = dom.settingsBody.querySelector('[data-acc-probe-info]');
+            if (infoEl) {
+              infoEl.textContent = as.probeInfo || '';
+              infoEl.classList.toggle('hidden', !as.probeInfo);
+            }
+            const probeBtn = dom.settingsBody.querySelector('[data-action="probe-acc-add-identity"]');
+            if (probeBtn) {
+              probeBtn.disabled = Boolean(as.adding);
+              probeBtn.textContent = t('accounts.probeAddBtn');
+            }
+          }
+        }
+      }
+    };
+
     if (action === 'toggle-acc-add') {
       if (isReadOnlyMode()) return;
       const as = state.accSettings;
+      as.addSessionSeq = (as.addSessionSeq || 0) + 1;
       as.addOpen = true;
       as.addColor = pickUnusedAccountColor();
       as.error = '';
       as.msg = '';
-      const prefillFromSnap = (snap) => {
-        if (!snap || !snap.email) return;
-        if (!as.addEmail) as.addEmail = snap.email;
-        if ((!as.addTier || as.addTier === 'unknown') && snap.tier && snap.tier !== 'unknown') {
-          as.addTier = snap.tier;
-        }
-        if (!as.addName) as.addName = suggestNameFromEmail(snap.email);
-      };
-      prefillFromSnap(getRecentUnboundIdentity());
+      as.probeInfo = '';
+      as.addNameVer = 0;
+      as.addEmailVer = 0;
+      as.addTierVer = 0;
       renderSettings();
       const inp = dom.settingsBody.querySelector('#set-acc-add-name');
       if (inp) inp.focus();
-      fetchSwitchProposals({ silent: true }).then(() => {
-        if (!as.addOpen) return;
-        const snap = getRecentUnboundIdentity();
-        if (snap && !as.addEmail) {
-          prefillFromSnap(snap);
-          renderSettingsIfNotEditing();
-        }
-      });
+      void probeIdentityForAddAccount({ force: true, overwrite: false });
+      return;
+    }
+
+    if (action === 'probe-acc-add-identity') {
+      if (isReadOnlyMode()) return;
+      await probeIdentityForAddAccount({ force: true, overwrite: true });
       return;
     }
 
@@ -7893,6 +8063,7 @@
       e.stopPropagation();
       state.openDropdown = '';
       state.accSettings.addTier = actionEl.dataset.value || 'unknown';
+      state.accSettings.addTierVer = (state.accSettings.addTierVer || 0) + 1;
       renderSettings();
       return;
     }
@@ -7906,9 +8077,13 @@
     }
 
     if (action === 'cancel-acc-add') {
+      state.accSettings.addSessionSeq = (state.accSettings.addSessionSeq || 0) + 1;
+      state.accSettings.pendingReprobe = null;
       state.accSettings.addOpen = false;
+      state.accSettings.addName = '';
       state.accSettings.addEmail = '';
       state.accSettings.addTier = 'unknown';
+      state.accSettings.probeInfo = '';
       state.accSettings.error = '';
       renderSettings();
       return;
@@ -8164,9 +8339,13 @@
     const as = state.accSettings;
     const createForm = tgt.closest?.('form[data-action="create-account"]');
     if (createForm) {
-      if (tgt.name === 'name') as.addName = tgt.value;
-      else if (tgt.name === 'externalEmail') as.addEmail = tgt.value;
-      else if (tgt.name === 'note') as.addNote = tgt.value;
+      if (tgt.name === 'name') {
+        as.addName = tgt.value;
+        as.addNameVer = (as.addNameVer || 0) + 1;
+      } else if (tgt.name === 'externalEmail') {
+        as.addEmail = tgt.value;
+        as.addEmailVer = (as.addEmailVer || 0) + 1;
+      } else if (tgt.name === 'note') as.addNote = tgt.value;
       else if (tgt.name === 'renameDefaultTo') as.renameDefaultTo = tgt.value;
       return;
     }
@@ -8480,6 +8659,8 @@
           state.accountsState = res.state;
           reconcileSelectedAccount();
         }
+        as.addSessionSeq = (as.addSessionSeq || 0) + 1;
+        as.pendingReprobe = null;
         as.addOpen = false;
         as.addName = '';
         as.addEmail = '';

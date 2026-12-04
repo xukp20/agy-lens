@@ -22,7 +22,7 @@ export const VALID_SWITCH_ORIGINS = ['manual', 'auto_email', 'auto_fingerprint']
 export const VALID_SWITCH_CONFIDENCES = ['exact', 'high', 'medium'];
 export const ACCOUNTS_SETTINGS_FILENAME = 'accounts_settings.json';
 export const DEFAULT_ACCOUNTS_SETTINGS = {
-  syncDesktopAndCliTimeline: false,
+  syncDesktopAndCliTimeline: true,
 };
 export const ACCOUNT_COLORS = [
   '#5b9cf6',

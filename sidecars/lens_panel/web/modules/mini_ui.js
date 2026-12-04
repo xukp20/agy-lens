@@ -273,7 +273,7 @@
           ? `${prop.email} · ${t('mini.alertProposal')}`
           : t('mini.alertProposal');
         return `
-          <button type="button" class="mini-alert-bar is-warn" data-action="open-proposal-modal" data-mode="${prop.kind === 'new_email' ? 'create' : 'pick'}">
+          <button type="button" class="mini-alert-bar is-warn" data-action="open-proposal-modal" data-mode="${prop.kind === 'new_email' ? (prop.suggestedAccountId ? 'bind' : 'create') : 'pick'}">
             <span class="pill xs warn">${badge}</span>
             <span class="mini-alert-text truncate">${esc(label)}</span>
           </button>

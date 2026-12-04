@@ -2790,18 +2790,14 @@ export function getQuotaStatus(
   const accState = withAccounts ? listAccountsState(cacheDb, nowMs) : null;
   const globalResets = listQuotaGlobalResets(cacheDb);
   const pools = filterPool ? [filterPool] : VALID_POOLS;
-  const windows = filterWin ? [filterWin] : VALID_WINDOWS;
-  // When requesting window=5h, compute 7d alongside 5h so cross-window L1 fusion & ratio
-  // coupling stay invariant to the output filter; filter the returned payload at the end.
-  const computeWindows = filterWin === '5h' ? VALID_WINDOWS : windows;
+  // Always compute both 5h and 7d windows together so cross-window L1 fusion & ratio
+  // coupling stay invariant whether the caller requests window=5h, window=7d, or all;
+  // apply filterWin only to the returned payload.
+  const computeWindows = VALID_WINDOWS;
   // Determine anchor presence & earliest needed timestamp BEFORE scanning turns so
   // large historical DBs with no anchors (or only recent anchors) skip unnecessary full-table loads.
   const anchorScopeClauses = [`pool IN (${pools.map(() => '?').join(', ')})`];
   const anchorScopeParams = [...pools];
-  if (filterWin && filterWin !== '5h') {
-    anchorScopeClauses.push('window_type = ?');
-    anchorScopeParams.push(filterWin);
-  }
   const anchorSpan = cacheDb
     .prepare(
       `SELECT COUNT(*) AS cnt,
@@ -2851,10 +2847,6 @@ export function getQuotaStatus(
     } else {
       clauses.push(`pool IN (${VALID_POOLS.map(() => '?').join(', ')})`);
       params.push(...VALID_POOLS);
-    }
-    if (filterWin && filterWin !== '5h') {
-      clauses.push('window_type = ?');
-      params.push(filterWin);
     }
     if (clauses.length > 0) sql += ' WHERE ' + clauses.join(' AND ');
     sql += ' ORDER BY captured_at ASC, id ASC';

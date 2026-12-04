@@ -412,7 +412,7 @@ function createSettingsUi(ctx) {
       accounts: [{ id: 'default', name: 'Default', color: ACCOUNT_PALETTE[0], note: '', externalEmail: '', tier: 'unknown', tierSource: 'manual', archivedAt: null, isDefault: true }],
       activeAccounts: [{ id: 'default', name: 'Default', color: ACCOUNT_PALETTE[0], note: '', externalEmail: '', tier: 'unknown', tierSource: 'manual', archivedAt: null, isDefault: true }],
       switches: [],
-      settings: { syncDesktopAndCliTimeline: false },
+      settings: { syncDesktopAndCliTimeline: true },
       multiAccountActive: false,
       unattributedTurns: 0
     };
@@ -807,7 +807,11 @@ function createSettingsUi(ctx) {
             !ro
               ? as.addOpen
                 ? `<form class="acc-inline-box" data-action="create-account">
-                     <strong style="font-size:11.5px">${esc(t('accounts.addTitle'))}</strong>
+                     <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                       <strong style="font-size:11.5px">${esc(t('accounts.addTitle'))}</strong>
+                       <button type="button" class="btn-xs" data-action="probe-acc-add-identity" ${as.probingIdentity || as.adding ? 'disabled' : ''}>${esc(as.probingIdentity ? t('accounts.probingAddBtn') : t('accounts.probeAddBtn'))}</button>
+                     </div>
+                     <div class="muted-note${as.probeInfo ? '' : ' hidden'}" data-acc-probe-info style="font-size:10.5px">${esc(as.probeInfo || '')}</div>
                      ${detectedChipHtml}
                      <div class="field">
                        <label for="set-acc-add-name">${esc(t('accounts.nameLabel'))}</label>

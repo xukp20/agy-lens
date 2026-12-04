@@ -605,7 +605,10 @@ test('C2: schema migrations, tier mapping, external_email uniqueness, undo snaps
     assert.equal(accBAfterUndo.tier, 'pro');
     assert.equal(accBAfterUndo.tierChangedAt, t0);
 
-    // 5. accounts_settings.json persistence
+    // 5. accounts_settings.json persistence (defaults to syncDesktopAndCliTimeline=true)
+    assert.equal(loadAccountsSettings(dir).syncDesktopAndCliTimeline, true);
+    const savedOff = saveAccountsSettings(dir, { syncDesktopAndCliTimeline: false });
+    assert.equal(savedOff.syncDesktopAndCliTimeline, false);
     assert.equal(loadAccountsSettings(dir).syncDesktopAndCliTimeline, false);
     const savedSettings = saveAccountsSettings(dir, { syncDesktopAndCliTimeline: true });
     assert.equal(savedSettings.syncDesktopAndCliTimeline, true);
@@ -632,18 +635,18 @@ test('C2: HTTP routes expose tier, settings, switches/:id/undo, switches/:id/syn
     assert.equal(created.json.account.externalEmail, 'pro@example.com');
     const accId = created.json.account.id;
 
-    // Settings GET/POST
+    // Settings GET/POST (defaults to syncDesktopAndCliTimeline=true)
     const s0 = await httpCall({ port: srv.port, path: '/api/accounts/settings' });
     assert.equal(s0.status, 200);
-    assert.equal(s0.json.syncDesktopAndCliTimeline, false);
+    assert.equal(s0.json.syncDesktopAndCliTimeline, true);
     const s1 = await httpCall({
       port: srv.port,
       method: 'POST',
       path: '/api/accounts/settings',
-      body: { syncDesktopAndCliTimeline: true },
+      body: { syncDesktopAndCliTimeline: false },
     });
     assert.equal(s1.status, 200);
-    assert.equal(s1.json.syncDesktopAndCliTimeline, true);
+    assert.equal(s1.json.syncDesktopAndCliTimeline, false);
 
     // Create cli switch and promote via :id/sync-desktop, then undo via :id/undo
     const sw = await httpCall({

@@ -247,7 +247,7 @@ test('C4 Step 2 & Step 3: <=30m local-clock 5h inference auto-applies CLI-only w
     // Anchor on default at tLo
     addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 70, capturedAt: tLo, resetAt: tLo + 4 * DAY }, tLo);
 
-    // Case 1: 5h first-turn inference within <= 30m -> inferred_high -> A-level auto-apply (`source='cli'`)
+    // Case 1: 5h first-turn inference within <= 30m -> inferred_high -> A-level auto-apply (`source='all'` by default when syncDesktopAndCliTimeline=true)
     const tDetect1 = tLo + 40 * MIN;
     const turnK1 = tDetect1 - 18 * MIN; // 18m ago (<= 30m cap)
     insertCliTurn(db, { convId: 'conv-inf-1', tsMs: turnK1, pool: 'gemini', uncachedIn: 250_000, out: 30_000 });
@@ -272,22 +272,47 @@ test('C4 Step 2 & Step 3: <=30m local-clock 5h inference auto-applies CLI-only w
     assert.equal(resA.action, 'auto_applied');
     assert.equal(resA.step2.timeConfidence, 'inferred_high');
     assert.equal(resA.step2.tSwitch, turnK1);
-    assert.equal(resA.switchEntry.source, 'cli', 'A-level auto-switch must NEVER touch desktop timeline');
+    assert.equal(resA.switchEntry.source, 'all', 'A-level auto-switch defaults to both Desktop+CLI when syncDesktopAndCliTimeline=true');
     assert.equal(resA.switchEntry.origin, 'auto_email');
     assert.equal(resA.switchEntry.confidence, 'exact');
-    assert.equal(resA.offerDesktopSync, true);
+    assert.equal(resA.offerDesktopSync, false);
 
     const stAfterA = listAccountsState(db, tDetect1);
     assert.equal(stAfterA.activeBySource.cli, accB.id);
-    assert.equal(stAfterA.activeBySource.desktop, DEFAULT_ACCOUNT_ID);
+    assert.equal(stAfterA.activeBySource.desktop, accB.id);
     assert.equal(stAfterA.accounts.find((a) => a.id === accB.id).tier, 'pro');
 
-    // Lossless undo rolls back switch AND restores tier='unknown'
+    // Lossless undo rolls back BOTH cli & desktop timelines AND restores tier='unknown'
     const undoRes = undoAccountSwitch(db, resA.switchEntry.id, tDetect1 + 1000);
     assert.equal(undoRes.undone, true);
     assert.equal(undoRes.restoredAccountTier, true);
     assert.equal(undoRes.state.activeBySource.cli, DEFAULT_ACCOUNT_ID);
+    assert.equal(undoRes.state.activeBySource.desktop, DEFAULT_ACCOUNT_ID);
     assert.equal(undoRes.state.accounts.find((a) => a.id === accB.id).tier, 'unknown');
+
+    // Explicit opt-out: syncDesktopAndCliTimeline=false keeps A-level CLI-only and sets offerDesktopSync=true
+    saveAccountsSettings(dir, { syncDesktopAndCliTimeline: false });
+    const resACliOnly = evaluateAccountSwitchDetection(db, pricing, {
+      dataDir: dir,
+      email: 'b@example.com',
+      planTier: 'Google AI Pro',
+      lastConfirmedAtMs: tLo,
+      buckets: [
+        {
+          pool: 'gemini',
+          windowType: '5h',
+          remainingPct: 88.5,
+          resetAt: turnK1 + 5 * HOUR,
+          localResetAt: turnK1 + 5 * HOUR,
+        },
+      ],
+      nowMs: tDetect1 + 2000,
+    });
+    assert.equal(resACliOnly.switchEntry.source, 'cli');
+    assert.equal(resACliOnly.offerDesktopSync, true);
+    assert.equal(listAccountsState(db, tDetect1 + 2000).activeBySource.desktop, DEFAULT_ACCOUNT_ID);
+    undoAccountSwitch(db, resACliOnly.switchEntry.id, tDetect1 + 3000);
+    saveAccountsSettings(dir, { syncDesktopAndCliTimeline: true });
 
     // Case 2: 5h first turn > 30m ago (45m ago) -> safety cap downgrades to B-level ambiguous with 2 crisp candidates!
     const tDetect2 = tLo + 60 * MIN;
