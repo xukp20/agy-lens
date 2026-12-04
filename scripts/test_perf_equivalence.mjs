@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -16,6 +16,9 @@ import {
   rebuildAccountIntervals,
 } from '../sidecars/lens_panel/lib/accounts.mjs';
 import {
+  INDEX_READY_BIT_CLI,
+  INDEX_READY_MAGIC_V2,
+  decodeIndexedSourceBits,
   getAnalytics,
   localDateKey,
   openTelemetryCacheDb,
@@ -1578,5 +1581,136 @@ test('Dot round-3 regressions: anchor-only DB, desktop-only scan, and pre-existi
   } finally {
     process.env.HOME = prevHome;
     rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('Dot round-4 regressions: legacy user_version=1 ignored, failed scan never marks ready, and memory fallback mirrors disk accounts & anchors', async () => {
+  const now = Date.now();
+  const prevHome = process.env.HOME;
+  const fakeHome = mkdtempSync(join(tmpdir(), 'agy-lens-dot4-home-'));
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-dot4-ro-'));
+
+  try {
+    const convDir = join(fakeHome, '.gemini', 'antigravity-cli', 'conversations');
+    mkdirSync(convDir, { recursive: true });
+    const convUuid = '44444444-5555-6666-7777-888888888888';
+    const srcDbPath = join(convDir, `${convUuid}.db`);
+
+    const writeValidSourceDb = () => {
+      const s = new DatabaseSync(srcDbPath);
+      s.exec(`
+        CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+        CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+        CREATE TABLE IF NOT EXISTS trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+      `);
+      const usageBlob = [
+        ...encodePbVarint(1, 1020),
+        ...encodePbVarint(2, 1200),
+        ...encodePbVarint(3, 400),
+        ...encodePbVarint(5, 800),
+        ...encodePbVarint(9, 100),
+        ...encodePbVarint(10, 300),
+      ];
+      const stepMeta = Buffer.from([
+        ...encodePbBytes(1, encodePbTimestamp(now - 60_000)),
+        ...encodePbBytes(6, encodePbTimestamp(now - 59_000)),
+        ...encodePbBytes(7, encodePbTimestamp(now - 55_000)),
+        ...encodePbBytes(9, usageBlob),
+        ...encodePbVarint(11, 1020),
+      ]);
+      s.prepare('INSERT OR REPLACE INTO steps (idx, step_type, status, metadata) VALUES (0, 15, 3, ?)').run(stepMeta);
+      s.close();
+    };
+    writeValidSourceDb();
+    const validBytes = readFileSync(srcDbPath);
+
+    // Pre-seed disk DB with legacy unversioned user_version=1 + custom account "Work" + 1 quota anchor (0 turns)
+    const { db: seedDb } = openTelemetryCacheDb(dir, { readOnly: false });
+    const { account: workAcc } = createAccount(seedDb, { name: 'Work', color: '#10b981' });
+    addQuotaAnchor(seedDb, {
+      pool: 'gemini',
+      windowType: '7d',
+      remainingPct: 75,
+      capturedAt: now - 30_000,
+      accountId: workAcc.id,
+    });
+    seedDb.exec('PRAGMA user_version = 1;'); // legacy unversioned marker from older writer
+    seedDb.close();
+
+    process.env.HOME = fakeHome;
+    const srv = await startStandaloneServer({ host: '127.0.0.1', port: 0, readOnly: true, dataDir: dir });
+    try {
+      const getTurns = async () => {
+        const a = await fetch(`http://127.0.0.1:${srv.port}/api/analytics?range=7d`).then((r) => r.json());
+        return (a.modelCost?.models || []).reduce((s, m) => s + Number(m.turns || 0), 0);
+      };
+
+      // 1. Legacy user_version=1 must NOT be misread as CLI ready -> stays in memory with 1 turn
+      const h0 = await fetch(`http://127.0.0.1:${srv.port}/api/health`).then((r) => r.json());
+      assert.equal(h0.cacheSource, 'memory', 'legacy user_version=1 must NOT be treated as CLI ready');
+      assert.equal(await getTurns(), 1, 'must report 1 CLI turn in memory fallback');
+
+      // 3a. Memory fallback at startup must mirror disk custom accounts and quota anchors
+      const acc0 = await fetch(`http://127.0.0.1:${srv.port}/api/accounts`).then((r) => r.json());
+      assert.ok(
+        (acc0.accounts || []).some((a) => a.name === 'Work'),
+        'memory fallback must expose custom disk account Work'
+      );
+      const q0 = await fetch(`http://127.0.0.1:${srv.port}/api/quota/anchors?account=${workAcc.id}`).then((r) => r.json());
+      assert.equal((q0.anchors || []).length, 1, 'memory fallback must expose disk quota anchor');
+
+      // 2. Corrupt/unreadable CLI source DB during writer scan must NOT mark CLI ready
+      writeFileSync(srcDbPath, 'not-a-valid-sqlite-database');
+      const { db: writerFail } = openTelemetryCacheDb(dir, { readOnly: false });
+      try {
+        runIncrementalIndex(writerFail, { sources: ['cli'], force: true });
+        const uvAfterFail = Number(writerFail.prepare('PRAGMA user_version').get()?.user_version || 0);
+        assert.equal(
+          decodeIndexedSourceBits(uvAfterFail) & INDEX_READY_BIT_CLI,
+          0,
+          'failed CLI scan must NOT set CLI readiness bit'
+        );
+        // Also add a 2nd anchor on disk while still in memory fallback to verify dynamic metadata mirroring
+        addQuotaAnchor(writerFail, {
+          pool: 'gemini',
+          windowType: '5h',
+          remainingPct: 90,
+          capturedAt: now - 15_000,
+          accountId: workAcc.id,
+        });
+      } finally {
+        writerFail.close();
+      }
+      // Restore the valid source DB
+      writeFileSync(srcDbPath, validBytes);
+
+      const hAfterFail = await fetch(`http://127.0.0.1:${srv.port}/api/health`).then((r) => r.json());
+      assert.equal(hAfterFail.cacheSource, 'memory', 'panel must stay on memory after failed CLI scan');
+      assert.equal(await getTurns(), 1, 'panel must NOT drop from 1 -> 0 after failed CLI scan');
+
+      // 3b. Dynamically added disk anchor is mirrored while still in memory fallback
+      const q1 = await fetch(`http://127.0.0.1:${srv.port}/api/quota/anchors?account=${workAcc.id}`).then((r) => r.json());
+      assert.equal((q1.anchors || []).length, 2, 'dynamic disk anchor must mirror into memory fallback');
+
+      // Once writer completes a clean CLI scan, versioned bitmask (0xa101) is set and panel hot-attaches cleanly
+      const { db: writerOk } = openTelemetryCacheDb(dir, { readOnly: false });
+      try {
+        runIncrementalIndex(writerOk, { sources: ['cli'], force: true });
+        const uvOk = Number(writerOk.prepare('PRAGMA user_version').get()?.user_version || 0);
+        assert.equal(uvOk, INDEX_READY_MAGIC_V2 | INDEX_READY_BIT_CLI);
+      } finally {
+        writerOk.close();
+      }
+
+      const hOk = await fetch(`http://127.0.0.1:${srv.port}/api/health`).then((r) => r.json());
+      assert.equal(hOk.cacheSource, 'disk', 'clean CLI scan must trigger hot-attach to disk');
+      assert.equal(await getTurns(), 1, 'panel must stay at 1 turn after hot-attach');
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    process.env.HOME = prevHome;
+    rmSync(fakeHome, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
 });

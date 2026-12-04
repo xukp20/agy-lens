@@ -18,6 +18,7 @@ import {
   isValidConversationId,
   isValidCustomRangeBound,
   listRecentConversations,
+  mirrorUserMetadataFromDiskDb,
   openTelemetryCacheDb,
   rebuildIndex,
   resolveDataDir,
@@ -529,20 +530,27 @@ export function createLensRuntime({
   let openedCacheDb = openTelemetryCacheDb(resolvedDataDir, {
     readOnly: Boolean(readOnly),
   });
+  let lastMirroredDiskMetaSig = '';
   // Share the exact same per-source readiness check between --read-only startup and hot-attach
   // so a pre-existing unindexed/anchor-only/single-source disk cache never causes false zeros.
+  // When falling back to ephemeral memory while a disk DB already exists, mirror user metadata
+  // (accounts, switches, overrides, quota anchors/resets) read-only so custom accounts & anchors stay visible.
   if (readOnly && !openedCacheDb.ephemeralMemory) {
     const startupSources = enabledSourcesList(loadConfig(), null);
     if (!isDiskCacheReadyForSources(openedCacheDb.db, startupSources)) {
-      try {
-        openedCacheDb.db.close();
-      } catch {
-        // ignore
-      }
+      const diskCandidate = openedCacheDb.db;
+      const diskPath = openedCacheDb.dbPath;
       openedCacheDb = openTelemetryCacheDb(resolvedDataDir, {
         readOnly: true,
         forceEphemeralMemory: true,
       });
+      mirrorUserMetadataFromDiskDb(diskCandidate, openedCacheDb.db);
+      lastMirroredDiskMetaSig = `${statFileSig(diskPath)}|${statFileSig(diskPath + '-wal')}`;
+      try {
+        diskCandidate.close();
+      } catch {
+        // ignore
+      }
     }
   }
   let cacheDb = openedCacheDb.db;
@@ -646,6 +654,17 @@ export function createLensRuntime({
       // half-initialized tables, anchor-only DBs, or a single-source writer missing another active source.
       const requiredSources = enabledSourcesList(loadConfig(), null);
       if (!isDiskCacheReadyForSources(reopened.db, requiredSources)) {
+        // While staying on ephemeral memory, keep user metadata (custom accounts, switches, quota anchors)
+        // mirrored from the disk DB whenever the disk DB changes.
+        const curDiskSig = `${statFileSig(cacheDbPath)}|${statFileSig(cacheDbPath + '-wal')}`;
+        if (curDiskSig !== lastMirroredDiskMetaSig) {
+          if (mirrorUserMetadataFromDiskDb(reopened.db, cacheDb)) {
+            lastMirroredDiskMetaSig = curDiskSig;
+            stateRevs.accounts += 1;
+            stateRevs.data += 1;
+            invalidateReadCache();
+          }
+        }
         try {
           reopened.db.close();
         } catch {

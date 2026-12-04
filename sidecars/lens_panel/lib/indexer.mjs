@@ -24,6 +24,7 @@ import {
   ensureAccountSchema,
   hasAccountSchema,
   normalizeAccountIdFilter,
+  rebuildAccountIntervals,
   resolveConversationAccount,
 } from './accounts.mjs';
 import {
@@ -70,8 +71,18 @@ export function resolveSourceDirs() {
 const readOnlyTelemetryDbs = new WeakSet();
 const ephemeralMemoryTelemetryDbs = new WeakSet();
 
+// High-bit versioned magic tag (0xA100) distinguishes per-source readiness bitmasks
+// from legacy unversioned PRAGMA user_version values (e.g. 0 or 1).
+export const INDEX_READY_MAGIC_MASK = 0xff00;
+export const INDEX_READY_MAGIC_V2 = 0xa100;
 export const INDEX_READY_BIT_CLI = 1;
 export const INDEX_READY_BIT_DESKTOP = 2;
+
+export function decodeIndexedSourceBits(userVersion) {
+  const v = Number(userVersion || 0);
+  if ((v & INDEX_READY_MAGIC_MASK) !== INDEX_READY_MAGIC_V2) return 0;
+  return v & (INDEX_READY_BIT_CLI | INDEX_READY_BIT_DESKTOP);
+}
 
 export function isReadOnlyTelemetryDb(db) {
   return Boolean(db && readOnlyTelemetryDbs.has(db));
@@ -465,7 +476,7 @@ function statDbAndWal(dbPath) {
   };
 }
 
-function listConversationDbs(sourceDirs, enabledSources) {
+function listConversationDbs(sourceDirs, enabledSources, failedSources = null) {
   const results = [];
   for (const source of enabledSources) {
     const baseDir = sourceDirs[source];
@@ -476,6 +487,7 @@ function listConversationDbs(sourceDirs, enabledSources) {
     try {
       entries = readdirSync(convDir);
     } catch {
+      if (failedSources) failedSources.add(source);
       continue;
     }
     for (const name of entries) {
@@ -842,12 +854,13 @@ export function isDiskCacheReadyForSources(db, requiredSources = ['desktop', 'cl
     if (req.length === 0) return true;
 
     const diskUserVer = Number(db.prepare('PRAGMA user_version').get()?.user_version || 0);
+    const readyBits = decodeIndexedSourceBits(diskUserVer);
     const reqMask =
       (req.includes('cli') ? INDEX_READY_BIT_CLI : 0) |
       (req.includes('desktop') ? INDEX_READY_BIT_DESKTOP : 0);
 
     // 1. Writer explicitly completed indexing all required sources (covers truly empty DBs too).
-    if (reqMask > 0 && (diskUserVer & reqMask) === reqMask) {
+    if (reqMask > 0 && (readyBits & reqMask) === reqMask) {
       return true;
     }
 
@@ -864,23 +877,25 @@ export function isDiskCacheReadyForSources(db, requiredSources = ['desktop', 'cl
           .get(src, src)?.ok
       );
       if (hasRows) anySourceHasRows = true;
-      if ((diskUserVer & bit) !== 0 || hasRows) continue;
+      if ((readyBits & bit) !== 0 || hasRows) continue;
       unreadySources.push(src);
     }
     if (unreadySources.length === 0) return true;
 
     // 3. Never switch/bind to disk if ANY unready required source has local conversation DBs on disk
-    //    (would drop real in-memory sessions to 0).
+    //    or its source directory failed to read (would drop real in-memory sessions to 0).
     const sourceDirs = resolveSourceDirs();
     for (const src of unreadySources) {
-      if (listConversationDbs(sourceDirs, [src]).length > 0) {
+      const failedDirs = new Set();
+      if (listConversationDbs(sourceDirs, [src], failedDirs).length > 0 || failedDirs.has(src)) {
         return false;
       }
     }
 
     // 4. No unready source has local sessions to lose: allow attach if writer already scanned
-    //    another source, has indexed rows, or has persisted user metadata (legacy DBs / tests on empty HOME).
-    if (diskUserVer > 0 || anySourceHasRows) return true;
+    //    another source (versioned bitmask), has indexed rows, or has persisted user metadata
+    //    (legacy DBs / tests on empty HOME).
+    if (readyBits > 0 || anySourceHasRows) return true;
     const hasQuotaMeta = Boolean(
       db
         .prepare(
@@ -910,6 +925,86 @@ export function isDiskCacheReadyForSources(db, requiredSources = ['desktop', 'cl
   }
 }
 
+const MIRROR_USER_META_TABLES = [
+  'accounts',
+  'account_switches',
+  'account_intervals',
+  'conversation_account_overrides',
+  'quota_anchors',
+  'quota_global_resets',
+];
+
+/**
+ * Copy read-only user metadata (accounts, switches, overrides, quota anchors/resets)
+ * from an unready disk DB into the ephemeral in-memory fallback DB so `--read-only`
+ * panels preserve custom accounts and quota anchors while waiting for disk indexing.
+ * Never copies `turns` or `indexed_files` and never writes to disk.
+ */
+export function mirrorUserMetadataFromDiskDb(diskDb, memDb) {
+  if (!diskDb || !memDb || !isEphemeralMemoryTelemetryDb(memDb)) return false;
+  try {
+    const diskTables = new Set(
+      diskDb
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((r) => r.name)
+    );
+    const plan = [];
+    for (const tbl of MIRROR_USER_META_TABLES) {
+      if (!diskTables.has(tbl)) continue;
+      const diskCols = new Set(diskDb.prepare(`PRAGMA table_info(${tbl})`).all().map((c) => c.name));
+      const memCols = memDb.prepare(`PRAGMA table_info(${tbl})`).all().map((c) => c.name);
+      const commonCols = memCols.filter((c) => diskCols.has(c));
+      if (commonCols.length === 0) continue;
+      const colList = commonCols.join(', ');
+      const rows = diskDb.prepare(`SELECT ${colList} FROM ${tbl}`).all();
+      plan.push({ tbl, commonCols, colList, rows });
+    }
+    if (plan.length === 0) return false;
+
+    memDb.exec('BEGIN IMMEDIATE');
+    try {
+      let copiedAccounts = false;
+      let copiedSwitches = false;
+      let copiedIntervals = false;
+      for (const { tbl, commonCols, colList, rows } of plan) {
+        if (tbl === 'accounts' && rows.length === 0) {
+          // Do not wipe the default account seed if the disk DB hasn't seeded accounts yet.
+          continue;
+        }
+        memDb.exec(`DELETE FROM ${tbl}`);
+        if (rows.length > 0) {
+          const ph = commonCols.map(() => '?').join(', ');
+          const ins = memDb.prepare(`INSERT INTO ${tbl} (${colList}) VALUES (${ph})`);
+          for (const row of rows) {
+            ins.run(...commonCols.map((c) => row[c]));
+          }
+        }
+        if (tbl === 'accounts') copiedAccounts = true;
+        if (tbl === 'account_switches') copiedSwitches = true;
+        if (tbl === 'account_intervals' && rows.length > 0) copiedIntervals = true;
+      }
+      if (copiedAccounts && !memDb.prepare("SELECT 1 FROM accounts WHERE id = 'default' LIMIT 1").get()) {
+        ensureAccountSchema(memDb);
+      }
+      if (copiedSwitches && !copiedIntervals) {
+        rebuildAccountIntervals(memDb);
+      }
+      memDb.exec('COMMIT');
+      return true;
+    } catch (err) {
+      try {
+        memDb.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      return false;
+    }
+  } catch {
+    return false;
+  }
+}
+
 export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'], force = false } = {}) {
   const isMemoryDb = isEphemeralMemoryTelemetryDb(cacheDb);
   if (isReadOnlyTelemetryDb(cacheDb) && !isMemoryDb) {
@@ -930,7 +1025,8 @@ export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'], for
     }
   }
   const sourceDirs = resolveSourceDirs();
-  const dbList = listConversationDbs(sourceDirs, sources);
+  const failedSources = new Set();
+  const dbList = listConversationDbs(sourceDirs, sources, failedSources);
   const summariesMap = loadSummariesMap(sourceDirs, sources);
   const learnedEnums = loadLearnedEnums(cacheDb);
 
@@ -938,19 +1034,23 @@ export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'], for
   for (const entry of dbList) {
     const res = indexSingleDb(cacheDb, entry, summariesMap, learnedEnums);
     if (res.changed) changedDbs++;
+    if (res?.error) failedSources.add(entry.source);
   }
 
   if (changedDbs > 0) {
     meta.revision += 1;
   }
   if (!isMemoryDb && Array.isArray(sources) && sources.length > 0) {
+    // Only mark a source ready if EVERY conversation DB for that source succeeded without read/index errors.
     const bitsToSet =
-      (sources.includes('cli') ? INDEX_READY_BIT_CLI : 0) |
-      (sources.includes('desktop') ? INDEX_READY_BIT_DESKTOP : 0);
+      (sources.includes('cli') && !failedSources.has('cli') ? INDEX_READY_BIT_CLI : 0) |
+      (sources.includes('desktop') && !failedSources.has('desktop') ? INDEX_READY_BIT_DESKTOP : 0);
     if (bitsToSet > 0 && ((meta.markedSourceBits || 0) & bitsToSet) !== bitsToSet) {
       try {
         const curVer = Number(cacheDb.prepare('PRAGMA user_version').get()?.user_version || 0);
-        const nextVer = curVer | bitsToSet;
+        const curBits = decodeIndexedSourceBits(curVer);
+        const nextBits = curBits | bitsToSet;
+        const nextVer = INDEX_READY_MAGIC_V2 | nextBits;
         if (nextVer !== curVer) {
           cacheDb.exec(`PRAGMA user_version = ${nextVer};`);
         }
