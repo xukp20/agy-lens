@@ -2478,3 +2478,273 @@ test('dot round-3 regressions: confirm email/effective-time guards, proposal sam
     fs.rmSync(tmp4, { recursive: true, force: true });
   }
 });
+
+test('dot round-4 regressions: createAccount tier guard, delayed probe sample timestamps, and proposal revision concurrency', async () => {
+  const { createLensRuntime } = await import('../sidecars/lens_panel/lib/server_core.mjs');
+  const { createAccount, addAccountSwitch, resolveActiveAccountAt } = await import(
+    '../sidecars/lens_panel/lib/accounts.mjs'
+  );
+  const { evaluateAccountSwitchDetection } = await import('../sidecars/lens_panel/lib/switch_detector.mjs');
+  const { loadPricingState } = await import('../sidecars/lens_panel/lib/pricing.mjs');
+  const { addQuotaAnchor } = await import('../sidecars/lens_panel/lib/quota.mjs');
+  const { createAutoQuotaManager } = await import('../sidecars/lens_panel/lib/auto_quota.mjs');
+
+  const makeRoutes = (runtime) => {
+    const routes = new Map();
+    runtime.registerRoutes((method, pathPattern, handler) => {
+      routes.set(`${method} ${pathPattern}`, handler);
+    });
+    return routes;
+  };
+
+  // 1) Create-account mode with bindEmail="" and mismatched email must NOT inherit proposal's Ultra 20x tier
+  const tmp1 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot4-tier-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmp1, mode: 'sidecar', readOnly: false });
+    const routes = makeRoutes(rt);
+    const pricing = loadPricingState(tmp1);
+    const now = Date.now();
+    const accAlice = createAccount(rt.cacheDb, { name: 'Alice', externalEmail: 'alice@example.com' }, now - 3600_000).account;
+    addAccountSwitch(rt.cacheDb, { accountId: accAlice.id, source: 'all', effectiveFromMs: now - 3500_000 }, now - 3500_000);
+
+    // 1a) Carol's Ultra 20x proposal -> create Dave with different email & bindEmail="" & no explicit tier
+    const det1 = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp1,
+      email: 'carol@example.com',
+      planTier: 'Ultra 20x',
+      buckets: [
+        { pool: 'gemini', windowType: '7d', remainingPct: 42.5, precisionStep: 0.01, resetAt: now + 5 * 86400_000 },
+      ],
+      observedAtMs: now - 10_000,
+      nowMs: now,
+    });
+    assert.equal(det1.action, 'pending_created');
+    assert.equal(det1.proposal.suggestedTier, 'ultra_20x');
+
+    const confDave = await routes.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: det1.proposal.id,
+      expectedRevision: det1.proposal.revision,
+      bindEmail: '',
+      createAccount: { name: 'Dave', externalEmail: 'dave@example.com' },
+      effectiveFromMs: now - 5_000,
+    });
+    assert.equal(confDave.ok, true);
+    assert.equal(confDave.createdAccount.externalEmail, 'dave@example.com');
+    assert.equal(confDave.createdAccount.tier, 'unknown', 'mismatched createAccount must NOT inherit Carol ultra_20x tier');
+    assert.equal(confDave.createdAccount.tierSource, 'manual');
+    assert.equal(confDave.quotaSync?.skipped, true);
+    assert.equal(confDave.quotaSync?.reason, 'email_mismatch');
+    const daveAnchors = rt.cacheDb.prepare('SELECT * FROM quota_anchors WHERE account_id = ?').all(confDave.accountId);
+    assert.equal(daveAnchors.length, 0);
+
+    // 1b) Explicit tier on mismatched createAccount is respected, while quota is still blocked
+    const det2 = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp1,
+      email: 'carol@example.com',
+      planTier: 'Ultra 20x',
+      buckets: [
+        { pool: 'gemini', windowType: '7d', remainingPct: 41.0, precisionStep: 0.01, resetAt: now + 5 * 86400_000 },
+      ],
+      observedAtMs: now - 4_000,
+      nowMs: now,
+    });
+    const confEve = await routes.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: det2.proposal.id,
+      expectedRevision: det2.proposal.revision,
+      bindEmail: '',
+      createAccount: { name: 'Eve', externalEmail: 'eve@example.com', tier: 'pro' },
+      effectiveFromMs: now - 3_000,
+    });
+    assert.equal(confEve.ok, true);
+    assert.equal(confEve.createdAccount.tier, 'pro', 'explicit user tier must be preserved');
+    assert.equal(confEve.createdAccount.tierSource, 'manual');
+    assert.equal(confEve.quotaSync?.reason, 'email_mismatch');
+
+    // 1c) Matching Carol email in createAccount still inherits Ultra 20x and commits quota
+    const det3 = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp1,
+      email: 'carol@example.com',
+      planTier: 'Ultra 20x',
+      buckets: [
+        { pool: 'gemini', windowType: '7d', remainingPct: 40.25, precisionStep: 0.01, resetAt: now + 5 * 86400_000 },
+      ],
+      observedAtMs: now - 2_000,
+      nowMs: now,
+    });
+    const confCarol = await routes.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: det3.proposal.id,
+      expectedRevision: det3.proposal.revision,
+      createAccount: { name: 'Carol' },
+      effectiveFromMs: now - 2_000,
+    });
+    assert.equal(confCarol.ok, true);
+    assert.equal(confCarol.createdAccount.externalEmail, 'carol@example.com');
+    assert.equal(confCarol.createdAccount.tier, 'ultra_20x');
+    assert.equal(confCarol.createdAccount.tierSource, 'auto_plan_tier');
+    assert.equal(confCarol.quotaSync?.inserted?.length, 1);
+    rt.close();
+  } finally {
+    fs.rmSync(tmp1, { recursive: true, force: true });
+  }
+
+  // 2) Delayed PTY probe must stamp switch & quota anchor at actual sample time, NOT probe start time
+  const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot4-delay-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmp2, mode: 'sidecar', readOnly: false });
+    const pricing = loadPricingState(tmp2);
+    const tBase = Date.now();
+    const accA = createAccount(rt.cacheDb, { name: 'AccA', externalEmail: 'a@example.com' }, tBase - 3600_000).account;
+    const accB = createAccount(rt.cacheDb, { name: 'AccB', externalEmail: 'b@example.com' }, tBase - 3500_000).account;
+    addAccountSwitch(rt.cacheDb, { accountId: accA.id, source: 'all', effectiveFromMs: tBase - 3000_000 }, tBase - 3000_000);
+    // Recent anchor on A (30s ago) so A-level fast-path auto-switch triggers cleanly
+    addQuotaAnchor(
+      rt.cacheDb,
+      {
+        accountId: accA.id,
+        pool: 'gemini',
+        windowType: '7d',
+        remainingPct: 80.0,
+        precisionStep: 0.01,
+        capturedAt: tBase - 30_000,
+        resetAt: tBase + 6 * 86400_000,
+      },
+      tBase - 30_000
+    );
+
+    let probeReturnedAt = 0;
+    const mgr = createAutoQuotaManager({
+      dataDir: tmp2,
+      platform: 'linux',
+      fileExistsFn: (p) => String(p).endsWith('/agy'),
+      execFileFn: async () => {
+        throw new Error('should_not_exec');
+      },
+      ptyRunnerFn: async () => {
+        await new Promise((r) => setTimeout(r, 260));
+        probeReturnedAt = Date.now();
+        return {
+          ok: true,
+          payload: {
+            conversation_id: '',
+            email: 'b@example.com',
+            plan_tier: 'Google AI Pro',
+            quota: {
+              'gemini-weekly': {
+                remaining_fraction: 0.7777,
+                reset_in_seconds: 4 * 86400,
+              },
+            },
+          },
+        };
+      },
+    });
+
+    const syncStartedAt = Date.now();
+    const syncRes = await mgr.syncNow(
+      rt.cacheDb,
+      pricing,
+      { enabled: true, provider: 'agy_cli_statusline_probe', cliPath: '/usr/bin/agy', include5h: true },
+      { trigger: 'manual' }
+    );
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.status, 'synced');
+    assert.equal(syncRes.accountId, accB.id);
+    assert.ok(probeReturnedAt >= syncStartedAt + 240, 'sanity check: mock PTY waited >=240ms');
+
+    const bSwitch = rt.cacheDb
+      .prepare('SELECT effective_from_ms FROM account_switches WHERE account_id = ? ORDER BY effective_from_ms DESC LIMIT 1')
+      .get(accB.id);
+    const bAnchor = rt.cacheDb
+      .prepare('SELECT captured_at, remaining_pct FROM quota_anchors WHERE account_id = ? ORDER BY captured_at DESC LIMIT 1')
+      .get(accB.id);
+
+    assert.ok(bSwitch, 'auto-switch row for B must exist');
+    assert.ok(bAnchor, 'quota anchor row for B must exist');
+    assert.ok(
+      Number(bSwitch.effective_from_ms) >= probeReturnedAt - 15,
+      `switch effective_from_ms (${bSwitch.effective_from_ms}) must be at sample time (~${probeReturnedAt}), NOT probe start (${syncStartedAt})`
+    );
+    assert.ok(
+      Number(bAnchor.captured_at) >= probeReturnedAt - 15,
+      `anchor captured_at (${bAnchor.captured_at}) must be at sample time (~${probeReturnedAt}), NOT probe start (${syncStartedAt})`
+    );
+    // Mid-probe gap timestamp must STILL belong to A, not retroactively reassigned to B
+    const midProbeAt = syncStartedAt + 120;
+    assert.equal(
+      resolveActiveAccountAt(rt.cacheDb, { source: 'cli', atMs: midProbeAt }).accountId,
+      accA.id,
+      'timestamp during probe wait must remain attributed to A'
+    );
+    assert.equal(
+      resolveActiveAccountAt(rt.cacheDb, { source: 'cli', atMs: Number(bSwitch.effective_from_ms) }).accountId,
+      accB.id,
+      'timestamp at sample capture must belong to B'
+    );
+    rt.close();
+  } finally {
+    fs.rmSync(tmp2, { recursive: true, force: true });
+  }
+
+  // 3) Same-observedAt proposal content update (91% -> 64%) must bump revision and reject stale expectedRevision
+  const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot4-rev-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmp3, mode: 'sidecar', readOnly: false });
+    const routes = makeRoutes(rt);
+    const pricing = loadPricingState(tmp3);
+    const now = Date.now();
+    const accAlice = createAccount(rt.cacheDb, { name: 'Alice', externalEmail: 'alice@example.com' }, now - 3600_000).account;
+    addAccountSwitch(rt.cacheDb, { accountId: accAlice.id, source: 'all', effectiveFromMs: now - 3500_000 }, now - 3500_000);
+
+    const tSame = now - 5_000;
+    const resetSame = now + 5 * 86400_000;
+    const d1 = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp3,
+      email: 'carol@example.com',
+      buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 91.0, precisionStep: 0.01, resetAt: resetSame }],
+      observedAtMs: tSame,
+      nowMs: now - 2_000,
+    });
+    assert.equal(d1.action, 'pending_created');
+    assert.equal(d1.proposal.revision, 1);
+
+    const d2 = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp3,
+      email: 'carol@example.com',
+      buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 64.0, precisionStep: 0.01, resetAt: resetSame }],
+      observedAtMs: tSame,
+      nowMs: now - 1_000,
+    });
+    assert.equal(d2.action, 'pending_deduped');
+    assert.equal(d2.proposal.id, d1.proposal.id);
+    assert.equal(d2.proposal.observedAt, tSame);
+    assert.equal(d2.proposal.revision, 2, 'content update at identical observedAt must increment revision');
+    assert.equal(d2.proposal.observedBuckets[0].remainingPct, 64.0);
+
+    // Stale confirm carrying revision=1 (even with matching observedAt=tSame!) MUST return 400
+    const staleRevRes = await routes.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: d1.proposal.id,
+      expectedRevision: 1,
+      expectedObservedAt: tSame,
+      createAccount: { name: 'Carol' },
+      effectiveFromMs: tSame,
+    });
+    assert.equal(staleRevRes.status, 400);
+    const staleRevBody = typeof staleRevRes.body === 'string' ? JSON.parse(staleRevRes.body) : staleRevRes.body;
+    assert.match(String(staleRevBody?.error || ''), /updated with a newer sample/i);
+
+    // Fresh confirm with revision=2 succeeds and writes 64%
+    const freshRevRes = await routes.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: d2.proposal.id,
+      expectedRevision: 2,
+      expectedObservedAt: tSame,
+      createAccount: { name: 'Carol' },
+      effectiveFromMs: tSame,
+    });
+    assert.equal(freshRevRes.ok, true);
+    assert.equal(freshRevRes.quotaSync?.inserted?.length, 1);
+    assert.equal(freshRevRes.quotaSync.inserted[0].remainingPct, 64.0);
+    rt.close();
+  } finally {
+    fs.rmSync(tmp3, { recursive: true, force: true });
+  }
+});

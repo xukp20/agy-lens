@@ -1680,8 +1680,8 @@ export function createAutoQuotaManager({
 
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
     const runPromise = (async () => {
-      const nowMs = Date.now();
-      persistState({ lastAttemptAt: nowMs, lastTrigger: trigger });
+      const attemptStartedAt = Date.now();
+      persistState({ lastAttemptAt: attemptStartedAt, lastTrigger: trigger });
 
       const hasPtyRunner =
         Boolean(ptyRunnerFn) ||
@@ -1699,6 +1699,7 @@ export function createAutoQuotaManager({
       let probePlanTier = '';
       let probePrimaryFresh = false;
       let probePrimaryCapturedAt = null;
+      let usageSampleAt = null;
 
       if (usePtyPrimary) {
         const probePrimary = await probeIdentityOnDemand({
@@ -1726,7 +1727,8 @@ export function createAutoQuotaManager({
             // NEVER auto-switch accounts in account_switches, and NEVER mutate pending proposals.
             // Any account switch or anchor write requires a fresh identity + quota sample.
             const explicitManualAccEarly = trigger === 'manual' ? accountId : '';
-            const accSnap = hasAccountSchema(cacheDb) ? listAccountsState(cacheDb, nowMs) : null;
+            const cachedCheckNowMs = Date.now();
+            const accSnap = hasAccountSchema(cacheDb) ? listAccountsState(cacheDb, cachedCheckNowMs) : null;
             const skipAccId =
               explicitManualAccEarly ||
               (cfg.accountMode === 'fixed' && cfg.accountId
@@ -1777,7 +1779,8 @@ export function createAutoQuotaManager({
           return { ok: false, code: raw.code, error: raw.error };
         }
 
-        parsed = parseAgyUsageOutput(raw.stdout, raw.stderr, nowMs);
+        usageSampleAt = Date.now();
+        parsed = parseAgyUsageOutput(raw.stdout, raw.stderr, usageSampleAt);
         if (!parsed.ok) {
           persistState({
             lastStatus: 'error',
@@ -1794,7 +1797,8 @@ export function createAutoQuotaManager({
       let detectedForceAcc = explicitManualAcc;
       let autoBoundIdentity = null;
 
-      const accStateNow = hasAccountSchema(cacheDb) ? listAccountsState(cacheDb, nowMs) : null;
+      const postFetchNowMs = Date.now();
+      const accStateNow = hasAccountSchema(cacheDb) ? listAccountsState(cacheDb, postFetchNowMs) : null;
       const targetCliId =
         explicitManualAcc ||
         (cfg.accountMode === 'fixed' && cfg.accountId ? cfg.accountId : accStateNow?.activeBySource?.cli || DEFAULT_ACCOUNT_ID);
@@ -1810,7 +1814,7 @@ export function createAutoQuotaManager({
       let detectionObservedAt =
         parsed.layer === 'statusline_pty' && probePrimaryFresh && probePrimaryCapturedAt
           ? probePrimaryCapturedAt
-          : nowMs;
+          : usageSampleAt || postFetchNowMs;
       if (probePrimaryFresh && probeEmail) {
         email = normalizeExternalEmail(probeEmail);
         planTier = probePlanTier || '';
@@ -1821,12 +1825,12 @@ export function createAutoQuotaManager({
             // `usage --json` itself returned a complete sample carrying the EXACT SAME matching email:
             // keep its same-sample quota buckets intact.
             detectionBuckets = Array.isArray(parsed.buckets) ? parsed.buckets : [];
-            detectionObservedAt = nowMs;
+            detectionObservedAt = usageSampleAt || postFetchNowMs;
           } else {
             // probePrimary returned identity ONLY without quota, and `usage --json` had no email or a different email.
             // Never mix identity from probePrimary with buckets from a separate unverified sample.
             detectionBuckets = [];
-            detectionObservedAt = probePrimaryCapturedAt || nowMs;
+            detectionObservedAt = probePrimaryCapturedAt || postFetchNowMs;
             parsed = { ...parsed, email, buckets: [], layer: 'statusline_pty' };
           }
         }
@@ -1836,13 +1840,14 @@ export function createAutoQuotaManager({
         emailFromLiveOrFreshProbe = Boolean(email);
       } else {
         const identitySnap =
-          !probeEmail ? getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs) : null;
+          !probeEmail ? getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, postFetchNowMs) : null;
         email = normalizeExternalEmail(probeEmail || identitySnap?.email || '');
         planTier = probePlanTier || identitySnap?.plan_tier || '';
         emailFromLiveOrFreshProbe = false;
       }
 
       const applyFreshProbeBundle = (probe) => {
+        const bundleNowMs = Date.now();
         email = normalizeExternalEmail(probe.email || '');
         // Never inherit a previous cached account's planTier when the fresh probe omits plan_tier.
         planTier = probe.plan_tier || '';
@@ -1851,7 +1856,7 @@ export function createAutoQuotaManager({
         const probeObservedAt =
           Number.isFinite(Number(probe.capturedAt)) && Number(probe.capturedAt) > 0
             ? Math.round(Number(probe.capturedAt))
-            : nowMs;
+            : bundleNowMs;
         detectionBuckets = probeBuckets;
         detectionObservedAt = probeObservedAt;
         // Replace `parsed.buckets` atomically even when probeBuckets is empty so direct anchor writes
@@ -1892,13 +1897,15 @@ export function createAutoQuotaManager({
         // P1 #1 guard: when identity came only from a cached/bridge snapshot (not the live usage fetch),
         // evaluate fresh quota buckets via S2 FIRST so a stale cached A email cannot hide a fresh switch to B!
         if (!emailFromLiveOrFreshProbe && email) {
+          const s2EvalNowMs = Math.max(detectionObservedAt, Date.now());
           const s2Check = evaluateAccountSwitchDetection(cacheDb, pricingState, {
             dataDir,
             buckets: parsed.buckets,
             email: '',
             planTier: '',
+            observedAtMs: detectionObservedAt,
             readOnly: true,
-            nowMs,
+            nowMs: s2EvalNowMs,
           });
           if (s2Check.shouldProbeIdentity) {
             // Contradiction between fresh buckets and cached identity: drop stale email and force fresh PTY probe!
@@ -1924,6 +1931,7 @@ export function createAutoQuotaManager({
           }
         }
 
+        const evalNowMs = Math.max(detectionObservedAt, Date.now());
         detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
           dataDir,
           buckets: detectionBuckets,
@@ -1931,7 +1939,7 @@ export function createAutoQuotaManager({
           planTier: emailFromLiveOrFreshProbe ? planTier : '',
           observedAtMs: detectionObservedAt,
           readOnly,
-          nowMs,
+          nowMs: evalNowMs,
         });
 
         if (detection.shouldProbeIdentity && !emailFromLiveOrFreshProbe && allowOnDemandProbe && platform !== 'win32' && hasPtyRunner) {
@@ -1949,6 +1957,7 @@ export function createAutoQuotaManager({
           });
           if (probeRes.ok && !probeRes.cached && (probeRes.email || probeRes.plan_tier)) {
             applyFreshProbeBundle(probeRes);
+            const evalNowMs2 = Math.max(detectionObservedAt, Date.now());
             detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
               dataDir,
               buckets: detectionBuckets,
@@ -1956,7 +1965,7 @@ export function createAutoQuotaManager({
               planTier,
               observedAtMs: detectionObservedAt,
               readOnly,
-              nowMs,
+              nowMs: evalNowMs2,
             });
           }
         }
@@ -1989,7 +1998,8 @@ export function createAutoQuotaManager({
       // (never persist a stale cached identity snapshot as a permanent account binding)
       // and ONLY after S2 switch detection has cleared contradictions.
       if (!readOnly && hasAccountSchema(cacheDb) && email && emailFromLiveOrFreshProbe) {
-        const latestAccState = listAccountsState(cacheDb, nowMs);
+        const bindNowMs = Math.max(detectionObservedAt, Date.now());
+        const latestAccState = listAccountsState(cacheDb, bindNowMs);
         const bindAccId = detectedForceAcc || targetCliId;
         const bindAccObj = latestAccState?.accounts?.find((a) => a.id === bindAccId) || targetAccObj;
         const existingOwner = findAccountByEmail(cacheDb, email);
@@ -2006,7 +2016,7 @@ export function createAutoQuotaManager({
                   externalEmail: email,
                   ...(shouldSetTier ? { tier: mappedTier, tierSource: 'auto_plan_tier' } : {}),
                 },
-                nowMs
+                bindNowMs
               );
               autoBoundIdentity = {
                 accountId: bindAccObj.id,
@@ -2027,7 +2037,7 @@ export function createAutoQuotaManager({
             updateAccount(
               cacheDb,
               { id: existingOwner.id, tier: mappedTier, tierSource: 'auto_plan_tier' },
-              nowMs
+              bindNowMs
             );
           } catch {
             // ignore
@@ -2058,8 +2068,9 @@ export function createAutoQuotaManager({
         };
       }
 
+      const sampleAtMs = detectionObservedAt || Date.now();
       const applied = applyParsedQuotaBuckets(cacheDb, pricingState, cfg, parsed, {
-        nowMs,
+        nowMs: sampleAtMs,
         trigger,
         forceAccountId: detectedForceAcc,
       });
@@ -2092,10 +2103,10 @@ export function createAutoQuotaManager({
       const status = applied.inserted.length > 0 ? 'synced' : 'unchanged';
       const nextByAcc = buildLastSyncByAccountMap(state);
       if (applied.accountId) {
-        nextByAcc[applied.accountId] = nowMs;
+        nextByAcc[applied.accountId] = sampleAtMs;
       }
       persistState({
-        lastSyncAt: nowMs,
+        lastSyncAt: sampleAtMs,
         lastSyncAtByAccount: nextByAcc,
         lastStatus: status,
         lastErrorCode: '',
@@ -2116,7 +2127,7 @@ export function createAutoQuotaManager({
         inserted: applied.inserted,
         skipped: applied.skipped,
         summary,
-        syncedAt: nowMs,
+        syncedAt: sampleAtMs,
         ...(autoBoundIdentity ? { autoBoundIdentity } : {}),
         ...(detection ? { detection, switchNotice: detection.notice || null } : {}),
       };
@@ -2137,7 +2148,6 @@ export function createAutoQuotaManager({
    */
   async function detectAccountSwitch(cacheDb, pricingState, autoCfg, { forceProbe = true } = {}) {
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
-    const nowMs = Date.now();
 
     const usageRaw = await fetchAgyUsageRaw({
       cliPath: cfg.cliPath,
@@ -2148,8 +2158,9 @@ export function createAutoQuotaManager({
       execFileFn,
       allowLegacyFallback: false,
     });
+    const usageSampleAt = Date.now();
     const usageParsed = usageRaw.ok
-      ? parseAgyUsageOutput(usageRaw.stdout, usageRaw.stderr, nowMs)
+      ? parseAgyUsageOutput(usageRaw.stdout, usageRaw.stderr, usageSampleAt)
       : { ok: false, buckets: [], email: '' };
 
     const hasPtyRunner =
@@ -2173,7 +2184,8 @@ export function createAutoQuotaManager({
       });
     }
 
-    const latestSnap = getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs);
+    const postProbeNowMs = Date.now();
+    const latestSnap = getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, postProbeNowMs);
     const probeFresh = Boolean(probeRes?.ok && !probeRes.cached);
     const liveUsageEmail = Boolean(usageParsed.ok && usageParsed.email);
     const probeFreshEmail = Boolean(probeFresh && probeRes?.email);
@@ -2183,7 +2195,7 @@ export function createAutoQuotaManager({
     let email = '';
     let planTier = '';
     let buckets = [];
-    let observedAtMs = nowMs;
+    let observedAtMs = postProbeNowMs;
     if (probeFreshEmail) {
       email = normalizeExternalEmail(probeRes.email);
       planTier = probeRes.plan_tier || '';
@@ -2191,24 +2203,25 @@ export function createAutoQuotaManager({
       observedAtMs =
         Number.isFinite(Number(probeRes.capturedAt)) && Number(probeRes.capturedAt) > 0
           ? Math.round(Number(probeRes.capturedAt))
-          : nowMs;
+          : postProbeNowMs;
     } else if (liveUsageEmail) {
       email = normalizeExternalEmail(usageParsed.email);
       planTier = '';
       buckets = Array.isArray(usageParsed.buckets) ? usageParsed.buckets : [];
-      observedAtMs = nowMs;
+      observedAtMs = usageSampleAt;
     } else if (usageParsed.ok && usageParsed.buckets.length > 0) {
       buckets = usageParsed.buckets;
-      observedAtMs = nowMs;
+      observedAtMs = usageSampleAt;
     } else if (probeFresh && Array.isArray(probeRes?.quota) && probeRes.quota.length > 0) {
       planTier = probeRes.plan_tier || '';
       buckets = probeRes.quota;
       observedAtMs =
         Number.isFinite(Number(probeRes.capturedAt)) && Number(probeRes.capturedAt) > 0
           ? Math.round(Number(probeRes.capturedAt))
-          : nowMs;
+          : postProbeNowMs;
     }
 
+    const evalNowMs = Math.max(observedAtMs, Date.now());
     const detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
       dataDir,
       buckets,
@@ -2216,7 +2229,7 @@ export function createAutoQuotaManager({
       planTier,
       observedAtMs,
       readOnly,
-      nowMs,
+      nowMs: evalNowMs,
     });
 
     return {
@@ -2229,7 +2242,7 @@ export function createAutoQuotaManager({
       probeCode: probeRes?.code || (platform === 'win32' ? 'unsupported_platform' : null),
       proposal: detection.proposal || null,
       notice: detection.notice || null,
-      state: listAccountsState(cacheDb, nowMs),
+      state: listAccountsState(cacheDb, evalNowMs),
     };
   }
 
@@ -2887,6 +2900,8 @@ async function runPosixPtyStatusline({
     const deadlineAt = Date.now() + timeoutMs;
     let partialSinceMs = 0;
     let bestPartialRaw = '';
+    let bestPartialAtMs = 0;
+    let capturedAtMs = 0;
     while (Date.now() < deadlineAt) {
       if (existsSync(outFile)) {
         try {
@@ -2899,14 +2914,17 @@ async function runPosixPtyStatusline({
             const hasTier = Boolean(obj.plan_tier || obj.planTier);
             if (hasEmail && hasQuota) {
               capturedRaw = text;
+              capturedAtMs = Date.now();
               break;
             }
             if (hasEmail || hasQuota || hasTier) {
               bestPartialRaw = text;
+              bestPartialAtMs = Date.now();
               if (!partialSinceMs) {
-                partialSinceMs = Date.now();
+                partialSinceMs = bestPartialAtMs;
               } else if (Date.now() - partialSinceMs >= 8500) {
                 capturedRaw = text;
+                capturedAtMs = bestPartialAtMs;
                 break;
               }
             }
@@ -2920,6 +2938,7 @@ async function runPosixPtyStatusline({
     }
     if (!capturedRaw && bestPartialRaw) {
       capturedRaw = bestPartialRaw;
+      capturedAtMs = bestPartialAtMs || Date.now();
     }
 
     if (!capturedRaw && Date.now() >= deadlineAt) {
@@ -2932,6 +2951,7 @@ async function runPosixPtyStatusline({
     if (!capturedRaw && existsSync(outFile)) {
       try {
         capturedRaw = readFileSync(outFile, 'utf8').trim();
+        if (capturedRaw) capturedAtMs = Date.now();
       } catch {
         // ignore
       }
@@ -2947,7 +2967,7 @@ async function runPosixPtyStatusline({
       };
     }
 
-    return { ok: true, stdout: capturedRaw };
+    return { ok: true, stdout: capturedRaw, capturedAt: capturedAtMs || Date.now() };
   } finally {
     try {
       rmSync(tmpDir, { recursive: true, force: true });
@@ -3144,7 +3164,10 @@ export async function probeIdentityOnDemand({
         return recordFailure(raw?.code || 'probe_failed', raw?.error || 'statusLine PTY probe failed');
       }
 
-      const captureNow = nowFn();
+      const captureNow =
+        Number.isFinite(Number(raw.capturedAt)) && Number(raw.capturedAt) > 0
+          ? Math.round(Number(raw.capturedAt))
+          : nowFn();
       const parsed = parseStatuslineIdentityPayload(raw.payload ?? raw.stdout, captureNow, {
         requireEmptyConversationId: true,
       });

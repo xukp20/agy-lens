@@ -175,6 +175,9 @@ export function getPendingProposal(dataDir, nowMs = Date.now(), { readOnly = fal
     if (!readOnly) removeFileSafe(p);
     return null;
   }
+  if (!Number.isInteger(Number(prop.revision)) || Number(prop.revision) < 1) {
+    prop.revision = 1;
+  }
   return prop;
 }
 
@@ -1148,15 +1151,21 @@ export function evaluateAccountSwitchDetection(
 
       let activeProposal = existingPending;
       if (identityMatchesForSample && observedBuckets.length > 0 && observedAt >= prevObsAt) {
+        const nextPlanTier = step1EmailNorm
+          ? planTier || existingPending.planTier || ''
+          : existingPending.planTier || '';
         const bucketsChanged =
           observedAt > prevObsAt ||
-          JSON.stringify(observedBuckets) !== JSON.stringify(existingPending.observedBuckets || []);
+          JSON.stringify(observedBuckets) !== JSON.stringify(existingPending.observedBuckets || []) ||
+          nextPlanTier !== (existingPending.planTier || '');
         if (bucketsChanged) {
-          const nextPlanTier = step1EmailNorm
-            ? planTier || existingPending.planTier || ''
-            : existingPending.planTier || '';
+          const prevRev =
+            Number.isInteger(Number(existingPending.revision)) && Number(existingPending.revision) >= 1
+              ? Math.round(Number(existingPending.revision))
+              : 1;
           activeProposal = {
             ...existingPending,
+            revision: prevRev + 1,
             planTier: nextPlanTier,
             suggestedTier: nextPlanTier
               ? mapPlanTierString(nextPlanTier)
@@ -1200,6 +1209,7 @@ export function evaluateAccountSwitchDetection(
 
   const proposal = {
     id: `prop_${nowMs}`,
+    revision: 1,
     level,
     kind: step1.kind,
     origin: step1.origin || 'auto_fingerprint',
@@ -1258,6 +1268,16 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
 
   if (reqProposalId && (!proposal || proposal.id !== reqProposalId)) {
     throw new Error('Pending switch proposal has expired or been superseded; please refresh.');
+  }
+  if (decision === 'confirm' && action.expectedRevision != null && action.expectedRevision !== '') {
+    const reqRev = Number(action.expectedRevision);
+    const curRev =
+      Number.isInteger(Number(proposal?.revision)) && Number(proposal?.revision) >= 1
+        ? Math.round(Number(proposal.revision))
+        : 1;
+    if (!Number.isInteger(reqRev) || !proposal || reqRev !== curRev) {
+      throw new Error('Pending switch proposal has been updated with a newer sample; please refresh.');
+    }
   }
   if (decision === 'confirm' && action.expectedObservedAt != null && action.expectedObservedAt !== '') {
     const reqObs = Number(action.expectedObservedAt);
@@ -1350,12 +1370,23 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
         );
       }
     }
+    const createIdentityMatchesProposal = Boolean(
+      !propEmailNorm || (effectiveCreateEmail && effectiveCreateEmail === propEmailNorm)
+    );
+    const hasExplicitCreateTier = Boolean(action.createAccount.tier);
+    const inheritedProposalTier =
+      !hasExplicitCreateTier &&
+      createIdentityMatchesProposal &&
+      proposal?.suggestedTier &&
+      proposal.suggestedTier !== 'unknown'
+        ? proposal.suggestedTier
+        : '';
     const createPayload = {
       name: action.createAccount.name || effectiveCreateEmail || 'New Account',
       color: action.createAccount.color,
       externalEmail: effectiveCreateEmail,
-      tier: action.createAccount.tier || proposal?.suggestedTier || 'unknown',
-      tierSource: action.createAccount.tier ? 'manual' : proposal?.suggestedTier && proposal.suggestedTier !== 'unknown' ? 'auto_plan_tier' : 'manual',
+      tier: hasExplicitCreateTier ? action.createAccount.tier : inheritedProposalTier || 'unknown',
+      tierSource: hasExplicitCreateTier ? 'manual' : inheritedProposalTier ? 'auto_plan_tier' : 'manual',
     };
     const res = createAccount(db, createPayload, nowMs);
     createdAccount = res.account;
@@ -1404,6 +1435,7 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
   );
 
   const tierToApply =
+    !isCreateMode &&
     proposalIdentityMatchesTarget &&
     proposal?.suggestedTier &&
     proposal.suggestedTier !== 'unknown' &&

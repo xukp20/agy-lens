@@ -2906,7 +2906,9 @@
       const nextId = d.proposal?.id || '';
       const nextObsAt = Number(d.proposal?.observedAt || 0);
       const snapObsAt = Number(state.proposalModal.proposalSnapshot?.observedAt || 0);
-      if (nextId !== state.proposalModal.proposalId || nextObsAt !== snapObsAt) {
+      const nextRev = Number(d.proposal?.revision || 1);
+      const snapRev = Number(state.proposalModal.proposalSnapshot?.revision || 1);
+      if (nextId !== state.proposalModal.proposalId || nextObsAt !== snapObsAt || nextRev !== snapRev) {
         state.proposalModal.staleProposal = true;
         renderSwitchProposalModal();
       }
@@ -3669,6 +3671,7 @@
 
     const propIdAttr = prop.id ? ` data-proposal-id="${esc(prop.id)}"` : '';
     const propObsAttr = prop.observedAt != null ? ` data-proposal-observed-at="${esc(prop.observedAt)}"` : '';
+    const propRevAttr = ` data-proposal-revision="${esc(prop.revision ?? 1)}"`;
     const actionsHtml = ro
       ? ''
       : isNewEmail
@@ -3680,7 +3683,7 @@
              <button type="button" class="btn-xs" data-action="open-proposal-modal" data-mode="bind"${propIdAttr}>${esc(t('switchProposal.bannerBindExistingBtn'))}</button>
              <button type="button" class="btn-xs" data-action="dismiss-proposal"${propIdAttr}>${esc(t('switchProposal.bannerDismissBtn'))}</button>`
         : `<button type="button" class="btn-xs primary" data-action="open-proposal-modal" data-mode="pick"${propIdAttr}>${esc(t('switchProposal.bannerReviewBtn'))}</button>
-           ${prop.suggestedAccountId ? `<button type="button" class="btn-xs" data-action="confirm-proposal-quick"${propIdAttr}${propObsAttr}>${esc(t('switchProposal.bannerConfirmQuickBtn'))}</button>` : ''}
+           ${prop.suggestedAccountId ? `<button type="button" class="btn-xs" data-action="confirm-proposal-quick"${propIdAttr}${propObsAttr}${propRevAttr}>${esc(t('switchProposal.bannerConfirmQuickBtn'))}</button>` : ''}
            <button type="button" class="btn-xs" data-action="dismiss-proposal"${propIdAttr}>${esc(t('switchProposal.bannerDismissBtn'))}</button>`;
 
     el.innerHTML = `
@@ -4007,7 +4010,8 @@
         (pm.proposalId &&
           (!liveProp ||
             liveProp.id !== pm.proposalId ||
-            Number(liveProp.observedAt || 0) !== Number(prop.observedAt || 0)))
+            Number(liveProp.observedAt || 0) !== Number(prop.observedAt || 0) ||
+            Number(liveProp.revision || 1) !== Number(prop.revision || 1)))
     );
 
     const activeAccounts = getActiveAccountsList();
@@ -5721,6 +5725,7 @@
       if (action === 'confirm-proposal-quick') {
         const renderedId = actionEl.dataset.proposalId || '';
         const renderedObsAt = actionEl.dataset.proposalObservedAt || '';
+        const renderedRev = actionEl.dataset.proposalRevision || '';
         const prop = state.switchProposals?.proposal;
         if (state.query.previewBanners) {
           openProposalModal('pick');
@@ -5728,7 +5733,8 @@
         }
         if (
           (renderedId && (!prop || prop.id !== renderedId)) ||
-          (renderedObsAt && String(prop?.observedAt ?? '') !== renderedObsAt)
+          (renderedObsAt && String(prop?.observedAt ?? '') !== renderedObsAt) ||
+          (renderedRev && String(prop?.revision ?? 1) !== renderedRev)
         ) {
           renderSwitchBanners();
           return;
@@ -5741,6 +5747,7 @@
           const quickScope = resolveDefaultProposalScope();
           const res = await postJson('/api/accounts/switch-proposals/confirm', {
             proposalId: prop.id,
+            expectedRevision: prop.revision ?? 1,
             ...(prop.observedAt != null ? { expectedObservedAt: prop.observedAt } : {}),
             accountId: prop.suggestedAccountId,
             effectiveFromMs: prop.candidates?.[0]?.ts ?? Date.now(),
@@ -5897,7 +5904,8 @@
         pm.staleProposal ||
         !liveProp ||
         liveProp.id !== lockedId ||
-        Number(liveProp.observedAt || 0) !== Number(prop.observedAt || 0)
+        Number(liveProp.observedAt || 0) !== Number(prop.observedAt || 0) ||
+        Number(liveProp.revision || 1) !== Number(prop.revision || 1)
       ) {
         pm.staleProposal = true;
         pm.error = t('switchProposal.staleProposalError');
@@ -5926,6 +5934,7 @@
       }
       const payload = {
         proposalId: lockedId,
+        expectedRevision: prop.revision ?? 1,
         ...(prop.observedAt != null ? { expectedObservedAt: prop.observedAt } : {}),
         effectiveFromMs,
         source: pm.source === 'all' ? 'all' : 'cli'
