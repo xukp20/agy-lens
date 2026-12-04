@@ -545,6 +545,165 @@ export function calculateTurnCost(turn, state) {
 }
 
 /**
+ * Allocation-free fast path returning only `costUsd` with bit-for-bit parity to `calculateTurnCost().costUsd`.
+ * Used by high-cardinality sorting/ranking loops (e.g. `queryRequestsPage(..., { sort: 'cost' })`).
+ */
+export function computeTurnCostUsd(turn, state) {
+  const canonicalId = turn.canonical_model_id || turn.canonicalModelId || 'unknown';
+  const tsMs = turn.completed_at_ms ?? turn.completedAtMs ?? turn.created_at_ms ?? turn.createdAtMs ?? Date.now();
+  const rate = resolveRate(canonicalId, tsMs, state);
+  if (!rate) return 0;
+
+  const uncachedIn = Math.max(0, Number(turn.uncached_in ?? turn.uncachedIn ?? 0));
+  const cacheRead = Math.max(0, Number(turn.cache_read ?? turn.cacheRead ?? 0));
+  const cacheCreate = Math.max(0, Number(turn.cache_create ?? turn.cacheCreate ?? 0));
+  const promptTotal = uncachedIn + cacheRead + cacheCreate;
+  const threshold = rate.long_context_threshold;
+  const longContext = Boolean(threshold && threshold > 0 && promptTotal > threshold);
+
+  const inRate = longContext && rate.input_above_per_1m != null ? rate.input_above_per_1m : rate.input_per_1m;
+  const outRate = longContext && rate.output_above_per_1m != null ? rate.output_above_per_1m : rate.output_per_1m;
+  const thinkRate =
+    longContext && rate.thinking_above_per_1m != null
+      ? rate.thinking_above_per_1m
+      : rate.thinking_per_1m ?? outRate;
+  const cacheReadRate =
+    longContext && rate.cache_read_above_per_1m != null
+      ? rate.cache_read_above_per_1m
+      : rate.cache_read_per_1m ?? inRate;
+  const cacheWriteRate =
+    longContext && rate.cache_write_above_per_1m != null
+      ? rate.cache_write_above_per_1m
+      : rate.cache_write_per_1m ?? inRate;
+
+  const thinkingOut = Math.max(0, Number(turn.thinking_out ?? turn.thinkingOut ?? 0));
+  const totalOut = Math.max(0, Number(turn.total_out ?? turn.totalOut ?? 0));
+  const visibleOutRaw = turn.visible_out ?? turn.visibleOut;
+  const visibleOut = Math.max(
+    0,
+    visibleOutRaw !== undefined && visibleOutRaw !== null
+      ? Number(visibleOutRaw)
+      : totalOut - thinkingOut
+  );
+  const extraOut = Math.max(0, totalOut - (visibleOut + thinkingOut));
+  const outCost = ((visibleOut + extraOut) * outRate + thinkingOut * thinkRate) / 1e6;
+  return (
+    (uncachedIn * inRate + cacheRead * cacheReadRate + cacheCreate * cacheWriteRate) / 1e6 +
+    outCost
+  );
+}
+
+/**
+ * Build a pure-SQL per-turn `costUsd` expression for a bounded `[fromMs, toMs]` range
+ * when every candidate model has a single constant effective rate across the range.
+ * Returns `{ sql, params }` on success or `null` when any model crosses a date-slice
+ * boundary (caller falls back to streaming JS `computeTurnCostUsd` Top-K selection).
+ */
+export function buildRangeTurnCostSql(
+  pricingState,
+  modelIds,
+  fromMs,
+  toMs,
+  { tableAlias = 't', hasVisibleOut = true, hasNullTimestamp = false } = {}
+) {
+  if (!pricingState || !Array.isArray(modelIds) || modelIds.length === 0 || modelIds.length > 32) {
+    return null;
+  }
+  const loMs = Number(fromMs);
+  const hiMs = Number(toMs);
+  if (!Number.isFinite(loMs) || !Number.isFinite(hiMs) || hiMs < loMs) return null;
+
+  const startDay = Math.floor(loMs / 86_400_000);
+  const endDay = Math.floor(hiMs / 86_400_000);
+  const startDateStr = new Date(startDay * 86_400_000).toISOString().slice(0, 10);
+  const endDateStr = new Date(endDay * 86_400_000).toISOString().slice(0, 10);
+  const nowMs = Date.now();
+  const cache = getRateStateCache(pricingState);
+
+  const uniqueCids = [...new Set(modelIds.filter((c) => typeof c === 'string' && c.length > 0))];
+  if (pricingState.overrides?.unknown && !uniqueCids.includes('unknown')) {
+    uniqueCids.push('unknown');
+  }
+  if (uniqueCids.length === 0 || uniqueCids.length > 32) return null;
+
+  const a = tableAlias;
+  const uIn = `MAX(0, COALESCE(${a}.uncached_in, 0))`;
+  const cr = `MAX(0, COALESCE(${a}.cache_read, 0))`;
+  const cc = `MAX(0, COALESCE(${a}.cache_create, 0))`;
+  const th = `MAX(0, COALESCE(${a}.thinking_out, 0))`;
+  const tot = `MAX(0, COALESCE(${a}.total_out, 0))`;
+  const vis = hasVisibleOut
+    ? `MAX(0, COALESCE(${a}.visible_out, ${tot} - ${th}))`
+    : `MAX(0, ${tot} - ${th})`;
+  const outNonThink = `(${vis} + MAX(0, ${tot} - (${vis} + ${th})))`;
+  const tierCostSql = (inR, crR, cwR, outR, thR) =>
+    `((CAST(${uIn} AS REAL) * ${inR} + CAST(${cr} AS REAL) * ${crR} + CAST(${cc} AS REAL) * ${cwR}) / 1000000.0 + (CAST(${outNonThink} AS REAL) * ${outR} + CAST(${th} AS REAL) * ${thR}) / 1000000.0)`;
+
+  const whenClauses = [];
+  const params = [];
+
+  for (const cid of uniqueCids) {
+    const hasOverride = Boolean(pricingState.overrides?.[cid]);
+    let rate;
+    if (hasOverride) {
+      rate = resolveRate(cid, hiMs, pricingState);
+    } else {
+      const remoteRateRaw = pricingState.remote?.models?.[cid];
+      if (remoteRateRaw && !remoteRateRaw.effective_from && !pricingState.remote?.fetchedAt) {
+        return null;
+      }
+      const startRate = resolveRate(cid, loMs, pricingState);
+      const endRate = resolveRate(cid, hiMs, pricingState);
+      if (startRate !== endRate) return null;
+      if (hasNullTimestamp && resolveRate(cid, nowMs, pricingState) !== startRate) return null;
+      const slices = cache?.slicesByModel?.get(cid) || [];
+      for (const s of slices) {
+        if (s.effective_from && s.effective_from > startDateStr && s.effective_from <= endDateStr) {
+          return null;
+        }
+      }
+      rate = startRate;
+    }
+
+    if (!rate) continue; // unpriced -> falls into ELSE 0.0
+
+    const inBase = Number(rate.input_per_1m);
+    const outBase = Number(rate.output_per_1m);
+    const thBase = Number(rate.thinking_per_1m ?? outBase);
+    const crBase = Number(rate.cache_read_per_1m ?? inBase);
+    const cwBase = Number(rate.cache_write_per_1m ?? inBase);
+    if (![inBase, outBase, thBase, crBase, cwBase].every(Number.isFinite)) return null;
+
+    const threshold = rate.long_context_threshold;
+    let expr;
+    if (threshold != null && Number(threshold) > 0) {
+      const thNum = Number(threshold);
+      const inAbove = Number(rate.input_above_per_1m ?? inBase);
+      const outAbove = Number(rate.output_above_per_1m ?? outBase);
+      const thAbove = Number(rate.thinking_above_per_1m ?? (rate.thinking_per_1m ?? outAbove));
+      const crAbove = Number(rate.cache_read_above_per_1m ?? (rate.cache_read_per_1m ?? inAbove));
+      const cwAbove = Number(rate.cache_write_above_per_1m ?? (rate.cache_write_per_1m ?? inAbove));
+      if (![thNum, inAbove, outAbove, thAbove, crAbove, cwAbove].every(Number.isFinite)) return null;
+      expr = `(CASE WHEN (${uIn} + ${cr} + ${cc}) > ${thNum} THEN ${tierCostSql(inAbove, crAbove, cwAbove, outAbove, thAbove)} ELSE ${tierCostSql(inBase, crBase, cwBase, outBase, thBase)} END)`;
+    } else {
+      expr = tierCostSql(inBase, crBase, cwBase, outBase, thBase);
+    }
+
+    whenClauses.push(`WHEN ? THEN ${expr}`);
+    params.push(cid);
+  }
+
+  if (whenClauses.length === 0) {
+    return { sql: '0.0', params: [] };
+  }
+
+  return {
+    sql: `(CASE COALESCE(NULLIF(${a}.canonical_model_id, ''), 'unknown') ${whenClauses.join(' ')} ELSE 0.0 END)`,
+    params,
+  };
+}
+
+/**
  * Calculate detailed per-bucket API-equivalent and list-price cost breakdown for one turn.
  */
 export function calculateTurnCostBreakdown(turn, pricingState, { useListPrice = false } = {}) {
