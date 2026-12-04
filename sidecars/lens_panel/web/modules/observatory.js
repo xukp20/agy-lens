@@ -284,11 +284,15 @@ function createObservatoryUi(ctx) {
       : [];
     const slices = [];
     for (const sl of rawSlices) {
+      // Keep slices based on full unsampled timeSeries stats so 900-point scatter
+      // downsampling never drops a real period and distorts prev-period comparison.
+      const stats = getObsSliceStats(sl, activeFilter);
       const pts = filteredPts.filter((pt) => pointInObsSlice(pt.completedAt, sl, gran));
-      if (pts.length === 0) continue;
+      const hasFullStats = Boolean(stats && num(stats.turns, 0) > 0);
+      if (!hasFullStats && pts.length === 0) continue;
       slices.push({
         slice: sl,
-        stats: getObsSliceStats(sl, activeFilter),
+        stats,
         pts
       });
     }

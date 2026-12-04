@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 import test from 'node:test';
 
 import {
@@ -20,14 +21,19 @@ import {
   openTelemetryCacheDb,
   rebuildIndex,
 } from '../sidecars/lens_panel/lib/indexer.mjs';
-import { calculateTurnCost, loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
+import {
+  buildRangeTurnCostSql,
+  calculateTurnCost,
+  loadPricingState,
+} from '../sidecars/lens_panel/lib/pricing.mjs';
 import {
   addQuotaAnchor,
   computeSummaryForPair,
   getQuotaStatus,
 } from '../sidecars/lens_panel/lib/quota.mjs';
-import { queryRequestsPage } from '../sidecars/lens_panel/lib/request_speed.mjs';
+import { formatRequestRow, queryRequestsPage } from '../sidecars/lens_panel/lib/request_speed.mjs';
 import { createLensRuntime } from '../sidecars/lens_panel/lib/server_core.mjs';
+import { startStandaloneServer } from '../sidecars/lens_panel/standalone.mjs';
 import {
   findFirstTurnTimestampAfter,
   loadAccountQueryContext,
@@ -900,4 +906,324 @@ test('Astra review regressions: >200 overrides + workspace isolation, duplicate 
     try { chmodSync(dir, 0o755); } catch {}
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function encodeVarintBytes(n) {
+  let v = BigInt(n);
+  const out = [];
+  do {
+    let b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v > 0n) b |= 0x80;
+    out.push(b);
+  } while (v > 0n);
+  return out;
+}
+
+function encodePbVarint(fieldNum, value) {
+  return [...encodeVarintBytes((fieldNum << 3) | 0), ...encodeVarintBytes(value)];
+}
+
+function encodePbBytes(fieldNum, payloadBytes) {
+  return [...encodeVarintBytes((fieldNum << 3) | 2), ...encodeVarintBytes(payloadBytes.length), ...payloadBytes];
+}
+
+function encodePbTimestamp(epochMs) {
+  const sec = Math.floor(epochMs / 1000);
+  const nanos = Math.round((epochMs % 1000) * 1e6);
+  return [...encodePbVarint(1, sec), ...encodePbVarint(2, nanos)];
+}
+
+test('Dot audit regressions: read-only memory indexing + hot disk attach, cost/TPS pagination parity, and 901-pt scatter trend', async () => {
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  const now = Date.now();
+
+  // 1. P1: `agy-lens status --json` on empty dataDir with 1 real-format Antigravity CLI conversation
+  // must index in memory (zero disk writes) and report 1 turn instead of false 0.
+  const fakeHome = mkdtempSync(join(tmpdir(), 'agy-lens-dot-home-'));
+  const emptyDataDir = mkdtempSync(join(tmpdir(), 'agy-lens-dot-ro-empty-'));
+  try {
+    const convDir = join(fakeHome, '.gemini', 'antigravity-cli', 'conversations');
+    mkdirSync(convDir, { recursive: true });
+    const convUuid = '11111111-2222-3333-4444-555555555555';
+    const srcDbPath = join(convDir, `${convUuid}.db`);
+    const srcDb = new DatabaseSync(srcDbPath);
+    srcDb.exec(`
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+    `);
+    const createdMs = now - 60_000;
+    const firstTokMs = now - 59_000;
+    const completedMs = now - 55_000;
+    const usageBlob = [
+      ...encodePbVarint(1, 1020),
+      ...encodePbVarint(2, 1200),
+      ...encodePbVarint(3, 400),
+      ...encodePbVarint(5, 800),
+      ...encodePbVarint(9, 100),
+      ...encodePbVarint(10, 300),
+    ];
+    const stepMeta = Buffer.from([
+      ...encodePbBytes(1, encodePbTimestamp(createdMs)),
+      ...encodePbBytes(6, encodePbTimestamp(firstTokMs)),
+      ...encodePbBytes(7, encodePbTimestamp(completedMs)),
+      ...encodePbBytes(9, usageBlob),
+      ...encodePbVarint(11, 1020),
+    ]);
+    // status=3 (completed)
+    srcDb.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (0, 15, 3, ?)').run(stepMeta);
+    srcDb.close();
+
+    const statusOut = execFileSync(
+      process.execPath,
+      [join(rootDir, 'bin', 'agy-lens.mjs'), 'status', '--json', '--data-dir', emptyDataDir],
+      { encoding: 'utf-8', env: { ...process.env, HOME: fakeHome } }
+    );
+    const statusJson = JSON.parse(statusOut);
+    assert.equal(statusJson.today.turns, 1, 'status --json on empty dataDir must report 1 real turn, not false 0');
+    assert.equal(statusJson.last7d.turns, 1, 'status --json last7d must report 1 real turn');
+    assert.equal(statusJson.cacheSource, 'memory', 'status --json should report ephemeral memory cacheSource');
+    assert.equal(
+      existsSync(join(emptyDataDir, 'telemetry_cache.db')),
+      false,
+      'status --json must NOT write telemetry_cache.db to disk'
+    );
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+    rmSync(emptyDataDir, { recursive: true, force: true });
+  }
+
+  // 2. P1: `serve --read-only` started before telemetry_cache.db exists must hot-attach once a writer
+  // creates telemetry_cache.db on disk (and pick up subsequent writes) without restarting.
+  const hotDataDir = mkdtempSync(join(tmpdir(), 'agy-lens-dot-hot-attach-'));
+  const srv = await startStandaloneServer({
+    host: '127.0.0.1',
+    port: 0,
+    readOnly: true,
+    dataDir: hotDataDir,
+  });
+  try {
+    const h0 = await fetch(`http://127.0.0.1:${srv.port}/api/health`).then((r) => r.json());
+    assert.equal(h0.readOnly, true);
+    assert.equal(h0.cacheSource, 'memory');
+    const a0 = await fetch(`http://127.0.0.1:${srv.port}/api/analytics?range=7d`).then((r) => r.json());
+    const turns0 = (a0.modelCost?.models || []).reduce((s, m) => s + Number(m.turns || 0), 0);
+    assert.equal(turns0, 0);
+    assert.equal(existsSync(join(hotDataDir, 'telemetry_cache.db')), false);
+
+    // Separate writer creates telemetry_cache.db and writes 1 turn
+    const { db: writer1 } = openTelemetryCacheDb(hotDataDir, { readOnly: false });
+    writer1
+      .prepare(
+        `INSERT INTO turns (
+          conversation_id, step_idx, source, created_at_ms, completed_at_ms,
+          canonical_model_id, raw_model_id, display_name, pool,
+          uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out
+        ) VALUES ('conv_hot', 0, 'cli', ?, ?, 'gemini-4-neon', 'gemini-4-neon', 'Neon', 'gemini', 1000, 500, 0, 100, 200, 300)`
+      )
+      .run(now - 20_000, now - 15_000);
+    writer1.close();
+
+    // Immediately query running read-only server (within 5s readCache TTL, no restart)
+    const a1 = await fetch(`http://127.0.0.1:${srv.port}/api/analytics?range=7d`).then((r) => r.json());
+    const turns1 = (a1.modelCost?.models || []).reduce((s, m) => s + Number(m.turns || 0), 0);
+    assert.equal(turns1, 1, 'running --read-only server must hot-attach newly created disk cache');
+    const h1 = await fetch(`http://127.0.0.1:${srv.port}/api/health`).then((r) => r.json());
+    assert.equal(h1.cacheSource, 'disk', 'health must report disk cacheSource after hot-attach');
+    assert.ok(h1.revs.data > h0.revs.data, 'data revision must bump on hot-attach');
+
+    // Subsequent write by external writer should also bypass readCache immediately
+    const { db: writer2 } = openTelemetryCacheDb(hotDataDir, { readOnly: false });
+    writer2
+      .prepare(
+        `INSERT INTO turns (
+          conversation_id, step_idx, source, created_at_ms, completed_at_ms,
+          canonical_model_id, raw_model_id, display_name, pool,
+          uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out
+        ) VALUES ('conv_hot', 1, 'cli', ?, ?, 'gemini-4-neon', 'gemini-4-neon', 'Neon', 'gemini', 1000, 500, 0, 100, 200, 300)`
+      )
+      .run(now - 10_000, now - 5_000);
+    writer2.close();
+
+    const a2 = await fetch(`http://127.0.0.1:${srv.port}/api/analytics?range=7d`).then((r) => r.json());
+    const turns2 = (a2.modelCost?.models || []).reduce((s, m) => s + Number(m.turns || 0), 0);
+    assert.equal(turns2, 2, 'running --read-only server must reflect subsequent external DB writes immediately');
+  } finally {
+    await srv.close();
+    rmSync(hotDataDir, { recursive: true, force: true });
+  }
+
+  // 3. P2: Computed-sort pagination (`cost`, `tps`, `e2eTps`) exact parity vs brute-force JS reference
+  // covering BOTH single-rate SQL fast path AND cross-date-boundary Top-K heap fallback.
+  const sortDir = mkdtempSync(join(tmpdir(), 'agy-lens-dot-sort-'));
+  try {
+    const { db } = openTelemetryCacheDb(sortDir);
+    const rng = makeSeededRng(20261204);
+    const ps = loadPricingState(sortDir);
+    // Add a synthetic date-sliced model to force Top-K heap fallback when range crosses 2026-10-01
+    ps.defaults.models['dated-test-model'] = {
+      pool: 'gemini',
+      rates: [
+        { effective_from: '2026-01-01', input_per_1m: 1.0, output_per_1m: 4.0, cache_read_per_1m: 0.1, cache_write_per_1m: 1.0 },
+        { effective_from: '2026-10-01', input_per_1m: 5.0, output_per_1m: 20.0, cache_read_per_1m: 0.5, cache_write_per_1m: 5.0 },
+      ],
+    };
+
+    const models = ['gemini-4-neon', 'claude-opus-5-5', 'claude-sonnet-5-5', 'unpriced-xyz', 'dated-test-model'];
+    const baseMs = Date.UTC(2026, 8, 25, 0, 0, 0); // 2026-09-25
+    const ins = db.prepare(`
+      INSERT INTO turns (
+        conversation_id, step_idx, source, created_at_ms, first_token_at_ms, completed_at_ms,
+        ttft_ms, gen_ms, canonical_model_id, raw_model_id, display_name, pool,
+        uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (let i = 0; i < 65; i++) {
+      const m = models[i % models.length];
+      const ts = baseMs + i * 6 * 3600 * 1000; // spans 2026-09-25 -> 2026-10-11 (crosses 2026-10-01!)
+      const ttft = i % 9 === 0 ? 18_000 : i % 11 === 0 ? null : Math.floor(rng() * 3000);
+      const gen = i % 7 === 0 ? 30 : i % 13 === 0 ? null : 80 + Math.floor(rng() * 4000);
+      const uin = i % 8 === 0 ? 250_000 : 100 + Math.floor(rng() * 30_000); // triggers long-context >200k too
+      const cr = i % 5 === 0 ? 0 : Math.floor(rng() * 40_000);
+      const cc = Math.floor(rng() * 2000);
+      const th = Math.floor(rng() * 600);
+      const vis = i % 6 === 0 ? 0 : Math.floor(rng() * 800);
+      const tot = th + vis + (i % 6 === 0 ? 150 : 0);
+      const created = i % 15 === 0 ? null : ts - (ttft ?? 0) - (gen ?? 0);
+      ins.run(
+        `c_${i % 10}`,
+        i,
+        i % 2 === 0 ? 'cli' : 'desktop',
+        created,
+        created != null && ttft != null ? created + ttft : null,
+        ts,
+        ttft,
+        gen,
+        m,
+        m,
+        m,
+        m.startsWith('claude') ? '3p' : 'gemini',
+        uin,
+        cr,
+        cc,
+        th,
+        vis,
+        tot
+      );
+    }
+
+    const runBruteRef = (fromMs, toMs, { sort, dir, page, pageSize, model = 'all', flag = 'all' }) => {
+      const all = db
+        .prepare('SELECT * FROM turns WHERE completed_at_ms >= ? AND completed_at_ms <= ?')
+        .all(fromMs, toMs)
+        .map((r) => formatRequestRow({ ...r, resolved_acc: 'default', title: '', workspace: '' }, ps));
+      let filtered = all;
+      if (model && model !== 'all') filtered = filtered.filter((r) => r.canonicalModelId === model);
+      if (flag === 'cold') filtered = filtered.filter((r) => r.cold);
+      if (flag === 'slow') filtered = filtered.filter((r) => r.slow);
+      const mult = dir === 'asc' ? 1 : -1;
+      filtered.sort((a, b) => {
+        const va = sort === 'cost' ? a.costUsd : sort === 'tps' ? (a.decodeTps ?? -1) : (a.e2eTps ?? -1);
+        const vb = sort === 'cost' ? b.costUsd : sort === 'tps' ? (b.decodeTps ?? -1) : (b.e2eTps ?? -1);
+        if (va !== vb) return (va - vb) * mult;
+        return (b.timestampMs - a.timestampMs) || (b.stepIdx - a.stepIdx);
+      });
+      const offset = (page - 1) * pageSize;
+      return { total: filtered.length, items: filtered.slice(offset, offset + pageSize) };
+    };
+
+    // Constant-rate window (2026-10-02 -> 2026-10-12): verifies SQL rangeCostSql fast path
+    const constFrom = Date.UTC(2026, 9, 2, 0, 0, 0);
+    const constTo = Date.UTC(2026, 9, 12, 0, 0, 0);
+    assert.ok(
+      buildRangeTurnCostSql(ps, models, constFrom, constTo),
+      'constant-rate window must use SQL rangeCostSql fast path'
+    );
+
+    // Cross-boundary window (2026-09-25 -> 2026-10-12): verifies Top-K heap fallback
+    const crossFrom = baseMs;
+    const crossTo = Date.UTC(2026, 9, 12, 0, 0, 0);
+    assert.equal(
+      buildRangeTurnCostSql(ps, models, crossFrom, crossTo),
+      null,
+      'cross-date-boundary window must cleanly fall back to Top-K heap'
+    );
+
+    for (const [label, lo, hi] of [
+      ['sql-fast', constFrom, constTo],
+      ['topk-fallback', crossFrom, crossTo],
+    ]) {
+      for (const sort of ['cost', 'tps', 'e2eTps']) {
+        for (const dir of ['desc', 'asc']) {
+          for (const page of [1, 2, 7]) {
+            const actual = queryRequestsPage(db, ps, { fromMs: lo, toMs: hi, sort, dir, page, pageSize: 10 });
+            const refPage = Math.min(page, Math.max(1, Math.ceil(actual.total / 10)));
+            const expected = runBruteRef(lo, hi, { sort, dir, page: refPage, pageSize: 10 });
+            assert.equal(actual.total, expected.total, `${label} ${sort} ${dir} p=${page} total`);
+            assert.deepEqual(
+              actual.items.map((x) => [x.conversationId, x.stepIdx]),
+              expected.items.map((x) => [x.conversationId, x.stepIdx]),
+              `${label} ${sort} ${dir} p=${page} order parity`
+            );
+          }
+        }
+      }
+    }
+    db.close();
+  } finally {
+    rmSync(sortDir, { recursive: true, force: true });
+  }
+
+  // 4. Pre-existing bug: 901-point scatter downsampling must NOT drop a real 1-turn slice (09:00)
+  // and flip the 10:00 vs prev delta from -35.0pp to +10.0pp.
+  const obsSrc = readFileSync(join(rootDir, 'sidecars', 'lens_panel', 'web', 'modules', 'observatory.js'), 'utf-8');
+  const sandbox = { window: {} };
+  vm.runInNewContext(obsSrc, sandbox);
+  const obsMod = sandbox.window.__AGY_LENS_MODULES__.observatory.createObservatoryUi({
+    state: { obsScatterSliceKey: '', obsModelFilter: 'all' },
+    dom: {},
+    DEFAULT_CONFIG: {},
+    t: (k) => k,
+    renderCustomDropdown: () => '',
+    fmt: {
+      baseName: (s) => String(s || ''),
+      clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
+      esc: (s) => String(s ?? ''),
+      fmtDurationMs: (ms) => `${ms}ms`,
+      fmtPct: (r) => `${r}`,
+      fmtTimeShort: (ms) => `${ms}`,
+      fmtTokens: (n) => `${n}`,
+      fmtUsd: (n) => `${n}`,
+      num: (v, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d),
+      shortModelName: (s) => String(s || ''),
+    },
+  });
+
+  const t08 = Date.UTC(2026, 11, 4, 8, 0, 0);
+  const t09 = Date.UTC(2026, 11, 4, 9, 0, 0);
+  const t10 = Date.UTC(2026, 11, 4, 10, 0, 0);
+  const t11 = Date.UTC(2026, 11, 4, 11, 0, 0);
+  const co = {
+    timeSeries: {
+      granularities: {
+        '1h': [
+          { key: '08:00', startMs: t08, endMs: t09, all: { turns: 450, weightedHitRatio: 0.50 }, byModel: {} },
+          { key: '09:00', startMs: t09, endMs: t10, all: { turns: 1, weightedHitRatio: 0.95 }, byModel: {} },
+          { key: '10:00', startMs: t10, endMs: t11, all: { turns: 450, weightedHitRatio: 0.60 }, byModel: {} },
+        ],
+      },
+    },
+  };
+  // Simulate 900-point downsample dropping the single 09:00 scatter point
+  const sampledPts = [
+    ...Array.from({ length: 450 }, (_, i) => ({ completedAt: t08 + i * 1000, idleGapMs: 5000, hitRatio: 0.5 })),
+    ...Array.from({ length: 450 }, (_, i) => ({ completedAt: t10 + i * 1000, idleGapMs: 5000, hitRatio: 0.6 })),
+  ];
+  const res = obsMod.resolveObsScatterSlices(co, sampledPts, '1h', 'all');
+  assert.equal(res.slices.length, 3, '09:00 slice must be retained via full timeSeries stats even with 0 sampled scatter points');
+  assert.equal(res.curSlice.slice.key, '10:00');
+  assert.equal(res.prevSlice.slice.key, '09:00', 'prevSlice must be 09:00, not 08:00');
+  const deltaPp = (res.curSlice.stats.weightedHitRatio - res.prevSlice.stats.weightedHitRatio) * 100;
+  assert.ok(Math.abs(deltaPp - -35.0) < 1e-6, `expected -35.0pp vs 09:00, got ${deltaPp}`);
 });
