@@ -629,6 +629,195 @@ export function calcMissPenaltyUsd(turn, wastedTokens, state) {
   return (wasted * deltaPer1m) / 1e6;
 }
 
+/**
+ * Collect every distinct positive `long_context_threshold` per canonical model across
+ * overrides, bundled defaults (all date slices), and remote catalog entries.
+ * Returned thresholds per model are strictly ascending.
+ */
+export function listLongContextThresholds(state) {
+  const out = new Map();
+  if (!state || typeof state !== 'object') return out;
+
+  const pushThresh = (set, raw) => {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) set.add(n);
+  };
+
+  const allModelIds = new Set();
+  for (const id of Object.keys(state.overrides || {})) allModelIds.add(id);
+  for (const id of Object.keys(state.defaults?.models || {})) allModelIds.add(id);
+  for (const id of Object.keys(state.remote?.models || {})) allModelIds.add(id);
+
+  for (const id of allModelIds) {
+    const vals = new Set();
+    const ov = state.overrides?.[id];
+    if (ov) {
+      // Overrides short-circuit defaults/remote in resolveRate().
+      pushThresh(vals, ov.long_context_threshold);
+    } else {
+      const defEntry = state.defaults?.models?.[id];
+      if (defEntry && Array.isArray(defEntry.rates)) {
+        for (const r of defEntry.rates) pushThresh(vals, r?.long_context_threshold);
+      }
+      const remEntry = state.remote?.models?.[id];
+      if (remEntry) pushThresh(vals, remEntry.long_context_threshold);
+    }
+    if (vals.size > 0) {
+      out.set(id, [...vals].sort((a, b) => a - b));
+    }
+  }
+  return out;
+}
+
+/**
+ * Build SQLite aggregation column expressions co-located with `calculateTurnCost` so
+ * SQL pre-aggregation and per-turn JS pricing share one exact algebraic definition:
+ * - Normalized model key: `COALESCE(NULLIF(canonical_model_id, ''), 'unknown')`
+ * - Dynamic per-model long-context bands (0 when no model has positive thresholds)
+ * - Exact row-level non-thinking output:
+ *   `MAX(0, COALESCE(visible_out, 0), MAX(0, COALESCE(total_out, 0)) - MAX(0, COALESCE(thinking_out, 0)))`
+ */
+export function buildPricingBucketSql(
+  state,
+  { alias = '', hasVisibleOut = true, hasThinkingOut = true, includeRawTokens = false } = {}
+) {
+  const p = alias ? `${alias}.` : '';
+  const modelKeySql = `COALESCE(NULLIF(${p}canonical_model_id, ''), 'unknown')`;
+  const uiExpr = `MAX(0, COALESCE(${p}uncached_in, 0))`;
+  const crExpr = `MAX(0, COALESCE(${p}cache_read, 0))`;
+  const ccExpr = `MAX(0, COALESCE(${p}cache_create, 0))`;
+  const promptTotalSql = `(${uiExpr} + ${crExpr} + ${ccExpr})`;
+
+  const thresholdsByModel = listLongContextThresholds(state);
+  let lcExprSql = '0';
+  const lcParams = [];
+  if (thresholdsByModel.size > 0) {
+    const sortedEntries = [...thresholdsByModel.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+    const whenClauses = [];
+    for (const [cid, arr] of sortedEntries) {
+      lcParams.push(cid);
+      const innerClauses = [];
+      for (let i = arr.length - 1; i >= 0; i--) {
+        lcParams.push(arr[i]);
+        innerClauses.push(`WHEN ${promptTotalSql} > ? THEN ${i + 1}`);
+      }
+      whenClauses.push(`WHEN ? THEN (CASE ${innerClauses.join(' ')} ELSE 0 END)`);
+    }
+    lcExprSql = `(CASE ${modelKeySql} ${whenClauses.join(' ')} ELSE 0 END)`;
+  }
+
+  const thoExpr = hasThinkingOut ? `MAX(0, COALESCE(${p}thinking_out, 0))` : '0';
+  const totExpr = `MAX(0, COALESCE(${p}total_out, 0))`;
+  const nthoExpr = hasVisibleOut
+    ? `MAX(0, COALESCE(${p}visible_out, 0), ${totExpr} - ${thoExpr})`
+    : `MAX(0, ${totExpr} - ${thoExpr})`;
+
+  const sumCols = [
+    `SUM(${uiExpr}) AS ui`,
+    `SUM(${crExpr}) AS cr`,
+    `SUM(${ccExpr}) AS cc`,
+    `SUM(${thoExpr}) AS tho`,
+    `SUM(${nthoExpr}) AS ntho`,
+    'COUNT(*) AS cnt',
+  ];
+  if (includeRawTokens) {
+    sumCols.push(
+      `SUM(COALESCE(${p}uncached_in, 0)) AS raw_ui`,
+      `SUM(COALESCE(${p}cache_read, 0)) AS raw_cr`,
+      `SUM(COALESCE(${p}cache_create, 0)) AS raw_cc`,
+      `SUM(COALESCE(${p}total_out, 0)) AS raw_tot_out`
+    );
+  }
+
+  return {
+    modelKeySql,
+    lcExprSql,
+    lcParams,
+    sumColsSql: sumCols.join(', '),
+    thresholdsByModel,
+  };
+}
+
+/**
+ * Evaluate API-equivalent USD for a SQL-aggregated pricing bucket produced by `buildPricingBucketSql`.
+ * Preserves exact `resolveRate()` day slicing (including 1970-01-01 `day_bucket === 0` via ts=1),
+ * arbitrary integer/fractional `long_context_threshold` comparison, and unpriced handling.
+ */
+export function evaluatePricingBucketRow(row, state, thresholdsByModel = null) {
+  const canonicalId = row?.cid || 'unknown';
+  let tsMs;
+  if (row?.day_bucket === null || row?.day_bucket === undefined) {
+    tsMs = Date.now();
+  } else {
+    const dbkt = Number(row.day_bucket);
+    if (!Number.isFinite(dbkt)) {
+      tsMs = Date.now();
+    } else if (dbkt === 0) {
+      // Passing 0 to resolveRate() would fall back to Date.now(); ts=1 stays in UTC day 0 (1970-01-01).
+      tsMs = 1;
+    } else {
+      tsMs = dbkt * 86_400_000;
+    }
+  }
+
+  const rate = resolveRate(canonicalId, tsMs, state);
+  if (!rate) {
+    return {
+      canonicalId,
+      unpriced: true,
+      longContext: false,
+      costUsd: 0,
+      pool: inferPool(canonicalId),
+    };
+  }
+
+  const threshold = rate.long_context_threshold;
+  const band = Number(row.lc_band || 0);
+  const modelThresholds = thresholdsByModel?.get?.(canonicalId);
+  // Band `k > 0` means promptTotal strictly exceeded `modelThresholds[k - 1]`.
+  // Since `threshold` is in `modelThresholds`, `modelThresholds[k - 1] >= threshold` iff `promptTotal > threshold`.
+  const longContext = Boolean(
+    threshold && threshold > 0 && band > 0 && modelThresholds && modelThresholds[band - 1] >= threshold
+  );
+
+  const inRate = longContext && rate.input_above_per_1m != null ? rate.input_above_per_1m : rate.input_per_1m;
+  const outRate = longContext && rate.output_above_per_1m != null ? rate.output_above_per_1m : rate.output_per_1m;
+  const thinkRate =
+    longContext && rate.thinking_above_per_1m != null
+      ? rate.thinking_above_per_1m
+      : rate.thinking_per_1m ?? outRate;
+  const cacheReadRate =
+    longContext && rate.cache_read_above_per_1m != null
+      ? rate.cache_read_above_per_1m
+      : rate.cache_read_per_1m ?? inRate;
+  const cacheWriteRate =
+    longContext && rate.cache_write_above_per_1m != null
+      ? rate.cache_write_above_per_1m
+      : rate.cache_write_per_1m ?? inRate;
+
+  const ui = Math.max(0, Number(row.ui || 0));
+  const cr = Math.max(0, Number(row.cr || 0));
+  const cc = Math.max(0, Number(row.cc || 0));
+  const tho = Math.max(0, Number(row.tho || 0));
+  const ntho = Math.max(0, Number(row.ntho || 0));
+
+  const costUsd =
+    (ui * (inRate ?? 0) +
+      cr * (cacheReadRate ?? 0) +
+      cc * (cacheWriteRate ?? 0) +
+      ntho * (outRate ?? 0) +
+      tho * (thinkRate ?? 0)) /
+    1e6;
+
+  return {
+    canonicalId,
+    unpriced: false,
+    longContext,
+    costUsd,
+    pool: rate.pool || inferPool(canonicalId),
+  };
+}
+
 function normalizeObservedSet(observedModelIds) {
   const out = new Set();
   if (!observedModelIds) return out;
