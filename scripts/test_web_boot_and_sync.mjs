@@ -2849,6 +2849,119 @@ test('dot round-5 regressions: archived/missing fixed sync target pauses safely 
     const missingRes = await mgr.syncNow(rt.cacheDb, pricing, fixedMissingCfg, { trigger: 'auto' });
     assert.equal(missingRes.code, 'fixed_account_missing');
     assert.equal(missingRes.inserted.length, 0);
+
+    // 1b) Timeline mode pointing to archived B + email-less 22% reading MUST also pause (never write to archived B)
+    // Simulate real user flow: CLI timeline was on active B, then user archived B.
+    updateAccount(rt.cacheDb, { id: accB.id, archived: false }, now - 130_000);
+    addAccountSwitch(rt.cacheDb, { accountId: accB.id, source: 'cli', effectiveFromMs: now - 120_000 }, now - 120_000);
+    updateAccount(rt.cacheDb, { id: accB.id, archived: true }, now - 60_000);
+    const timelineCfg = {
+      ...fixedArchivedCfg,
+      accountMode: 'timeline',
+      accountId: '',
+    };
+    const gateTimelineArch = evaluateAutoQuotaGate(rt.cacheDb, pricing, timelineCfg, {}, now);
+    assert.equal(gateTimelineArch.eligible, false);
+    assert.equal(gateTimelineArch.reason, 'target_account_archived');
+    assert.equal(gateTimelineArch.blockedByInactiveAccount, 'target_account_archived');
+
+    let timelineCliCalls = 0;
+    const timelineMgr = createAutoQuotaManager({
+      dataDir: tmp1,
+      platform: 'linux',
+      allowOnDemandProbe: false,
+      fileExistsFn: (p) => String(p).endsWith('/agy'),
+      execFileFn: async () => {
+        timelineCliCalls += 1;
+        return {
+          stdout: JSON.stringify({
+            quota: { 'gemini-weekly': { remaining_fraction: 0.22, reset_in_seconds: 86400 } },
+          }),
+          stderr: '',
+        };
+      },
+    });
+    // Background auto-sync in timeline mode must pause pre-flight without even spawning CLI
+    const tlAutoRes = await timelineMgr.syncNow(rt.cacheDb, pricing, timelineCfg, { trigger: 'auto' });
+    assert.equal(tlAutoRes.code, 'target_account_archived');
+    assert.equal(tlAutoRes.pauseAnchorWrite, true);
+    assert.equal(tlAutoRes.inserted.length, 0);
+    assert.equal(timelineCliCalls, 0);
+
+    // Manual "Sync Now" in timeline mode with email-less 22% reading must be blocked at final write check
+    const tlManualRes = await timelineMgr.syncNow(rt.cacheDb, pricing, timelineCfg, { trigger: 'manual' });
+    assert.equal(tlManualRes.ok, true);
+    assert.equal(tlManualRes.code, 'target_account_archived');
+    assert.equal(tlManualRes.pauseAnchorWrite, true);
+    assert.equal(tlManualRes.inserted.length, 0);
+
+    // 1c) Explicit API accountId=archived B (or missing) must pause pre-flight & at final write choke point
+    const preExplicitCalls = timelineCliCalls;
+    const explicitArchRes = await timelineMgr.syncNow(rt.cacheDb, pricing, timelineCfg, {
+      trigger: 'manual',
+      accountId: accB.id,
+    });
+    assert.equal(explicitArchRes.code, 'target_account_archived');
+    assert.equal(explicitArchRes.pauseAnchorWrite, true);
+    assert.equal(explicitArchRes.inserted.length, 0);
+    assert.equal(timelineCliCalls, preExplicitCalls, 'explicit archived accountId must pause before spawning CLI');
+
+    const explicitMissingRes = await timelineMgr.syncNow(rt.cacheDb, pricing, timelineCfg, {
+      trigger: 'manual',
+      accountId: 'acc_does_not_exist',
+    });
+    assert.equal(explicitMissingRes.code, 'target_account_missing');
+    assert.equal(explicitMissingRes.inserted.length, 0);
+    assert.equal(timelineCliCalls, preExplicitCalls);
+
+    const directForceRes = applyParsedQuotaBuckets(
+      rt.cacheDb,
+      pricing,
+      timelineCfg,
+      {
+        email: '',
+        buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 22.0, precisionStep: 0.01, resetAt: now + 86400_000 }],
+      },
+      { nowMs: now, trigger: 'manual', forceAccountId: accB.id }
+    );
+    assert.equal(directForceRes.skippedByInactiveAccount, 'target_account_archived');
+    assert.equal(directForceRes.inserted.length, 0);
+
+    assert.equal(
+      rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM quota_anchors').get().n,
+      0,
+      'zero quota anchors may be written across fixed, timeline, and explicit archived paths'
+    );
+
+    // 1d) Manual timeline sync carrying active A's fresh email recovers cleanly (switches to A, writes to A, never B)
+    const recoveryMgr = createAutoQuotaManager({
+      dataDir: tmp1,
+      platform: 'linux',
+      allowOnDemandProbe: false,
+      fileExistsFn: (p) => String(p).endsWith('/agy'),
+      execFileFn: async () => ({
+        stdout: JSON.stringify({
+          email: 'a@example.com',
+          quota: { 'gemini-weekly': { remaining_fraction: 0.77, reset_in_seconds: 86400 } },
+        }),
+        stderr: '',
+      }),
+    });
+    const recRes = await recoveryMgr.syncNow(rt.cacheDb, pricing, timelineCfg, { trigger: 'manual' });
+    assert.equal(recRes.ok, true);
+    assert.equal(recRes.code, 'synced');
+    assert.equal(recRes.accountId, accA.id);
+    assert.equal(recRes.inserted.length, 1);
+    assert.equal(
+      rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM quota_anchors WHERE account_id = ?').get(accA.id).n,
+      1,
+      'active A must receive the recovered anchor'
+    );
+    assert.equal(
+      rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM quota_anchors WHERE account_id = ?').get(accB.id).n,
+      0,
+      'archived B must still have zero anchors after recovery to A'
+    );
     rt.close();
   } finally {
     fs.rmSync(tmp1, { recursive: true, force: true });

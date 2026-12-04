@@ -969,9 +969,13 @@ function createSettingsUi(ctx) {
               ? t('autoQuota.syncPausedFixedArchived')
               : sr.code === 'fixed_account_missing'
                 ? t('autoQuota.syncPausedFixedMissing')
-                : sr.code === 'idle_uncertain'
-                  ? t('autoQuota.syncPausedIdleUncertain')
-                  : t('autoQuota.syncPausedPendingSwitch');
+                : sr.code === 'target_account_archived'
+                  ? t('autoQuota.syncPausedTargetArchived')
+                  : sr.code === 'target_account_missing'
+                    ? t('autoQuota.syncPausedTargetMissing')
+                    : sr.code === 'idle_uncertain'
+                      ? t('autoQuota.syncPausedIdleUncertain')
+                      : t('autoQuota.syncPausedPendingSwitch');
           aq.msgTone = 'warn';
         } else {
           const n = Array.isArray(sr.inserted) ? sr.inserted.length : 0;
@@ -1027,9 +1031,9 @@ function createSettingsUi(ctx) {
 
     const hrs = Math.round((num(cfg.intervalMinutes, 120) / 60) * 10) / 10;
     const gate = st?.gate;
-    const fixedBlockCode = gate?.blockedByFixedAccount || '';
+    const inactiveBlockCode = gate?.blockedByInactiveAccount || gate?.blockedByFixedAccount || '';
     const hasCliErr = Boolean(
-      (st?.cli && (!st.cli.installed || !st.cli.ok)) || st?.lastStatus === 'error' || fixedBlockCode
+      (st?.cli && (!st.cli.installed || !st.cli.ok)) || st?.lastStatus === 'error' || inactiveBlockCode
     );
     const multiAcc = isMultiAccountActive();
     const targetAccId = getAutoQuotaTargetAccountId();
@@ -1064,13 +1068,17 @@ function createSettingsUi(ctx) {
         : '';
 
     const warnLabel =
-      fixedBlockCode === 'fixed_account_archived'
+      inactiveBlockCode === 'fixed_account_archived'
         ? t('autoQuota.gateFixedArchived')
-        : fixedBlockCode === 'fixed_account_missing'
+        : inactiveBlockCode === 'fixed_account_missing'
           ? t('autoQuota.gateFixedMissing')
-          : st?.cli && !st.cli.installed
-            ? t('autoQuota.quotaBarWarn')
-            : formatAutoQuotaError(st?.lastErrorCode || st?.cli?.status, st?.lastError || st?.cli?.error);
+          : inactiveBlockCode === 'target_account_archived'
+            ? t('autoQuota.gateTargetArchived')
+            : inactiveBlockCode === 'target_account_missing'
+              ? t('autoQuota.gateTargetMissing')
+              : st?.cli && !st.cli.installed
+                ? t('autoQuota.quotaBarWarn')
+                : formatAutoQuotaError(st?.lastErrorCode || st?.cli?.status, st?.lastError || st?.cli?.error);
 
     const targetChipHtml =
       multiAcc && targetAccName
@@ -1286,16 +1294,21 @@ function createSettingsUi(ctx) {
           }
         }
         const compactSummaryStr = compactSummaryParts.join(' · ');
+        const gateInactiveCode = gate?.blockedByInactiveAccount || gate?.blockedByFixedAccount || '';
         const errHtml =
-          gate?.blockedByFixedAccount === 'fixed_account_archived'
+          gateInactiveCode === 'fixed_account_archived'
             ? `<div class="muted-note" style="color:var(--warn);font-size:11px">${esc(t('autoQuota.syncPausedFixedArchived'))}</div>`
-            : gate?.blockedByFixedAccount === 'fixed_account_missing'
+            : gateInactiveCode === 'fixed_account_missing'
               ? `<div class="muted-note" style="color:var(--warn);font-size:11px">${esc(t('autoQuota.syncPausedFixedMissing'))}</div>`
-              : cliErrored && cli.error
-                ? `<div class="muted-note" style="color:var(--bad);font-size:11px">${esc(cli.error)}</div>`
-                : st?.lastStatus === 'error' && (st.lastErrorCode || st.lastError)
-                  ? `<div class="muted-note" style="color:var(--bad);font-size:11px">${esc(formatAutoQuotaError(st.lastErrorCode, st.lastError))}</div>`
-                  : '';
+              : gateInactiveCode === 'target_account_archived'
+                ? `<div class="muted-note" style="color:var(--warn);font-size:11px">${esc(t('autoQuota.syncPausedTargetArchived'))}</div>`
+                : gateInactiveCode === 'target_account_missing'
+                  ? `<div class="muted-note" style="color:var(--warn);font-size:11px">${esc(t('autoQuota.syncPausedTargetMissing'))}</div>`
+                  : cliErrored && cli.error
+                    ? `<div class="muted-note" style="color:var(--bad);font-size:11px">${esc(cli.error)}</div>`
+                    : st?.lastStatus === 'error' && (st.lastErrorCode || st.lastError)
+                      ? `<div class="muted-note" style="color:var(--bad);font-size:11px">${esc(formatAutoQuotaError(st.lastErrorCode, st.lastError))}</div>`
+                      : '';
         const syncBtnTitle =
           multiAcc && targetAccName ? ` title="${esc(t('autoQuota.syncNowTargetTip', { acc: targetAccName }))}"` : '';
 
@@ -1343,6 +1356,10 @@ function createSettingsUi(ctx) {
           tail = ` · ${t('autoQuota.gateFixedArchived')}`;
         } else if (gate.reason === 'fixed_account_missing') {
           tail = ` · ${t('autoQuota.gateFixedMissing')}`;
+        } else if (gate.reason === 'target_account_archived') {
+          tail = ` · ${t('autoQuota.gateTargetArchived')}`;
+        } else if (gate.reason === 'target_account_missing') {
+          tail = ` · ${t('autoQuota.gateTargetMissing')}`;
         } else if (gate.reason === 'near_switch') {
           tail = ` · ${t('autoQuota.gateNearSwitch')}`;
         } else if (gate.cooldownRemainingMs > 0) {

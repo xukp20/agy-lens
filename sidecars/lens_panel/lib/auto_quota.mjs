@@ -1082,6 +1082,41 @@ export function parseAgyUsageOutput(stdout, stderr = '', nowMs = Date.now()) {
 // Account Resolution, Activity Gate & Safe Anchor Persistence
 // =========================================================================
 
+function inspectTargetAccountAvailability(cacheDb, accountId, { isFixedMode = false } = {}) {
+  if (!hasAccountSchema(cacheDb)) return null;
+  const targetId = String(accountId || '').trim();
+  if (!targetId || targetId === 'all') return null;
+  try {
+    const row = cacheDb
+      .prepare('SELECT id, archived_at FROM accounts WHERE id = ?')
+      .get(targetId);
+    if (!row) {
+      return isFixedMode ? 'fixed_account_missing' : 'target_account_missing';
+    }
+    if (row.archived_at != null) {
+      return isFixedMode ? 'fixed_account_archived' : 'target_account_archived';
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function inactiveTargetAccountMessage(blockCode) {
+  switch (blockCode) {
+    case 'fixed_account_archived':
+      return 'Fixed sync target account is archived; please select another account in Settings';
+    case 'fixed_account_missing':
+      return 'Fixed sync target account no longer exists; please select another account in Settings';
+    case 'target_account_archived':
+      return 'Target sync account is archived; please switch to or select an active account';
+    case 'target_account_missing':
+      return 'Target sync account no longer exists; please switch to or select an active account';
+    default:
+      return 'Target sync account is unavailable; sync paused';
+  }
+}
+
 function resolveTargetAccount(cacheDb, autoCfg, { email = '', atMs = Date.now() } = {}) {
   if (!hasAccountSchema(cacheDb)) {
     return {
@@ -1089,50 +1124,35 @@ function resolveTargetAccount(cacheDb, autoCfg, { email = '', atMs = Date.now() 
       matchedBy: 'single',
       blockedByNearSwitch: false,
       blockedByFixedAccount: null,
+      blockedByInactiveAccount: null,
       nearSwitch: null,
     };
   }
   const accState = listAccountsState(cacheDb, atMs);
-  const allAccounts = accState.accounts || [];
 
   // 1. Explicit user-fixed account binding for agy CLI takes priority over email & single-account fallback.
   // If the fixed target account has been archived or deleted, PAUSE sync (never write to an archived account
   // and never silently fall back to writing onto a different account).
   if (autoCfg.accountMode === 'fixed' && autoCfg.accountId) {
-    const fixedAcc = allAccounts.find((a) => a.id === autoCfg.accountId) || null;
-    if (!fixedAcc) {
-      return {
-        accountId: autoCfg.accountId,
-        matchedBy: 'fixed',
-        blockedByNearSwitch: false,
-        blockedByFixedAccount: 'fixed_account_missing',
-        nearSwitch: null,
-      };
-    }
-    if (fixedAcc.archivedAt != null) {
-      return {
-        accountId: autoCfg.accountId,
-        matchedBy: 'fixed',
-        blockedByNearSwitch: false,
-        blockedByFixedAccount: 'fixed_account_archived',
-        nearSwitch: null,
-      };
-    }
+    const fixedBlock = inspectTargetAccountAvailability(cacheDb, autoCfg.accountId, { isFixedMode: true });
     return {
       accountId: autoCfg.accountId,
       matchedBy: 'fixed',
       blockedByNearSwitch: false,
-      blockedByFixedAccount: null,
+      blockedByFixedAccount: fixedBlock,
+      blockedByInactiveAccount: fixedBlock,
       nearSwitch: null,
     };
   }
 
   if (!accState.multiAccountActive) {
+    const singleBlock = inspectTargetAccountAvailability(cacheDb, DEFAULT_ACCOUNT_ID, { isFixedMode: false });
     return {
       accountId: DEFAULT_ACCOUNT_ID,
       matchedBy: 'single',
       blockedByNearSwitch: false,
       blockedByFixedAccount: null,
+      blockedByInactiveAccount: singleBlock,
       nearSwitch: null,
     };
   }
@@ -1150,33 +1170,39 @@ function resolveTargetAccount(cacheDb, autoCfg, { email = '', atMs = Date.now() 
         )
         .get(email.toLowerCase());
       if (match?.id) {
+        const emailBlock = inspectTargetAccountAvailability(cacheDb, match.id, { isFixedMode: false });
         return {
           accountId: match.id,
           matchedBy: 'email',
           blockedByNearSwitch: false,
           blockedByFixedAccount: null,
+          blockedByInactiveAccount: emailBlock,
           nearSwitch: null,
         };
       }
     }
   }
 
-  // 3. Follow CLI switch timeline (skip if inside +/-5m near-switch ambiguity band)
+  // 3. Follow CLI switch timeline (skip if inside +/-5m near-switch ambiguity band, or if active account is archived)
   const resolved = resolveActiveAccountAt(cacheDb, { source: 'cli', atMs });
+  const resolvedId = resolved.accountId || DEFAULT_ACCOUNT_ID;
+  const timelineBlock = inspectTargetAccountAvailability(cacheDb, resolvedId, { isFixedMode: false });
   if (resolved.nearSwitch) {
     return {
-      accountId: resolved.accountId || DEFAULT_ACCOUNT_ID,
+      accountId: resolvedId,
       matchedBy: 'timeline',
       blockedByNearSwitch: true,
       blockedByFixedAccount: null,
+      blockedByInactiveAccount: timelineBlock,
       nearSwitch: resolved.nearSwitch,
     };
   }
   return {
-    accountId: resolved.accountId || DEFAULT_ACCOUNT_ID,
+    accountId: resolvedId,
     matchedBy: 'timeline',
     blockedByNearSwitch: false,
     blockedByFixedAccount: null,
+    blockedByInactiveAccount: timelineBlock,
     nearSwitch: null,
   };
 }
@@ -1348,8 +1374,9 @@ export function evaluateAutoQuotaGate(
   const cooldownRemainingMs = Math.max(0, nextAllowedAt - nowMs);
 
   let earlyReason = null;
+  const inactiveBlock = target.blockedByInactiveAccount || target.blockedByFixedAccount || null;
   if (!cfg.enabled) earlyReason = 'disabled';
-  else if (target.blockedByFixedAccount) earlyReason = target.blockedByFixedAccount;
+  else if (inactiveBlock) earlyReason = inactiveBlock;
   else if (target.blockedByNearSwitch) earlyReason = 'near_switch';
   else if (cooldownRemainingMs > 0) earlyReason = failures > 0 ? 'backoff' : 'cooldown';
 
@@ -1368,6 +1395,7 @@ export function evaluateAutoQuotaGate(
       targetMatchedBy: target.matchedBy,
       blockedByNearSwitch: target.blockedByNearSwitch,
       blockedByFixedAccount: target.blockedByFixedAccount || null,
+      blockedByInactiveAccount: inactiveBlock,
     };
   }
 
@@ -1397,6 +1425,7 @@ export function evaluateAutoQuotaGate(
     targetMatchedBy: target.matchedBy,
     blockedByNearSwitch: target.blockedByNearSwitch,
     blockedByFixedAccount: target.blockedByFixedAccount || null,
+    blockedByInactiveAccount: inactiveBlock,
   };
 }
 
@@ -1412,18 +1441,35 @@ export function applyParsedQuotaBuckets(
 ) {
   const cfg = sanitizeAutoQuotaConfig(autoCfg);
   const target = forceAccountId
-    ? { accountId: forceAccountId, matchedBy: 'explicit', blockedByNearSwitch: false, blockedByFixedAccount: null }
+    ? {
+        accountId: forceAccountId,
+        matchedBy: 'explicit',
+        blockedByNearSwitch: false,
+        blockedByFixedAccount: null,
+        blockedByInactiveAccount: inspectTargetAccountAvailability(cacheDb, forceAccountId, {
+          isFixedMode: false,
+        }),
+      }
     : resolveTargetAccount(cacheDb, cfg, { email: parsed.email || '', atMs: nowMs });
 
-  if (target.blockedByFixedAccount) {
+  // Unified final write guard: regardless of mode (fixed, timeline, email, or explicit forceAccountId),
+  // NEVER write quota anchors into an archived or non-existent account.
+  const inactiveBlockCode =
+    target.blockedByInactiveAccount ||
+    target.blockedByFixedAccount ||
+    inspectTargetAccountAvailability(cacheDb, target.accountId, {
+      isFixedMode: target.matchedBy === 'fixed',
+    });
+  if (inactiveBlockCode) {
     return {
       ok: true,
       accountId: target.accountId,
       matchedBy: target.matchedBy,
       skippedByNearSwitch: false,
-      skippedByFixedAccount: target.blockedByFixedAccount,
+      skippedByFixedAccount: target.blockedByFixedAccount || null,
+      skippedByInactiveAccount: inactiveBlockCode,
       inserted: [],
-      skipped: [{ reason: target.blockedByFixedAccount }],
+      skipped: [{ reason: inactiveBlockCode }],
     };
   }
 
@@ -1742,37 +1788,57 @@ export function createAutoQuotaManager({
     const runPromise = (async () => {
       const attemptStartedAt = Date.now();
       const explicitManualAcc = trigger === 'manual' ? accountId : '';
+      const buildInactivePauseResult = (blockCode, { targetAccountId, matchedBy, layer = null } = {}) => {
+        const blockMsg = inactiveTargetAccountMessage(blockCode);
+        persistState({
+          lastStatus: 'paused',
+          lastErrorCode: blockCode,
+          lastError: blockMsg,
+          lastAccountId: targetAccountId || null,
+        });
+        return {
+          ok: true,
+          code: blockCode,
+          status: blockCode,
+          paused: true,
+          pauseAnchorWrite: true,
+          ...(layer ? { layer } : {}),
+          accountId: targetAccountId || null,
+          matchedBy: matchedBy || 'target',
+          inserted: [],
+          skipped: [{ reason: blockCode }],
+          summary: [],
+          syncedAt: null,
+          error: blockMsg,
+        };
+      };
 
-      // If fixed sync target account is archived or missing, pause sync immediately before spawning CLI/PTY
-      // so we never write quota anchors to an archived account and never silently fall back to another account.
-      if (!explicitManualAcc && cfg.accountMode === 'fixed' && hasAccountSchema(cacheDb)) {
-        const fixedTarget = resolveTargetAccount(cacheDb, cfg, { atMs: attemptStartedAt });
-        if (fixedTarget.blockedByFixedAccount) {
-          const blockCode = fixedTarget.blockedByFixedAccount;
-          const blockMsg =
-            blockCode === 'fixed_account_archived'
-              ? 'Fixed sync target account is archived; please select another account in Settings'
-              : 'Fixed sync target account no longer exists; please select another account in Settings';
-          persistState({
-            lastStatus: 'paused',
-            lastErrorCode: blockCode,
-            lastError: blockMsg,
-            lastAccountId: fixedTarget.accountId,
+      // Pre-flight check BEFORE spawning CLI/PTY:
+      // - Explicit API accountId: pause immediately if archived or missing
+      // - Fixed mode: pause immediately if fixed target is archived or missing
+      // - Timeline background auto-sync: pause immediately if current CLI timeline account is archived/missing
+      //   (Manual timeline sync still probes so a fresh active email can auto-switch, while the unified final
+      //    write check in applyParsedQuotaBuckets blocks any write to an archived/missing account.)
+      if (hasAccountSchema(cacheDb)) {
+        if (explicitManualAcc) {
+          const explicitBlock = inspectTargetAccountAvailability(cacheDb, explicitManualAcc, {
+            isFixedMode: false,
           });
-          return {
-            ok: true,
-            code: blockCode,
-            status: blockCode,
-            paused: true,
-            pauseAnchorWrite: true,
-            accountId: fixedTarget.accountId,
-            matchedBy: 'fixed',
-            inserted: [],
-            skipped: [{ reason: blockCode }],
-            summary: [],
-            syncedAt: null,
-            error: blockMsg,
-          };
+          if (explicitBlock) {
+            return buildInactivePauseResult(explicitBlock, {
+              targetAccountId: explicitManualAcc,
+              matchedBy: 'explicit',
+            });
+          }
+        } else if (cfg.accountMode === 'fixed' || trigger === 'auto') {
+          const preTarget = resolveTargetAccount(cacheDb, cfg, { atMs: attemptStartedAt });
+          const preBlock = preTarget.blockedByInactiveAccount || preTarget.blockedByFixedAccount;
+          if (preBlock) {
+            return buildInactivePauseResult(preBlock, {
+              targetAccountId: preTarget.accountId,
+              matchedBy: preTarget.matchedBy,
+            });
+          }
         }
       }
 
@@ -2098,7 +2164,7 @@ export function createAutoQuotaManager({
         const bindAccObj = latestAccState?.accounts?.find((a) => a.id === bindAccId) || targetAccObj;
         const existingOwner = findAccountByEmail(cacheDb, email);
         const mappedTier = mapPlanTierString(planTier);
-        if (!existingOwner && bindAccObj && !bindAccObj.externalEmail) {
+        if (!existingOwner && bindAccObj && bindAccObj.archivedAt == null && !bindAccObj.externalEmail) {
           const isSingleAcc = !latestAccState?.multiAccountActive;
           if (isSingleAcc || trigger === 'manual') {
             const shouldSetTier = mappedTier !== 'unknown' && (!bindAccObj.tier || bindAccObj.tier === 'unknown');
@@ -2124,6 +2190,7 @@ export function createAutoQuotaManager({
           }
         } else if (
           existingOwner &&
+          existingOwner.archivedAt == null &&
           mappedTier !== 'unknown' &&
           (!existingOwner.tier || existingOwner.tier === 'unknown')
         ) {
@@ -2169,33 +2236,13 @@ export function createAutoQuotaManager({
         forceAccountId: detectedForceAcc,
       });
 
-      if (applied.skippedByFixedAccount) {
-        const blockCode = applied.skippedByFixedAccount;
-        const blockMsg =
-          blockCode === 'fixed_account_archived'
-            ? 'Fixed sync target account is archived; please select another account in Settings'
-            : 'Fixed sync target account no longer exists; please select another account in Settings';
-        persistState({
-          lastStatus: 'paused',
-          lastErrorCode: blockCode,
-          lastError: blockMsg,
-          lastAccountId: applied.accountId,
-        });
-        return {
-          ok: true,
-          code: blockCode,
-          status: blockCode,
-          paused: true,
-          pauseAnchorWrite: true,
-          layer: parsed.layer,
-          accountId: applied.accountId,
+      const inactiveAppliedCode = applied.skippedByInactiveAccount || applied.skippedByFixedAccount;
+      if (inactiveAppliedCode) {
+        return buildInactivePauseResult(inactiveAppliedCode, {
+          targetAccountId: applied.accountId,
           matchedBy: applied.matchedBy,
-          inserted: [],
-          skipped: applied.skipped,
-          summary: [],
-          syncedAt: null,
-          error: blockMsg,
-        };
+          layer: parsed.layer,
+        });
       }
 
       if (applied.skippedByNearSwitch) {
