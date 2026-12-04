@@ -3,6 +3,7 @@
  * with conservative segment coalescing and Huber robust IRLS smoothing for AGY Lens.
  * Pure Node.js ESM with zero external dependencies.
  */
+import { createHash } from 'node:crypto';
 import { calculateTurnCostBreakdown, resolveRate } from './pricing.mjs';
 
 const MODEL_WEIGHT_MIN = 0.15;
@@ -2075,36 +2076,19 @@ function stripInternalSubsetFields(sub) {
 const _calibCycleCache = new Map();
 const CALIB_CYCLE_CACHE_MAX = 128;
 
-function hashTurnsExact(turns) {
-  if (!Array.isArray(turns) || turns.length === 0) return '0';
-  // Hash all columns actually consumed by pricing/calibration (zero column-name mismatch).
-  const parts = new Array(turns.length);
+function feedTurnsIntoHash(hash, turns, ps, resolvedRatesMap) {
+  if (!Array.isArray(turns) || turns.length === 0) {
+    hash.update('|T:0');
+    return;
+  }
+  hash.update(`|T:${turns.length}:`);
+  // Single pass: stream turn fields in small chunks into SHA-256 while collecting
+  // unique (model, dayBucket) rates — keeps cache keys fixed at 44 bytes (zero heap bloat).
+  let chunk = '';
   for (let i = 0; i < turns.length; i++) {
     const t = turns[i];
-    parts[i] = [
-      t.completed_at_ms ?? '',
-      t.created_at_ms ?? '',
-      t.canonical_model_id || t.raw_model_id || '',
-      t.uncached_in ?? 0,
-      t.cache_read ?? 0,
-      t.cache_create ?? 0,
-      t.thinking_out ?? 0,
-      t.visible_out ?? 0,
-      t.total_out ?? 0,
-    ].join(',');
-  }
-  return `${turns.length}:${parts.join(';')}`;
-}
-
-function buildCalibCacheKey(opts) {
-  const ps = opts.pricingState;
-  const resolvedRatesMap = new Map();
-  const collectRates = (turns) => {
-    if (!ps || !Array.isArray(turns)) return;
-    for (let i = 0; i < turns.length; i++) {
-      const t = turns[i];
-      const modelId = t.canonical_model_id || t.raw_model_id || '';
-      if (!modelId) continue;
+    const modelId = t.canonical_model_id || t.raw_model_id || '';
+    if (ps && modelId) {
       const ts = Number(t.completed_at_ms || t.created_at_ms || 0);
       const dayBucket = Number.isFinite(ts) && ts > 0 ? Math.floor(ts / 86_400_000) : 0;
       const rk = `${modelId}|${dayBucket}`;
@@ -2112,48 +2096,58 @@ function buildCalibCacheKey(opts) {
         resolvedRatesMap.set(rk, resolveRate(modelId, ts || Date.now(), ps));
       }
     }
-  };
-  const segParts = (opts.rawSegments || []).map((s) => {
-    collectRates(s.turns);
-    return [
-      s.startAt ?? '',
-      s.endAt ?? '',
-      s.startPct ?? '',
-      s.endPct ?? '',
-      s.startPrecisionStep ?? '',
-      s.endPrecisionStep ?? '',
-      s.spendUsd ?? '',
-      s.deltaU ?? '',
-      s.qK ?? '',
-      hashTurnsExact(s.turns),
-    ].join('|');
-  });
-  collectRates(opts.tailTurns);
-  const pricingFp = ps
-    ? JSON.stringify([
+    chunk += `${t.completed_at_ms ?? ''},${t.created_at_ms ?? ''},${modelId},${t.uncached_in ?? 0},${t.cache_read ?? 0},${t.cache_create ?? 0},${t.thinking_out ?? 0},${t.visible_out ?? 0},${t.total_out ?? 0};`;
+    if ((i & 63) === 63) {
+      hash.update(chunk);
+      chunk = '';
+    }
+  }
+  if (chunk) hash.update(chunk);
+}
+
+function buildCalibCacheKey(opts) {
+  const hash = createHash('sha256');
+  const ps = opts.pricingState;
+  const resolvedRatesMap = new Map();
+  hash.update(
+    JSON.stringify([
+      opts.pool || '',
+      opts.windowType || '',
+      opts.preferredAnchor || '',
+      opts.quotaCalibMode || 'auto',
+      opts.quotaManualFactors || null,
+      opts.forceSubset || '',
+      opts.forceLevel || '',
+      opts.qEff ?? 0.0001,
+      opts.fallbackPooled?.sumC ?? null,
+      opts.fallbackPooled?.sumDeltaU ?? null,
+      opts.fallbackPooled?.estimatedPoolUsd ?? null,
+      opts.fallbackPooled?.status ?? null,
+      opts.minDurationMs ?? null,
+    ])
+  );
+  const segs = opts.rawSegments || [];
+  hash.update(`|S:${segs.length}`);
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    hash.update(
+      `|${s.startAt ?? ''}|${s.endAt ?? ''}|${s.startPct ?? ''}|${s.endPct ?? ''}|${s.startPrecisionStep ?? ''}|${s.endPrecisionStep ?? ''}|${s.spendUsd ?? ''}|${s.deltaU ?? ''}|${s.qK ?? ''}`
+    );
+    feedTurnsIntoHash(hash, s.turns, ps, resolvedRatesMap);
+  }
+  hash.update('|TAIL');
+  feedTurnsIntoHash(hash, opts.tailTurns, ps, resolvedRatesMap);
+  if (ps) {
+    hash.update('|P:');
+    hash.update(
+      JSON.stringify([
         ps.defaults?.version || '',
         ps.defaultAnchors || null,
         [...resolvedRatesMap.entries()].sort((a, b) => a[0].localeCompare(b[0])),
       ])
-    : '';
-  return JSON.stringify([
-    opts.pool || '',
-    opts.windowType || '',
-    opts.preferredAnchor || '',
-    opts.quotaCalibMode || 'auto',
-    opts.quotaManualFactors || null,
-    opts.forceSubset || '',
-    opts.forceLevel || '',
-    opts.qEff ?? 0.0001,
-    opts.fallbackPooled?.sumC ?? null,
-    opts.fallbackPooled?.sumDeltaU ?? null,
-    opts.fallbackPooled?.estimatedPoolUsd ?? null,
-    opts.fallbackPooled?.status ?? null,
-    opts.minDurationMs ?? null,
-    pricingFp,
-    segParts,
-    hashTurnsExact(opts.tailTurns),
-  ]);
+    );
+  }
+  return hash.digest('base64');
 }
 
 /**

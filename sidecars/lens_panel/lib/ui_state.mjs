@@ -350,18 +350,6 @@ export function getUiState(dataDir) {
 }
 
 const UI_STATE_LOCK_STALE_MS = 15_000;
-const UI_STATE_LOCK_WAIT_MS = 1000;
-
-function sleepSyncMs(ms) {
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      // fallback busy wait
-    }
-  }
-}
 
 function isLockOwnerAlive(pid) {
   const n = Number(pid);
@@ -446,9 +434,10 @@ function withUiStateFileLock(filePath, fn) {
   const ownerFile = join(lockDir, 'owner.json');
   const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   mkdirSync(dirname(filePath), { recursive: true });
-  const deadline = Date.now() + UI_STATE_LOCK_WAIT_MS;
   let acquired = false;
-  while (Date.now() <= deadline) {
+  // Non-blocking acquire: try once, and only retry immediately if a dead >15s stale lock was
+  // just reclaimed. Active lock contention yields immediately to the Node event loop (no Atomics.wait).
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
       mkdirSync(lockDir);
       try {
@@ -461,14 +450,13 @@ function withUiStateFileLock(filePath, fn) {
     } catch (err) {
       if (err?.code !== 'EEXIST') break;
       try {
-        // Only break a stale lock (>15s & dead PID) under an exclusive reclaim guard.
-        if (isLockDirStale(lockDir, ownerFile) && tryReclaimStaleLockDir(lockDir, ownerFile)) {
+        if (attempt === 0 && isLockDirStale(lockDir, ownerFile) && tryReclaimStaleLockDir(lockDir, ownerFile)) {
           continue;
         }
       } catch {
-        continue;
+        // fall through to non-blocking retry
       }
-      sleepSyncMs(15);
+      break;
     }
   }
   if (!acquired) {
@@ -521,11 +509,16 @@ export function flushUiState(dataDir = null) {
     entry.diskSig = getUiStateDiskSig(entry.dataDir);
     entry.pendingPatch = null;
     entry.dirty = false;
+    entry.lockRetryCount = 0;
     return true;
   });
   if (!res.locked) {
-    // Never perform an unlocked overwrite; preserve pendingPatch and schedule a short retry.
+    // Never perform an unlocked overwrite and never block the event loop;
+    // preserve pendingPatch and schedule a gentle async retry with bounded backoff.
     if (!entry.timer) {
+      const retries = Number(entry.lockRetryCount || 0);
+      entry.lockRetryCount = Math.min(retries + 1, 8);
+      const delayMs = Math.min(250, 40 * Math.pow(2, Math.min(retries, 3)));
       entry.timer = setTimeout(() => {
         entry.timer = null;
         try {
@@ -533,12 +526,106 @@ export function flushUiState(dataDir = null) {
         } catch {
           // ignore transient retry errors
         }
-      }, 200);
+      }, delayMs);
       entry.timer.unref?.();
     }
     return false;
   }
   return Boolean(res.value);
+}
+
+/**
+ * Non-blocking async flush: retries lock acquisition using event-loop timers (never Atomics.wait)
+ * so immediate HTTP PATCH calls wait cleanly for brief peer locks (e.g. ~200ms) without freezing
+ * the Node.js event loop or dropping writes on immediate shutdown.
+ */
+/**
+ * Non-blocking atomic async patch: acquires the cross-process lock using event-loop timers
+ * (never Atomics.wait) and only mutates memory/disk once the lock is held. On timeout,
+ * leaves no phantom pendingPatch or background retry behind so callers returning 503 never
+ * experience delayed partial writes.
+ */
+export async function patchUiStateAsync(dataDir, patchOrFn, { maxWaitMs = 600, retryMs = 15 } = {}) {
+  if (!dataDir) return { ok: false, state: null };
+  const sanitizePatchInput = (rawPatch) => {
+    const cleanPatch = {};
+    if (rawPatch && typeof rawPatch === 'object' && !Array.isArray(rawPatch)) {
+      for (const [k, v] of Object.entries(rawPatch)) {
+        if (UNSAFE_KEYS.has(k)) continue;
+        cleanPatch[k] = v;
+      }
+    }
+    return cleanPatch;
+  };
+  const key = resolve(dataDir);
+  const deadline = Date.now() + Math.max(0, Number(maxWaitMs) || 0);
+  const stepMs = Math.max(5, Math.min(100, Number(retryMs) || 15));
+
+  const tryCommitOnce = () => {
+    const entry = getOrLoadEntry(key);
+    return withUiStateFileLock(entry.filePath, (stillOwnsLock) => {
+      refreshEntryFromDiskIfChanged(entry);
+      if (!stillOwnsLock()) return false;
+      const rawPatch = typeof patchOrFn === 'function' ? patchOrFn() : patchOrFn;
+      const cleanPatch = sanitizePatchInput(rawPatch);
+      const mergedPatch = mergePendingPatch(entry.pendingPatch, cleanPatch);
+      entry.state = sanitizeUiState(mergedPatch, entry.state);
+      mkdirSync(dirname(entry.filePath), { recursive: true });
+      writeJsonAtomic(entry.filePath, entry.state, false);
+      entry.diskSig = getUiStateDiskSig(entry.dataDir);
+      entry.pendingPatch = null;
+      entry.dirty = false;
+      entry.lockRetryCount = 0;
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      return cloneState(entry.state);
+    });
+  };
+
+  let res = tryCommitOnce();
+  if (res.locked && res.value) {
+    return { ok: true, state: res.value };
+  }
+  while (Date.now() < deadline) {
+    await new Promise((r) => {
+      const t = setTimeout(r, stepMs);
+      t.unref?.();
+    });
+    if (!storeByDir.has(key)) return { ok: false, state: null };
+    res = tryCommitOnce();
+    if (res.locked && res.value) {
+      return { ok: true, state: res.value };
+    }
+  }
+  return { ok: false, state: null };
+}
+
+export async function flushUiStateAsync(dataDir, { maxWaitMs = 1000, retryMs = 20 } = {}) {
+  if (!dataDir) return false;
+  const key = resolve(dataDir);
+  const entry = storeByDir.get(key);
+  if (!entry) return false;
+  if (!entry.dirty) return true;
+  if (flushUiState(key)) return true;
+  const deadline = Date.now() + Math.max(0, Number(maxWaitMs) || 0);
+  const stepMs = Math.max(5, Math.min(100, Number(retryMs) || 20));
+  while (Date.now() < deadline) {
+    const cur = storeByDir.get(key);
+    if (!cur) return false;
+    if (!cur.dirty) return true;
+    await new Promise((r) => {
+      const t = setTimeout(r, stepMs);
+      t.unref?.();
+    });
+    const afterWait = storeByDir.get(key);
+    if (!afterWait) return false;
+    if (!afterWait.dirty) return true;
+    if (flushUiState(key)) return true;
+  }
+  const finalEntry = storeByDir.get(key);
+  return Boolean(finalEntry && !finalEntry.dirty);
 }
 
 export function patchUiState(

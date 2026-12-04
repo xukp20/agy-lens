@@ -1109,28 +1109,77 @@ function resolveTargetAccount(cacheDb, autoCfg, { email = '', atMs = Date.now() 
   };
 }
 
+const _activityCacheByDb = new WeakMap();
+const ACTIVITY_CACHE_MAX = 16;
+
+function getActivityTurnsSelectCols(cacheDb) {
+  try {
+    const avail = new Set(cacheDb.prepare('PRAGMA table_info(turns)').all().map((c) => c.name));
+    const wanted = [
+      'completed_at_ms',
+      'created_at_ms',
+      'canonical_model_id',
+      'raw_model_id',
+      'uncached_in',
+      'cache_read',
+      'cache_create',
+      'thinking_out',
+      'visible_out',
+      'total_out',
+    ].filter((c) => avail.has(c));
+    return wanted.length > 0 ? wanted : null;
+  } catch {
+    return null;
+  }
+}
+
 function measureActivitySince(cacheDb, pricingState, { sinceMs, nowMs, accountId }) {
   const fromMs = Math.max(0, Number(sinceMs) || 0);
-  let rows = [];
-  if (accountId && accountId !== 'all' && hasAccountSchema(cacheDb)) {
-    const accState = listAccountsState(cacheDb, nowMs);
-    if (accState.multiAccountActive) {
-      const { tsExprSql, joinSql, exprSql } = buildTurnAccountSql('t');
-      rows = cacheDb
-        .prepare(
-          `SELECT t.* FROM turns t
-           ${joinSql}
-           WHERE ${tsExprSql} > ? AND ${tsExprSql} <= ? AND (${exprSql}) = ?`
-        )
-        .all(fromMs, nowMs, accountId);
-    } else {
-      rows = cacheDb
-        .prepare('SELECT * FROM turns WHERE completed_at_ms > ? AND completed_at_ms <= ?')
-        .all(fromMs, nowMs);
+  const useMulti = Boolean(accountId && accountId !== 'all' && hasAccountSchema(cacheDb));
+  const accState = useMulti ? listAccountsState(cacheDb, nowMs) : null;
+  const multiActive = Boolean(accState?.multiAccountActive);
+
+  let hasNullCompleted = false;
+  let cacheKey = '';
+  let dbCache = _activityCacheByDb.get(cacheDb);
+  try {
+    // O(1) total_changes() catches every same-connection INSERT/UPDATE/DELETE (including
+    // in-place model backfills and conversation override updates); PRAGMA data_version
+    // catches cross-connection writes; MAX(completed_at_ms) is a single B-tree right-edge seek.
+    const totalChanges = Number(cacheDb.prepare('SELECT total_changes() AS tc').get()?.tc || 0);
+    const dataVer = Number(cacheDb.prepare('PRAGMA data_version').get()?.data_version || 0);
+    const maxTs = Number(cacheDb.prepare('SELECT MAX(completed_at_ms) AS max_ts FROM turns').get()?.max_ts || 0);
+    hasNullCompleted = Boolean(cacheDb.prepare('SELECT 1 FROM turns WHERE completed_at_ms IS NULL LIMIT 1').get());
+    const pricingFp = pricingState
+      ? `${pricingState.defaults?.version || ''}|${pricingState.remote?.fetchedAt || 0}|${JSON.stringify(pricingState.overrides || {})}`
+      : '';
+    const cutoffKey = !hasNullCompleted && maxTs <= nowMs ? 'past' : String(nowMs);
+    cacheKey = `${dataVer}|${totalChanges}|${maxTs}|${hasNullCompleted ? 1 : 0}|${multiActive ? 1 : 0}|${fromMs}|${cutoffKey}|${accountId || 'all'}|${pricingFp}`;
+    if (dbCache && dbCache.has(cacheKey)) {
+      return dbCache.get(cacheKey);
     }
+  } catch {
+    cacheKey = '';
+  }
+
+  const wantedCols = getActivityTurnsSelectCols(cacheDb);
+  const colsPlain = wantedCols ? wantedCols.join(', ') : '*';
+  const colsAliased = wantedCols ? wantedCols.map((c) => `t.${c}`).join(', ') : 't.*';
+
+  let rows = [];
+  if (multiActive) {
+    const { tsExprSql, joinSql, exprSql } = buildTurnAccountSql('t');
+    const rangeCol = hasNullCompleted ? tsExprSql : 't.completed_at_ms';
+    rows = cacheDb
+      .prepare(
+        `SELECT ${colsAliased} FROM turns t
+         ${joinSql}
+         WHERE ${rangeCol} > ? AND ${rangeCol} <= ? AND (${exprSql}) = ?`
+      )
+      .all(fromMs, nowMs, accountId);
   } else {
     rows = cacheDb
-      .prepare('SELECT * FROM turns WHERE completed_at_ms > ? AND completed_at_ms <= ?')
+      .prepare(`SELECT ${colsPlain} FROM turns WHERE completed_at_ms > ? AND completed_at_ms <= ?`)
       .all(fromMs, nowMs);
   }
 
@@ -1141,10 +1190,22 @@ function measureActivitySince(cacheDb, pricingState, { sinceMs, nowMs, accountId
       newSpendUsd += c.costUsd;
     }
   }
-  return {
+  const result = {
     newTurns: rows.length,
     newSpendUsd: Math.round(newSpendUsd * 10000) / 10000,
   };
+  if (cacheKey) {
+    if (!dbCache) {
+      dbCache = new Map();
+      _activityCacheByDb.set(cacheDb, dbCache);
+    }
+    if (dbCache.size >= ACTIVITY_CACHE_MAX) {
+      const oldest = dbCache.keys().next().value;
+      if (oldest !== undefined) dbCache.delete(oldest);
+    }
+    dbCache.set(cacheKey, result);
+  }
+  return result;
 }
 
 function getLatestAnchorTimeForAccount(cacheDb, accountId) {
@@ -1190,19 +1251,20 @@ function getLastSyncAtForAccount(state, accountId) {
  * Evaluate whether automatic background quota alignment is eligible right now.
  * Strictly requires ALL 3: cooldown elapsed AND newTurns >= minTurns AND newSpendUsd >= minSpendUsd.
  */
-export function evaluateAutoQuotaGate(cacheDb, pricingState, autoCfg, state, nowMs = Date.now()) {
+export function evaluateAutoQuotaGate(
+  cacheDb,
+  pricingState,
+  autoCfg,
+  state,
+  nowMs = Date.now(),
+  { skipActivityWhenBlocked = false } = {}
+) {
   const cfg = sanitizeAutoQuotaConfig(autoCfg);
   const target = resolveTargetAccount(cacheDb, cfg, { atMs: nowMs });
   const latestAnchorMs = getLatestAnchorTimeForAccount(cacheDb, target.accountId);
   const lastSyncAt = getLastSyncAtForAccount(state, target.accountId);
   const lastAttemptAt = Number(state?.lastAttemptAt || 0);
   const sinceMs = Math.max(latestAnchorMs, lastSyncAt) || Math.max(0, nowMs - 7 * 24 * 3600_000);
-
-  const activity = measureActivitySince(cacheDb, pricingState, {
-    sinceMs,
-    nowMs,
-    accountId: target.accountId,
-  });
 
   const baseIntervalMs = cfg.intervalMinutes * 60_000;
   const failures = Math.max(0, Number(state?.consecutiveFailures || 0));
@@ -1213,12 +1275,39 @@ export function evaluateAutoQuotaGate(cacheDb, pricingState, autoCfg, state, now
   const nextAllowedAt = refCooldownAt > 0 ? refCooldownAt + backoffIntervalMs : 0;
   const cooldownRemainingMs = Math.max(0, nextAllowedAt - nowMs);
 
-  let reason = 'eligible';
-  if (!cfg.enabled) reason = 'disabled';
-  else if (target.blockedByNearSwitch) reason = 'near_switch';
-  else if (cooldownRemainingMs > 0) reason = failures > 0 ? 'backoff' : 'cooldown';
-  else if (activity.newTurns < cfg.minTurns) reason = 'below_min_turns';
-  else if (activity.newSpendUsd < cfg.minSpendUsd) reason = 'below_min_spend';
+  let earlyReason = null;
+  if (!cfg.enabled) earlyReason = 'disabled';
+  else if (target.blockedByNearSwitch) earlyReason = 'near_switch';
+  else if (cooldownRemainingMs > 0) earlyReason = failures > 0 ? 'backoff' : 'cooldown';
+
+  if (skipActivityWhenBlocked && earlyReason) {
+    return {
+      eligible: false,
+      reason: earlyReason,
+      sinceMs,
+      cooldownRemainingMs,
+      nextAllowedAt: cooldownRemainingMs > 0 ? nextAllowedAt : null,
+      newTurns: 0,
+      minTurns: cfg.minTurns,
+      newSpendUsd: 0,
+      minSpendUsd: cfg.minSpendUsd,
+      targetAccountId: target.accountId,
+      targetMatchedBy: target.matchedBy,
+      blockedByNearSwitch: target.blockedByNearSwitch,
+    };
+  }
+
+  const activity = measureActivitySince(cacheDb, pricingState, {
+    sinceMs,
+    nowMs,
+    accountId: target.accountId,
+  });
+
+  let reason = earlyReason || 'eligible';
+  if (!earlyReason) {
+    if (activity.newTurns < cfg.minTurns) reason = 'below_min_turns';
+    else if (activity.newSpendUsd < cfg.minSpendUsd) reason = 'below_min_spend';
+  }
 
   return {
     eligible: reason === 'eligible',
@@ -1439,6 +1528,8 @@ export function createAutoQuotaManager({
   let inFlight = null;
   let lastProbeCache = null;
   let lastProbeAt = 0;
+  let probeInFlight = null;
+  let probeInFlightKey = '';
 
   function persistState(patch) {
     state = { ...state, ...patch };
@@ -1458,24 +1549,39 @@ export function createAutoQuotaManager({
     if (!force && lastProbeCache && lastProbeCache.cliPathInput === cfg.cliPath && nowMs - lastProbeAt < 60_000) {
       return lastProbeCache.result;
     }
-    const res = await probeAgyCli({
+    if (!force && probeInFlight && probeInFlightKey === cfg.cliPath) {
+      return probeInFlight;
+    }
+    const run = probeAgyCli({
       cliPath: cfg.cliPath,
       env,
       platform,
       homeDir,
       fileExistsFn,
       execFileFn,
-    });
-    lastProbeCache = { cliPathInput: cfg.cliPath, result: res };
-    lastProbeAt = nowMs;
-    if (res.installed && res.version) {
-      persistState({
-        detectedCliPath: res.cliPath,
-        detectedCliVersion: res.version,
-        lastProbeAt: nowMs,
+    })
+      .then((res) => {
+        const doneAt = Date.now();
+        lastProbeCache = { cliPathInput: cfg.cliPath, result: res };
+        lastProbeAt = doneAt;
+        if (res.installed && res.version) {
+          persistState({
+            detectedCliPath: res.cliPath,
+            detectedCliVersion: res.version,
+            lastProbeAt: doneAt,
+          });
+        }
+        return res;
+      })
+      .finally(() => {
+        if (probeInFlight === run) {
+          probeInFlight = null;
+          probeInFlightKey = '';
+        }
       });
-    }
-    return res;
+    probeInFlight = run;
+    probeInFlightKey = cfg.cliPath;
+    return run;
   }
 
   async function getStatus(cacheDb, pricingState, autoCfg, { forceProbe = false, readOnly: reqReadOnly = false } = {}) {
@@ -2005,7 +2111,10 @@ export function createAutoQuotaManager({
     if (readOnly || inFlight) return false;
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
     if (!cfg.enabled) return false;
-    const gate = evaluateAutoQuotaGate(cacheDb, pricingState, cfg, state, Date.now());
+    // Check cooldown & near-switch BEFORE scanning turns so cached /api/quota/anchors stays <1ms.
+    const gate = evaluateAutoQuotaGate(cacheDb, pricingState, cfg, state, Date.now(), {
+      skipActivityWhenBlocked: true,
+    });
     if (!gate.eligible) return false;
     // Fire-and-forget inside single-flight guard; never blocks request latency.
     syncNow(cacheDb, pricingState, cfg, { trigger: 'auto' }).catch(() => {});

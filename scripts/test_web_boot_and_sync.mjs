@@ -1174,3 +1174,384 @@ test('overlapping collapse/expand thresholds (340/320 -> 340) and 15s stale lock
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('performance regressions: non-blocking ui_state lock, single-flight CLI probe, cooldown short-circuit, single refresh on visibilitychange', async () => {
+  // 1. ui_state lock contention must yield immediately without blocking event loop (<50ms, not 1000ms)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-perf-lock-'));
+  try {
+    const lockDir = path.join(tmpDir, 'ui_state.json.lock');
+    fs.mkdirSync(lockDir);
+    fs.writeFileSync(path.join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, token: 'live-peer' }), 'utf8');
+    patchUiState(tmpDir, { themeMode: 'light' }, { debounceMs: 5000 });
+    const t0 = Date.now();
+    const ok = flushUiState(tmpDir);
+    const elapsed = Date.now() - t0;
+    assert.equal(ok, false);
+    assert.ok(elapsed < 100, `active lock contention must yield immediately without blocking event loop (took ${elapsed}ms)`);
+  } finally {
+    closeUiState(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 2. Concurrent cold getStatus() calls share a single in-flight CLI --version probe
+  const tmpAq = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-perf-aq-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmpAq, mode: 'sidecar', readOnly: false });
+    let probeCalls = 0;
+    const aq = createAutoQuotaManager({
+      dataDir: tmpAq,
+      readOnly: false,
+      fileExistsFn: () => true,
+      execFileFn: async () => {
+        probeCalls += 1;
+        await new Promise((r) => setTimeout(r, 25));
+        return { stdout: 'agy 1.2.3\n', stderr: '' };
+      },
+    });
+    const cfg = { enabled: true, cliPath: '/fake/agy', intervalMinutes: 60, minTurns: 5, minSpendUsd: 0.5 };
+    const pricing = { defaults: { version: 'v1', models: {} }, overrides: {}, remote: { models: {} } };
+    const results = await Promise.all(Array.from({ length: 8 }, () => aq.getStatus(rt.cacheDb, pricing, cfg)));
+    assert.equal(results.length, 8);
+    assert.equal(probeCalls, 1, '8 concurrent cold getStatus calls must share a single in-flight CLI probe');
+    rt.close();
+  } finally {
+    fs.rmSync(tmpAq, { recursive: true, force: true });
+  }
+
+  // 3. visibilitychange with bumped revs.data must trigger exactly ONE refresh cycle (no double fetch)
+  const html = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');
+  const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+  const moduleFiles = [
+    'i18n.js',
+    'format.js',
+    'api_client.js',
+    'observatory.js',
+    'quota_ui.js',
+    'analytics_ui.js',
+    'mini_ui.js',
+    'settings_ui.js',
+  ];
+  const root = makeElement('html');
+  const body = makeElement('body');
+  const byId = new Map();
+  for (const id of ids) byId.set(id, makeElement('div', id));
+  const docListeners = new Map();
+  let dataRev = 0;
+  const fetchCounts = new Map();
+
+  const ctx = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    URL,
+    URLSearchParams,
+    Map,
+    Set,
+    WeakMap,
+    Promise,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    Error,
+    Intl,
+    structuredClone,
+    __AGY_LENS_EMBEDDED__: true,
+    __AGY_LENS_ASSET_SIG__: 'sig-v1',
+    location: { search: '', href: 'http://127.0.0.1:9999/', pathname: '/', reload: () => {} },
+    innerWidth: 290,
+    innerHeight: 800,
+    devicePixelRatio: 2,
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    getComputedStyle: () => ({ color: 'rgb(20, 21, 23)' }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    fetch: async (rawUrl) => {
+      const u = '/' + String(rawUrl || '').replace(/^https?:\/\/[^/]+/, '').replace(/^(?:\.\/|\/)+/, '').split('?')[0];
+      fetchCounts.set(u, (fetchCounts.get(u) || 0) + 1);
+      let payload = {};
+      if (u.includes('/api/config')) {
+        payload = { version: '1.15.1', bootId: 'boot-1', revs: { config: 0, uiState: 0, accounts: 0, data: dataRev }, config: { defaultAccountId: 'all', defaultRange: 'today' } };
+      } else if (u.includes('/api/ui-state')) {
+        payload = { viewMode: 'mini', autoMiniEnabled: true, autoMiniBelowPx: 310, autoExpandEnabled: true, autoExpandAbovePx: 320 };
+      } else if (u.includes('/api/accounts/switch-proposals')) {
+        payload = { proposal: null, notice: null, detectorState: 'NORMAL' };
+      } else if (u.includes('/api/accounts')) {
+        payload = { multiAccountActive: false, accounts: [{ id: 'default', name: 'Default', color: '#4c8bf5', archivedAt: null }], activeAccounts: [{ id: 'default', name: 'Default', color: '#4c8bf5', archivedAt: null }], activeBySource: { cli: 'default', desktop: 'default' } };
+      } else if (u.includes('/api/health')) {
+        payload = { ok: true, assetSig: 'sig-v1', bootId: 'boot-1', revs: { config: 0, uiState: 0, accounts: 0, data: dataRev } };
+      } else if (u.includes('/api/mini-summary')) {
+        payload = { ok: true, stats: {} };
+      } else if (u.includes('/api/quota/anchors')) {
+        payload = { summaries: [], multiAccountActive: false };
+      } else if (u.includes('/api/session')) {
+        payload = { ok: true };
+      }
+      return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+    },
+    document: {
+      documentElement: root,
+      body,
+      visibilityState: 'visible',
+      hidden: false,
+      activeElement: body,
+      getElementById: (id) => byId.get(id) || null,
+      createElement: (tag) => makeElement(tag),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: (ev, fn) => {
+        const list = docListeners.get(ev) || [];
+        list.push(fn);
+        docListeners.set(ev, list);
+      },
+      removeEventListener: () => {},
+    },
+    navigator: { language: 'zh-CN', clipboard: { writeText: async () => {} } },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  for (const name of moduleFiles) {
+    vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'modules', name), 'utf8'), ctx, { filename: name });
+  }
+  vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'app.js'), 'utf8'), ctx, { filename: 'app.js' });
+  await new Promise((r) => setTimeout(r, 60));
+
+  // Clear counts after boot, bump server dataRev, trigger visibilitychange
+  fetchCounts.clear();
+  dataRev = 1;
+  for (const fn of docListeners.get('visibilitychange') || []) fn();
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.equal(fetchCounts.get('/api/health'), 1, 'visibilitychange must send exactly one /api/health sync');
+  assert.equal(fetchCounts.get('/api/mini-summary'), 1, 'visibilitychange with dataRev bump must run exactly one refresh cycle');
+  assert.equal(fetchCounts.get('/api/quota/anchors'), 1, 'visibilitychange must not double-fetch /api/quota/anchors');
+
+  // 4. Async PATCH /api/ui-state under brief 150ms peer lock: 10ms timer stays unblocked AND write survives immediate closeUiState()
+  const tmpBrief = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-perf-brieflock-'));
+  try {
+    const rtBrief = createLensRuntime({ dataDir: tmpBrief, mode: 'sidecar', readOnly: false });
+    const rBrief = new Map();
+    rtBrief.registerRoutes((m, p, h) => rBrief.set(`${m} ${p}`, h));
+    await rBrief.get('PATCH /api/ui-state')({ themeMode: 'light' });
+
+    const lockDir = path.join(tmpBrief, 'ui_state.json.lock');
+    fs.mkdirSync(lockDir);
+    fs.writeFileSync(path.join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, token: 'brief-peer' }), 'utf8');
+    setTimeout(() => {
+      fs.rmSync(lockDir, { recursive: true, force: true });
+    }, 120);
+
+    let timerLatency = -1;
+    const tStart = Date.now();
+    const timerP = new Promise((resolveTimer) => {
+      setTimeout(() => {
+        timerLatency = Date.now() - tStart;
+        resolveTimer();
+      }, 10);
+    });
+    const patched = await rBrief.get('PATCH /api/ui-state')({ themeMode: 'dark' });
+    await timerP;
+    rtBrief.close();
+
+    assert.equal(patched.themeMode, 'dark');
+    assert.ok(timerLatency >= 0 && timerLatency < 80, `event loop must stay unblocked during brief lock wait (10ms timer took ${timerLatency}ms)`);
+    const persisted = JSON.parse(fs.readFileSync(path.join(tmpBrief, 'ui_state.json'), 'utf8'));
+    assert.equal(persisted.themeMode, 'dark', 'PATCH must be durably on disk before returning so immediate shutdown never loses it');
+
+    // Persistent lock (>600ms) must return 503 instead of falsely returning 200
+    const rt503 = createLensRuntime({ dataDir: tmpBrief, mode: 'sidecar', readOnly: false });
+    const r503 = new Map();
+    rt503.registerRoutes((m, p, h) => r503.set(`${m} ${p}`, h));
+    fs.mkdirSync(lockDir);
+    fs.writeFileSync(path.join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, token: 'stuck-peer' }), 'utf8');
+    const busyRes = await r503.get('PATCH /api/ui-state')({ themeMode: 'light', analyticsRange: 'today' });
+    assert.equal(busyRes.status, 503, 'PATCH /api/ui-state must return 503 if lock persists past wait budget');
+    fs.rmSync(lockDir, { recursive: true, force: true });
+    await new Promise((r) => setTimeout(r, 80));
+    const afterUnlockDisk = JSON.parse(fs.readFileSync(path.join(tmpBrief, 'ui_state.json'), 'utf8'));
+    assert.equal(afterUnlockDisk.themeMode, 'dark', '503-rejected PATCH must never apply later via phantom background retry');
+    rt503.close();
+  } finally {
+    closeUiState(tmpBrief);
+    fs.rmSync(tmpBrief, { recursive: true, force: true });
+  }
+
+  // 5. Auto-Quota activity cache must invalidate on same-connection in-place UPDATE turns
+  const tmpUpd = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-perf-inplace-'));
+  try {
+    const rtUpd = createLensRuntime({ dataDir: tmpUpd, mode: 'sidecar', readOnly: false });
+    const now = Date.now();
+    rtUpd.cacheDb.prepare(
+      `INSERT INTO turns (conversation_id, source, step_idx, canonical_model_id, raw_model_id, pool, created_at_ms, completed_at_ms, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out)
+       VALUES ('conv-upd', 'cli', 1, 'expensive-m', 'expensive-m', 'gemini', ?, ?, 1000000, 0, 0, 0, 0, 0)`
+    ).run(now - 5000, now - 4000);
+    const pricing = {
+      defaults: {
+        version: 'v1',
+        models: {
+          'expensive-m': {
+            pool: 'gemini',
+            rates: [{ effective_from: '2026-01-01', input_per_1m: 1.0, output_per_1m: 1.0, cache_read_per_1m: 0.1 }],
+          },
+          'cheap-m': {
+            pool: 'gemini',
+            rates: [{ effective_from: '2026-01-01', input_per_1m: 0.1, output_per_1m: 0.1, cache_read_per_1m: 0.01 }],
+          },
+        },
+      },
+      overrides: {},
+      remote: { models: {} },
+    };
+    const cfg = { enabled: true, intervalMinutes: 60, minTurns: 1, minSpendUsd: 0.5 };
+    const aq = createAutoQuotaManager({ dataDir: tmpUpd, readOnly: true });
+    const g1 = (await aq.getStatus(rtUpd.cacheDb, pricing, cfg, { readOnly: true })).gate;
+    assert.equal(g1.newTurns, 1);
+    assert.equal(g1.newSpendUsd, 1);
+    assert.equal(g1.eligible, true);
+
+    // Same-connection in-place UPDATE (model backfill: row count, rowid, max_ts all unchanged!)
+    rtUpd.cacheDb.prepare(`UPDATE turns SET canonical_model_id = 'cheap-m', raw_model_id = 'cheap-m' WHERE conversation_id = 'conv-upd'`).run();
+    const g2 = (await aq.getStatus(rtUpd.cacheDb, pricing, cfg, { readOnly: true })).gate;
+    assert.equal(g2.newSpendUsd, 0.1, 'same-connection in-place UPDATE turns must invalidate activity cache');
+    assert.equal(g2.eligible, false);
+    rtUpd.close();
+  } finally {
+    fs.rmSync(tmpUpd, { recursive: true, force: true });
+  }
+
+  // 6. bootId restart (data rev 7 -> 0) resets data cursor cleanly on first sync; subsequent heartbeat hits /api/health only
+  const rootB = makeElement('html');
+  const bodyB = makeElement('body');
+  const byIdB = new Map();
+  for (const id of ids) byIdB.set(id, makeElement('div', id));
+  const intervalsB = [];
+  let curBoot = 'boot-old';
+  let curDataRev = 7;
+  const countsB = new Map();
+  const ctxB = {
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: (fn, ms) => {
+      intervalsB.push({ fn, ms });
+      return intervalsB.length;
+    },
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    URL,
+    URLSearchParams,
+    Map,
+    Set,
+    WeakMap,
+    Promise,
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    Error,
+    Intl,
+    structuredClone,
+    __AGY_LENS_EMBEDDED__: true,
+    __AGY_LENS_ASSET_SIG__: 'sig-v1',
+    location: { search: '', href: 'http://127.0.0.1:9999/', pathname: '/', reload: () => {} },
+    innerWidth: 290,
+    innerHeight: 800,
+    devicePixelRatio: 2,
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    getComputedStyle: () => ({ color: 'rgb(20, 21, 23)' }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    fetch: async (rawUrl) => {
+      const u = '/' + String(rawUrl || '').replace(/^https?:\/\/[^/]+/, '').replace(/^(?:\.\/|\/)+/, '').split('?')[0];
+      countsB.set(u, (countsB.get(u) || 0) + 1);
+      let payload = {};
+      if (u.includes('/api/config')) {
+        payload = { version: '1.15.1', bootId: curBoot, revs: { config: 0, uiState: 0, accounts: 0, data: curDataRev }, config: { defaultAccountId: 'all', defaultRange: 'today' } };
+      } else if (u.includes('/api/ui-state')) {
+        payload = { viewMode: 'mini', autoMiniEnabled: true, autoMiniBelowPx: 310, autoExpandEnabled: true, autoExpandAbovePx: 320 };
+      } else if (u.includes('/api/accounts/switch-proposals')) {
+        payload = { proposal: null, notice: null, detectorState: 'NORMAL' };
+      } else if (u.includes('/api/accounts')) {
+        payload = { multiAccountActive: false, accounts: [{ id: 'default', name: 'Default', color: '#4c8bf5', archivedAt: null }], activeAccounts: [{ id: 'default', name: 'Default', color: '#4c8bf5', archivedAt: null }], activeBySource: { cli: 'default', desktop: 'default' } };
+      } else if (u.includes('/api/health')) {
+        payload = { ok: true, assetSig: 'sig-v1', bootId: curBoot, revs: { config: 0, uiState: 0, accounts: 0, data: curDataRev } };
+      } else if (u.includes('/api/mini-summary')) {
+        payload = { ok: true, stats: {}, dataRev: curDataRev };
+      } else if (u.includes('/api/quota/anchors')) {
+        payload = { summaries: [], multiAccountActive: false, dataRev: curDataRev };
+      } else if (u.includes('/api/session')) {
+        payload = { ok: true, dataRev: curDataRev };
+      }
+      return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+    },
+    document: {
+      documentElement: rootB,
+      body: bodyB,
+      visibilityState: 'visible',
+      hidden: false,
+      activeElement: bodyB,
+      getElementById: (id) => byIdB.get(id) || null,
+      createElement: (tag) => makeElement(tag),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    navigator: { language: 'zh-CN', clipboard: { writeText: async () => {} } },
+  };
+  ctxB.window = ctxB;
+  ctxB.self = ctxB;
+  ctxB.globalThis = ctxB;
+  vm.createContext(ctxB);
+  for (const name of moduleFiles) {
+    vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'modules', name), 'utf8'), ctxB, { filename: name });
+  }
+  vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'app.js'), 'utf8'), ctxB, { filename: 'app.js' });
+  await new Promise((r) => setTimeout(r, 60));
+
+  const hb = intervalsB.find((x) => x.ms === 5000);
+  assert.ok(hb, '5s heartbeat interval must be registered');
+
+  // Simulate server restart: boot-old (data: 7) -> boot-new (data: 0)
+  curBoot = 'boot-new';
+  curDataRev = 0;
+  await new Promise((r) => setTimeout(r, 400));
+  countsB.clear();
+  hb.fn();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(countsB.get('/api/mini-summary'), 1, 'first heartbeat after bootId restart must resync data once');
+
+  // Next heartbeat on same boot-new (data: 0) must ONLY call /api/health (zero resync loop!)
+  await new Promise((r) => setTimeout(r, 400));
+  countsB.clear();
+  hb.fn();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(countsB.get('/api/health'), 1, 'subsequent heartbeat must call /api/health');
+  assert.equal(countsB.get('/api/mini-summary'), undefined, 'subsequent heartbeat after bootId restart must NOT re-trigger full sync');
+  assert.equal(countsB.get('/api/quota/anchors'), undefined, 'subsequent heartbeat after bootId restart must NOT re-fetch quota');
+});

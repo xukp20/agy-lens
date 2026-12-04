@@ -979,6 +979,14 @@ function buildCycleDescriptorsWithResets(orderedAnchors, windowType = null, offi
   return descriptors;
 }
 
+function dbHasNullCompletedAtTurns(cacheDb) {
+  try {
+    return Boolean(cacheDb.prepare('SELECT 1 FROM turns WHERE completed_at_ms IS NULL LIMIT 1').get());
+  } catch {
+    return true;
+  }
+}
+
 function getPoolTurnsInInterval(cacheDb, pool, startExclusiveMs, endInclusiveMs, accountId = 'all') {
   if (!cacheDb || endInclusiveMs <= startExclusiveMs) return [];
   const accFilter = normalizeAccountIdFilter(accountId);
@@ -989,12 +997,15 @@ function getPoolTurnsInInterval(cacheDb, pool, startExclusiveMs, endInclusiveMs,
   const poolParams = pool === 'gemini' ? [] : [pool];
   if (accFilter !== 'all' && hasAccountSchema(cacheDb)) {
     const { tsExprSql, joinSql, exprSql } = buildTurnAccountSql('t');
+    // When no rows have NULL completed_at_ms (the 99.99% case), t.completed_at_ms is
+    // identical to COALESCE(t.completed_at_ms, t.created_at_ms, 0) and lets SQLite use idx_turns_completed.
+    const rangeCol = dbHasNullCompletedAtTurns(cacheDb) ? tsExprSql : 't.completed_at_ms';
     return cacheDb
       .prepare(
         `SELECT t.* FROM turns t
          ${joinSql}
-         WHERE ${poolCondAliasedSql} AND ${tsExprSql} > ? AND ${tsExprSql} <= ? AND (${exprSql}) = ?
-         ORDER BY ${tsExprSql} ASC`
+         WHERE ${poolCondAliasedSql} AND ${rangeCol} > ? AND ${rangeCol} <= ? AND (${exprSql}) = ?
+         ORDER BY ${rangeCol} ASC`
       )
       .all(...poolParams, startExclusiveMs, endInclusiveMs, accFilter);
   }
@@ -2593,20 +2604,28 @@ function buildQuotaTurnsIndex(cacheDb, withAccounts, { pools = VALID_POOLS, minT
 
   if (withAccounts) {
     const { tsExprSql, joinSql, exprSql } = buildTurnAccountSql('t');
+    const hasNullCompletedAt = dbHasNullCompletedAtTurns(cacheDb);
     const whereClauses = [`t.pool IN (${poolPlaceholders})`];
     const params = [...uniqueSqlPools];
     if (minBound > 0) {
-      whereClauses.push(`((${tsExprSql}) >= ? OR t.completed_at_ms >= ?)`);
-      params.push(minBound, minBound);
+      if (hasNullCompletedAt) {
+        whereClauses.push(`((${tsExprSql}) >= ? OR t.completed_at_ms >= ?)`);
+        params.push(minBound, minBound);
+      } else {
+        // Every row has non-null completed_at_ms -> direct index range scan on idx_turns_completed.
+        whereClauses.push('t.completed_at_ms >= ?');
+        params.push(minBound);
+      }
     }
+    const orderExpr = hasNullCompletedAt ? '_qts' : 't.completed_at_ms';
     const rows = cacheDb
       .prepare(
         `SELECT ${selectColsAliased},
-                (${tsExprSql}) AS _qts, (${exprSql}) AS _qacc
+                (${hasNullCompletedAt ? tsExprSql : 't.completed_at_ms'}) AS _qts, (${exprSql}) AS _qacc
          FROM turns t
          ${joinSql}
          WHERE ${whereClauses.join(' AND ')}
-         ORDER BY _qts ASC`
+         ORDER BY ${orderExpr} ASC`
       )
       .all(...params);
     for (const r of rows) {
@@ -2739,21 +2758,28 @@ export function getQuotaStatus(
   }
   const anchorSpan = cacheDb
     .prepare(
-      `SELECT COUNT(*) AS cnt, MIN(captured_at) AS min_ts
+      `SELECT COUNT(*) AS cnt,
+              MIN(captured_at) AS min_ts,
+              MAX(CASE WHEN window_type = '7d' THEN 1 ELSE 0 END) AS has_7d
        FROM quota_anchors
        WHERE ${anchorScopeClauses.join(' AND ')}`
     )
     .get(...anchorScopeParams);
-  const turnsIndex =
-    Number(anchorSpan?.cnt || 0) > 0
-      ? buildQuotaTurnsIndex(cacheDb, withAccounts, {
-          pools,
-          minTsMs:
-            anchorSpan?.min_ts != null
-              ? Math.max(0, Number(anchorSpan.min_ts) - 8 * 86_400_000)
-              : 0,
-        })
-      : null;
+  const anchorCount = Number(anchorSpan?.cnt || 0);
+  const multiAccountActive = Boolean(accState?.multiAccountActive);
+  // Sparse single-account anchors (e.g. 1-5 recent anchors) are much faster via direct
+  // idx_turns_completed range seeks per interval; multi-cycle or multi-account views amortize via batch index.
+  const useBatchIndex = multiAccountActive ? anchorCount > 0 : anchorCount >= 6;
+  const lookbackWindowMs = Number(anchorSpan?.has_7d || 0) > 0 ? 8 * 86_400_000 : 8 * 3600_000;
+  const turnsIndex = useBatchIndex
+    ? buildQuotaTurnsIndex(cacheDb, withAccounts, {
+        pools,
+        minTsMs:
+          anchorSpan?.min_ts != null
+            ? Math.max(0, Number(anchorSpan.min_ts) - lookbackWindowMs)
+            : 0,
+      })
+    : null;
 
   function matchingOfficialResetTimes(p, w) {
     if (!globalResets || globalResets.length === 0) return [];

@@ -103,6 +103,7 @@ import {
   getUiStateDiskSig,
   hasUiStateFile,
   patchUiState,
+  patchUiStateAsync,
 } from './ui_state.mjs';
 import { createCompanionWebManager } from './companion_web.mjs';
 
@@ -622,7 +623,7 @@ export function createLensRuntime({
     return ui;
   }
 
-  function persistUiStateWithLegacySeed(patch, { baseSnapshot = null } = {}) {
+  function buildUiStatePatchWithLegacySeed(patch, { baseSnapshot = null } = {}) {
     const hadFile = hasUiStateFile(resolvedDataDir);
     let patchPayload = patch && typeof patch === 'object' ? { ...patch } : {};
     if (!hadFile && (baseSnapshot || existsSync(settingsFile))) {
@@ -640,9 +641,28 @@ export function createLensRuntime({
         collapsedSections: mergedCollapsed,
       };
     }
+    return patchPayload;
+  }
+
+  function persistUiStateWithLegacySeed(patch, { baseSnapshot = null } = {}) {
+    const patchPayload = buildUiStatePatchWithLegacySeed(patch, { baseSnapshot });
     const nextUi = patchUiState(resolvedDataDir, patchPayload, { immediate: true });
     lastSeenUiStateSig = getUiStateDiskSig(resolvedDataDir);
     return nextUi;
+  }
+
+  async function persistUiStateAsyncWithLegacySeed(patch, { baseSnapshot = null, maxWaitMs = 600, retryMs = 15 } = {}) {
+    // Evaluate legacy-seed necessity INSIDE the cross-process lock so two concurrent first-time
+    // PATCH requests never both re-seed stale settings.json defaults and overwrite each other.
+    const res = await patchUiStateAsync(
+      resolvedDataDir,
+      () => buildUiStatePatchWithLegacySeed(patch, { baseSnapshot }),
+      { maxWaitMs, retryMs }
+    );
+    if (res.ok) {
+      lastSeenUiStateSig = getUiStateDiskSig(resolvedDataDir);
+    }
+    return res;
   }
 
   function invalidateReadCache() {
@@ -835,16 +855,22 @@ export function createLensRuntime({
       if (isReqReadOnly(ctx)) {
         return jsonError(403, 'Read-only mode: write operations are disabled');
       }
-      const finishMutation = () => {
+      const finishMutation = (result) => {
+        if (result && typeof result === 'object' && Number(result.status) >= 400) {
+          return;
+        }
         if (invalidateCache) invalidateReadCache();
         if (domain) bumpStateRev(domain);
       };
       if (invalidateCache) invalidateReadCache();
       const res = handler(data, ctx);
       if (res && typeof res.then === 'function') {
-        return res.finally(finishMutation);
+        return res.then((val) => {
+          finishMutation(val);
+          return val;
+        });
       }
-      finishMutation();
+      finishMutation(res);
       return res;
     };
 
@@ -938,12 +964,14 @@ export function createLensRuntime({
       const convId = rawConvId || (isValidConversationId(fallbackConvId) ? fallbackConvId : '');
       const modules = parseModulesSet(data?.modules);
       const sources = enabledSourcesList(config, data?.sources);
-      return getSessionSnapshot(cacheDb, pricingState, {
+      const dataRev = stateRevs.data;
+      const snap = getSessionSnapshot(cacheDb, pricingState, {
         conversationId: convId,
         modules,
         sources,
         gapBreakpointsSec: config.obsGapBreakpointsSec,
       });
+      return snap && typeof snap === 'object' ? { ...snap, dataRev } : snap;
     });
 
     register('GET', '/api/accounts', () => {
@@ -1195,8 +1223,9 @@ export function createLensRuntime({
       const workspace = typeof data?.workspace === 'string' ? data.workspace : '';
       runIncrementalIndex(cacheDb, { sources });
       const idxRev = getDbIndexRevision(cacheDb);
+      const dataRev = stateRevs.data;
       const cacheKey = `analytics|${idxRev}|${range}|${fromParam || ''}|${toParam || ''}|${sources.join(',')}|${[...modules].sort().join(',')}|${accountId}|${workspace}|${JSON.stringify(config.obsGapBreakpointsSec || [])}|${pricingState?.remote?.fetchedAt || 0}|${Object.keys(pricingState?.overrides || {}).length}`;
-      return getCachedRead(cacheKey, () =>
+      const res = getCachedRead(cacheKey, () =>
         getAnalytics(cacheDb, pricingState, {
           range,
           from: fromParam,
@@ -1208,6 +1237,7 @@ export function createLensRuntime({
           accountId,
         })
       );
+      return res && typeof res === 'object' ? { ...res, dataRev } : res;
     });
 
     register('GET', '/api/day', (data) => {
@@ -1317,8 +1347,9 @@ export function createLensRuntime({
       const calibMode = data?.quotaCalibMode || config.quotaCalibMode || 'auto';
       const forceSubset = data?.forceSubset || null;
       const forceLevel = data?.forceLevel || null;
+      const dataRev = stateRevs.data;
       const cacheKey = `quota|${idxRev}|${accountId}|${poolParam || ''}|${winParam || ''}|${anchorModelParam || ''}|${calibMode}|${forceSubset || ''}|${forceLevel || ''}|${JSON.stringify(config.quotaAnchorsByPool || {})}|${JSON.stringify(config.quota5hRatioByPool || {})}|${JSON.stringify(config.quotaManualFactors || {})}|${pricingState?.remote?.fetchedAt || 0}|${Object.keys(pricingState?.overrides || {}).length}`;
-      return getCachedRead(cacheKey, () =>
+      const res = getCachedRead(cacheKey, () =>
         getQuotaStatus(cacheDb, pricingState, {
           pool: poolParam,
           windowType: winParam,
@@ -1333,6 +1364,7 @@ export function createLensRuntime({
           dataDir: resolvedDataDir,
         })
       );
+      return res && typeof res === 'object' ? { ...res, dataRev } : res;
     });
 
     register('GET', '/api/auto-quota/status', async (data, ctx) => {
@@ -1692,9 +1724,15 @@ export function createLensRuntime({
       return readEffectiveUiState();
     });
 
-    const handlePatchUiState = guardWrite((data) => {
+    const handlePatchUiState = guardWrite(async (data) => {
       touchActivity();
-      const nextUi = persistUiStateWithLegacySeed(data || {});
+      // Atomically acquire the cross-process lock asynchronously (never blocking the event loop)
+      // before mutating state or disk; on timeout return 503 with zero phantom pending write.
+      const res = await persistUiStateAsyncWithLegacySeed(data || {}, { maxWaitMs: 600, retryMs: 15 });
+      if (!res.ok || !res.state) {
+        return jsonError(503, 'UI state is temporarily locked by another process; please retry');
+      }
+      const nextUi = res.state;
       // Mirror overlapping fields back to settings.json (without thrashing readCache)
       // so newly booted sessions and older clients never observe split-brain defaults.
       if (data && typeof data === 'object') {
@@ -1749,7 +1787,9 @@ export function createLensRuntime({
         : isValidConversationId(fallbackCid)
           ? fallbackCid
           : '';
-      return getMiniSummary(cacheDb, pricingState, { sources, accountId, conversationId });
+      const dataRev = stateRevs.data;
+      const summary = getMiniSummary(cacheDb, pricingState, { sources, accountId, conversationId });
+      return summary && typeof summary === 'object' ? { ...summary, dataRev } : summary;
     });
 
     register('GET', '/api/companion-web', () => {

@@ -723,6 +723,7 @@
       data: -1,
     },
     serverBootId: '',
+    syncedDataBootId: '',
     pendingFullResync: false,
     pendingDataRefresh: false,
     uiStatePatching: false,
@@ -1201,6 +1202,9 @@
       }
       if (initDataRev && state.syncedRevs.data < 0) {
         state.syncedRevs.data = Number(res.revs.data) || 0;
+        if (typeof res.bootId === 'string' && res.bootId) {
+          state.syncedDataBootId = res.bootId;
+        }
       }
     }
     if (dom.readonlyPill) {
@@ -1826,10 +1830,29 @@
     }
   }
 
-  async function refreshAll(manual = false, { isBoot = false, userClickedRefresh = false } = {}) {
+  async function refreshAll(
+    manual = false,
+    {
+      isBoot = false,
+      userClickedRefresh = false,
+      skipSync = false,
+      markSyncedDataRev = null,
+      markBootId = '',
+      clearPendingFullResync = false,
+    } = {}
+  ) {
     if (state.refreshing) {
       if (manual) state.pendingManualRefresh = true;
       else state.pendingDataRefresh = true;
+      if (Number.isFinite(Number(markSyncedDataRev))) {
+        if (markBootId && markBootId !== state.pendingSyncedBootId) {
+          state.pendingSyncedDataRev = Number(markSyncedDataRev);
+          state.pendingSyncedBootId = markBootId;
+        } else {
+          state.pendingSyncedDataRev = Math.max(Number(state.pendingSyncedDataRev ?? -1), Number(markSyncedDataRev));
+        }
+      }
+      if (clearPendingFullResync) state.pendingClearFullResync = true;
       return;
     }
     if (!manual && document.visibilityState !== 'visible') return;
@@ -1882,6 +1905,18 @@
       const needQuota = inMini || isModuleActiveForView('quota-budget');
       const tasks = [];
       const bgTasks = [];
+      let bgUiDirty = false;
+      let coreMinDataRev = Infinity;
+      let coreRevCount = 0;
+      let coreTaskTotal = 0;
+      let coreTaskFailures = 0;
+      const recordCoreDataRev = (d) => {
+        if (d && Number.isFinite(Number(d.dataRev))) {
+          coreMinDataRev = Math.min(coreMinDataRev, Number(d.dataRev));
+          coreRevCount += 1;
+        }
+      };
+      let syncPromise = null;
       // Non-critical metadata always runs in background so manual/auto refreshes
       // finish and render immediately once core session/analytics/quota payloads arrive.
       const pushSecondary = (p) => {
@@ -1902,14 +1937,15 @@
             })
             .catch(() => {})
         );
-      } else {
-        bgTasks.push(
-          syncSharedStateFromServer({
-            reason: userClickedRefresh ? 'manual' : 'poll',
-            force: Boolean(userClickedRefresh),
-            skipDataRefresh: true,
-          })
-        );
+      } else if (!skipSync) {
+        // Defer data-rev commit until BOTH core data responses AND /api/health resolve so we
+        // only skip follow-up refresh when core payloads provably covered healthDataRev.
+        syncPromise = syncSharedStateFromServer({
+          reason: userClickedRefresh ? 'manual' : 'poll',
+          force: Boolean(userClickedRefresh),
+          deferDataRev: true,
+        });
+        bgTasks.push(syncPromise);
       }
 
       // Ensure per-account quota overview (`G XX%` & Settings mini 7d bars) stays populated
@@ -1919,10 +1955,21 @@
       }
 
       if (!fetchedAccounts) {
+        const prevAccSig = JSON.stringify([
+          state.accountsState?.activeBySource || null,
+          (state.accountsState?.accounts || []).map((a) => [a.id, a.name, a.color, a.tier, a.archivedAt]),
+        ]);
         pushSecondary(
           getJson('/api/accounts')
             .then((d) => {
               const followedId = updateAccountsState(d);
+              const nextAccSig = JSON.stringify([
+                state.accountsState?.activeBySource || null,
+                (state.accountsState?.accounts || []).map((a) => [a.id, a.name, a.color, a.tier, a.archivedAt]),
+              ]);
+              if (nextAccSig !== prevAccSig || followedId) {
+                bgUiDirty = true;
+              }
               if (followedId) {
                 state.pendingManualRefresh = true;
                 void saveConfigPatch({ defaultAccountId: followedId });
@@ -1935,22 +1982,30 @@
       if (sessionMods.length > 0) {
         const cid = encodeURIComponent(resolveConversationId());
         const mods = encodeURIComponent(sessionMods.join(','));
+        coreTaskTotal += 1;
         tasks.push(
           getJson(`/api/session?conversationId=${cid}&modules=${mods}`)
             .then((d) => {
+              recordCoreDataRev(d);
               state.session = d;
               state.sessionError = null;
             })
             .catch((e) => {
+              coreTaskFailures += 1;
               state.sessionError = e.message;
             })
         );
         if (isStandaloneMode()) {
           const srcs = encodeURIComponent(getActiveSourcesList().join(','));
+          const prevRecentSig = (state.recentSessions || []).map((s) => `${s.id}:${s.turnCount || 0}`).join(',');
           pushSecondary(
             getJson(`/api/sessions/recent?limit=15&sources=${srcs}&account=${accParam}`)
               .then((d) => {
-                if (Array.isArray(d?.sessions)) state.recentSessions = d.sessions;
+                if (Array.isArray(d?.sessions)) {
+                  state.recentSessions = d.sessions;
+                  const nextRecentSig = d.sessions.map((s) => `${s.id}:${s.turnCount || 0}`).join(',');
+                  if (nextRecentSig !== prevRecentSig) bgUiDirty = true;
+                }
               })
               .catch(() => {})
           );
@@ -1964,13 +2019,16 @@
         if (state.rangeKey === 'custom' && state.customFrom && state.customTo) {
           qs += `&from=${encodeURIComponent(state.customFrom)}&to=${encodeURIComponent(state.customTo)}`;
         }
+        coreTaskTotal += 1;
         tasks.push(
           getJson(`/api/analytics?${qs}`)
             .then((d) => {
+              recordCoreDataRev(d);
               state.analytics = d;
               state.analyticsError = null;
             })
             .catch((e) => {
+              coreTaskFailures += 1;
               state.analyticsError = e.message;
             })
         );
@@ -1979,19 +2037,25 @@
       if (inMini) {
         const srcs = encodeURIComponent(getActiveSourcesList().join(','));
         const cid = encodeURIComponent(resolveConversationId());
+        coreTaskTotal += 1;
         tasks.push(
           getJson(`/api/mini-summary?account=${accParam}&sources=${srcs}&conversationId=${cid}`)
             .then((d) => {
+              recordCoreDataRev(d);
               if (d && typeof d === 'object') state.miniSummary = d;
             })
-            .catch(() => {})
+            .catch(() => {
+              coreTaskFailures += 1;
+            })
         );
       }
 
       if (needQuota) {
+        coreTaskTotal += 1;
         tasks.push(
           getJson(`/api/quota/anchors?account=${accParam}`)
             .then((d) => {
+              recordCoreDataRev(d);
               state.quotaData = d;
               if (d?.estimationSettings) {
                 state.quotaEstimation.data = { ...state.quotaEstimation.data, ...d.estimationSettings };
@@ -2003,29 +2067,39 @@
               state.quotaError = null;
             })
             .catch((e) => {
+              coreTaskFailures += 1;
               state.quotaError = e.message;
             })
         );
       }
 
-      pushSecondary(
-        getJson('/api/accounts/switch-proposals')
-          .then((d) => {
-            applySwitchProposalsPayload(d);
-          })
-          .catch(() => {})
-      );
+      {
+        const prevPropSig = `${state.switchProposals?.proposal?.id || ''}|${state.switchProposals?.notice?.id || ''}|${state.switchProposals?.detectorState || ''}`;
+        pushSecondary(
+          getJson('/api/accounts/switch-proposals')
+            .then((d) => {
+              if (applySwitchProposalsPayload(d)) {
+                const nextPropSig = `${state.switchProposals?.proposal?.id || ''}|${state.switchProposals?.notice?.id || ''}|${state.switchProposals?.detectorState || ''}`;
+                if (nextPropSig !== prevPropSig) bgUiDirty = true;
+              }
+            })
+            .catch(() => {})
+        );
+      }
 
       if (
         state.config.autoQuota?.enabled &&
         (needQuota || state.settingsOpen) &&
         (manual || Date.now() - state.autoQuota.lastFetchedAt > 60000)
       ) {
+        const prevAqSig = `${state.autoQuota.data?.lastStatus || ''}|${state.autoQuota.data?.syncing ? 1 : 0}|${state.autoQuota.data?.lastSyncAt || 0}`;
         pushSecondary(
           getJson('/api/auto-quota/status')
             .then((d) => {
               state.autoQuota.data = d;
               state.autoQuota.lastFetchedAt = Date.now();
+              const nextAqSig = `${d?.lastStatus || ''}|${d?.syncing ? 1 : 0}|${d?.lastSyncAt || 0}`;
+              if (state.settingsOpen || nextAqSig !== prevAqSig) bgUiDirty = true;
             })
             .catch(() => {})
         );
@@ -2036,7 +2110,10 @@
         pushSecondary(
           getJson('/api/pricing')
             .then((d) => {
-              if (!state.pricing.data) state.pricing.data = d;
+              if (!state.pricing.data) {
+                state.pricing.data = d;
+                if (state.settingsOpen || isCardExpandedForView('model-cost')) bgUiDirty = true;
+              }
             })
             .catch(() => {})
             .finally(() => {
@@ -2046,11 +2123,14 @@
       }
 
       if (manual || Date.now() - state.update.lastFetchedAt > 60000) {
+        const prevUpdSig = `${state.update.data?.updateAvailable ? 1 : 0}|${state.update.data?.latestVersion || ''}|${state.update.data?.currentVersion || ''}`;
         pushSecondary(
           getJson('/api/update/status')
             .then((d) => {
               state.update.data = d;
               state.update.lastFetchedAt = Date.now();
+              const nextUpdSig = `${d?.updateAvailable ? 1 : 0}|${d?.latestVersion || ''}|${d?.currentVersion || ''}`;
+              if (nextUpdSig !== prevUpdSig || state.settingsOpen) bgUiDirty = true;
             })
             .catch(() => {})
         );
@@ -2061,14 +2141,84 @@
         isCardExpandedForView('request-speed') &&
         state.reqSpeed.tab === 'requests'
       ) {
-        pushSecondary(fetchRequestsPage({ silent: true }));
+        pushSecondary(
+          fetchRequestsPage({ silent: true }).then(() => {
+            bgUiDirty = true;
+          })
+        );
       }
 
       await Promise.all(tasks);
       state.lastUpdatedAt = Date.now();
+      const allCoreSucceeded = coreTaskFailures === 0;
+      const allCoreReportedRev =
+        allCoreSucceeded && coreTaskTotal > 0 && coreRevCount === coreTaskTotal && Number.isFinite(coreMinDataRev);
+      const isNewBootMark = Boolean(markBootId && markBootId !== state.syncedDataBootId);
+      if (allCoreSucceeded && isNewBootMark) {
+        state.serverBootId = markBootId;
+        state.syncedDataBootId = markBootId;
+        if (Number.isFinite(Number(markSyncedDataRev))) {
+          state.syncedRevs.data = allCoreReportedRev
+            ? Math.max(Number(markSyncedDataRev), coreMinDataRev)
+            : Number(markSyncedDataRev);
+        } else if (allCoreReportedRev) {
+          state.syncedRevs.data = coreMinDataRev;
+        }
+        if (clearPendingFullResync) {
+          state.pendingFullResync = false;
+        }
+      } else {
+        if (allCoreReportedRev) {
+          state.syncedRevs.data = Math.max(state.syncedRevs.data, coreMinDataRev);
+        }
+        if (allCoreSucceeded && Number.isFinite(Number(markSyncedDataRev))) {
+          state.syncedRevs.data = Math.max(state.syncedRevs.data, Number(markSyncedDataRev));
+        }
+        if (allCoreSucceeded && clearPendingFullResync) {
+          if (markBootId) {
+            state.serverBootId = markBootId;
+            state.syncedDataBootId = markBootId;
+          }
+          state.pendingFullResync = false;
+        }
+      }
+      if (syncPromise) {
+        syncPromise.then((syncRes) => {
+          if (!syncRes || syncRes.reloaded || !syncRes.dataChanged) return;
+          const hRev = Number(syncRes.healthDataRev);
+          if (!Number.isFinite(hRev)) return;
+          const hBoot = syncRes.bootId || '';
+          const hRestarted = Boolean(hBoot && state.syncedDataBootId && hBoot !== state.syncedDataBootId);
+          if (!hRestarted && allCoreReportedRev && coreMinDataRev >= hRev) {
+            state.syncedRevs.data = Math.max(state.syncedRevs.data, hRev);
+            if (hBoot) state.syncedDataBootId = hBoot;
+            if (syncRes.canClearFullResync) state.pendingFullResync = false;
+            return;
+          }
+          // Core payloads failed, missed dataRev on at least one endpoint, or carried an older
+          // snapshot (< hRev): run one clean follow-up refresh started strictly after /api/health.
+          if (state.refreshing) {
+            state.pendingDataRefresh = true;
+            if (hBoot && hBoot !== state.pendingSyncedBootId) {
+              state.pendingSyncedDataRev = hRev;
+              state.pendingSyncedBootId = hBoot;
+            } else {
+              state.pendingSyncedDataRev = Math.max(Number(state.pendingSyncedDataRev ?? -1), hRev);
+            }
+            if (syncRes.canClearFullResync) state.pendingClearFullResync = true;
+          } else if (state.booted && document.visibilityState === 'visible') {
+            void refreshAll(false, {
+              skipSync: true,
+              markSyncedDataRev: hRev,
+              markBootId: hBoot,
+              clearPendingFullResync: Boolean(syncRes.canClearFullResync),
+            });
+          }
+        });
+      }
       if (bgTasks.length > 0) {
         Promise.all(bgTasks).then(() => {
-          if (state.booted) renderAll(true);
+          if (state.booted && bgUiDirty) renderAll(true);
         });
       }
     } catch (err) {
@@ -2080,11 +2230,25 @@
       if (state.pendingManualRefresh) {
         state.pendingManualRefresh = false;
         state.pendingDataRefresh = false;
+        state.pendingSyncedDataRev = null;
+        state.pendingSyncedBootId = '';
+        state.pendingClearFullResync = false;
         refreshAll(true);
       } else if (state.pendingDataRefresh) {
+        const nextMark = state.pendingSyncedDataRev;
+        const nextBoot = state.pendingSyncedBootId || '';
+        const nextClear = Boolean(state.pendingClearFullResync);
         state.pendingDataRefresh = false;
+        state.pendingSyncedDataRev = null;
+        state.pendingSyncedBootId = '';
+        state.pendingClearFullResync = false;
         if (document.visibilityState === 'visible') {
-          refreshAll(false);
+          refreshAll(false, {
+            skipSync: true,
+            markSyncedDataRev: nextMark,
+            markBootId: nextBoot,
+            clearPendingFullResync: nextClear,
+          });
         }
       }
     }
@@ -2197,7 +2361,10 @@
     return state.quotaOverviewInflight;
   }
 
-  async function reconcileServerRevs(revs, { reason = 'poll', skipDataRefresh = false, bootId = '' } = {}) {
+  async function reconcileServerRevs(
+    revs,
+    { reason = 'poll', skipDataRefresh = false, suppressRefresh = false, deferDataRev = false, bootId = '' } = {}
+  ) {
     if (!revs || typeof revs !== 'object') return;
     const next = {
       config: Number(revs.config) || 0,
@@ -2216,7 +2383,10 @@
     }
     if (prev.config < 0 && prev.uiState < 0 && prev.accounts < 0 && prev.data < 0) {
       state.syncedRevs = next;
-      if (bootId) state.serverBootId = bootId;
+      if (bootId) {
+        state.serverBootId = bootId;
+        state.syncedDataBootId = bootId;
+      }
       state.pendingFullResync = false;
       return;
     }
@@ -2360,16 +2530,30 @@
       applyRestoredUiState(state.uiState, { fromCrossSessionSync: false });
     }
 
+    const effectiveSkipDataRefresh =
+      deferDataRev || (typeof skipDataRefresh === 'function' ? Boolean(skipDataRefresh()) : Boolean(skipDataRefresh));
+    const shouldRefreshData = effectiveSkipDataRefresh
+      ? Boolean(accountsChanged || needRefresh)
+      : Boolean(accountsChanged || dataChanged || needRefresh);
+    const willTriggerDataRefresh = Boolean(!suppressRefresh && shouldRefreshData && state.booted);
+
     // Commit per-domain revision cursors ONLY for domains that succeeded, so transient
     // network errors retry cleanly on the next heartbeat/focus instead of dropping updates.
+    // Whenever dataChanged triggers (or defers) a data refresh, defer committing syncedRevs.data
+    // until the refresh's core requests actually succeed.
+    const commitDataRev = (!deferDataRev && !willTriggerDataRefresh) || !dataChanged;
     state.syncedRevs = {
       config: cfgOk ? next.config : prev.config,
       uiState: !uiWriteBusy && uiOk ? next.uiState : prev.uiState,
       accounts: accOk ? next.accounts : prev.accounts,
-      data: dataOk ? next.data : prev.data,
+      data: commitDataRev && dataOk ? next.data : prev.data,
     };
-    if (cfgOk && (!uiWriteBusy && uiOk) && accOk && dataOk) {
-      if (bootId) state.serverBootId = bootId;
+    const allNonDataDomainsOk = Boolean(cfgOk && (!uiWriteBusy && uiOk) && accOk && dataOk);
+    if (allNonDataDomainsOk && commitDataRev) {
+      if (bootId) {
+        state.serverBootId = bootId;
+        state.syncedDataBootId = bootId;
+      }
       state.pendingFullResync = false;
     }
 
@@ -2385,20 +2569,48 @@
       renderAll(true);
     }
 
-    if ((accountsChanged || dataChanged || needRefresh) && state.booted) {
+    if (willTriggerDataRefresh) {
+      const nextDataMark = dataChanged ? next.data : null;
       if (state.refreshing) {
         // Queue a clean data refresh after the currently active refresh finishes.
         state.pendingDataRefresh = true;
+        if (Number.isFinite(Number(nextDataMark))) {
+          if (bootId && bootId !== state.pendingSyncedBootId) {
+            state.pendingSyncedDataRev = Number(nextDataMark);
+            state.pendingSyncedBootId = bootId;
+          } else {
+            state.pendingSyncedDataRev = Math.max(Number(state.pendingSyncedDataRev ?? -1), Number(nextDataMark));
+          }
+        }
+        if (allNonDataDomainsOk) state.pendingClearFullResync = true;
       } else if (document.visibilityState === 'visible') {
-        void refreshAll(false);
+        void refreshAll(false, {
+          skipSync: true,
+          markSyncedDataRev: nextDataMark,
+          markBootId: bootId || '',
+          clearPendingFullResync: allNonDataDomainsOk,
+        });
       }
     }
+    return {
+      dataChanged,
+      healthDataRev: next.data,
+      bootId: bootId || '',
+      canClearFullResync: allNonDataDomainsOk,
+    };
   }
 
-  async function syncSharedStateFromServer({ reason = 'sync', force = false, skipDataRefresh = false } = {}) {
-    if (!state.booted) return;
+  async function syncSharedStateFromServer({
+    reason = 'sync',
+    force = false,
+    skipDataRefresh = false,
+    suppressRefresh = false,
+    deferDataRev = false,
+  } = {}) {
+    const emptyRes = { reloaded: false, dataChanged: false, healthDataRev: null, bootId: '', canClearFullResync: false };
+    if (!state.booted) return emptyRes;
     const now = Date.now();
-    if (!force && now - state.lastRevSyncAt < 350) return;
+    if (!force && now - state.lastRevSyncAt < 350) return emptyRes;
     if (state.revSyncInflight) return state.revSyncInflight;
     state.lastRevSyncAt = now;
     state.revSyncInflight = getJson('/api/health')
@@ -2406,14 +2618,28 @@
         state.lastHealthCheckAt = Date.now();
         if (h?.assetSig) {
           if (handleServerAssetSig(h.assetSig, { forceAutoReload: reason === 'manual', allowAutoReload: true })) {
-            return;
+            return { ...emptyRes, reloaded: true };
           }
         }
         if (h?.revs) {
-          await reconcileServerRevs(h.revs, { reason, skipDataRefresh, bootId: h.bootId || '' });
+          const rec = await reconcileServerRevs(h.revs, {
+            reason,
+            skipDataRefresh,
+            suppressRefresh,
+            deferDataRev,
+            bootId: h.bootId || '',
+          });
+          return {
+            reloaded: false,
+            dataChanged: Boolean(rec?.dataChanged),
+            healthDataRev: rec?.healthDataRev ?? null,
+            bootId: rec?.bootId || h.bootId || '',
+            canClearFullResync: Boolean(rec?.canClearFullResync),
+          };
         }
+        return emptyRes;
       })
-      .catch(() => {})
+      .catch(() => emptyRes)
       .finally(() => {
         state.revSyncInflight = null;
       });
@@ -2455,8 +2681,22 @@
     if (document.visibilityState === 'visible') {
       evaluateViewportWidth();
       resetRefreshTimer();
-      void syncSharedStateFromServer({ reason: 'visible', force: true }).finally(() => {
-        if (document.visibilityState === 'visible') refreshAll(false);
+      // Serialize shared-state sync before a single data refresh; deferDataRev ensures
+      // syncedRevs.data only advances once the subsequent refreshAll core fetches succeed.
+      void syncSharedStateFromServer({
+        reason: 'visible',
+        force: true,
+        suppressRefresh: true,
+        deferDataRev: true,
+      }).then((res) => {
+        if (!res?.reloaded && document.visibilityState === 'visible') {
+          void refreshAll(false, {
+            skipSync: true,
+            markSyncedDataRev: res?.dataChanged ? res.healthDataRev : null,
+            markBootId: res?.bootId || '',
+            clearPendingFullResync: Boolean(res?.canClearFullResync),
+          });
+        }
       });
     } else {
       resetRefreshTimer();
