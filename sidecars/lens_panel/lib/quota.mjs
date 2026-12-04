@@ -979,6 +979,28 @@ function buildCycleDescriptorsWithResets(orderedAnchors, windowType = null, offi
   return descriptors;
 }
 
+function getQuotaTurnSelectCols(cacheDb) {
+  const availTurnCols = new Set(cacheDb.prepare('PRAGMA table_info(turns)').all().map((c) => c.name));
+  const wantedCols = [
+    'canonical_model_id',
+    'raw_model_id',
+    'pool',
+    'created_at_ms',
+    'completed_at_ms',
+    'uncached_in',
+    'cache_read',
+    'cache_create',
+    'thinking_out',
+    'visible_out',
+    'total_out',
+  ].filter((c) => availTurnCols.has(c));
+  return {
+    hasCreatedAt: availTurnCols.has('created_at_ms'),
+    plain: wantedCols.length > 0 ? wantedCols.join(', ') : '*',
+    aliased: wantedCols.length > 0 ? wantedCols.map((c) => `t.${c}`).join(', ') : 't.*',
+  };
+}
+
 function dbHasNullCompletedAtTurns(cacheDb) {
   try {
     return Boolean(cacheDb.prepare('SELECT 1 FROM turns WHERE completed_at_ms IS NULL LIMIT 1').get());
@@ -995,23 +1017,39 @@ function getPoolTurnsInInterval(cacheDb, pool, startExclusiveMs, endInclusiveMs,
   const poolCondSql = pool === 'gemini' ? "pool IN ('gemini', 'argon')" : 'pool = ?';
   const poolCondAliasedSql = pool === 'gemini' ? "t.pool IN ('gemini', 'argon')" : 't.pool = ?';
   const poolParams = pool === 'gemini' ? [] : [pool];
+  const cols = getQuotaTurnSelectCols(cacheDb);
   if (accFilter !== 'all' && hasAccountSchema(cacheDb)) {
-    const { tsExprSql, joinSql, exprSql } = buildTurnAccountSql('t');
-    // When no rows have NULL completed_at_ms (the 99.99% case), t.completed_at_ms is
-    // identical to COALESCE(t.completed_at_ms, t.created_at_ms, 0) and lets SQLite use idx_turns_completed.
-    const rangeCol = dbHasNullCompletedAtTurns(cacheDb) ? tsExprSql : 't.completed_at_ms';
-    return cacheDb
+    const { joinSql, exprSql } = buildTurnAccountSql('t');
+    // Always query non-NULL completed_at_ms via idx_turns_completed; only query the tiny
+    // completed_at_ms IS NULL index partition separately if any NULL rows exist (never SCAN t).
+    const rows = cacheDb
       .prepare(
-        `SELECT t.* FROM turns t
+        `SELECT ${cols.aliased} FROM turns t
          ${joinSql}
-         WHERE ${poolCondAliasedSql} AND ${rangeCol} > ? AND ${rangeCol} <= ? AND (${exprSql}) = ?
-         ORDER BY ${rangeCol} ASC`
+         WHERE ${poolCondAliasedSql} AND t.completed_at_ms > ? AND t.completed_at_ms <= ? AND (${exprSql}) = ?
+         ORDER BY t.completed_at_ms ASC`
       )
       .all(...poolParams, startExclusiveMs, endInclusiveMs, accFilter);
+    if (cols.hasCreatedAt && dbHasNullCompletedAtTurns(cacheDb)) {
+      const nullRows = cacheDb
+        .prepare(
+          `SELECT ${cols.aliased} FROM turns t
+           ${joinSql}
+           WHERE ${poolCondAliasedSql} AND t.completed_at_ms IS NULL
+             AND COALESCE(t.created_at_ms, 0) > ? AND COALESCE(t.created_at_ms, 0) <= ? AND (${exprSql}) = ?
+           ORDER BY COALESCE(t.created_at_ms, 0) ASC`
+        )
+        .all(...poolParams, startExclusiveMs, endInclusiveMs, accFilter);
+      if (nullRows.length > 0) {
+        rows.push(...nullRows);
+        rows.sort((a, b) => Number(a.completed_at_ms ?? a.created_at_ms ?? 0) - Number(b.completed_at_ms ?? b.created_at_ms ?? 0));
+      }
+    }
+    return rows;
   }
   return cacheDb
     .prepare(
-      `SELECT * FROM turns
+      `SELECT ${cols.plain} FROM turns
        WHERE ${poolCondSql} AND completed_at_ms > ? AND completed_at_ms <= ?
        ORDER BY completed_at_ms ASC`
     )
@@ -2585,49 +2623,54 @@ function buildQuotaTurnsIndex(cacheDb, withAccounts, { pools = VALID_POOLS, minT
   }
   const poolPlaceholders = uniqueSqlPools.map(() => '?').join(', ');
   const minBound = Number.isFinite(Number(minTsMs)) && Number(minTsMs) > 0 ? Math.floor(Number(minTsMs)) : 0;
-  const availTurnCols = new Set(cacheDb.prepare('PRAGMA table_info(turns)').all().map((c) => c.name));
-  const wantedCols = [
-    'canonical_model_id',
-    'raw_model_id',
-    'pool',
-    'created_at_ms',
-    'completed_at_ms',
-    'uncached_in',
-    'cache_read',
-    'cache_create',
-    'thinking_out',
-    'visible_out',
-    'total_out',
-  ].filter((c) => availTurnCols.has(c));
-  const selectColsNoAlias = wantedCols.length > 0 ? wantedCols.join(', ') : '*';
-  const selectColsAliased = wantedCols.length > 0 ? wantedCols.map((c) => `t.${c}`).join(', ') : 't.*';
+  const cols = getQuotaTurnSelectCols(cacheDb);
+  const selectColsNoAlias = cols.plain;
+  const selectColsAliased = cols.aliased;
 
   if (withAccounts) {
-    const { tsExprSql, joinSql, exprSql } = buildTurnAccountSql('t');
-    const hasNullCompletedAt = dbHasNullCompletedAtTurns(cacheDb);
+    const { joinSql, exprSql } = buildTurnAccountSql('t');
+    const hasNullCompletedAt = cols.hasCreatedAt && dbHasNullCompletedAtTurns(cacheDb);
     const whereClauses = [`t.pool IN (${poolPlaceholders})`];
     const params = [...uniqueSqlPools];
     if (minBound > 0) {
-      if (hasNullCompletedAt) {
-        whereClauses.push(`((${tsExprSql}) >= ? OR t.completed_at_ms >= ?)`);
-        params.push(minBound, minBound);
-      } else {
-        // Every row has non-null completed_at_ms -> direct index range scan on idx_turns_completed.
-        whereClauses.push('t.completed_at_ms >= ?');
-        params.push(minBound);
-      }
+      // Always use idx_turns_completed for normal non-NULL rows; query the tiny NULL partition separately.
+      whereClauses.push('t.completed_at_ms >= ?');
+      params.push(minBound);
+    } else {
+      whereClauses.push('t.completed_at_ms IS NOT NULL');
     }
-    const orderExpr = hasNullCompletedAt ? '_qts' : 't.completed_at_ms';
     const rows = cacheDb
       .prepare(
         `SELECT ${selectColsAliased},
-                (${hasNullCompletedAt ? tsExprSql : 't.completed_at_ms'}) AS _qts, (${exprSql}) AS _qacc
+                t.completed_at_ms AS _qts, (${exprSql}) AS _qacc
          FROM turns t
          ${joinSql}
          WHERE ${whereClauses.join(' AND ')}
-         ORDER BY ${orderExpr} ASC`
+         ORDER BY t.completed_at_ms ASC`
       )
       .all(...params);
+    if (hasNullCompletedAt) {
+      const nullWhere = [`t.pool IN (${poolPlaceholders})`, 't.completed_at_ms IS NULL'];
+      const nullParams = [...uniqueSqlPools];
+      if (minBound > 0) {
+        nullWhere.push('COALESCE(t.created_at_ms, 0) >= ?');
+        nullParams.push(minBound);
+      }
+      const nullRows = cacheDb
+        .prepare(
+          `SELECT ${selectColsAliased},
+                  COALESCE(t.created_at_ms, 0) AS _qts, (${exprSql}) AS _qacc
+           FROM turns t
+           ${joinSql}
+           WHERE ${nullWhere.join(' AND ')}
+           ORDER BY COALESCE(t.created_at_ms, 0) ASC`
+        )
+        .all(...nullParams);
+      if (nullRows.length > 0) {
+        rows.push(...nullRows);
+        rows.sort((a, b) => Number(a._qts || 0) - Number(b._qts || 0));
+      }
+    }
     for (const r of rows) {
       const ts = Number(r._qts || 0);
       const normPool = r.pool === 'argon' ? 'gemini' : r.pool;
@@ -2748,11 +2791,14 @@ export function getQuotaStatus(
   const globalResets = listQuotaGlobalResets(cacheDb);
   const pools = filterPool ? [filterPool] : VALID_POOLS;
   const windows = filterWin ? [filterWin] : VALID_WINDOWS;
+  // When requesting window=5h, compute 7d alongside 5h so cross-window L1 fusion & ratio
+  // coupling stay invariant to the output filter; filter the returned payload at the end.
+  const computeWindows = filterWin === '5h' ? VALID_WINDOWS : windows;
   // Determine anchor presence & earliest needed timestamp BEFORE scanning turns so
   // large historical DBs with no anchors (or only recent anchors) skip unnecessary full-table loads.
   const anchorScopeClauses = [`pool IN (${pools.map(() => '?').join(', ')})`];
   const anchorScopeParams = [...pools];
-  if (filterWin) {
+  if (filterWin && filterWin !== '5h') {
     anchorScopeClauses.push('window_type = ?');
     anchorScopeParams.push(filterWin);
   }
@@ -2766,10 +2812,9 @@ export function getQuotaStatus(
     )
     .get(...anchorScopeParams);
   const anchorCount = Number(anchorSpan?.cnt || 0);
-  const multiAccountActive = Boolean(accState?.multiAccountActive);
-  // Sparse single-account anchors (e.g. 1-5 recent anchors) are much faster via direct
-  // idx_turns_completed range seeks per interval; multi-cycle or multi-account views amortize via batch index.
-  const useBatchIndex = multiAccountActive ? anchorCount > 0 : anchorCount >= 6;
+  // Sparse anchors (both single- and multi-account with < 8 anchors) are much faster via
+  // direct per-interval idx_turns_completed range seeks than materializing all turns in JS.
+  const useBatchIndex = anchorCount >= 8;
   const lookbackWindowMs = Number(anchorSpan?.has_7d || 0) > 0 ? 8 * 86_400_000 : 8 * 3600_000;
   const turnsIndex = useBatchIndex
     ? buildQuotaTurnsIndex(cacheDb, withAccounts, {
@@ -2807,7 +2852,7 @@ export function getQuotaStatus(
       clauses.push(`pool IN (${VALID_POOLS.map(() => '?').join(', ')})`);
       params.push(...VALID_POOLS);
     }
-    if (filterWin) {
+    if (filterWin && filterWin !== '5h') {
       clauses.push('window_type = ?');
       params.push(filterWin);
     }
@@ -2845,7 +2890,7 @@ export function getQuotaStatus(
         quota5hRatioByPool?.[p] ??
         null;
       const byWin = new Map();
-      for (const w of windows) {
+      for (const w of computeWindows) {
         const list = grouped.get(`${p}|${w}`) || [];
         const summary = computeSummaryForPair(cacheDb, pricingState, p, w, list, nowMs, {
           preferredAnchor,
@@ -3005,11 +3050,13 @@ export function getQuotaStatus(
             ? (est7dUsd * Number(rem7dPct)) / 100
             : null;
       const rem5hUsd =
-        sum5h.estimation?.impliedRemainingUsd != null
-          ? Number(sum5h.estimation.impliedRemainingUsd)
-          : derived5hPoolUsd != null
-            ? (derived5hPoolUsd * Number(rem5hPct)) / 100
-            : null;
+        source === 'manual' && derived5hPoolUsd != null
+          ? (derived5hPoolUsd * Number(rem5hPct)) / 100
+          : sum5h.estimation?.impliedRemainingUsd != null
+            ? Number(sum5h.estimation.impliedRemainingUsd)
+            : derived5hPoolUsd != null
+              ? (derived5hPoolUsd * Number(rem5hPct)) / 100
+              : null;
       if (rem7dUsd != null && rem5hUsd != null && Number.isFinite(rem7dUsd) && Number.isFinite(rem5hUsd)) {
         if (rem5hUsd < rem7dUsd * 0.85) limitingWindow = '5h';
         else if (rem7dUsd < rem5hUsd * 0.85) limitingWindow = '7d';
@@ -3036,9 +3083,18 @@ export function getQuotaStatus(
       derived5hPoolUsd,
       used7dWeights: false,
       limitingWindow,
+      limitingBasis: source === 'manual' && derived5hPoolUsd != null ? 'manual_ratio' : 'fused_usd',
     };
     sum7d.coupling = coupling;
     sum5h.coupling = coupling;
+  }
+
+  function filterResultByRequestedWindow(res) {
+    if (!filterWin) return res;
+    return {
+      anchors: (res.anchors || []).filter((a) => a.windowType === filterWin),
+      summaries: (res.summaries || []).filter((s) => s.windowType === filterWin),
+    };
   }
 
   function applyHierarchicalToAccountResult(targetAccObj, targetRes, peerList = []) {
@@ -3055,12 +3111,13 @@ export function getQuotaStatus(
     const singleId = accFilter !== 'all' ? accFilter : DEFAULT_ACCOUNT_ID;
     const res = computeSingleAccount(singleId, { filterTurnsByAccount: false });
     applyHierarchicalToAccountResult(findAccountMeta(singleId), res, []);
+    const filtered = filterResultByRequestedWindow(res);
     return {
       accountId: singleId,
       primaryAccountId: singleId,
       multiAccountActive: false,
-      anchors: res.anchors,
-      summaries: res.summaries,
+      anchors: filtered.anchors,
+      summaries: filtered.summaries,
       globalResets,
       byAccount: null,
       estimationSettings: resolvedEstimationSettings,
@@ -3088,12 +3145,13 @@ export function getQuotaStatus(
       }
       applyHierarchicalToAccountResult(targetAcc, res, peerList);
     }
+    const filtered = filterResultByRequestedWindow(res);
     return {
       accountId: accFilter,
       primaryAccountId: accFilter,
       multiAccountActive: true,
-      anchors: res.anchors,
-      summaries: res.summaries,
+      anchors: filtered.anchors,
+      summaries: filtered.summaries,
       globalResets,
       byAccount: null,
       estimationSettings: resolvedEstimationSettings,
@@ -3130,11 +3188,14 @@ export function getQuotaStatus(
     }
   }
 
-  const byAccount = rawByAccount.map((entry) => ({
-    account: entry.account,
-    anchors: entry.res.anchors,
-    summaries: entry.res.summaries,
-  }));
+  const byAccount = rawByAccount.map((entry) => {
+    const filtered = filterResultByRequestedWindow(entry.res);
+    return {
+      account: entry.account,
+      anchors: filtered.anchors,
+      summaries: filtered.summaries,
+    };
+  });
 
   const primaryId =
     accState.activeBySource?.cli || accState.activeBySource?.desktop || DEFAULT_ACCOUNT_ID;

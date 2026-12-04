@@ -1555,3 +1555,149 @@ test('performance regressions: non-blocking ui_state lock, single-flight CLI pro
   assert.equal(countsB.get('/api/mini-summary'), undefined, 'subsequent heartbeat after bootId restart must NOT re-trigger full sync');
   assert.equal(countsB.get('/api/quota/anchors'), undefined, 'subsequent heartbeat after bootId restart must NOT re-fetch quota');
 });
+
+test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite revs, same-count override cache, manual ratio bottleneck, window=5h invariance, no-fallback auth/empty, NULL index split', async () => {
+  // 1. Cached PTY from A must never write anchors onto active timeline B; fresh B probe writes cleanly
+  const tmpPty = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot-pty-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmpPty, mode: 'sidecar', readOnly: false });
+    const now = Date.now();
+    const { updateAccount, createAccount } = await import('../sidecars/lens_panel/lib/accounts.mjs');
+    updateAccount(rt.cacheDb, { id: 'default', name: 'A', externalEmail: 'a@example.com', tier: 'pro' }, now - 600_000);
+    const accB = createAccount(rt.cacheDb, { name: 'B', externalEmail: 'b@example.com', tier: 'pro' }, now - 500_000).account;
+    addAccountSwitch(rt.cacheDb, { accountId: accB.id, source: 'cli', effectiveFromMs: now - 360_000 });
+    fs.writeFileSync(
+      path.join(tmpPty, 'statusline_probe_cache.json'),
+      JSON.stringify({
+        email: 'a@example.com',
+        plan_tier: 'Pro',
+        quota: [{ pool: 'gemini', windowType: '7d', remainingPct: 43.21, resetAt: now + 86_400_000 }],
+        capturedAt: now - 30_000,
+      }),
+      'utf8'
+    );
+    const aq = createAutoQuotaManager({
+      dataDir: tmpPty,
+      readOnly: false,
+      platform: 'linux',
+      ptyRunnerFn: async () => ({
+        ok: true,
+        stdout: JSON.stringify({
+          conversation_id: '',
+          email: 'b@example.com',
+          plan_tier: 'Google AI Pro',
+          quota: { 'gemini-weekly': { remaining_fraction: 0.885, reset_in_seconds: 86400 } },
+        }),
+      }),
+      execFileFn: async () => { throw new Error('should_not_exec'); },
+      fileExistsFn: () => true,
+    });
+    const autoCfg = { enabled: true, provider: 'agy_cli_statusline_probe', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' };
+    const pricing = { defaults: { version: 'v1', models: {} }, overrides: {}, remote: { models: {} } };
+    const rCached = await aq.syncNow(rt.cacheDb, pricing, autoCfg, { trigger: 'auto' });
+    assert.equal(rCached.code, 'pending_switch', 'cached PTY from A on active B must pause instead of writing to B');
+    const anchorsAfterCached = rt.cacheDb.prepare('SELECT * FROM quota_anchors').all();
+    assert.equal(anchorsAfterCached.length, 0, 'zero anchors may be written from cached A snapshot');
+
+    // Positive control: manual fresh PTY for B writes cleanly onto B
+    const rFresh = await aq.syncNow(rt.cacheDb, pricing, autoCfg, { trigger: 'manual' });
+    assert.equal(rFresh.code, 'synced');
+    const anchorsAfterFresh = rt.cacheDb.prepare('SELECT account_id, remaining_pct FROM quota_anchors').all();
+    assert.equal(anchorsAfterFresh.length, 1);
+    assert.equal(anchorsAfterFresh[0].account_id, accB.id);
+    assert.equal(anchorsAfterFresh[0].remaining_pct, 88.5);
+    rt.close();
+  } finally {
+    fs.rmSync(tmpPty, { recursive: true, force: true });
+  }
+
+  // 2. Cross-runtime SQLite account creation bumps peer /api/health accounts & data revs + same-count pricing override invalidates cache
+  const tmpCross = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot-cross-'));
+  try {
+    const rtA = createLensRuntime({ dataDir: tmpCross, mode: 'sidecar', readOnly: false });
+    const rtB = createLensRuntime({ dataDir: tmpCross, mode: 'sidecar', readOnly: false });
+    const rA = new Map();
+    const rB = new Map();
+    rtA.registerRoutes((m, p, h) => rA.set(`${m} ${p}`, h));
+    rtB.registerRoutes((m, p, h) => rB.set(`${m} ${p}`, h));
+
+    const hBefore = (await rA.get('GET /api/health')({})).revs;
+    await rB.get('POST /api/accounts')({ name: 'Second' });
+    const hAfter = (await rA.get('GET /api/health')({})).revs;
+    assert.ok(hAfter.accounts > hBefore.accounts, 'peer /api/health must bump accounts rev on external DB write');
+    assert.ok(hAfter.data > hBefore.data, 'peer /api/health must bump data rev on external DB write');
+
+    // Same-count pricing override ($2 -> $8) must invalidate cached /api/analytics in peer runtime
+    const now = Date.now();
+    rtA.cacheDb.prepare(
+      `INSERT INTO turns (conversation_id, source, step_idx, canonical_model_id, raw_model_id, pool, created_at_ms, completed_at_ms, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out)
+       VALUES ('c-ov', 'cli', 1, 'gemini-4-neon', 'gemini-4-neon', 'gemini', ?, ?, 1000000, 0, 0, 0, 0, 0)`
+    ).run(now - 5000, now - 4000);
+    await rB.get('POST /api/pricing/overrides')({ canonicalId: 'gemini-4-neon', override: { input_per_1m: 2, output_per_1m: 0 } });
+    const q = { range: 'custom', from: String(now - 60_000), to: String(now), sources: 'cli', modules: 'model-cost' };
+    assert.equal((await rA.get('GET /api/analytics')(q)).modelCost.totalCostUsd, 2);
+    await rB.get('POST /api/pricing/overrides')({ canonicalId: 'gemini-4-neon', override: { input_per_1m: 8, output_per_1m: 0 } });
+    assert.equal((await rA.get('GET /api/analytics')(q)).modelCost.totalCostUsd, 8, 'same-key-count override edit must bust readCache');
+    rtA.close();
+    rtB.close();
+  } finally {
+    fs.rmSync(tmpCross, { recursive: true, force: true });
+  }
+
+  // 3. Official usage --json empty output and auth error with Usage: footer must NOT fall back to legacy -p /usage
+  const { fetchAgyUsageRaw } = await import('../sidecars/lens_panel/lib/auto_quota.mjs');
+  for (const [label, fn, expectedCode] of [
+    ['empty', async () => ({ stdout: '', stderr: '' }), 'empty_output'],
+    ['auth', async () => { throw Object.assign(new Error('not logged in'), { stdout: '', stderr: 'Usage: agy' }); }, 'not_authenticated'],
+  ]) {
+    const calls = [];
+    const res = await fetchAgyUsageRaw({
+      cliPath: '/fake/agy',
+      platform: 'linux',
+      fileExistsFn: () => true,
+      execFileFn: async (_c, args) => {
+        calls.push(args);
+        return fn();
+      },
+    });
+    assert.equal(calls.length, 1, `${label} failure must never silently invoke legacy -p /usage`);
+    assert.equal(res.code, expectedCode);
+  }
+
+  // 4. Manual 5h/7d ratio aligns limitingWindow & window=5h preserves cross-window estimation; NULL row keeps index query plan
+  const tmpQ = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot-quota-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmpQ, mode: 'sidecar', readOnly: false });
+    const r = new Map();
+    rt.registerRoutes((m, p, h) => r.set(`${m} ${p}`, h));
+    const { updateAccount } = await import('../sidecars/lens_panel/lib/accounts.mjs');
+    const { addQuotaAnchor } = await import('../sidecars/lens_panel/lib/quota.mjs');
+    const now = Date.now();
+    updateAccount(rt.cacheDb, { id: 'default', tier: 'pro' }, now - 1e8);
+    addQuotaAnchor(rt.cacheDb, { accountId: 'default', pool: 'gemini', windowType: '7d', remainingPct: 10, capturedAt: now - 10_000, resetAt: now + 5 * 86_400_000 }, now);
+    addQuotaAnchor(rt.cacheDb, { accountId: 'default', pool: 'gemini', windowType: '5h', remainingPct: 100, capturedAt: now - 10_000, resetAt: now + 5 * 3600_000 }, now);
+    await r.get('POST /api/config')({ quota5hRatioByPool: { gemini: 0.05 } });
+    const bothRes = await r.get('GET /api/quota/anchors')({ account: 'default' });
+    const s5Both = bothRes.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5Both.coupling.derived5hPoolUsd, 5);
+    assert.equal(s5Both.coupling.limitingWindow, '5h', 'manual ratio 0.05 ($5 vs $10) must mark 5h as limitingWindow');
+    const only5Res = await r.get('GET /api/quota/anchors')({ account: 'default', window: '5h' });
+    assert.equal(only5Res.summaries.every((s) => s.windowType === '5h'), true);
+    const s5Only = only5Res.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5Only.coupling.limitingWindow, '5h', 'window=5h filter must preserve 7d cross-window coupling');
+    assert.equal(s5Only.estimation.estimatedPoolUsd, s5Both.estimation.estimatedPoolUsd);
+
+    // NULL completed_at_ms row must NOT trigger full-table SCAN t
+    rt.cacheDb.prepare(
+      `INSERT INTO turns (conversation_id, source, step_idx, canonical_model_id, raw_model_id, pool, created_at_ms, completed_at_ms, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out)
+       VALUES ('c-null', 'cli', 1, 'gemini-4-neon', 'gemini-4-neon', 'gemini', ?, NULL, 1000, 0, 0, 0, 0, 0)`
+    ).run(now - 30 * 86_400_000);
+    const planRows = rt.cacheDb
+      .prepare("EXPLAIN QUERY PLAN SELECT t.completed_at_ms FROM turns t WHERE t.pool IN ('gemini','argon') AND t.completed_at_ms > ? AND t.completed_at_ms <= ? ORDER BY t.completed_at_ms ASC")
+      .all(now - 3600_000, now);
+    assert.ok(planRows.some((p) => String(p.detail || '').includes('idx_turns_completed')), 'non-NULL turn query must always use idx_turns_completed');
+    rt.close();
+  } finally {
+    fs.rmSync(tmpQ, { recursive: true, force: true });
+  }
+});

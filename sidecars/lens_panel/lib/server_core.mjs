@@ -570,8 +570,38 @@ export function createLensRuntime({
     }
   }
 
+  function getDbDataVersion() {
+    try {
+      return Number(cacheDb.prepare('PRAGMA data_version').get()?.data_version || 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  function getAccountsTableSig() {
+    try {
+      const a = cacheDb
+        .prepare(
+          `SELECT COUNT(*) AS c,
+                  COALESCE(GROUP_CONCAT(id || ':' || name || ':' || color || ':' || tier || ':' || COALESCE(external_email, '') || ':' || COALESCE(archived_at, 0), '|'), '') AS fp
+           FROM accounts`
+        )
+        .get();
+      const sw = cacheDb
+        .prepare('SELECT COUNT(*) AS c, COALESCE(MAX(id), 0) AS m, COALESCE(MAX(effective_from_ms), 0) AS mt FROM account_switches')
+        .get();
+      return `${a?.c || 0}:${a?.fp || ''}|${sw?.c || 0}:${sw?.m || 0}:${sw?.mt || 0}`;
+    } catch {
+      return '';
+    }
+  }
+
+  const pricingOverridesFile = join(resolvedDataDir, 'pricing_overrides.json');
   let lastSeenSettingsSig = statFileSig(settingsFile);
   let lastSeenUiStateSig = getUiStateDiskSig(resolvedDataDir);
+  let lastSeenPricingOverridesSig = statFileSig(pricingOverridesFile);
+  let lastSeenDbDataVersion = getDbDataVersion();
+  let lastSeenAccountsSig = getAccountsTableSig();
 
   function syncExternalDiskRevs() {
     const curSettingsSig = statFileSig(settingsFile);
@@ -584,6 +614,24 @@ export function createLensRuntime({
     if (curUiSig !== lastSeenUiStateSig) {
       lastSeenUiStateSig = curUiSig;
       stateRevs.uiState += 1;
+    }
+    const curOverridesSig = statFileSig(pricingOverridesFile);
+    if (curOverridesSig !== lastSeenPricingOverridesSig) {
+      lastSeenPricingOverridesSig = curOverridesSig;
+      stateRevs.config += 1;
+      stateRevs.data += 1;
+      invalidateReadCache();
+    }
+    const curDbVer = getDbDataVersion();
+    if (curDbVer !== lastSeenDbDataVersion) {
+      lastSeenDbDataVersion = curDbVer;
+      stateRevs.data += 1;
+      invalidateReadCache();
+      const curAccSig = getAccountsTableSig();
+      if (curAccSig !== lastSeenAccountsSig) {
+        lastSeenAccountsSig = curAccSig;
+        stateRevs.accounts += 1;
+      }
     }
   }
 
@@ -1224,7 +1272,7 @@ export function createLensRuntime({
       runIncrementalIndex(cacheDb, { sources });
       const idxRev = getDbIndexRevision(cacheDb);
       const dataRev = stateRevs.data;
-      const cacheKey = `analytics|${idxRev}|${range}|${fromParam || ''}|${toParam || ''}|${sources.join(',')}|${[...modules].sort().join(',')}|${accountId}|${workspace}|${JSON.stringify(config.obsGapBreakpointsSec || [])}|${pricingState?.remote?.fetchedAt || 0}|${Object.keys(pricingState?.overrides || {}).length}`;
+      const cacheKey = `analytics|${idxRev}|${range}|${fromParam || ''}|${toParam || ''}|${sources.join(',')}|${[...modules].sort().join(',')}|${accountId}|${workspace}|${JSON.stringify(config.obsGapBreakpointsSec || [])}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
       const res = getCachedRead(cacheKey, () =>
         getAnalytics(cacheDb, pricingState, {
           range,
@@ -1348,7 +1396,7 @@ export function createLensRuntime({
       const forceSubset = data?.forceSubset || null;
       const forceLevel = data?.forceLevel || null;
       const dataRev = stateRevs.data;
-      const cacheKey = `quota|${idxRev}|${accountId}|${poolParam || ''}|${winParam || ''}|${anchorModelParam || ''}|${calibMode}|${forceSubset || ''}|${forceLevel || ''}|${JSON.stringify(config.quotaAnchorsByPool || {})}|${JSON.stringify(config.quota5hRatioByPool || {})}|${JSON.stringify(config.quotaManualFactors || {})}|${pricingState?.remote?.fetchedAt || 0}|${Object.keys(pricingState?.overrides || {}).length}`;
+      const cacheKey = `quota|${idxRev}|${accountId}|${poolParam || ''}|${winParam || ''}|${anchorModelParam || ''}|${calibMode}|${forceSubset || ''}|${forceLevel || ''}|${JSON.stringify(config.quotaAnchorsByPool || {})}|${JSON.stringify(config.quota5hRatioByPool || {})}|${JSON.stringify(config.quotaManualFactors || {})}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
       const res = getCachedRead(cacheKey, () =>
         getQuotaStatus(cacheDb, pricingState, {
           pool: poolParam,

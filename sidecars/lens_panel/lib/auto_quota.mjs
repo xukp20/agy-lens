@@ -413,7 +413,7 @@ function shouldRetryWithoutAllProxy(env, err, stdout, stderr) {
 
 function isUnsupportedUsageJsonFailure(err, stdout = '', stderr = '') {
   const combined = `${stderr || ''}\n${stdout || ''}\n${err?.stderr || ''}\n${err?.message || ''}`;
-  return /unknown command|unknown flag|unknown shorthand|unrecognized|invalid flag|flag provided but not defined|no such command|Usage:\s*agy|Usage of agy/i.test(
+  return /unknown command|unknown flag|unknown shorthand|unrecognized (?:command|subcommand|flag|option|argument)|invalid flag|flag provided but not defined|no such command|Usage:\s*agy|Usage of agy/i.test(
     combined
   );
 }
@@ -518,16 +518,38 @@ export async function fetchAgyUsageRaw({
         usedCommand: 'usage_json',
       };
     }
-  } else if (!isUnsupportedUsageJsonFailure(primary.err, primary.stdout, primary.stderr)) {
+    // Empty stdout on exit 0 is NOT "unsupported command" — return an explicit error instead
+    // of silently falling back to legacy `-p /usage` (which can invoke a model turn).
+    if (!looksLikeHelp) {
+      return {
+        ok: false,
+        code: 'empty_output',
+        cliPath: resolved,
+        stdout: primary.stdout,
+        stderr: primary.stderr,
+        error: 'agy usage --json returned empty output',
+        usedCommand: 'usage_json',
+      };
+    }
+  } else {
     const classified = classifyCliError(primary.err, primary.stdout, primary.stderr);
-    return {
-      ok: false,
-      code: classified.code,
-      cliPath: resolved,
-      stdout: primary.stdout,
-      stderr: primary.stderr,
-      error: classified.message,
-    };
+    // Auth, timeout, and network failures must never silently fall back to legacy `-p /usage`,
+    // even if CLI error output also prints a `Usage: agy` footer.
+    if (
+      classified.code === 'not_authenticated' ||
+      classified.code === 'timeout' ||
+      classified.code === 'network_error' ||
+      !isUnsupportedUsageJsonFailure(primary.err, primary.stdout, primary.stderr)
+    ) {
+      return {
+        ok: false,
+        code: classified.code,
+        cliPath: resolved,
+        stdout: primary.stdout,
+        stderr: primary.stderr,
+        error: classified.message,
+      };
+    }
   }
 
   // Fallback for older CLI builds that only support `-p "/usage"`.
@@ -1675,12 +1697,70 @@ export function createAutoQuotaManager({
           probePrimaryFresh = !probePrimary.cached;
           probeEmail = probePrimary.email || '';
           probePlanTier = probePrimary.plan_tier || '';
+          if (probePrimary.cached) {
+            // Never write stale cached PTY quota buckets as fresh anchors with a new timestamp,
+            // and never strip cached email while letting its quota slip into a switched account.
+            const cachedEmailNorm = normalizeExternalEmail(probeEmail);
+            const explicitManualAccEarly = trigger === 'manual' ? accountId : '';
+            if (
+              !explicitManualAccEarly &&
+              cfg.accountMode !== 'fixed' &&
+              cachedEmailNorm &&
+              Array.isArray(probePrimary.quota) &&
+              probePrimary.quota.length > 0
+            ) {
+              const cachedDet = evaluateAccountSwitchDetection(cacheDb, pricingState, {
+                dataDir,
+                buckets: probePrimary.quota,
+                email: cachedEmailNorm,
+                planTier: probePlanTier || '',
+                readOnly,
+                nowMs,
+              });
+              if (cachedDet.pauseAnchorWrite) {
+                const pauseCode = cachedDet.action === 'idle_uncertain' ? 'idle_uncertain' : 'pending_switch';
+                return {
+                  ok: true,
+                  code: pauseCode,
+                  status: pauseCode,
+                  pauseAnchorWrite: true,
+                  layer: 'statusline_pty',
+                  accountId: cachedDet.accountId,
+                  matchedBy: cachedDet.step1?.origin || 'detector',
+                  proposal: cachedDet.proposal || null,
+                  detection: cachedDet,
+                  inserted: [],
+                  skipped: [{ reason: pauseCode }],
+                  summary: [],
+                  syncedAt: null,
+                };
+              }
+            }
+            const accSnap = hasAccountSchema(cacheDb) ? listAccountsState(cacheDb, nowMs) : null;
+            const skipAccId =
+              explicitManualAccEarly ||
+              (cfg.accountMode === 'fixed' && cfg.accountId
+                ? cfg.accountId
+                : accSnap?.activeBySource?.cli || DEFAULT_ACCOUNT_ID);
+            return {
+              ok: true,
+              code: 'cached_skipped',
+              status: 'unchanged',
+              layer: 'statusline_pty',
+              accountId: skipAccId,
+              matchedBy: 'cached_pty',
+              inserted: [],
+              skipped: [{ reason: 'cached_pty_snapshot' }],
+              summary: [],
+              syncedAt: null,
+            };
+          }
           if (Array.isArray(probePrimary.quota) && probePrimary.quota.length > 0) {
             raw = { ok: true, cliPath: cfg.cliPath || state.detectedCliPath || '' };
             parsed = {
               ok: true,
               layer: 'statusline_pty',
-              email: probePrimaryFresh ? probeEmail : '',
+              email: probeEmail,
               buckets: probePrimary.quota,
             };
           }
