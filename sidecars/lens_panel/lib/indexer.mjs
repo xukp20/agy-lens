@@ -839,6 +839,16 @@ export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'], for
   if (changedDbs > 0) {
     meta.revision += 1;
   }
+  if (!isMemoryDb && !meta.markedInitialIndexReady && Array.isArray(sources) && sources.length > 0) {
+    try {
+      if (Number(cacheDb.prepare('PRAGMA user_version').get()?.user_version || 0) < 1) {
+        cacheDb.exec('PRAGMA user_version = 1;');
+      }
+      meta.markedInitialIndexReady = true;
+    } catch {
+      // ignore transient busy/readonly errors; will retry on next scan
+    }
+  }
   meta.lastScanByKey.set(sourcesKey, { at: Date.now(), scannedDbs: dbList.length });
 
   return {

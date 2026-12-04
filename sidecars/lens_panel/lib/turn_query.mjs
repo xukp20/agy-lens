@@ -335,10 +335,36 @@ export function resolveTurnAccountInMemory(turn, accCtx) {
  * Load canonical `(source, conversation_id) -> { conversation_id, source, title, workspace }` map
  * matching `CANONICAL_INDEXED_FILES_SQL` (`ORDER BY last_activity_ms DESC, indexed_at DESC, db_path DESC`).
  */
-export function loadCanonicalIndexedFilesMap(db) {
+export function loadCanonicalIndexedFilesMap(db, conversationIds = null) {
   const map = new Map();
   if (!db) return map;
   try {
+    if (Array.isArray(conversationIds)) {
+      const uniqueIds = [...new Set(conversationIds.filter((id) => typeof id === 'string' && id.length > 0))];
+      if (uniqueIds.length === 0) return map;
+      for (let i = 0; i < uniqueIds.length; i += 200) {
+        const chunk = uniqueIds.slice(i, i + 200);
+        const ph = chunk.map(() => '?').join(', ');
+        // Sort ASC so later rows overwrite earlier ones, leaving the exact DESC winner per (source, conversation_id).
+        const rows = getCachedStmt(
+          db,
+          `SELECT conversation_id, source, title, workspace
+           FROM indexed_files
+           WHERE conversation_id IN (${ph})
+           ORDER BY COALESCE(last_activity_ms, 0) ASC, COALESCE(indexed_at, 0) ASC, db_path ASC`
+        ).all(...chunk);
+        for (const r of rows) {
+          const key = `${r.source || ''}:${r.conversation_id || ''}`;
+          map.set(key, {
+            conversation_id: r.conversation_id || '',
+            source: r.source || '',
+            title: r.title || '',
+            workspace: r.workspace || '',
+          });
+        }
+      }
+      return map;
+    }
     // Sort ASC so later rows overwrite earlier ones, leaving the exact DESC winner per (source, conversation_id).
     const rows = getCachedStmt(
       db,

@@ -510,7 +510,8 @@ export function queryRequestsPage(
 
     const enrichRows = (rows) => {
       if (!rows || rows.length === 0) return rows;
-      const canonicalFilesMap = loadCanonicalIndexedFilesMap(cacheDb);
+      const convIds = [...new Set(rows.map((r) => r.conversation_id).filter(Boolean))];
+      const canonicalFilesMap = loadCanonicalIndexedFilesMap(cacheDb, convIds);
       for (const r of rows) {
         const f = canonicalFilesMap.get(`${r.source || ''}:${r.conversation_id || ''}`);
         r.workspace = f?.workspace || '';

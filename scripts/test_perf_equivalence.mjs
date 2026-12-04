@@ -20,6 +20,7 @@ import {
   localDateKey,
   openTelemetryCacheDb,
   rebuildIndex,
+  runIncrementalIndex,
 } from '../sidecars/lens_panel/lib/indexer.mjs';
 import {
   buildRangeTurnCostSql,
@@ -37,6 +38,7 @@ import { startStandaloneServer } from '../sidecars/lens_panel/standalone.mjs';
 import {
   findFirstTurnTimestampAfter,
   loadAccountQueryContext,
+  loadCanonicalIndexedFilesMap,
   queryAggregatedSpend,
   queryRawTurnsInRange,
   resolveTurnAccountInMemory,
@@ -1342,5 +1344,132 @@ test('Sol review regressions: Top-K tie-breaker total order, read-only getSessio
     process.env.HOME = prevHome;
     rmSync(partialDir, { recursive: true, force: true });
     rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('Dot round-2 regressions: no 1->0 flicker before writer initial index, empty DB hot-attach via user_version, and page-scoped indexed_files lookup', async () => {
+  const now = Date.now();
+  const prevHome = process.env.HOME;
+
+  // 1. Fresh writer with created tables (not yet indexed) must NOT cause running --read-only panel
+  // to drop from 1 in-memory turn to 0; once writer finishes runIncrementalIndex, it attaches cleanly at 1.
+  const fakeHome = mkdtempSync(join(tmpdir(), 'agy-lens-dot2-home-'));
+  const roDir = mkdtempSync(join(tmpdir(), 'agy-lens-dot2-ro-'));
+  try {
+    const convDir = join(fakeHome, '.gemini', 'antigravity-cli', 'conversations');
+    mkdirSync(convDir, { recursive: true });
+    const convUuid = '22222222-3333-4444-5555-666666666666';
+    const srcDb = new DatabaseSync(join(convDir, `${convUuid}.db`));
+    srcDb.exec(`
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+    `);
+    const usageBlob = [
+      ...encodePbVarint(1, 1020),
+      ...encodePbVarint(2, 1200),
+      ...encodePbVarint(3, 400),
+      ...encodePbVarint(5, 800),
+      ...encodePbVarint(9, 100),
+      ...encodePbVarint(10, 300),
+    ];
+    const stepMeta = Buffer.from([
+      ...encodePbBytes(1, encodePbTimestamp(now - 60_000)),
+      ...encodePbBytes(6, encodePbTimestamp(now - 59_000)),
+      ...encodePbBytes(7, encodePbTimestamp(now - 55_000)),
+      ...encodePbBytes(9, usageBlob),
+      ...encodePbVarint(11, 1020),
+    ]);
+    srcDb.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (0, 15, 3, ?)').run(stepMeta);
+    srcDb.close();
+
+    process.env.HOME = fakeHome;
+    const srv = await startStandaloneServer({ host: '127.0.0.1', port: 0, readOnly: true, dataDir: roDir });
+    try {
+      const aMem = await fetch(`http://127.0.0.1:${srv.port}/api/analytics?range=7d`).then((r) => r.json());
+      const turnsMem = (aMem.modelCost?.models || []).reduce((s, m) => s + Number(m.turns || 0), 0);
+      assert.equal(turnsMem, 1, 'initial in-memory read-only view must report 1 turn');
+
+      // Writer creates full 5-table schema on disk, BEFORE running initial index
+      const { db: writerDb } = openTelemetryCacheDb(roDir, { readOnly: false });
+      try {
+        const hBeforeIdx = await fetch(`http://127.0.0.1:${srv.port}/api/health`).then((r) => r.json());
+        assert.equal(hBeforeIdx.cacheSource, 'memory', 'must stay on memory until writer completes initial index');
+        const aBeforeIdx = await fetch(`http://127.0.0.1:${srv.port}/api/analytics?range=7d`).then((r) => r.json());
+        const turnsBeforeIdx = (aBeforeIdx.modelCost?.models || []).reduce((s, m) => s + Number(m.turns || 0), 0);
+        assert.equal(turnsBeforeIdx, 1, 'must NOT flicker from 1 turn down to 0 before writer completes initial index');
+
+        // Writer completes initial index pass -> stamps PRAGMA user_version = 1 + writes 1 turn
+        runIncrementalIndex(writerDb, { sources: ['cli', 'desktop'], force: true });
+      } finally {
+        writerDb.close();
+      }
+
+      const hAfterIdx = await fetch(`http://127.0.0.1:${srv.port}/api/health`).then((r) => r.json());
+      assert.equal(hAfterIdx.cacheSource, 'disk', 'must hot-attach to disk once writer commits initial index');
+      const aAfterIdx = await fetch(`http://127.0.0.1:${srv.port}/api/analytics?range=7d`).then((r) => r.json());
+      const turnsAfterIdx = (aAfterIdx.modelCost?.models || []).reduce((s, m) => s + Number(m.turns || 0), 0);
+      assert.equal(turnsAfterIdx, 1, 'must seamlessly stay at 1 turn after attaching disk cache');
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    process.env.HOME = prevHome;
+    rmSync(fakeHome, { recursive: true, force: true });
+    rmSync(roDir, { recursive: true, force: true });
+  }
+
+  // 2. Truly empty machine (0 sessions anywhere): writer completes empty initial index ->
+  // sets PRAGMA user_version = 1 -> running --read-only server still hot-attaches cleanly!
+  const emptyHome = mkdtempSync(join(tmpdir(), 'agy-lens-dot2-empty-home-'));
+  const emptyRoDir = mkdtempSync(join(tmpdir(), 'agy-lens-dot2-empty-ro-'));
+  try {
+    process.env.HOME = emptyHome;
+    const srv = await startStandaloneServer({ host: '127.0.0.1', port: 0, readOnly: true, dataDir: emptyRoDir });
+    try {
+      const { db: writerDb } = openTelemetryCacheDb(emptyRoDir, { readOnly: false });
+      try {
+        const h0 = await fetch(`http://127.0.0.1:${srv.port}/api/health`).then((r) => r.json());
+        assert.equal(h0.cacheSource, 'memory');
+        runIncrementalIndex(writerDb, { sources: ['cli', 'desktop'], force: true });
+      } finally {
+        writerDb.close();
+      }
+      const h1 = await fetch(`http://127.0.0.1:${srv.port}/api/health`).then((r) => r.json());
+      assert.equal(h1.cacheSource, 'disk', 'truly empty DB must hot-attach once initial index marker is committed');
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    process.env.HOME = prevHome;
+    rmSync(emptyHome, { recursive: true, force: true });
+    rmSync(emptyRoDir, { recursive: true, force: true });
+  }
+
+  // 3. Page-scoped indexed_files lookup returns ONLY requested conversation_ids with canonical dedup
+  const metaDir = mkdtempSync(join(tmpdir(), 'agy-lens-dot2-meta-'));
+  try {
+    const { db } = openTelemetryCacheDb(metaDir);
+    const insF = db.prepare(`
+      INSERT INTO indexed_files (
+        db_path, conversation_id, source, db_mtime_ms, db_size, wal_mtime_ms, wal_size,
+        title, workspace, last_activity_ms, indexed_at
+      ) VALUES (?, ?, 'cli', 1, 1, 0, 0, ?, ?, ?, ?)
+    `);
+    for (let i = 0; i < 40; i++) {
+      insF.run(`/tmp/c_${i}.db`, `conv_${i}`, `Title ${i}`, `/ws/${i}`, 1000 + i, 1000 + i);
+    }
+    // Duplicate db_path for conv_7 with newer activity must win canonically
+    insF.run('/tmp/c_7_newer.db', 'conv_7', 'Newer Title 7', '/ws/7_new', 9999, 9999);
+
+    const scoped = loadCanonicalIndexedFilesMap(db, ['conv_7', 'conv_12']);
+    assert.equal(scoped.size, 2, 'scoped lookup must return ONLY the 2 requested conversations');
+    assert.equal(scoped.get('cli:conv_7')?.title, 'Newer Title 7');
+    assert.equal(scoped.get('cli:conv_7')?.workspace, '/ws/7_new');
+    assert.equal(scoped.get('cli:conv_12')?.title, 'Title 12');
+    assert.equal(scoped.has('cli:conv_0'), false);
+    db.close();
+  } finally {
+    rmSync(metaDir, { recursive: true, force: true });
   }
 });

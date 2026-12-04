@@ -625,7 +625,11 @@ export function createLensRuntime({
         }
         return false;
       }
-      // Wait until the writer has finished creating all 5 core schema tables before switching over.
+      // Wait until the writer has finished creating all 5 core schema tables AND either
+      // completed its initial index pass (`PRAGMA user_version >= 1`, covering truly empty DBs)
+      // or populated at least one core table (pre-v1.15.2 writers / direct seeders).
+      // This prevents a running --read-only panel from transiently dropping from N in-memory turns
+      // to 0 while a fresh writer has created empty tables but not yet finished its first scan.
       const coreCount = Number(
         reopened.db
           .prepare(
@@ -636,6 +640,29 @@ export function createLensRuntime({
           .get()?.c || 0
       );
       if (coreCount < 5) {
+        try {
+          reopened.db.close();
+        } catch {
+          // ignore
+        }
+        return false;
+      }
+      const diskUserVer = Number(reopened.db.prepare('PRAGMA user_version').get()?.user_version || 0);
+      let isDiskReady = diskUserVer >= 1;
+      if (!isDiskReady) {
+        isDiskReady = Boolean(
+          reopened.db
+            .prepare(
+              `SELECT
+                 EXISTS(SELECT 1 FROM turns)
+                 OR EXISTS(SELECT 1 FROM indexed_files)
+                 OR EXISTS(SELECT 1 FROM quota_anchors)
+                 OR EXISTS(SELECT 1 FROM quota_global_resets) AS ready`
+            )
+            .get()?.ready
+        );
+      }
+      if (!isDiskReady) {
         try {
           reopened.db.close();
         } catch {
