@@ -1147,7 +1147,9 @@ const I18N = {
       modalRemainingDelta: '当前/新剩余',
       modalConfirmBtn: '确认切号',
       modalConfirming: '应用中…',
-      modalDismissBtn: '忽略提案'
+      modalDismissBtn: '忽略提案',
+      staleProposalError: '后台已产生新的切号提案，当前草稿已过期，请先重新加载最新提案。',
+      reloadProposalBtn: '加载最新提案'
     },
     quotaEst: {
       sectionTitle: '额度估算与档位先验',
@@ -1239,7 +1241,8 @@ const I18N = {
       },
       customizeTitle: '定制极简监控条',
       autoCollapseLabel: '窄屏自动切换极简',
-      autoCollapsePx: '极简 <',
+      autoCollapsePx: '极简 ≤',
+      currentWidthPrefix: '当前面板宽度',
       autoExpandLabel: '宽屏自动恢复完整',
       autoExpandPx: '恢复 ≥',
       autoRailPx: '纵栏 <',
@@ -2473,7 +2476,9 @@ const I18N = {
       modalRemainingDelta: 'Current/New rem.',
       modalConfirmBtn: 'Confirm & Apply Switch',
       modalConfirming: 'Applying…',
-      modalDismissBtn: 'Dismiss Proposal'
+      modalDismissBtn: 'Dismiss Proposal',
+      staleProposalError: 'A newer switch proposal arrived while this dialog was open. Reload it before confirming.',
+      reloadProposalBtn: 'Load Latest Proposal'
     },
     quotaEst: {
       sectionTitle: 'Quota Estimation & Tier Priors',
@@ -2565,7 +2570,8 @@ const I18N = {
       },
       customizeTitle: 'Customize Mini',
       autoCollapseLabel: 'Auto-collapse Mini',
-      autoCollapsePx: 'Mini <',
+      autoCollapsePx: 'Mini ≤',
+      currentWidthPrefix: 'Current width',
       autoExpandLabel: 'Auto-restore Standard',
       autoExpandPx: 'Restore ≥',
       autoRailPx: 'Rail <',

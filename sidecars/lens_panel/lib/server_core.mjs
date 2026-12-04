@@ -68,6 +68,7 @@ import {
   syncSwitchToDesktop,
   undoAccountSwitch,
   updateAccount,
+  updateAccountSwitch,
 } from './accounts.mjs';
 import {
   DEFAULT_GAP_BREAKPOINTS_SEC,
@@ -99,6 +100,8 @@ import {
 import {
   closeUiState,
   getUiState,
+  getUiStateDiskSig,
+  hasUiStateFile,
   patchUiState,
 } from './ui_state.mjs';
 import { createCompanionWebManager } from './companion_web.mjs';
@@ -107,6 +110,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(__dirname, '..', '..', '..');
 const DEFAULT_WEB_DIR = resolve(__dirname, '..', 'web');
 export const WEB_MODULE_FILES = [
+  'theme_boot.js',
   'i18n.js',
   'format.js',
   'api_client.js',
@@ -531,6 +535,121 @@ export function createLensRuntime({
       ? sourcesOverride.filter((s) => s === 'desktop' || s === 'cli')
       : null;
 
+  const serverBootId = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const stateRevs = {
+    config: 0,
+    uiState: 0,
+    accounts: 0,
+    data: 0,
+  };
+  let mutationRev = 0;
+  const readCache = new Map();
+  const READ_CACHE_TTL_MS = 5000;
+  const READ_CACHE_MAX_ENTRIES = 16;
+
+  function bumpStateRev(domain = 'data') {
+    if (domain === 'config') {
+      stateRevs.config += 1;
+    } else if (domain === 'uiState') {
+      stateRevs.uiState += 1;
+    } else if (domain === 'accounts') {
+      stateRevs.accounts += 1;
+      stateRevs.data += 1;
+    } else if (domain === 'data') {
+      stateRevs.data += 1;
+    }
+  }
+
+  function statFileSig(filePath) {
+    try {
+      const st = statSync(filePath, { bigint: true });
+      return `${st.mtimeNs}:${st.size}:${st.ino}`;
+    } catch {
+      return '';
+    }
+  }
+
+  let lastSeenSettingsSig = statFileSig(settingsFile);
+  let lastSeenUiStateSig = getUiStateDiskSig(resolvedDataDir);
+
+  function syncExternalDiskRevs() {
+    const curSettingsSig = statFileSig(settingsFile);
+    if (curSettingsSig !== lastSeenSettingsSig) {
+      lastSeenSettingsSig = curSettingsSig;
+      stateRevs.config += 1;
+      invalidateReadCache();
+    }
+    const curUiSig = getUiStateDiskSig(resolvedDataDir);
+    if (curUiSig !== lastSeenUiStateSig) {
+      lastSeenUiStateSig = curUiSig;
+      stateRevs.uiState += 1;
+    }
+  }
+
+  function getStateRevs() {
+    syncExternalDiskRevs();
+    return {
+      config: stateRevs.config,
+      uiState: stateRevs.uiState,
+      accounts: stateRevs.accounts,
+      data: stateRevs.data,
+    };
+  }
+
+  function readEffectiveUiState() {
+    const ui = getUiState(resolvedDataDir);
+    // Preserve legacy settings.json defaults on first upgrade when ui_state.json does not yet exist.
+    if (!hasUiStateFile(resolvedDataDir) && existsSync(settingsFile)) {
+      const cfg = loadConfig();
+      const collapsedSections = { ...(ui.collapsedSections || {}) };
+      if (cfg.expanded && typeof cfg.expanded === 'object') {
+        for (const [k, exp] of Object.entries(cfg.expanded)) {
+          if (k in DEFAULT_CONFIG.modules && typeof exp === 'boolean' && !(k in collapsedSections)) {
+            collapsedSections[k] = !exp;
+          }
+        }
+      }
+      return {
+        ...ui,
+        analyticsRange: VALID_DEFAULT_RANGES.has(cfg.defaultRange) ? cfg.defaultRange : ui.analyticsRange,
+        selectedAccountFilter:
+          typeof cfg.defaultAccountId === 'string' && cfg.defaultAccountId.trim()
+            ? cfg.defaultAccountId.trim()
+            : ui.selectedAccountFilter,
+        collapsedSections,
+      };
+    }
+    return ui;
+  }
+
+  function persistUiStateWithLegacySeed(patch, { baseSnapshot = null } = {}) {
+    const hadFile = hasUiStateFile(resolvedDataDir);
+    let patchPayload = patch && typeof patch === 'object' ? { ...patch } : {};
+    if (!hadFile && (baseSnapshot || existsSync(settingsFile))) {
+      const seeded = baseSnapshot || readEffectiveUiState();
+      const mergedCollapsed = {
+        ...(seeded.collapsedSections || {}),
+        ...(patchPayload.collapsedSections && typeof patchPayload.collapsedSections === 'object'
+          ? patchPayload.collapsedSections
+          : {}),
+      };
+      patchPayload = {
+        analyticsRange: seeded.analyticsRange,
+        selectedAccountFilter: seeded.selectedAccountFilter,
+        ...patchPayload,
+        collapsedSections: mergedCollapsed,
+      };
+    }
+    const nextUi = patchUiState(resolvedDataDir, patchPayload, { immediate: true });
+    lastSeenUiStateSig = getUiStateDiskSig(resolvedDataDir);
+    return nextUi;
+  }
+
+  function invalidateReadCache() {
+    mutationRev += 1;
+    readCache.clear();
+  }
+
   function touchActivity() {
     if (typeof onActivity === 'function') onActivity();
   }
@@ -557,7 +676,7 @@ export function createLensRuntime({
     return baseCfg;
   }
 
-  function saveConfig(patch) {
+  function saveConfig(patch, { mirrorToUiState = true, invalidateCache = true } = {}) {
     let diskBase;
     try {
       diskBase = existsSync(settingsFile)
@@ -566,8 +685,41 @@ export function createLensRuntime({
     } catch {
       diskBase = structuredClone(DEFAULT_CONFIG);
     }
+    const prevUiBeforeWrite = mirrorToUiState ? readEffectiveUiState() : null;
     const next = deepMergeConfig(diskBase, patch);
     writeJsonAtomic(settingsFile, next, true);
+    lastSeenSettingsSig = statFileSig(settingsFile);
+    bumpStateRev('config');
+    if (invalidateCache) invalidateReadCache();
+
+    // Keep overlapping fields in ui_state.json aligned to prevent cross-session split-brain.
+    if (mirrorToUiState && patch && typeof patch === 'object') {
+      const uiMirror = {};
+      if (typeof patch.defaultAccountId === 'string' && patch.defaultAccountId.trim()) {
+        uiMirror.selectedAccountFilter = next.defaultAccountId;
+      }
+      if (typeof patch.defaultRange === 'string' && patch.defaultRange.trim()) {
+        uiMirror.analyticsRange = next.defaultRange;
+      }
+      if (patch.expanded && typeof patch.expanded === 'object') {
+        const collapsed = {};
+        for (const [k, v] of Object.entries(patch.expanded)) {
+          if (typeof v === 'boolean' && k in DEFAULT_CONFIG.modules) {
+            collapsed[k] = !v;
+          }
+        }
+        if (Object.keys(collapsed).length > 0) {
+          uiMirror.collapsedSections = collapsed;
+        }
+      }
+      if (Object.keys(uiMirror).length > 0) {
+        const prevUi = prevUiBeforeWrite || readEffectiveUiState();
+        const nextUi = persistUiStateWithLegacySeed(uiMirror, { baseSnapshot: prevUi });
+        if (JSON.stringify(prevUi) !== JSON.stringify(nextUi)) {
+          bumpStateRev('uiState');
+        }
+      }
+    }
     return loadConfig();
   }
 
@@ -590,6 +742,8 @@ export function createLensRuntime({
       version: runningVersion,
       assetSig: computeWebAssetSignature(webDir),
       serverPid: process.pid,
+      bootId: serverBootId,
+      revs: getStateRevs(),
       runtime: {
         mode: isStandalone ? 'standalone' : 'sidecar',
         readOnly: Boolean(readOnly),
@@ -638,8 +792,12 @@ export function createLensRuntime({
     });
   }
 
-  function maybeBackgroundSideEffects(config) {
-    if (readOnly) return;
+  function isReqReadOnly(ctx) {
+    return Boolean(readOnly || ctx?.readOnly);
+  }
+
+  function maybeBackgroundSideEffects(config, ctx = null) {
+    if (isReqReadOnly(ctx)) return;
     maybeAutoSync(resolvedDataDir, config.pricingAutoSync, () => collectObservedModelIds(cacheDb));
     if (!isStandalone) {
       maybeAutoCheckUpdate(resolvedDataDir, pluginRoot, config);
@@ -658,16 +816,6 @@ export function createLensRuntime({
   }
 
   function registerRoutes(register) {
-    let mutationRev = 0;
-    const readCache = new Map();
-    const READ_CACHE_TTL_MS = 5000;
-    const READ_CACHE_MAX_ENTRIES = 16;
-
-    const invalidateReadCache = () => {
-      mutationRev += 1;
-      readCache.clear();
-    };
-
     const getCachedRead = (cacheKey, computeFn) => {
       const now = Date.now();
       const hit = readCache.get(cacheKey);
@@ -683,16 +831,20 @@ export function createLensRuntime({
       return value;
     };
 
-    const guardWrite = (handler) => (data, ctx) => {
-      if (readOnly) {
+    const guardWrite = (handler, { domain = 'data', invalidateCache = true } = {}) => (data, ctx) => {
+      if (isReqReadOnly(ctx)) {
         return jsonError(403, 'Read-only mode: write operations are disabled');
       }
-      invalidateReadCache();
+      const finishMutation = () => {
+        if (invalidateCache) invalidateReadCache();
+        if (domain) bumpStateRev(domain);
+      };
+      if (invalidateCache) invalidateReadCache();
       const res = handler(data, ctx);
       if (res && typeof res.then === 'function') {
-        return res.finally(() => invalidateReadCache());
+        return res.finally(finishMutation);
       }
-      invalidateReadCache();
+      finishMutation();
       return res;
     };
 
@@ -748,33 +900,35 @@ export function createLensRuntime({
       version: runningVersion,
       diskVersion: getRunningVersion(pluginRoot),
       assetSig: computeWebAssetSignature(webDir),
+      bootId: serverBootId,
+      revs: getStateRevs(),
       mode: isStandalone ? 'standalone' : 'sidecar',
       readOnly: Boolean(readOnly),
       pid: process.pid,
     }));
 
-    register('GET', '/api/config', () => {
+    register('GET', '/api/config', (_data, ctx) => {
       touchActivity();
       const config = loadConfig();
-      maybeBackgroundSideEffects(config);
+      maybeBackgroundSideEffects(config, ctx);
       return buildConfigPayload(config);
     });
 
     register(
       'POST',
       '/api/config',
-      guardWrite((data) => {
+      guardWrite((data, ctx) => {
         touchActivity();
         const next = saveConfig(data);
-        maybeBackgroundSideEffects(next);
+        maybeBackgroundSideEffects(next, ctx);
         return buildConfigPayload(next);
-      })
+      }, { domain: null, invalidateCache: true })
     );
 
-    register('GET', '/api/session', (data) => {
+    register('GET', '/api/session', (data, ctx) => {
       touchActivity();
       const config = loadConfig();
-      maybeBackgroundSideEffects(config);
+      maybeBackgroundSideEffects(config, ctx);
       const pricingState = loadPricingState(resolvedDataDir);
       const rawConvId = typeof data?.conversationId === 'string' ? data.conversationId.trim() : '';
       if (rawConvId && !isValidConversationId(rawConvId)) {
@@ -815,7 +969,7 @@ export function createLensRuntime({
         } catch (err) {
           return jsonError(400, err.message);
         }
-      })
+      }, { domain: 'accounts' })
     );
 
     register(
@@ -827,7 +981,7 @@ export function createLensRuntime({
         } catch (err) {
           return jsonError(400, err.message);
         }
-      })
+      }, { domain: 'accounts' })
     );
 
     register(
@@ -839,7 +993,7 @@ export function createLensRuntime({
         } catch (err) {
           return jsonError(400, err.message);
         }
-      })
+      }, { domain: 'accounts' })
     );
 
     register(
@@ -869,7 +1023,7 @@ export function createLensRuntime({
         } catch (err) {
           return jsonError(400, err.message);
         }
-      })
+      }, { domain: 'accounts' })
     );
 
     register('POST', '/api/accounts/switch/preview', (data) => {
@@ -890,8 +1044,21 @@ export function createLensRuntime({
         } catch (err) {
           return jsonError(400, err.message);
         }
-      })
+      }, { domain: 'accounts' })
     );
+
+    const handleUpdateSwitch = guardWrite((data) => {
+      try {
+        return updateAccountSwitch(cacheDb, {
+          ...(data && typeof data === 'object' ? data : {}),
+          id: data?.id ?? data?.switchId,
+        });
+      } catch (err) {
+        return jsonError(400, err.message);
+      }
+    }, { domain: 'accounts' });
+    register('POST', '/api/accounts/switch/update', handleUpdateSwitch);
+    register('POST', '/api/accounts/switches/:id/update', handleUpdateSwitch);
 
     register(
       'POST',
@@ -902,7 +1069,7 @@ export function createLensRuntime({
         } catch (err) {
           return jsonError(400, err.message);
         }
-      })
+      }, { domain: 'accounts' })
     );
 
     const handleUndoSwitch = guardWrite((data) => {
@@ -911,7 +1078,7 @@ export function createLensRuntime({
       } catch (err) {
         return jsonError(400, err.message);
       }
-    });
+    }, { domain: 'accounts' });
     register('POST', '/api/accounts/switch/undo', handleUndoSwitch);
     register('POST', '/api/accounts/switches/:id/undo', handleUndoSwitch);
 
@@ -921,7 +1088,7 @@ export function createLensRuntime({
       } catch (err) {
         return jsonError(400, err.message);
       }
-    });
+    }, { domain: 'accounts' });
     register('POST', '/api/accounts/switch/sync-desktop', handleSyncSwitchDesktop);
     register('POST', '/api/accounts/switches/:id/sync-desktop', handleSyncSwitchDesktop);
 
@@ -935,14 +1102,14 @@ export function createLensRuntime({
         } catch (err) {
           return jsonError(400, err.message);
         }
-      })
+      }, { domain: 'accounts' })
     );
 
-    register('GET', '/api/accounts/switch-proposals', () => {
+    register('GET', '/api/accounts/switch-proposals', (_data, ctx) => {
       touchActivity();
       const detState = loadDetectorState(resolvedDataDir);
       return {
-        proposal: getPendingProposal(resolvedDataDir),
+        proposal: getPendingProposal(resolvedDataDir, Date.now(), { readOnly: isReqReadOnly(ctx) }),
         notice: detState.lastAutoSwitchNotice || null,
         latestIdentity: getLatestIdentitySnapshot(resolvedDataDir),
         detectorState: detState.state,
@@ -962,7 +1129,7 @@ export function createLensRuntime({
         } catch (err) {
           return jsonError(400, err.message);
         }
-      })
+      }, { domain: 'accounts' })
     );
 
     register(
@@ -978,7 +1145,7 @@ export function createLensRuntime({
         } catch (err) {
           return jsonError(400, err.message);
         }
-      })
+      }, { domain: 'accounts' })
     );
 
     register(
@@ -992,7 +1159,7 @@ export function createLensRuntime({
         const pricingState = loadPricingState(resolvedDataDir);
         const forceProbe = data?.force !== false;
         return autoQuotaMgr.detectAccountSwitch(cacheDb, pricingState, config.autoQuota, { forceProbe });
-      })
+      }, { domain: 'accounts' })
     );
 
     register('GET', '/api/sessions/recent', (data) => {
@@ -1006,7 +1173,7 @@ export function createLensRuntime({
       };
     });
 
-    register('GET', '/api/analytics', (data) => {
+    register('GET', '/api/analytics', (data, ctx) => {
       touchActivity();
       const config = loadConfig();
       const range = data?.range || config.defaultRange || '7d';
@@ -1018,7 +1185,7 @@ export function createLensRuntime({
       ) {
         return jsonError(400, 'Invalid custom time range parameter');
       }
-      if (!readOnly) {
+      if (!isReqReadOnly(ctx)) {
         maybeAutoSync(resolvedDataDir, config.pricingAutoSync, () => collectObservedModelIds(cacheDb));
       }
       const pricingState = loadPricingState(resolvedDataDir);
@@ -1130,13 +1297,15 @@ export function createLensRuntime({
       })
     );
 
-    register('GET', '/api/quota/anchors', (data) => {
+    register('GET', '/api/quota/anchors', (data, ctx) => {
       touchActivity();
       const config = loadConfig();
       const sources = enabledSourcesList(config, null);
       runIncrementalIndex(cacheDb, { sources });
       const pricingState = loadPricingState(resolvedDataDir);
-      autoQuotaMgr.maybeTriggerBackgroundSync(cacheDb, pricingState, config.autoQuota);
+      if (!isReqReadOnly(ctx)) {
+        autoQuotaMgr.maybeTriggerBackgroundSync(cacheDb, pricingState, config.autoQuota);
+      }
       const accountId = normalizeAccountIdFilter(data?.account);
       const idxRev = getDbIndexRevision(cacheDb);
       const poolParam = data?.pool || null;
@@ -1166,14 +1335,18 @@ export function createLensRuntime({
       );
     });
 
-    register('GET', '/api/auto-quota/status', async (data) => {
+    register('GET', '/api/auto-quota/status', async (data, ctx) => {
       touchActivity();
       const config = loadConfig();
       const sources = enabledSourcesList(config, null);
       runIncrementalIndex(cacheDb, { sources });
       const pricingState = loadPricingState(resolvedDataDir);
-      const forceProbe = data?.forceProbe === '1' || data?.forceProbe === 'true';
-      return autoQuotaMgr.getStatus(cacheDb, pricingState, config.autoQuota, { forceProbe });
+      const reqRo = isReqReadOnly(ctx);
+      const forceProbe = !reqRo && (data?.forceProbe === '1' || data?.forceProbe === 'true');
+      return autoQuotaMgr.getStatus(cacheDb, pricingState, config.autoQuota, {
+        forceProbe,
+        readOnly: reqRo,
+      });
     });
 
     register('GET', '/api/quota/auto/providers', () => {
@@ -1195,7 +1368,7 @@ export function createLensRuntime({
         runIncrementalIndex(cacheDb, { sources });
         const pricingState = loadPricingState(resolvedDataDir);
         return autoQuotaMgr.getStatus(cacheDb, pricingState, config.autoQuota, { forceProbe: true });
-      })
+      }, { domain: 'accounts' })
     );
 
     register(
@@ -1226,7 +1399,7 @@ export function createLensRuntime({
           dataDir: resolvedDataDir,
         });
         return { syncResult, autoQuota, quota };
-      })
+      }, { domain: 'accounts' })
     );
 
     register(
@@ -1516,13 +1689,50 @@ export function createLensRuntime({
 
     register('GET', '/api/ui-state', () => {
       touchActivity();
-      return getUiState(resolvedDataDir);
+      return readEffectiveUiState();
     });
 
     const handlePatchUiState = guardWrite((data) => {
       touchActivity();
-      return patchUiState(resolvedDataDir, data || {});
-    });
+      const nextUi = persistUiStateWithLegacySeed(data || {});
+      // Mirror overlapping fields back to settings.json (without thrashing readCache)
+      // so newly booted sessions and older clients never observe split-brain defaults.
+      if (data && typeof data === 'object') {
+        const curCfg = loadConfig();
+        const cfgMirror = {};
+        if (
+          typeof data.selectedAccountFilter === 'string' &&
+          nextUi.selectedAccountFilter !== curCfg.defaultAccountId
+        ) {
+          cfgMirror.defaultAccountId = nextUi.selectedAccountFilter;
+        }
+        if (
+          typeof data.analyticsRange === 'string' &&
+          VALID_DEFAULT_RANGES.has(nextUi.analyticsRange) &&
+          nextUi.analyticsRange !== curCfg.defaultRange
+        ) {
+          cfgMirror.defaultRange = nextUi.analyticsRange;
+        }
+        if (data.collapsedSections && typeof data.collapsedSections === 'object') {
+          const expPatch = {};
+          for (const [k, collapsed] of Object.entries(data.collapsedSections)) {
+            if (k in DEFAULT_CONFIG.modules && typeof collapsed === 'boolean') {
+              const wantExp = !collapsed;
+              if (Boolean(curCfg.expanded?.[k]) !== wantExp) {
+                expPatch[k] = wantExp;
+              }
+            }
+          }
+          if (Object.keys(expPatch).length > 0) {
+            cfgMirror.expanded = expPatch;
+          }
+        }
+        if (Object.keys(cfgMirror).length > 0) {
+          saveConfig(cfgMirror, { mirrorToUiState: false, invalidateCache: false });
+        }
+      }
+      return nextUi;
+    }, { domain: 'uiState', invalidateCache: false });
     register('PATCH', '/api/ui-state', handlePatchUiState);
     register('POST', '/api/ui-state', handlePatchUiState);
 
@@ -1550,10 +1760,10 @@ export function createLensRuntime({
     register(
       'POST',
       '/api/companion-web',
-      guardWrite(async (data) => {
+      guardWrite(async (data, ctx) => {
         touchActivity();
         try {
-          return await companionMgr.applySettings(data || {});
+          return await companionMgr.applySettings(data || {}, ctx);
         } catch (err) {
           return jsonError(400, err.message);
         }

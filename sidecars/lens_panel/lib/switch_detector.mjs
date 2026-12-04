@@ -166,13 +166,13 @@ function saveDetectorState(dataDir, stateObj) {
 /**
  * Read active singleton pending proposal if present and not expired (`24h` TTL).
  */
-export function getPendingProposal(dataDir, nowMs = Date.now()) {
+export function getPendingProposal(dataDir, nowMs = Date.now(), { readOnly = false } = {}) {
   if (!dataDir) return null;
   const p = join(dataDir, PENDING_PROPOSAL_FILENAME);
   const prop = readJsonSafe(p, null);
   if (!prop) return null;
   if (Number.isFinite(Number(prop.expiresAt)) && nowMs >= Number(prop.expiresAt)) {
-    removeFileSafe(p);
+    if (!readOnly) removeFileSafe(p);
     return null;
   }
   return prop;

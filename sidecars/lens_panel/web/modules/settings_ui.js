@@ -230,10 +230,11 @@ function createSettingsUi(ctx) {
           <div class="set-mod-row">
             <div class="set-mod-meta">
               <span class="set-mod-name">${esc(t('mini.autoCollapseLabel'))}</span>
+              <span class="set-mod-desc num">${esc(t('mini.currentWidthPrefix'))} <span data-live-viewport-width>${state.viewportWidth ? `${state.viewportWidth}px` : '—'}</span></span>
             </div>
             <div class="mini-auto-ctrl">
-              <span class="muted-note">&lt;</span>
-              <input class="mini-px-input num" type="number" min="200" max="480" step="10" value="${Math.max(200, Math.min(480, Math.round(num(state.uiState?.autoMiniBelowPx, 300))))}" data-action="set-auto-mini-px" ${ro || !(state.uiState?.autoMiniEnabled ?? true) ? 'disabled' : ''}>
+              <span class="muted-note">≤</span>
+              <input class="mini-px-input num" type="number" min="200" max="480" step="10" value="${Math.max(200, Math.min(480, Math.round(num(state.uiState?.autoMiniBelowPx, 310))))}" data-action="set-auto-mini-px" ${ro || !(state.uiState?.autoMiniEnabled ?? true) ? 'disabled' : ''}>
               <span class="muted-note">px</span>
               <label class="switch">
                 <input type="checkbox" data-action="set-auto-mini-enabled" ${(state.uiState?.autoMiniEnabled ?? true) ? 'checked' : ''} ${ro ? 'disabled' : ''}>

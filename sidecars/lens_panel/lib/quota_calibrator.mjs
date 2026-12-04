@@ -3,7 +3,7 @@
  * with conservative segment coalescing and Huber robust IRLS smoothing for AGY Lens.
  * Pure Node.js ESM with zero external dependencies.
  */
-import { calculateTurnCostBreakdown } from './pricing.mjs';
+import { calculateTurnCostBreakdown, resolveRate } from './pricing.mjs';
 
 const MODEL_WEIGHT_MIN = 0.15;
 const MODEL_WEIGHT_MAX = 5.0;
@@ -2072,10 +2072,109 @@ function stripInternalSubsetFields(sub) {
   return copy;
 }
 
+const _calibCycleCache = new Map();
+const CALIB_CYCLE_CACHE_MAX = 128;
+
+function hashTurnsExact(turns) {
+  if (!Array.isArray(turns) || turns.length === 0) return '0';
+  // Hash all columns actually consumed by pricing/calibration (zero column-name mismatch).
+  const parts = new Array(turns.length);
+  for (let i = 0; i < turns.length; i++) {
+    const t = turns[i];
+    parts[i] = [
+      t.completed_at_ms ?? '',
+      t.created_at_ms ?? '',
+      t.canonical_model_id || t.raw_model_id || '',
+      t.uncached_in ?? 0,
+      t.cache_read ?? 0,
+      t.cache_create ?? 0,
+      t.thinking_out ?? 0,
+      t.visible_out ?? 0,
+      t.total_out ?? 0,
+    ].join(',');
+  }
+  return `${turns.length}:${parts.join(';')}`;
+}
+
+function buildCalibCacheKey(opts) {
+  const ps = opts.pricingState;
+  const resolvedRatesMap = new Map();
+  const collectRates = (turns) => {
+    if (!ps || !Array.isArray(turns)) return;
+    for (let i = 0; i < turns.length; i++) {
+      const t = turns[i];
+      const modelId = t.canonical_model_id || t.raw_model_id || '';
+      if (!modelId) continue;
+      const ts = Number(t.completed_at_ms || t.created_at_ms || 0);
+      const dayBucket = Number.isFinite(ts) && ts > 0 ? Math.floor(ts / 86_400_000) : 0;
+      const rk = `${modelId}|${dayBucket}`;
+      if (!resolvedRatesMap.has(rk)) {
+        resolvedRatesMap.set(rk, resolveRate(modelId, ts || Date.now(), ps));
+      }
+    }
+  };
+  const segParts = (opts.rawSegments || []).map((s) => {
+    collectRates(s.turns);
+    return [
+      s.startAt ?? '',
+      s.endAt ?? '',
+      s.startPct ?? '',
+      s.endPct ?? '',
+      s.startPrecisionStep ?? '',
+      s.endPrecisionStep ?? '',
+      s.spendUsd ?? '',
+      s.deltaU ?? '',
+      s.qK ?? '',
+      hashTurnsExact(s.turns),
+    ].join('|');
+  });
+  collectRates(opts.tailTurns);
+  const pricingFp = ps
+    ? JSON.stringify([
+        ps.defaults?.version || '',
+        ps.defaultAnchors || null,
+        [...resolvedRatesMap.entries()].sort((a, b) => a[0].localeCompare(b[0])),
+      ])
+    : '';
+  return JSON.stringify([
+    opts.pool || '',
+    opts.windowType || '',
+    opts.preferredAnchor || '',
+    opts.quotaCalibMode || 'auto',
+    opts.quotaManualFactors || null,
+    opts.forceSubset || '',
+    opts.forceLevel || '',
+    opts.qEff ?? 0.0001,
+    opts.fallbackPooled?.sumC ?? null,
+    opts.fallbackPooled?.sumDeltaU ?? null,
+    opts.fallbackPooled?.estimatedPoolUsd ?? null,
+    opts.fallbackPooled?.status ?? null,
+    opts.minDurationMs ?? null,
+    pricingFp,
+    segParts,
+    hashTurnsExact(opts.tailTurns),
+  ]);
+}
+
 /**
  * Calibrate orthogonal 3-factor quota weights strictly within the current cycle.
  */
-export function calibrateQuotaCycle({
+export function calibrateQuotaCycle(opts) {
+  const cacheKey = buildCalibCacheKey(opts);
+  const cached = _calibCycleCache.get(cacheKey);
+  if (cached) {
+    return structuredClone(cached);
+  }
+  const result = calibrateQuotaCycleUncached(opts);
+  if (_calibCycleCache.size >= CALIB_CYCLE_CACHE_MAX) {
+    const oldest = _calibCycleCache.keys().next().value;
+    if (oldest !== undefined) _calibCycleCache.delete(oldest);
+  }
+  _calibCycleCache.set(cacheKey, structuredClone(result));
+  return result;
+}
+
+function calibrateQuotaCycleUncached({
   pool,
   windowType = null,
   pricingState,

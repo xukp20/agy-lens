@@ -2549,6 +2549,151 @@ function applyHierarchicalWindowSummary(summary, hierWin) {
   }
 }
 
+function buildQuotaTurnsIndex(cacheDb, withAccounts, { pools = VALID_POOLS, minTsMs = 0 } = {}) {
+  if (!cacheDb) return null;
+  const byAccPool = new Map();
+  const byAllPool = new Map();
+  const addRow = (map, key, ts, row) => {
+    let bucket = map.get(key);
+    if (!bucket) {
+      bucket = { rows: [], ts: [] };
+      map.set(key, bucket);
+    }
+    bucket.rows.push(row);
+    bucket.ts.push(ts);
+  };
+
+  const sqlPools = [];
+  for (const p of pools) {
+    if (p === 'gemini') sqlPools.push('gemini', 'argon');
+    else if (p === '3p') sqlPools.push('3p');
+  }
+  const uniqueSqlPools = [...new Set(sqlPools)];
+  if (uniqueSqlPools.length === 0) {
+    return { getTurns: () => [] };
+  }
+  const poolPlaceholders = uniqueSqlPools.map(() => '?').join(', ');
+  const minBound = Number.isFinite(Number(minTsMs)) && Number(minTsMs) > 0 ? Math.floor(Number(minTsMs)) : 0;
+  const availTurnCols = new Set(cacheDb.prepare('PRAGMA table_info(turns)').all().map((c) => c.name));
+  const wantedCols = [
+    'canonical_model_id',
+    'raw_model_id',
+    'pool',
+    'created_at_ms',
+    'completed_at_ms',
+    'uncached_in',
+    'cache_read',
+    'cache_create',
+    'thinking_out',
+    'visible_out',
+    'total_out',
+  ].filter((c) => availTurnCols.has(c));
+  const selectColsNoAlias = wantedCols.length > 0 ? wantedCols.join(', ') : '*';
+  const selectColsAliased = wantedCols.length > 0 ? wantedCols.map((c) => `t.${c}`).join(', ') : 't.*';
+
+  if (withAccounts) {
+    const { tsExprSql, joinSql, exprSql } = buildTurnAccountSql('t');
+    const whereClauses = [`t.pool IN (${poolPlaceholders})`];
+    const params = [...uniqueSqlPools];
+    if (minBound > 0) {
+      whereClauses.push(`((${tsExprSql}) >= ? OR t.completed_at_ms >= ?)`);
+      params.push(minBound, minBound);
+    }
+    const rows = cacheDb
+      .prepare(
+        `SELECT ${selectColsAliased},
+                (${tsExprSql}) AS _qts, (${exprSql}) AS _qacc
+         FROM turns t
+         ${joinSql}
+         WHERE ${whereClauses.join(' AND ')}
+         ORDER BY _qts ASC`
+      )
+      .all(...params);
+    for (const r of rows) {
+      const ts = Number(r._qts || 0);
+      const normPool = r.pool === 'argon' ? 'gemini' : r.pool;
+      const acc = r._qacc || 'default';
+      addRow(byAccPool, `${acc}|${normPool}`, ts, r);
+      addRow(byAllPool, normPool, Number(r.completed_at_ms || 0), r);
+    }
+    // byAllPool uses completed_at_ms ordering to match non-account SQL query
+    for (const bucket of byAllPool.values()) {
+      let sorted = true;
+      for (let i = 1; i < bucket.ts.length; i++) {
+        if (bucket.ts[i] < bucket.ts[i - 1]) {
+          sorted = false;
+          break;
+        }
+      }
+      if (!sorted) {
+        const idx = bucket.rows.map((_, i) => i).sort((a, b) => bucket.ts[a] - bucket.ts[b]);
+        bucket.rows = idx.map((i) => bucket.rows[i]);
+        bucket.ts = idx.map((i) => bucket.ts[i]);
+      }
+    }
+  } else {
+    const whereClauses = [`pool IN (${poolPlaceholders})`];
+    const params = [...uniqueSqlPools];
+    if (minBound > 0) {
+      whereClauses.push('completed_at_ms >= ?');
+      params.push(minBound);
+    }
+    const rows = cacheDb
+      .prepare(
+        `SELECT ${selectColsNoAlias}
+         FROM turns
+         WHERE ${whereClauses.join(' AND ')}
+         ORDER BY completed_at_ms ASC`
+      )
+      .all(...params);
+    for (const r of rows) {
+      const ts = Number(r.completed_at_ms || 0);
+      const normPool = r.pool === 'argon' ? 'gemini' : r.pool;
+      addRow(byAllPool, normPool, ts, r);
+    }
+  }
+
+  const sliceRange = (bucket, startExclusiveMs, endInclusiveMs) => {
+    if (!bucket || endInclusiveMs <= startExclusiveMs || bucket.rows.length === 0) return [];
+    const tsArr = bucket.ts;
+    const n = tsArr.length;
+    // First index with ts > startExclusiveMs
+    let lo = 0;
+    let hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (tsArr[mid] <= startExclusiveMs) lo = mid + 1;
+      else hi = mid;
+    }
+    const startIdx = lo;
+    if (startIdx >= n || tsArr[startIdx] > endInclusiveMs) return [];
+    // First index with ts > endInclusiveMs
+    hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (tsArr[mid] <= endInclusiveMs) lo = mid + 1;
+      else hi = mid;
+    }
+    return bucket.rows.slice(startIdx, lo);
+  };
+
+  return {
+    minTsMs: minBound,
+    getTurns(pool, startExclusiveMs, endInclusiveMs, accountId = 'all') {
+      const normPool = pool === 'argon' ? 'gemini' : pool;
+      const accFilter = normalizeAccountIdFilter(accountId);
+      if (minBound > 0 && startExclusiveMs < minBound) {
+        return getPoolTurnsInInterval(cacheDb, normPool, startExclusiveMs, endInclusiveMs, accFilter);
+      }
+      const bucket =
+        accFilter !== 'all' && withAccounts
+          ? byAccPool.get(`${accFilter}|${normPool}`)
+          : byAllPool.get(normPool);
+      return sliceRange(bucket, startExclusiveMs, endInclusiveMs);
+    },
+  };
+}
+
 export function getQuotaStatus(
   cacheDb,
   pricingState,
@@ -2584,6 +2729,31 @@ export function getQuotaStatus(
   const globalResets = listQuotaGlobalResets(cacheDb);
   const pools = filterPool ? [filterPool] : VALID_POOLS;
   const windows = filterWin ? [filterWin] : VALID_WINDOWS;
+  // Determine anchor presence & earliest needed timestamp BEFORE scanning turns so
+  // large historical DBs with no anchors (or only recent anchors) skip unnecessary full-table loads.
+  const anchorScopeClauses = [`pool IN (${pools.map(() => '?').join(', ')})`];
+  const anchorScopeParams = [...pools];
+  if (filterWin) {
+    anchorScopeClauses.push('window_type = ?');
+    anchorScopeParams.push(filterWin);
+  }
+  const anchorSpan = cacheDb
+    .prepare(
+      `SELECT COUNT(*) AS cnt, MIN(captured_at) AS min_ts
+       FROM quota_anchors
+       WHERE ${anchorScopeClauses.join(' AND ')}`
+    )
+    .get(...anchorScopeParams);
+  const turnsIndex =
+    Number(anchorSpan?.cnt || 0) > 0
+      ? buildQuotaTurnsIndex(cacheDb, withAccounts, {
+          pools,
+          minTsMs:
+            anchorSpan?.min_ts != null
+              ? Math.max(0, Number(anchorSpan.min_ts) - 8 * 86_400_000)
+              : 0,
+        })
+      : null;
 
   function matchingOfficialResetTimes(p, w) {
     if (!globalResets || globalResets.length === 0) return [];
@@ -2631,6 +2801,12 @@ export function getQuotaStatus(
     const ratiosByPool = new Map();
     const formattedAnchorById = new Map();
     const turnAccFilter = filterTurnsByAccount && withAccounts ? targetAccountId : 'all';
+    const fastTurnsFn = turnsIndex
+      ? (p, s, e) => turnsIndex.getTurns(p, s, e, turnAccFilter)
+      : null;
+    const fastSpendFn = fastTurnsFn
+      ? (p, s, e, m) => sumTurnsSpend(fastTurnsFn(p, s, e), pricingState, m)
+      : null;
 
     for (const p of pools) {
       const preferredAnchor =
@@ -2652,6 +2828,8 @@ export function getQuotaStatus(
           forceSubset,
           forceLevel,
           accountId: turnAccFilter,
+          turnsFn: fastTurnsFn,
+          spendFn: fastSpendFn,
           officialResetTimes: matchingOfficialResetTimes(p, w),
         });
         byWin.set(w, summary);
@@ -2685,6 +2863,7 @@ export function getQuotaStatus(
             pricingState,
             manualRatio,
             accountId: turnAccFilter,
+            turnsFn: fastTurnsFn,
             nowMs,
           });
         }

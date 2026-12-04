@@ -143,7 +143,7 @@ function buildCompanionPreloadJs() {
     return m;
   }
   window.__AGY_LENS_COMPANION__ = true;
-  window.__AGY_LENS_SET_THEME__ = function (mode) { return applyTheme(mode, true); };
+  window.__AGY_LENS_SET_THEME__ = function (mode, persist) { return applyTheme(mode, persist !== false); };
   applyTheme(detectInitialTheme(), false);
 })();
 `;
@@ -373,22 +373,29 @@ export function createCompanionWebManager({
           return sendJson(res, 403, { error: 'Read-only mode: write operations are disabled' });
         }
 
-        // 4. CSRF / Origin protection on state-changing requests.
+        // 4. CSRF / Origin protection on state-changing requests (compare full normalized origin: scheme + host + port).
         if (method !== 'GET' && method !== 'HEAD') {
           const origin = req.headers.origin;
           if (origin !== undefined) {
             if (origin === 'null') {
               return sendJson(res, 403, { error: 'Forbidden cross-origin request (Origin: null)' });
             }
-            let originHost = null;
+            let parsedOrigin;
+            let expectedOrigin;
             try {
-              const parsedOrigin = new URL(origin);
-              originHost = parseHostnameFromHostHeader(parsedOrigin.host);
+              parsedOrigin = new URL(origin);
+              expectedOrigin = new URL(`http://${String(req.headers.host || '').trim()}`).origin;
             } catch {
               return sendJson(res, 403, { error: 'Invalid Origin header' });
             }
-            if (!originHost || !LOOPBACK_HOSTS.has(originHost) || originHost !== directHostname) {
-              return sendJson(res, 403, { error: `Forbidden cross-origin request (${originHost || 'invalid'})` });
+            const originHost = parseHostnameFromHostHeader(parsedOrigin.host);
+            if (
+              parsedOrigin.protocol !== 'http:' ||
+              !originHost ||
+              !LOOPBACK_HOSTS.has(originHost) ||
+              parsedOrigin.origin !== expectedOrigin
+            ) {
+              return sendJson(res, 403, { error: `Forbidden cross-origin request (${parsedOrigin.origin || 'invalid'})` });
             }
           }
           const sfs = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
@@ -440,7 +447,14 @@ export function createCompanionWebManager({
           }
         }
 
-        let result = await handler(data, { req, method, routePath, companion: true });
+        let result = await handler(data, {
+          req,
+          res,
+          method,
+          routePath,
+          companion: true,
+          readOnly: Boolean(effectiveReadOnly),
+        });
         if (result && typeof result === 'object' && result.contentType && result.body !== undefined) {
           const hdrs = securityHeaders({
             'Content-Type': result.contentType,
@@ -487,15 +501,71 @@ export function createCompanionWebManager({
     return srv;
   }
 
-  async function start(settingsOverride = null) {
-    if (!canServe || typeof registerRoutes !== 'function') return getStatus();
+  let lifecycleChain = Promise.resolve();
+  function enqueueLifecycle(fn) {
+    const next = lifecycleChain.then(fn, fn);
+    lifecycleChain = next.catch(() => {});
+    return next;
+  }
+
+  function closeServerAsync(activeServer, deferOnRes = null) {
+    if (!activeServer) return Promise.resolve();
+    const doClose = () =>
+      new Promise((resolveClose) => {
+        try {
+          activeServer.close(() => resolveClose());
+          activeServer.closeIdleConnections?.();
+        } catch {
+          resolveClose();
+        }
+      });
+    if (deferOnRes && !deferOnRes.writableEnded) {
+      return new Promise((resolveDone) => {
+        let triggered = false;
+        const trigger = () => {
+          if (triggered) return;
+          triggered = true;
+          void doClose().finally(resolveDone);
+        };
+        deferOnRes.once('finish', () => setImmediate(trigger));
+        deferOnRes.once('close', () => setImmediate(trigger));
+        const fallback = setTimeout(trigger, 2000);
+        fallback.unref?.();
+      });
+    }
+    return doClose();
+  }
+
+  function detachActiveServer() {
+    removeDiscoveryFileSync();
+    const active = server;
+    server = null;
+    running = false;
+    actualPort = null;
+    startedBasePort = null;
+    startedAt = null;
+    return active;
+  }
+
+  function stopInternal({ deferOnRes = null } = {}) {
+    const active = detachActiveServer();
+    // Stop accepting new connections immediately; drain active connections outside lifecycleChain
+    // so an overlapping external stop() and in-flight POST /api/companion-web can never deadlock.
+    const closingPromise = active ? closeServerAsync(active, deferOnRes) : Promise.resolve();
+    return { status: getStatus(), closingPromise };
+  }
+
+  async function startInternal(settingsOverride = null, { deferCloseOnRes = null } = {}) {
+    if (!canServe || typeof registerRoutes !== 'function') {
+      return { status: getStatus(), closingPromise: Promise.resolve() };
+    }
     const settings = settingsOverride || loadCompanionSettings(resolvedDir);
     if (!settings.enabled || runtimeReadOnly) {
-      await stop();
-      return getStatus();
+      return stopInternal({ deferOnRes: deferCloseOnRes });
     }
 
     const desiredReadOnly = Boolean(settings.readOnly || runtimeReadOnly);
+    let previousServerToClose = null;
     if (running && server) {
       // Already running on same requested port (or ephemeral / auto-retried base port): update readOnly live without dropping sockets.
       if (settings.port === 0 || settings.port === actualPort || settings.port === startedBasePort) {
@@ -503,9 +573,14 @@ export function createCompanionWebManager({
           effectiveReadOnly = desiredReadOnly;
           writeDiscoveryFile();
         }
-        return getStatus();
+        return { status: getStatus(), closingPromise: Promise.resolve() };
       }
-      await stop();
+      previousServerToClose = detachActiveServer();
+      if (previousServerToClose && !(deferCloseOnRes && !deferCloseOnRes.writableEnded)) {
+        // Initiate close immediately so old port stops accepting before binding new port.
+        void closeServerAsync(previousServerToClose, null);
+        previousServerToClose = null;
+      }
     }
 
     lastError = '';
@@ -540,13 +615,17 @@ export function createCompanionWebManager({
       }
     }
 
+    const closingPromise = previousServerToClose
+      ? closeServerAsync(previousServerToClose, deferCloseOnRes)
+      : Promise.resolve();
+
     if (!boundServer) {
       lastError = lastErr?.message || 'Failed to start companion server';
       running = false;
       actualPort = null;
       startedAt = null;
       removeDiscoveryFileSync();
-      return getStatus();
+      return { status: getStatus(), closingPromise };
     }
 
     server = boundServer;
@@ -556,38 +635,23 @@ export function createCompanionWebManager({
     startedAt = Date.now();
     lastError = '';
     writeDiscoveryFile();
-    return getStatus();
+    return { status: getStatus(), closingPromise };
+  }
+
+  async function start(settingsOverride = null) {
+    const res = await enqueueLifecycle(() => startInternal(settingsOverride));
+    return res.status;
   }
 
   async function stop() {
-    removeDiscoveryFileSync();
-    const active = server;
-    server = null;
-    running = false;
-    actualPort = null;
-    startedBasePort = null;
-    startedAt = null;
-    if (active) {
-      await new Promise((resolveClose) => {
-        try {
-          active.close(() => resolveClose());
-          active.closeIdleConnections?.();
-        } catch {
-          resolveClose();
-        }
-      });
-    }
-    return getStatus();
+    const res = await enqueueLifecycle(() => stopInternal());
+    // Drain active HTTP connections AFTER releasing lifecycleChain so in-flight handlers finish cleanly.
+    await res.closingPromise;
+    return res.status;
   }
 
   function stopSync() {
-    removeDiscoveryFileSync();
-    const active = server;
-    server = null;
-    running = false;
-    actualPort = null;
-    startedBasePort = null;
-    startedAt = null;
+    const active = detachActiveServer();
     if (active) {
       try {
         active.close();
@@ -598,16 +662,22 @@ export function createCompanionWebManager({
     }
   }
 
-  async function applySettings(patch) {
-    const next = saveCompanionSettings(resolvedDir, patch || {});
-    if (canServe && typeof registerRoutes === 'function') {
-      if (next.enabled && !runtimeReadOnly) {
-        await start(next);
-      } else {
-        await stop();
+  async function applySettings(patch, ctx = null) {
+    const deferOnRes = ctx?.companion && ctx?.res ? ctx.res : null;
+    const res = await enqueueLifecycle(async () => {
+      const next = saveCompanionSettings(resolvedDir, patch || {});
+      if (canServe && typeof registerRoutes === 'function') {
+        if (next.enabled && !runtimeReadOnly) {
+          return startInternal(next, { deferCloseOnRes: deferOnRes });
+        }
+        return stopInternal({ deferOnRes });
       }
+      return { status: getStatus(), closingPromise: Promise.resolve() };
+    });
+    if (!deferOnRes) {
+      await res.closingPromise;
     }
-    return getStatus();
+    return res.status;
   }
 
   function getStatus() {

@@ -17,28 +17,175 @@
   const { createSettingsUi } = M.settingsUi;
 
   // =========================================================================
-  // 1. Theme Sync (mirrors swarm_board preload.js luminance probing)
+  // 1. Theme Sync (mirrors swarm_board preload.js luminance probing + reload resilience)
   // =========================================================================
-  function syncTheme() {
+  const HOST_THEME_CACHE_KEY = 'agy-lens-host-theme-cache-v1';
+  const USER_THEME_MODE_CACHE_KEY = 'agy-lens-theme-mode-v1';
+  let _cachedHostTheme = null;
+  let _stateReady = false;
+
+  function readCachedHostThemePayload() {
+    try {
+      const raw = window.sessionStorage?.getItem(HOST_THEME_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeCachedHostThemePayload(vars, theme) {
+    try {
+      const prev = readCachedHostThemePayload() || {};
+      const next = {
+        vars: vars && typeof vars === 'object' ? { ...(prev.vars || {}), ...vars } : prev.vars || null,
+        theme: theme === 'dark' || theme === 'light' ? theme : prev.theme || null,
+      };
+      window.sessionStorage?.setItem(HOST_THEME_CACHE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage errors in restricted webviews
+    }
+  }
+
+  function readCachedUserThemeMode() {
+    try {
+      const m = window.localStorage?.getItem(USER_THEME_MODE_CACHE_KEY);
+      return m === 'light' || m === 'dark' || m === 'auto' ? m : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeCachedUserThemeMode(mode) {
+    try {
+      if (mode === 'light' || mode === 'dark' || mode === 'auto') {
+        window.localStorage?.setItem(USER_THEME_MODE_CACHE_KEY, mode);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // Restore cached host CSS variables on inner iframe reload (e.g. window.location.reload())
+  // because Antigravity host only posts `theme-change` on initial mount, not inner reload.
+  (function restoreThemeBeforeFirstPaint() {
+    const root = document.documentElement;
+    const isStandaloneHost = typeof window.__AGY_LENS_SET_THEME__ === 'function';
+    if (!isStandaloneHost) {
+      const cachedHost = readCachedHostThemePayload();
+      if (cachedHost?.theme === 'dark' || cachedHost?.theme === 'light') {
+        _cachedHostTheme = cachedHost.theme;
+      }
+      const hasHostBg = Boolean(root.style.getPropertyValue('--background').trim());
+      if (!hasHostBg && cachedHost?.vars && typeof cachedHost.vars === 'object') {
+        for (const [k, v] of Object.entries(cachedHost.vars)) {
+          if (typeof k === 'string' && k.startsWith('--') && typeof v === 'string' && v) {
+            root.style.setProperty(k, v);
+          }
+        }
+      }
+      if (!hasHostBg && _cachedHostTheme) {
+        root.dataset.theme = _cachedHostTheme;
+      }
+    }
+    const urlTheme = (() => {
+      try {
+        const qp = new URLSearchParams(window.location.search).get('theme');
+        return qp === 'dark' || qp === 'light' ? qp : null;
+      } catch {
+        return null;
+      }
+    })();
+    if (urlTheme) {
+      root.dataset.themeOverride = urlTheme;
+      root.dataset.theme = urlTheme;
+      return;
+    }
+    const cachedUserMode = readCachedUserThemeMode();
+    if (cachedUserMode === 'dark' || cachedUserMode === 'light') {
+      root.dataset.themeOverride = cachedUserMode;
+      root.dataset.theme = cachedUserMode;
+    }
+  })();
+
+  // Capture future `theme-change` messages from Antigravity host so reloads stay in sync.
+  window.addEventListener('message', (event) => {
+    if (event?.data?.type === 'theme-change' && event.data?.payload?.cssVariables) {
+      writeCachedHostThemePayload(event.data.payload.cssVariables, null);
+    }
+  });
+
+  function probeBackgroundLuminanceTheme() {
+    const root = document.documentElement;
+    const rawBg = root.style.getPropertyValue('--background').trim();
+    if (!rawBg && typeof window.__AGY_LENS_SET_THEME__ !== 'function') {
+      return null;
+    }
     const probe = document.createElement('span');
     probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #f7f7f8)';
-    document.documentElement.appendChild(probe);
+    root.appendChild(probe);
     const c = getComputedStyle(probe).color;
     probe.remove();
     const nums = (c.match(/[\d.]+/g) || []).map(Number);
-    if (nums.length < 3) return;
+    if (nums.length < 3) return null;
     const scale = c.startsWith('color(') ? 1 : 255;
     const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
     const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    const theme = lum < 0.5 ? 'dark' : 'light';
-    if (document.documentElement.dataset.theme !== theme) {
-      document.documentElement.dataset.theme = theme;
+    return lum < 0.5 ? 'dark' : 'light';
+  }
+
+  function syncTheme() {
+    const root = document.documentElement;
+    const detected = probeBackgroundLuminanceTheme();
+    if (detected) {
+      _cachedHostTheme = detected;
+      if (typeof window.__AGY_LENS_SET_THEME__ !== 'function') {
+        // Also snapshot inline host CSS variables if preload.js applied them before our listener attached.
+        const snapVars = {};
+        for (const k of [
+          '--background',
+          '--card',
+          '--secondary',
+          '--muted',
+          '--foreground',
+          '--secondary-foreground',
+          '--muted-foreground',
+          '--border',
+          '--card-border',
+          '--primary',
+          '--primary-foreground',
+          '--error',
+        ]) {
+          const val = root.style.getPropertyValue(k).trim();
+          if (val) snapVars[k] = val;
+        }
+        writeCachedHostThemePayload(Object.keys(snapVars).length ? snapVars : null, detected);
+      }
+      if (_stateReady) {
+        state.hostTheme = detected;
+      }
+    }
+    // Never overwrite manual light/dark override!
+    const override = root.dataset.themeOverride;
+    if (override === 'dark' || override === 'light') {
+      if (root.dataset.theme !== override) {
+        root.dataset.theme = override;
+      }
+      return;
+    }
+    const effective =
+      detected ||
+      _cachedHostTheme ||
+      (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    if (root.dataset.theme !== effective) {
+      root.dataset.theme = effective;
     }
   }
   syncTheme();
   new MutationObserver(() => syncTheme()).observe(document.documentElement, {
     attributes: true,
-    attributeFilter: ['style']
+    attributeFilter: ['style'],
   });
 
   // =========================================================================
@@ -79,7 +226,48 @@
         },
       };
 
-  const { apiRequest, getJson, postJson, patchJson } = apiClient;
+  const { apiRequest, getJson, postJson: rawPostJson, patchJson: rawPatchJson } = apiClient;
+
+  // Cross-session peer notification channel (instant sync across multiple conversation iframes & pop-out).
+  const SYNC_CHANNEL_NAME = 'agy-lens-sync-v1';
+  const SYNC_PING_STORAGE_KEY = 'agy-lens-sync-ping-v1';
+  const SYNC_TAB_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  let _syncChannel = null;
+  try {
+    if (typeof BroadcastChannel === 'function') {
+      _syncChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+    }
+  } catch {
+    _syncChannel = null;
+  }
+
+  function notifyPeerTabs(path = '') {
+    const payload = { tabId: SYNC_TAB_ID, path: String(path || ''), ts: Date.now() };
+    try {
+      _syncChannel?.postMessage(payload);
+    } catch {
+      // ignore channel errors in restricted webviews
+    }
+    try {
+      window.localStorage?.setItem(SYNC_PING_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage quota/privacy errors
+    }
+  }
+
+  async function postJson(path, body) {
+    const res = await rawPostJson(path, body);
+    if (typeof path === 'string' && !path.includes('/preview')) {
+      notifyPeerTabs(path);
+    }
+    return res;
+  }
+
+  async function patchJson(path, body) {
+    const res = await rawPatchJson(path, body);
+    notifyPeerTabs(path);
+    return res;
+  }
 
   function isStandaloneMode() {
     return Boolean(window.__AGY_LENS_STANDALONE__ || state.runtime?.mode === 'standalone');
@@ -133,12 +321,16 @@
       onlySet: null,
       openSettings: false,
       hideHeader: false,
-      mode: null
+      mode: null,
+      theme: null
     };
     try {
       const sp = new URLSearchParams(window.location.search);
       const qLang = normalizeLang(sp.get('lang'));
       if (qLang) out.lang = qLang;
+
+      const qTheme = (sp.get('theme') || '').trim().toLowerCase();
+      if (qTheme === 'dark' || qTheme === 'light') out.theme = qTheme;
 
       const qExpand = (sp.get('expand') || '').trim();
       if (qExpand === 'all') {
@@ -506,6 +698,7 @@
     globalError: '',
     refreshTimer: null,
     freshnessTimer: null,
+    syncHeartbeatTimer: null,
     pinnedHelpEl: null,
 
     uiState: {
@@ -513,7 +706,7 @@
       themeMode: 'auto',
       miniStatsScope: '5h',
       autoMiniEnabled: true,
-      autoMiniBelowPx: 300,
+      autoMiniBelowPx: 310,
       autoExpandEnabled: true,
       autoExpandAbovePx: 320,
       autoRailBelowPx: 210,
@@ -523,14 +716,36 @@
       selectedAccountFilter: 'all',
       collapsedSections: {}
     },
+    syncedRevs: {
+      config: -1,
+      uiState: -1,
+      accounts: -1,
+      data: -1,
+    },
+    serverBootId: '',
+    pendingFullResync: false,
+    pendingDataRefresh: false,
+    uiStatePatching: false,
+    lastRevSyncAt: 0,
+    revSyncInflight: null,
+    quotaOverviewInflight: null,
     autoCollapsedActive: false,
-    hostTheme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
+    hostTheme:
+      _cachedHostTheme ||
+      (document.documentElement.dataset.theme === 'dark'
+        ? 'dark'
+        : document.documentElement.dataset.theme === 'light'
+          ? 'light'
+          : window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+            ? 'dark'
+            : 'light'),
     applyingThemeInternal: false,
     uiStateLoaded: false,
     uiStatePersistTimer: null,
     uiStatePendingPatch: null,
     viewportWidth: typeof window !== 'undefined' ? window.innerWidth || 0 : 0,
     narrowForcedStandard: false,
+    wideAutoExpandedStandard: false,
     miniOverrideExit: false,
     miniCustomizeOpen: false,
     miniSummary: null,
@@ -547,6 +762,7 @@
       error: ''
     }
   };
+  _stateReady = true;
 
   const LOADED_ASSET_SIG =
     typeof window.__AGY_LENS_ASSET_SIG__ === 'string' ? window.__AGY_LENS_ASSET_SIG__ : '';
@@ -567,6 +783,7 @@
         state.quotaPinnedPool ||
         state.update?.popoverOpen ||
         state.sessionAccMenuOpen ||
+        state.proposalModal?.open ||
         state.globalResetUi?.formOpen ||
         state.popout?.open ||
         state.miniCustomizeOpen
@@ -577,8 +794,10 @@
     if (!LOADED_ASSET_SIG || !nextSig || nextSig === LOADED_ASSET_SIG) {
       return false;
     }
+    const prevStale = state.staleAssetsSig;
     state.staleAssetsSig = nextSig;
-    const canAuto = forceAutoReload || (allowAutoReload && !hasOpenInteractiveOverlay());
+    const isEditingOverlay = hasOpenInteractiveOverlay();
+    const canAuto = !isEditingOverlay && (forceAutoReload || allowAutoReload);
     if (canAuto) {
       let lastSig = '';
       try {
@@ -586,7 +805,7 @@
       } catch {
         // ignore storage errors in restricted webviews
       }
-      if (forceAutoReload || lastSig !== nextSig) {
+      if (lastSig !== nextSig) {
         try {
           window.sessionStorage?.setItem(LAST_AUTO_RELOAD_SIG_KEY, nextSig);
         } catch {
@@ -594,6 +813,20 @@
         }
         window.location.reload();
         return true;
+      }
+    }
+    if (state.booted && prevStale !== nextSig) {
+      renderUpdateUI();
+      if (isMiniModeActive()) {
+        const slot = dom.miniShell?.querySelector?.('[data-mini-stale-slot="1"]');
+        if (slot) {
+          slot.innerHTML = `<div class="mini-alert-bar" role="status" style="margin-bottom:4px">
+            <span class="mini-alert-text truncate">${esc(t('update.assetsUpdatedBanner'))}</span>
+            <button type="button" class="btn-xs primary" data-action="reload-page">${esc(t('update.reloadBtn'))}</button>
+          </div>`;
+        } else if (!state.miniCustomizeOpen) {
+          renderMiniView();
+        }
       }
     }
     return false;
@@ -868,7 +1101,7 @@
     return list;
   }
 
-  function normalizeConfigPayload(res) {
+  function normalizeConfigPayload(res, { initUiRev = false, initAccRev = false, initDataRev = false } = {}) {
     if (!res) return;
     const cfg = res.config || {};
     const rawMf = cfg.quotaManualFactors && typeof cfg.quotaManualFactors === 'object' ? cfg.quotaManualFactors : null;
@@ -955,6 +1188,21 @@
     state.paths = res.paths || {};
     state.pricingStatus = res.pricingStatus || {};
     state.indexStatus = res.indexStatus || {};
+    if (typeof res.bootId === 'string' && res.bootId) {
+      state.serverBootId = res.bootId;
+    }
+    if (res.revs && typeof res.revs === 'object') {
+      state.syncedRevs.config = Number(res.revs.config) || 0;
+      if (initUiRev && state.syncedRevs.uiState < 0) {
+        state.syncedRevs.uiState = Number(res.revs.uiState) || 0;
+      }
+      if (initAccRev && state.syncedRevs.accounts < 0) {
+        state.syncedRevs.accounts = Number(res.revs.accounts) || 0;
+      }
+      if (initDataRev && state.syncedRevs.data < 0) {
+        state.syncedRevs.data = Number(res.revs.data) || 0;
+      }
+    }
     if (dom.readonlyPill) {
       dom.readonlyPill.classList.toggle('hidden', !state.runtime.readOnly);
     }
@@ -1009,7 +1257,7 @@
         if (raw?.autoMiniBelowPx !== null && raw?.autoMiniBelowPx !== undefined && typeof raw?.autoMiniBelowPx !== 'boolean' && Number.isFinite(n)) {
           return Math.max(200, Math.min(480, Math.round(n)));
         }
-        return Math.max(200, Math.min(480, Math.round(Number(cur.autoMiniBelowPx ?? 300))));
+        return Math.max(200, Math.min(480, Math.round(Number(cur.autoMiniBelowPx ?? 310))));
       })(),
       autoExpandEnabled: typeof raw?.autoExpandEnabled === 'boolean' ? raw.autoExpandEnabled : Boolean(cur.autoExpandEnabled ?? true),
       autoExpandAbovePx: (() => {
@@ -1042,8 +1290,11 @@
     return out;
   }
 
-  function applyRestoredUiState(raw) {
-    if (!raw || typeof raw !== 'object') return;
+  function applyRestoredUiState(raw, { fromCrossSessionSync = false } = {}) {
+    if (!raw || typeof raw !== 'object') return { dataChanged: false };
+    const prevRange = state.rangeKey;
+    const prevAccount = state.accountId;
+    const prevViewMode = state.uiState?.viewMode;
     const ui = normalizeUiStatePayload(raw);
     state.uiState = ui;
     state.uiStateLoaded = true;
@@ -1055,11 +1306,17 @@
       state.obsView = ui.activeTab;
     }
 
-    if (!state.userChangedRange && ['today', '5h', '7d', '30d', 'all'].includes(ui.analyticsRange)) {
+    if (
+      (fromCrossSessionSync || !state.userChangedRange) &&
+      ['today', '5h', '7d', '30d', 'all'].includes(ui.analyticsRange)
+    ) {
       state.rangeKey = ui.analyticsRange;
+      if (state.config) state.config.defaultRange = ui.analyticsRange;
     }
-    if (!state.userChangedAccount && ui.selectedAccountFilter) {
+    if ((fromCrossSessionSync || !state.userChangedAccount) && ui.selectedAccountFilter) {
       state.accountId = ui.selectedAccountFilter;
+      if (state.config) state.config.defaultAccountId = ui.selectedAccountFilter;
+      if (state.accountsState) reconcileSelectedAccount();
     }
     if (ui.collapsedSections && typeof ui.collapsedSections === 'object') {
       for (const [k, collapsed] of Object.entries(ui.collapsedSections)) {
@@ -1068,28 +1325,52 @@
         }
       }
     }
+    if (fromCrossSessionSync && prevViewMode !== ui.viewMode) {
+      if (ui.viewMode === 'mini' || ui.viewMode === 'rail') {
+        state.narrowForcedStandard = false;
+        state.wideAutoExpandedStandard = false;
+        state.autoCollapsedActive = false;
+      } else {
+        state.wideAutoExpandedStandard = false;
+        state.autoCollapsedActive = false;
+      }
+    }
+    if (!ui.autoMiniEnabled) {
+      state.autoCollapsedActive = false;
+      state.narrowForcedStandard = false;
+    }
+    if (!ui.autoExpandEnabled) {
+      state.wideAutoExpandedStandard = false;
+    }
+    return {
+      dataChanged:
+        prevRange !== state.rangeKey ||
+        prevAccount !== state.accountId ||
+        prevViewMode !== ui.viewMode,
+    };
   }
 
   function schedulePersistUiState(patch) {
     if (!patch || typeof patch !== 'object') return;
-    const cleanLocal = {};
+    const cleanDelta = {};
     for (const [k, v] of Object.entries(patch)) {
       if (k === 'selectedConversationId' || k === 'conversationId' || k === '__proto__' || k === 'constructor' || k === 'prototype') {
         continue;
       }
-      cleanLocal[k] = v;
+      cleanDelta[k] = v;
     }
-    if (cleanLocal.collapsedSections && typeof cleanLocal.collapsedSections === 'object') {
-      cleanLocal.collapsedSections = {
+    const localMerged = { ...cleanDelta };
+    if (cleanDelta.collapsedSections && typeof cleanDelta.collapsedSections === 'object') {
+      localMerged.collapsedSections = {
         ...(state.uiState.collapsedSections || {}),
-        ...cleanLocal.collapsedSections,
+        ...cleanDelta.collapsedSections,
       };
     }
-    state.uiState = normalizeUiStatePayload({ ...state.uiState, ...cleanLocal });
+    state.uiState = normalizeUiStatePayload({ ...state.uiState, ...localMerged });
 
     if (isReadOnlyMode()) return;
 
-    const netPatch = { ...cleanLocal };
+    const netPatch = { ...cleanDelta };
     if (state.query.mode && 'viewMode' in netPatch) {
       delete netPatch.viewMode;
     }
@@ -1117,13 +1398,19 @@
       const toSend = state.uiStatePendingPatch;
       state.uiStatePendingPatch = null;
       if (!toSend || isReadOnlyMode()) return;
+      state.uiStatePatching = true;
       try {
         const res = await patchJson('/api/ui-state', toSend);
         if (res && typeof res === 'object') {
           state.uiState = normalizeUiStatePayload(res);
+          if (state.syncedRevs.uiState >= 0) {
+            state.syncedRevs.uiState += 1;
+          }
         }
       } catch {
         // ignore transient UI state persistence errors
+      } finally {
+        state.uiStatePatching = false;
       }
     }, 300);
   }
@@ -1154,8 +1441,12 @@
   }
 
   function applyThemeMode(mode) {
-    const clean = mode === 'light' || mode === 'dark' ? mode : 'auto';
+    const queryTheme = state.query?.theme === 'dark' || state.query?.theme === 'light' ? state.query.theme : null;
+    const clean = queryTheme || (mode === 'light' || mode === 'dark' ? mode : 'auto');
     const root = document.documentElement;
+    if (!queryTheme) {
+      writeCachedUserThemeMode(clean);
+    }
     state.applyingThemeInternal = true;
     try {
       if (clean === 'auto') {
@@ -1168,15 +1459,25 @@
           try {
             window.localStorage.removeItem('agy-lens-theme');
           } catch (_) {}
-          window.__AGY_LENS_SET_THEME__(osDark ? 'dark' : 'light');
+          window.__AGY_LENS_SET_THEME__(osDark ? 'dark' : 'light', false);
         } else {
-          root.dataset.theme = state.hostTheme || 'light';
+          const detected = probeBackgroundLuminanceTheme();
+          if (detected) {
+            _cachedHostTheme = detected;
+            state.hostTheme = detected;
+          }
+          const fallbackHost =
+            detected ||
+            _cachedHostTheme ||
+            state.hostTheme ||
+            (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+          root.dataset.theme = fallbackHost;
         }
       } else {
         root.dataset.themeOverride = clean;
         root.dataset.theme = clean;
         if (typeof window.__AGY_LENS_SET_THEME__ === 'function') {
-          window.__AGY_LENS_SET_THEME__(clean);
+          window.__AGY_LENS_SET_THEME__(clean, !queryTheme);
         }
       }
     } finally {
@@ -1192,7 +1493,7 @@
       const cur = document.documentElement.dataset.theme;
       if (cur === 'dark' || cur === 'light') {
         state.hostTheme = cur;
-        const mode = state.uiState?.themeMode || 'auto';
+        const mode = state.query?.theme || state.uiState?.themeMode || 'auto';
         if (mode === 'light' || mode === 'dark') {
           if (cur !== mode) {
             state.applyingThemeInternal = true;
@@ -1208,11 +1509,14 @@
   function isMiniModeActive() {
     if ((state.query.mode === 'mini' || state.query.mode === 'rail') && !state.miniOverrideExit) return true;
     if (state.query.mode === 'standard') return false;
+    const autoExpandOn = Boolean(state.uiState?.autoExpandEnabled ?? true);
+    if (state.wideAutoExpandedStandard && autoExpandOn) return false;
     if (state.uiState?.viewMode === 'mini' || state.uiState?.viewMode === 'rail') return true;
-    if (state.autoCollapsedActive && !state.narrowForcedStandard) return true;
     const autoOn = Boolean(state.uiState?.autoMiniEnabled ?? true);
-    const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 300))));
-    if (autoOn && state.viewportWidth > 0 && state.viewportWidth < threshold && !state.narrowForcedStandard) {
+    if (!autoOn) return false;
+    if (state.autoCollapsedActive && !state.narrowForcedStandard) return true;
+    const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 310))));
+    if (state.viewportWidth > 0 && state.viewportWidth <= threshold && !state.narrowForcedStandard) {
       state.autoCollapsedActive = true;
       return true;
     }
@@ -1254,12 +1558,13 @@
           ? 'standard'
           : 'mini';
     const nextMini = nextMode !== 'standard';
-    const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 300))));
-    const isNarrow = state.viewportWidth > 0 && state.viewportWidth < threshold;
+    const threshold = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 310))));
+    const isNarrow = state.viewportWidth > 0 && state.viewportWidth <= threshold;
 
     if (nextMini) {
       state.miniOverrideExit = false;
       state.narrowForcedStandard = false;
+      state.wideAutoExpandedStandard = false;
       state.autoCollapsedActive = false;
       state.miniCustomizeOpen = false;
       schedulePersistUiState({ viewMode: 'mini' });
@@ -1268,6 +1573,7 @@
         state.miniOverrideExit = true;
       }
       state.narrowForcedStandard = isNarrow;
+      state.wideAutoExpandedStandard = false;
       state.autoCollapsedActive = false;
       state.miniCustomizeOpen = false;
       schedulePersistUiState({ viewMode: 'standard' });
@@ -1520,9 +1826,10 @@
     }
   }
 
-  async function refreshAll(manual = false, { isBoot = false } = {}) {
+  async function refreshAll(manual = false, { isBoot = false, userClickedRefresh = false } = {}) {
     if (state.refreshing) {
       if (manual) state.pendingManualRefresh = true;
+      else state.pendingDataRefresh = true;
       return;
     }
     if (!manual && document.visibilityState !== 'visible') return;
@@ -1533,19 +1840,6 @@
     dom.btnRefresh.classList.add('spinning');
 
     try {
-      // Check live web-asset signature without adding a blocking serial round-trip on boot.
-      if (manual && !isBoot) {
-        try {
-          const h = await getJson('/api/health');
-          state.lastHealthCheckAt = Date.now();
-          if (h?.assetSig && handleServerAssetSig(h.assetSig, { forceAutoReload: true })) {
-            return;
-          }
-        } catch {
-          // continue normal refresh
-        }
-      }
-
       // Self-heal config & accounts in parallel if initial boot hit a transient restart window.
       let fetchedAccounts = Boolean(state.accountsState && isBoot);
       if (!state.configLoaded || !state.accountsState) {
@@ -1588,10 +1882,41 @@
       const needQuota = inMini || isModuleActiveForView('quota-budget');
       const tasks = [];
       const bgTasks = [];
+      // Non-critical metadata always runs in background so manual/auto refreshes
+      // finish and render immediately once core session/analytics/quota payloads arrive.
       const pushSecondary = (p) => {
-        if (isBoot) bgTasks.push(p);
-        else tasks.push(p);
+        bgTasks.push(p);
       };
+
+      // Check live web-asset signature, server bootId & cross-session state revisions via
+      // the single serialized sync entry (pure in-memory /api/health, never blocks main render).
+      if (isBoot) {
+        bgTasks.push(
+          getJson('/api/health')
+            .then((h) => {
+              state.lastHealthCheckAt = Date.now();
+              if (h?.bootId && !state.serverBootId) state.serverBootId = h.bootId;
+              if (h?.assetSig) {
+                handleServerAssetSig(h.assetSig, { allowAutoReload: true });
+              }
+            })
+            .catch(() => {})
+        );
+      } else {
+        bgTasks.push(
+          syncSharedStateFromServer({
+            reason: userClickedRefresh ? 'manual' : 'poll',
+            force: Boolean(userClickedRefresh),
+            skipDataRefresh: true,
+          })
+        );
+      }
+
+      // Ensure per-account quota overview (`G XX%` & Settings mini 7d bars) stays populated
+      // consistently across every session even when viewing a single account.
+      if (isMultiAccountActive() && state.accountId !== 'all' && !state.quotaOverviewByAccount) {
+        bgTasks.push(ensureQuotaOverviewByAccount());
+      }
 
       if (!fetchedAccounts) {
         pushSecondary(
@@ -1686,18 +2011,7 @@
       pushSecondary(
         getJson('/api/accounts/switch-proposals')
           .then((d) => {
-            if (d && typeof d === 'object') {
-              state.switchProposals = {
-                proposal: d.proposal || null,
-                notice: d.notice || null,
-                latestIdentity: d.latestIdentity || null,
-                detectorState: d.detectorState || 'NORMAL',
-                lastFetchedAt: Date.now()
-              };
-              if (d.latestIdentity?.email) {
-                state.lastDetectedIdentity = d.latestIdentity;
-              }
-            }
+            applySwitchProposalsPayload(d);
           })
           .catch(() => {})
       );
@@ -1728,19 +2042,6 @@
             .finally(() => {
               state.pricing.prefetching = false;
             })
-        );
-      }
-
-      if (isBoot || (!manual && Date.now() - state.lastHealthCheckAt > 20000)) {
-        pushSecondary(
-          getJson('/api/health')
-            .then((h) => {
-              state.lastHealthCheckAt = Date.now();
-              if (h?.assetSig) {
-                handleServerAssetSig(h.assetSig, { allowAutoReload: true });
-              }
-            })
-            .catch(() => {})
         );
       }
 
@@ -1778,7 +2079,13 @@
       renderAll(!manual);
       if (state.pendingManualRefresh) {
         state.pendingManualRefresh = false;
+        state.pendingDataRefresh = false;
         refreshAll(true);
+      } else if (state.pendingDataRefresh) {
+        state.pendingDataRefresh = false;
+        if (document.visibilityState === 'visible') {
+          refreshAll(false);
+        }
       }
     }
   }
@@ -1792,6 +2099,10 @@
       clearInterval(state.freshnessTimer);
       state.freshnessTimer = null;
     }
+    if (state.syncHeartbeatTimer) {
+      clearInterval(state.syncHeartbeatTimer);
+      state.syncHeartbeatTimer = null;
+    }
 
     const sec = num(state.config.refreshSec, 30);
     if (document.visibilityState === 'visible') {
@@ -1801,6 +2112,13 @@
         }, sec * 1000);
       }
       state.freshnessTimer = setInterval(updateFreshnessUI, 1000);
+      // Lightweight in-memory /api/health heartbeat keeps side-by-side windows & cross-origin
+      // Companion tabs aligned on latest assets, theme, mode, and config even if refreshSec is 0.
+      state.syncHeartbeatTimer = setInterval(() => {
+        if (document.visibilityState === 'visible' && !state.refreshing) {
+          void syncSharedStateFromServer({ reason: 'heartbeat' });
+        }
+      }, 5000);
     }
     updateFreshnessUI();
   }
@@ -1856,12 +2174,299 @@
     txt.textContent = state.lastUpdatedAt ? fmtRelTime(state.lastUpdatedAt) : t('header.pending');
   }
 
+  async function ensureQuotaOverviewByAccount({ force = false } = {}) {
+    if (!isMultiAccountActive()) return null;
+    if (!force && Array.isArray(state.quotaOverviewByAccount)) {
+      return state.quotaOverviewByAccount;
+    }
+    if (state.quotaOverviewInflight) return state.quotaOverviewInflight;
+    state.quotaOverviewInflight = getJson('/api/quota/anchors?account=all')
+      .then((d) => {
+        if (Array.isArray(d?.byAccount)) {
+          state.quotaOverviewByAccount = d.byAccount;
+          if (state.accSwitchOpen) renderAccountSwitchPopover();
+          if (state.settingsOpen) renderSettings();
+          return d.byAccount;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        state.quotaOverviewInflight = null;
+      });
+    return state.quotaOverviewInflight;
+  }
+
+  async function reconcileServerRevs(revs, { reason = 'poll', skipDataRefresh = false, bootId = '' } = {}) {
+    if (!revs || typeof revs !== 'object') return;
+    const next = {
+      config: Number(revs.config) || 0,
+      uiState: Number(revs.uiState) || 0,
+      accounts: Number(revs.accounts) || 0,
+      data: Number(revs.data) || 0,
+    };
+    const prev = state.syncedRevs;
+    const restarted = Boolean(
+      state.pendingFullResync || (bootId && state.serverBootId && bootId !== state.serverBootId)
+    );
+    if (restarted) {
+      state.pendingFullResync = true;
+    } else if (bootId && !state.serverBootId) {
+      state.serverBootId = bootId;
+    }
+    if (prev.config < 0 && prev.uiState < 0 && prev.accounts < 0 && prev.data < 0) {
+      state.syncedRevs = next;
+      if (bootId) state.serverBootId = bootId;
+      state.pendingFullResync = false;
+      return;
+    }
+
+    const uiWriteBusy = Boolean(
+      state.uiStatePendingPatch || state.uiStatePersistTimer || state.uiStatePatching
+    );
+    const configChanged = restarted || next.config !== prev.config;
+    const uiStateChanged = (restarted || next.uiState !== prev.uiState) && !uiWriteBusy;
+    const accountsChanged = restarted || next.accounts !== prev.accounts;
+    const dataChanged = restarted || next.data !== prev.data;
+
+    if (!configChanged && !uiStateChanged && !accountsChanged && !dataChanged) {
+      if (bootId) state.serverBootId = bootId;
+      if (!uiWriteBusy) state.pendingFullResync = false;
+      return;
+    }
+
+    let needRender = false;
+    let needRefresh = false;
+    const jobs = [];
+    let syncedCfgRes = null;
+    let syncedUiRes = null;
+    let cfgOk = !configChanged;
+    let uiOk = !uiStateChanged;
+    let accOk = !accountsChanged;
+    let dataOk = !dataChanged;
+
+    if (configChanged) {
+      const prevDataAffectingKey = JSON.stringify({
+        modules: state.config.modules || {},
+        sources: state.config.sources || {},
+        quotaCalibMode: state.config.quotaCalibMode,
+        quotaManualFactors: state.config.quotaManualFactors || {},
+        quotaAnchorsByPool: state.config.quotaAnchorsByPool || {},
+        quota5hRatioByPool: state.config.quota5hRatioByPool || {},
+        obsGapBreakpointsSec: state.config.obsGapBreakpointsSec || [],
+        defaultRange: state.config.defaultRange,
+        defaultAccountId: state.config.defaultAccountId,
+      });
+      const prevRefreshSec = state.config.refreshSec;
+      jobs.push(
+        getJson('/api/config')
+          .then((cfgRes) => {
+            syncedCfgRes = cfgRes;
+            normalizeConfigPayload(cfgRes);
+            cfgOk = true;
+            needRender = true;
+            if (prevRefreshSec !== state.config.refreshSec) resetRefreshTimer();
+            const nextDataAffectingKey = JSON.stringify({
+              modules: state.config.modules || {},
+              sources: state.config.sources || {},
+              quotaCalibMode: state.config.quotaCalibMode,
+              quotaManualFactors: state.config.quotaManualFactors || {},
+              quotaAnchorsByPool: state.config.quotaAnchorsByPool || {},
+              quota5hRatioByPool: state.config.quota5hRatioByPool || {},
+              obsGapBreakpointsSec: state.config.obsGapBreakpointsSec || [],
+              defaultRange: state.config.defaultRange,
+              defaultAccountId: state.config.defaultAccountId,
+            });
+            if (prevDataAffectingKey !== nextDataAffectingKey) {
+              needRefresh = true;
+            }
+          })
+          .catch(() => {
+            cfgOk = false;
+          })
+      );
+    }
+
+    if (uiStateChanged) {
+      jobs.push(
+        getJson('/api/ui-state')
+          .then((uiRes) => {
+            if (!uiRes || typeof uiRes !== 'object') return;
+            if (state.uiStatePendingPatch || state.uiStatePersistTimer || state.uiStatePatching) return;
+            syncedUiRes = uiRes;
+            uiOk = true;
+          })
+          .catch(() => {
+            uiOk = false;
+          })
+      );
+    }
+
+    if (accountsChanged) {
+      jobs.push(
+        getJson('/api/accounts')
+          .then((accRes) => {
+            if (accRes && typeof accRes === 'object') {
+              updateAccountsState(accRes);
+              accOk = true;
+              needRender = true;
+            }
+          })
+          .catch(() => {
+            accOk = false;
+          })
+      );
+      jobs.push(fetchSwitchProposals({ silent: true }));
+    }
+
+    if (dataChanged) {
+      dataOk = true;
+      if (state.popout.open || state.settingsOpen) {
+        jobs.push(fetchCompanionStatus({ syncDrafts: !state.popout.open }));
+      }
+      if (state.settingsOpen) {
+        if (state.pricing.data) {
+          jobs.push(
+            getJson('/api/pricing')
+              .then((d) => {
+                if (d) {
+                  state.pricing.data = d;
+                  needRender = true;
+                }
+              })
+              .catch(() => {})
+          );
+        }
+        if (state.quotaEstimation.loaded) {
+          jobs.push(fetchQuotaEstimationSettings({ silent: true }));
+        }
+        if (state.quotaPriors.data) {
+          jobs.push(loadQuotaPriors({ silent: true }));
+        }
+      }
+    }
+
+    if (jobs.length > 0) {
+      await Promise.all(jobs);
+    }
+
+    // Apply uiState AFTER config so ui_state.json overrides any overlapping legacy config fields cleanly.
+    if (syncedUiRes) {
+      const res = applyRestoredUiState(syncedUiRes, { fromCrossSessionSync: true });
+      needRender = true;
+      if (res?.dataChanged) needRefresh = true;
+    } else if (syncedCfgRes && state.uiStateLoaded) {
+      // Preserve loaded uiState fields if only config changed.
+      applyRestoredUiState(state.uiState, { fromCrossSessionSync: false });
+    }
+
+    // Commit per-domain revision cursors ONLY for domains that succeeded, so transient
+    // network errors retry cleanly on the next heartbeat/focus instead of dropping updates.
+    state.syncedRevs = {
+      config: cfgOk ? next.config : prev.config,
+      uiState: !uiWriteBusy && uiOk ? next.uiState : prev.uiState,
+      accounts: accOk ? next.accounts : prev.accounts,
+      data: dataOk ? next.data : prev.data,
+    };
+    if (cfgOk && (!uiWriteBusy && uiOk) && accOk && dataOk) {
+      if (bootId) state.serverBootId = bootId;
+      state.pendingFullResync = false;
+    }
+
+    if (syncedUiRes) {
+      evaluateViewportWidth();
+    }
+
+    if ((accountsChanged || dataChanged) && isMultiAccountActive() && state.accountId !== 'all') {
+      void ensureQuotaOverviewByAccount({ force: true });
+    }
+
+    if (needRender && state.booted) {
+      renderAll(true);
+    }
+
+    if ((accountsChanged || dataChanged || needRefresh) && state.booted) {
+      if (state.refreshing) {
+        // Queue a clean data refresh after the currently active refresh finishes.
+        state.pendingDataRefresh = true;
+      } else if (document.visibilityState === 'visible') {
+        void refreshAll(false);
+      }
+    }
+  }
+
+  async function syncSharedStateFromServer({ reason = 'sync', force = false, skipDataRefresh = false } = {}) {
+    if (!state.booted) return;
+    const now = Date.now();
+    if (!force && now - state.lastRevSyncAt < 350) return;
+    if (state.revSyncInflight) return state.revSyncInflight;
+    state.lastRevSyncAt = now;
+    state.revSyncInflight = getJson('/api/health')
+      .then(async (h) => {
+        state.lastHealthCheckAt = Date.now();
+        if (h?.assetSig) {
+          if (handleServerAssetSig(h.assetSig, { forceAutoReload: reason === 'manual', allowAutoReload: true })) {
+            return;
+          }
+        }
+        if (h?.revs) {
+          await reconcileServerRevs(h.revs, { reason, skipDataRefresh, bootId: h.bootId || '' });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        state.revSyncInflight = null;
+      });
+    return state.revSyncInflight;
+  }
+
+  let _peerSyncTimer = null;
+  function schedulePeerSync(reason = 'broadcast') {
+    if (!state.booted) return;
+    if (_peerSyncTimer) clearTimeout(_peerSyncTimer);
+    _peerSyncTimer = setTimeout(() => {
+      _peerSyncTimer = null;
+      if (document.visibilityState === 'visible') {
+        void syncSharedStateFromServer({ reason, force: true });
+      }
+    }, 120);
+  }
+
+  if (_syncChannel) {
+    _syncChannel.addEventListener('message', (ev) => {
+      const msg = ev?.data;
+      if (!msg || msg.tabId === SYNC_TAB_ID) return;
+      schedulePeerSync('broadcast');
+    });
+  }
+  window.addEventListener('storage', (ev) => {
+    if (ev.key !== SYNC_PING_STORAGE_KEY || !ev.newValue) return;
+    try {
+      const msg = JSON.parse(ev.newValue);
+      if (msg && msg.tabId !== SYNC_TAB_ID) {
+        schedulePeerSync('storage');
+      }
+    } catch {
+      // ignore
+    }
+  });
+
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
+      evaluateViewportWidth();
       resetRefreshTimer();
-      refreshAll(false);
+      void syncSharedStateFromServer({ reason: 'visible', force: true }).finally(() => {
+        if (document.visibilityState === 'visible') refreshAll(false);
+      });
     } else {
       resetRefreshTimer();
+    }
+  });
+
+  window.addEventListener('focus', () => {
+    if (document.visibilityState === 'visible') {
+      evaluateViewportWidth();
+      void syncSharedStateFromServer({ reason: 'focus' });
     }
   });
 
@@ -2002,20 +2607,32 @@
     }
   }
 
+  function applySwitchProposalsPayload(d) {
+    if (!d || typeof d !== 'object') return false;
+    state.switchProposals = {
+      proposal: d.proposal || null,
+      notice: d.notice || null,
+      latestIdentity: d.latestIdentity || null,
+      detectorState: d.detectorState || 'NORMAL',
+      lastFetchedAt: Date.now()
+    };
+    if (d.latestIdentity?.email) {
+      state.lastDetectedIdentity = d.latestIdentity;
+    }
+    if (state.proposalModal.open && state.proposalModal.proposalId) {
+      const nextId = d.proposal?.id || '';
+      if (nextId !== state.proposalModal.proposalId) {
+        state.proposalModal.staleProposal = true;
+        renderSwitchProposalModal();
+      }
+    }
+    return true;
+  }
+
   async function fetchSwitchProposals({ silent = false } = {}) {
     try {
       const d = await getJson('/api/accounts/switch-proposals');
-      if (d && typeof d === 'object') {
-        state.switchProposals = {
-          proposal: d.proposal || null,
-          notice: d.notice || null,
-          latestIdentity: d.latestIdentity || null,
-          detectorState: d.detectorState || 'NORMAL',
-          lastFetchedAt: Date.now()
-        };
-        if (d.latestIdentity?.email) {
-          state.lastDetectedIdentity = d.latestIdentity;
-        }
+      if (applySwitchProposalsPayload(d)) {
         if (!silent) {
           renderSwitchBanners();
           renderSettingsIfNotEditing();
@@ -2143,6 +2760,7 @@
 
   function renderHeader(isBackground = false) {
     applyStaticI18n();
+    updateThemeToggleBtn();
     const isMini = syncViewModeLayout();
     if (isMini) {
       renderAccountBar();
@@ -2209,6 +2827,9 @@
     if (state.config) {
       state.config.defaultAccountId = nextAcc;
     }
+    if (state.uiState) {
+      state.uiState.selectedAccountFilter = nextAcc;
+    }
     if (nextAcc !== 'all') {
       state.quotaForm.accountId = nextAcc;
     }
@@ -2231,7 +2852,7 @@
     setAccountFilterLocal(nextAcc);
     renderHeader();
     if (persist) {
-      schedulePersistUiState({ selectedAccountFilter: nextAcc });
+      // Single-path write: server mirrors defaultAccountId -> ui_state.selectedAccountFilter atomically.
       await saveConfigPatch({ defaultAccountId: nextAcc });
     }
     if (refresh) {
@@ -2632,18 +3253,12 @@
               .map((a) => {
                 const selected = f.accountId === a.id;
                 const isRec = a.id === detTargetId || a.id === recInfo.bestGeminiId || a.id === recInfo.best3pId;
-                const gPct = recInfo.geminiRemByAcc.get(a.id);
-                const hrHtml =
-                  gPct != null
-                    ? `<span class="acc-target-headroom" data-tip="Gemini 7d ${Math.round(gPct)}%">G ${Math.round(gPct)}%</span>`
-                    : '';
                 const checkSvg = selected
                   ? '<svg class="icon" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>'
                   : '';
                 return `<button type="button" class="acc-target-chip ${selected ? 'active' : ''} ${isRec ? 'recommended' : ''}" role="radio" aria-checked="${selected}" data-action="set-acc-sw-target" data-account-id="${esc(a.id)}">
                   <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
                   <span class="truncate">${esc(a.name)}</span>
-                  ${hrHtml}
                   ${checkSvg}
                 </button>`;
               })
@@ -2933,6 +3548,9 @@
     const pm = state.proposalModal;
     const activeAccounts = getActiveAccountsList();
     const isNewEmail = prop.kind === 'new_email';
+    pm.proposalId = prop.id || '';
+    pm.proposalSnapshot = structuredClone(prop);
+    pm.staleProposal = false;
     pm.mode =
       requestedMode === 'create' || requestedMode === 'bind' || requestedMode === 'pick'
         ? requestedMode
@@ -2960,6 +3578,9 @@
   function closeProposalModal() {
     state.proposalModal.open = false;
     state.proposalModal.error = '';
+    state.proposalModal.proposalId = '';
+    state.proposalModal.proposalSnapshot = null;
+    state.proposalModal.staleProposal = false;
     closeCustomDropdown();
     if (dom.switchProposalBackdrop) dom.switchProposalBackdrop.classList.add('hidden');
     if (dom.switchProposalModal) dom.switchProposalModal.classList.add('hidden');
@@ -3044,13 +3665,17 @@
     const modal = dom.switchProposalModal;
     const backdrop = dom.switchProposalBackdrop;
     if (!modal || !backdrop) return;
-    const prop = state.switchProposals?.proposal || null;
     const pm = state.proposalModal;
+    const prop = pm.proposalSnapshot || state.switchProposals?.proposal || null;
     if (!pm.open || !prop) {
       backdrop.classList.add('hidden');
       modal.classList.add('hidden');
       return;
     }
+    const liveProp = state.switchProposals?.proposal || null;
+    const isStale = Boolean(
+      pm.staleProposal || (pm.proposalId && (!liveProp || liveProp.id !== pm.proposalId))
+    );
 
     const activeAccounts = getActiveAccountsList();
     const isNewEmail = prop.kind === 'new_email';
@@ -3176,10 +3801,18 @@
             <button type="button" style="flex:1" class="${pm.source === 'all' ? 'active' : ''}" data-action="set-prop-scope" data-scope="all">${esc(t('accounts.scopeAll'))}</button>
           </div>
         </div>
+        ${
+          isStale
+            ? `<div class="banner error" style="margin:0;padding:5px 7px;display:flex;align-items:center;justify-content:space-between;gap:6px">
+                 <span>${esc(t('switchProposal.staleProposalError'))}</span>
+                 ${liveProp ? `<button type="button" class="btn-xs primary" data-action="reload-stale-proposal">${esc(t('switchProposal.reloadProposalBtn'))}</button>` : ''}
+               </div>`
+            : ''
+        }
         ${pm.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(pm.error)}</div>` : ''}
         <div class="modal-footer">
-          <button type="button" class="btn-sm" data-action="modal-dismiss-proposal" ${pm.busy ? 'disabled' : ''}>${esc(t('switchProposal.modalDismissBtn'))}</button>
-          <button type="submit" class="btn-sm primary" ${pm.busy ? 'disabled' : ''}>${esc(pm.busy ? t('switchProposal.modalConfirming') : t('switchProposal.modalConfirmBtn'))}</button>
+          <button type="button" class="btn-sm" data-action="modal-dismiss-proposal" ${pm.busy || isStale ? 'disabled' : ''}>${esc(t('switchProposal.modalDismissBtn'))}</button>
+          <button type="submit" class="btn-sm primary" ${pm.busy || isStale ? 'disabled' : ''}>${esc(pm.busy ? t('switchProposal.modalConfirming') : t('switchProposal.modalConfirmBtn'))}</button>
         </div>
       </form>
     `;
@@ -3661,6 +4294,9 @@
     dismissHelpPin();
     dismissQuotaDetailPopover();
     closeCustomDropdown();
+    if (isMultiAccountActive() && !state.quotaOverviewByAccount) {
+      void ensureQuotaOverviewByAccount();
+    }
     if (state.accSwitchOpen) {
       state.accSwitchOpen = false;
       renderAccountSwitchPopover();
@@ -4021,7 +4657,7 @@
       window.location.reload();
       return;
     }
-    refreshAll(true);
+    refreshAll(true, { userClickedRefresh: true });
   });
   if (dom.btnThemeToggle) {
     dom.btnThemeToggle.addEventListener('click', () => {
@@ -4139,8 +4775,10 @@
       const actionEl = e.target.closest?.('[data-action]');
       if (!actionEl) return;
       const action = actionEl.dataset.action;
-      if (action === 'mini-refresh') {
-        refreshAll(true);
+      if (action === 'reload-page') {
+        window.location.reload();
+      } else if (action === 'mini-refresh') {
+        refreshAll(true, { userClickedRefresh: true });
       } else if (action === 'mini-toggle-customize') {
         state.miniCustomizeOpen = !state.miniCustomizeOpen;
         renderMiniView();
@@ -4176,6 +4814,9 @@
           toggleAccountSwitchPopover(actionEl);
         } else {
           state.accSwitchOpen = !state.accSwitchOpen;
+          if (state.accSwitchOpen && isMultiAccountActive() && !state.quotaOverviewByAccount) {
+            void ensureQuotaOverviewByAccount();
+          }
           renderAccountSwitchPopover();
           positionAccountSwitchPopover();
         }
@@ -4233,22 +4874,29 @@
           state.narrowForcedStandard = false;
           state.autoCollapsedActive = false;
         }
+        evaluateViewportWidth();
         renderAll();
       } else if (action === 'mini-set-auto-px') {
         const n = Number(tgt.value);
-        const clamped = Number.isFinite(n) ? Math.max(200, Math.min(480, Math.round(n))) : 320;
+        const clamped = Number.isFinite(n) ? Math.max(200, Math.min(480, Math.round(n))) : 310;
         tgt.value = String(clamped);
         schedulePersistUiState({ autoMiniBelowPx: clamped });
+        evaluateViewportWidth();
         renderAll();
       } else if (action === 'mini-toggle-auto-expand') {
         const checked = Boolean(tgt.checked);
         schedulePersistUiState({ autoExpandEnabled: checked });
+        if (!checked) {
+          state.wideAutoExpandedStandard = false;
+        }
+        evaluateViewportWidth();
         renderAll();
       } else if (action === 'mini-set-expand-px') {
         const n = Number(tgt.value);
-        const clamped = Number.isFinite(n) ? Math.max(240, Math.min(800, Math.round(n))) : 420;
+        const clamped = Number.isFinite(n) ? Math.max(240, Math.min(800, Math.round(n))) : 320;
         tgt.value = String(clamped);
         schedulePersistUiState({ autoExpandAbovePx: clamped });
+        evaluateViewportWidth();
         renderAll();
       } else if (action === 'mini-set-rail-px') {
         const n = Number(tgt.value);
@@ -4346,6 +4994,9 @@
         state.accSwitchForm.error = '';
         state.accSwitchForm.editingSwitchId = null;
         state.accSwitchForm.detectResult = null;
+        if (isMultiAccountActive() && !state.quotaOverviewByAccount) {
+          void ensureQuotaOverviewByAccount();
+        }
       }
       renderAccountSwitchPopover();
     });
@@ -4542,17 +5193,26 @@
       f.error = '';
       renderAccountSwitchPopover();
       try {
+        let res;
         if (f.editingSwitchId) {
-          await postJson(`/api/accounts/switches/${encodeURIComponent(f.editingSwitchId)}/undo`, {});
-          state.dismissedNoticeIds.add(f.editingSwitchId);
+          const editId = f.editingSwitchId;
+          res = await postJson('/api/accounts/switch/update', {
+            id: editId,
+            accountId: f.accountId,
+            source: f.source,
+            effectiveFromMs: resolved.ms,
+            note: f.note.trim()
+          });
+          state.dismissedNoticeIds.add(editId);
           f.editingSwitchId = null;
+        } else {
+          res = await postJson('/api/accounts/switch', {
+            accountId: f.accountId,
+            source: f.source,
+            effectiveFromMs: resolved.ms,
+            note: f.note.trim()
+          });
         }
-        const res = await postJson('/api/accounts/switch', {
-          accountId: f.accountId,
-          source: f.source,
-          effectiveFromMs: resolved.ms,
-          note: f.note.trim()
-        });
         let autoFollowedId = null;
         if (res.state) {
           autoFollowedId = updateAccountsState(res.state, { switchScope: f.source });
@@ -4576,11 +5236,17 @@
     });
   }
 
-  async function dismissPendingProposal() {
+  async function dismissPendingProposal(proposalId = '') {
     if (isReadOnlyMode()) return;
     try {
-      const res = await postJson('/api/accounts/switch-proposals/dismiss', {});
-      state.switchProposals.proposal = null;
+      const targetId = proposalId || state.switchProposals?.proposal?.id || '';
+      const res = await postJson(
+        '/api/accounts/switch-proposals/dismiss',
+        targetId ? { proposalId: targetId } : {}
+      );
+      if (!targetId || state.switchProposals?.proposal?.id === targetId) {
+        state.switchProposals.proposal = null;
+      }
       if (res?.state) {
         updateAccountsState(res.state);
       }
@@ -4806,14 +5472,25 @@
         return;
       }
 
+      if (action === 'reload-stale-proposal') {
+        openProposalModal();
+        return;
+      }
+
       if (action === 'modal-dismiss-proposal') {
         if (state.query.previewBanners) {
           closeProposalModal();
           return;
         }
+        if (pm.staleProposal || (pm.proposalId && state.switchProposals?.proposal?.id !== pm.proposalId)) {
+          pm.staleProposal = true;
+          pm.error = t('switchProposal.staleProposalError');
+          renderSwitchProposalModal();
+          return;
+        }
         pm.busy = true;
         renderSwitchProposalModal();
-        await dismissPendingProposal();
+        await dismissPendingProposal(pm.proposalId);
         pm.busy = false;
         return;
       }
@@ -4836,8 +5513,16 @@
       }
       if (isReadOnlyMode()) return;
       const pm = state.proposalModal;
-      const prop = state.switchProposals?.proposal;
-      if (!prop || pm.busy) return;
+      const lockedId = pm.proposalId;
+      const prop = pm.proposalSnapshot;
+      const liveProp = state.switchProposals?.proposal || null;
+      if (!prop || !lockedId || pm.busy) return;
+      if (pm.staleProposal || !liveProp || liveProp.id !== lockedId) {
+        pm.staleProposal = true;
+        pm.error = t('switchProposal.staleProposalError');
+        renderSwitchProposalModal();
+        return;
+      }
 
       let effectiveFromMs = Date.now();
       if (pm.candKey === 'custom') {
@@ -4859,7 +5544,7 @@
         return;
       }
       const payload = {
-        proposalId: prop.id,
+        proposalId: lockedId,
         effectiveFromMs,
         source: pm.source === 'all' ? 'all' : 'cli'
       };
@@ -4972,7 +5657,8 @@
       return;
     }
     renderHeader();
-    schedulePersistUiState({ analyticsRange: r });
+    if (state.uiState) state.uiState.analyticsRange = r;
+    // Single-path write: server mirrors defaultRange -> ui_state.analyticsRange atomically.
     await saveConfigPatch({ defaultRange: r });
     refreshAll(true);
   });
@@ -5021,11 +5707,17 @@
           return;
         }
         state.config.expanded[mod] = next;
+        if (state.uiState) {
+          state.uiState.collapsedSections = {
+            ...(state.uiState.collapsedSections || {}),
+            [mod]: !next,
+          };
+        }
         renderGrid();
         if (mod === 'request-speed' && next && state.reqSpeed.tab === 'requests') {
           fetchRequestsPage();
         }
-        schedulePersistUiState({ collapsedSections: { [mod]: !next } });
+        // Single-path write: server mirrors expanded -> ui_state.collapsedSections atomically.
         await saveConfigPatch({ expanded: { [mod]: next } });
         return;
       }
@@ -7350,15 +8042,17 @@
         state.narrowForcedStandard = false;
         state.autoCollapsedActive = false;
       }
+      evaluateViewportWidth();
       renderAll();
       return;
     }
 
     if (action === 'set-auto-mini-px') {
       const n = Number(tgt.value);
-      const clamped = Number.isFinite(n) ? Math.max(200, Math.min(480, Math.round(n))) : 320;
+      const clamped = Number.isFinite(n) ? Math.max(200, Math.min(480, Math.round(n))) : 310;
       tgt.value = String(clamped);
       schedulePersistUiState({ autoMiniBelowPx: clamped });
+      evaluateViewportWidth();
       renderAll();
       return;
     }
@@ -7366,15 +8060,20 @@
     if (action === 'set-auto-expand-enabled') {
       const checked = Boolean(tgt.checked);
       schedulePersistUiState({ autoExpandEnabled: checked });
+      if (!checked) {
+        state.wideAutoExpandedStandard = false;
+      }
+      evaluateViewportWidth();
       renderAll();
       return;
     }
 
     if (action === 'set-auto-expand-px') {
       const n = Number(tgt.value);
-      const clamped = Number.isFinite(n) ? Math.max(240, Math.min(800, Math.round(n))) : 420;
+      const clamped = Number.isFinite(n) ? Math.max(240, Math.min(800, Math.round(n))) : 320;
       tgt.value = String(clamped);
       schedulePersistUiState({ autoExpandAbovePx: clamped });
+      evaluateViewportWidth();
       renderAll();
       return;
     }
@@ -8286,12 +8985,89 @@
     }
   });
 
+  function measureEffectiveViewportWidth(measuredAppW = 0) {
+    const appW = Number(measuredAppW) > 0 ? Number(measuredAppW) : Number(dom.app?.clientWidth) || 0;
+    const winW = typeof window !== 'undefined' && Number(window.innerWidth) > 0 ? Number(window.innerWidth) : 0;
+    if (appW > 0 && winW > 0) return Math.round(Math.min(appW, winW));
+    return Math.round(appW || winW || 0);
+  }
+
+  function evaluateViewportWidth(measuredAppW = 0) {
+    const nextW = measureEffectiveViewportWidth(measuredAppW);
+    if (!nextW) return;
+    const wasMini = isMiniModeActive();
+    const prevW = state.viewportWidth || 0;
+    state.viewportWidth = nextW;
+
+    // Live-update any visible viewport-width readouts in Settings / Mini Customize without full re-render.
+    try {
+      const badges = document.querySelectorAll('[data-live-viewport-width]');
+      for (const b of badges) {
+        b.textContent = `${nextW}px`;
+      }
+    } catch {
+      // ignore
+    }
+
+    const autoCollapseOn = Boolean(state.uiState?.autoMiniEnabled ?? true);
+    const collapsePx = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 310))));
+    const autoExpandOn = Boolean(state.uiState?.autoExpandEnabled ?? true);
+    const expandPx = Math.max(collapsePx, Math.min(800, Math.round(Number(state.uiState?.autoExpandAbovePx ?? 320))));
+
+    const isGrowing = prevW > 0 && nextW > prevW;
+    const keepStandardAtSharedBoundary =
+      collapsePx === expandPx && nextW === collapsePx && (isGrowing || (nextW === prevW && !wasMini));
+    if (nextW > collapsePx) {
+      state.narrowForcedStandard = false;
+    }
+    // Shrinking to or below collapse threshold triggers auto-collapse to Mini
+    if (
+      autoCollapseOn &&
+      nextW <= collapsePx &&
+      !keepStandardAtSharedBoundary &&
+      !state.narrowForcedStandard &&
+      state.query.mode !== 'standard'
+    ) {
+      state.wideAutoExpandedStandard = false;
+      state.autoCollapsedActive = true;
+    } else if (autoExpandOn && nextW >= expandPx && state.query.mode !== 'mini' && state.query.mode !== 'rail') {
+      // Widening across the expand threshold restores Standard mode locally for this window
+      // (both from auto-collapsed Mini and from manually toggled Mini) without overwriting
+      // the shared global viewMode for other open windows of different widths.
+      if (state.autoCollapsedActive) {
+        state.autoCollapsedActive = false;
+      }
+      const crossedUp =
+        prevW > 0 &&
+        (prevW < expandPx || (collapsePx === expandPx && prevW === expandPx && nextW > expandPx));
+      if (
+        crossedUp &&
+        (state.uiState?.viewMode === 'mini' || state.uiState?.viewMode === 'rail')
+      ) {
+        state.wideAutoExpandedStandard = true;
+      }
+    }
+
+    const nextMini = isMiniModeActive();
+    if (state.booted && wasMini !== nextMini) {
+      renderAll();
+      if (nextMini && !wasMini) {
+        void refreshAll(true);
+      } else if (!nextMini && wasMini && !state.analytics) {
+        void refreshAll(true);
+      }
+    } else if (state.booted && nextMini && Math.abs(nextW - prevW) >= 24) {
+      renderMiniView();
+    }
+  }
+
   window.addEventListener('resize', () => {
     if (state.obsPinnedCell) syncPinnedObsPopover();
     if (state.quotaPinnedPool) repositionPinnedQuotaPopover();
     if (state.update.popoverOpen) positionUpdatePopover();
     if (state.accSwitchOpen) positionAccountSwitchPopover();
     if (state.accFilterOpen) positionAccountFilterMenu();
+    evaluateViewportWidth();
   });
   window.addEventListener('scroll', (e) => {
     if (state.obsPinnedCell) syncPinnedObsPopover();
@@ -8316,46 +9092,7 @@
     const appResizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
       const w = entry?.contentRect?.width || dom.app.clientWidth || window.innerWidth || 0;
-      if (!w) return;
-      const wasMini = isMiniModeActive();
-      const prevW = state.viewportWidth || 0;
-      const nextW = Math.round(w);
-      state.viewportWidth = nextW;
-
-      const autoCollapseOn = Boolean(state.uiState?.autoMiniEnabled ?? true);
-      const collapsePx = Math.max(200, Math.min(480, Math.round(Number(state.uiState?.autoMiniBelowPx ?? 300))));
-      const autoExpandOn = Boolean(state.uiState?.autoExpandEnabled ?? true);
-      const expandPx = Math.max(collapsePx, Math.min(800, Math.round(Number(state.uiState?.autoExpandAbovePx ?? 320))));
-
-      if (nextW >= collapsePx) {
-        state.narrowForcedStandard = false;
-      }
-      // Shrinking across collapse threshold triggers auto-collapse to Mini
-      if (autoCollapseOn && nextW < collapsePx && !state.narrowForcedStandard && state.query.mode !== 'standard') {
-        state.autoCollapsedActive = true;
-      }
-      // Widening across expand threshold triggers auto-restore to Standard
-      if (autoExpandOn && nextW >= expandPx && state.query.mode !== 'mini' && state.query.mode !== 'rail') {
-        const crossedUp = prevW > 0 && prevW < expandPx;
-        if (state.autoCollapsedActive || (crossedUp && state.uiState?.viewMode === 'mini')) {
-          state.autoCollapsedActive = false;
-          if (state.uiState?.viewMode === 'mini' || state.uiState?.viewMode === 'rail') {
-            schedulePersistUiState({ viewMode: 'standard' });
-          }
-        }
-      }
-
-      const nextMini = isMiniModeActive();
-      if (state.booted && wasMini !== nextMini) {
-        renderAll();
-        if (nextMini && !wasMini) {
-          void refreshAll(true);
-        } else if (!nextMini && wasMini && !state.analytics) {
-          void refreshAll(true);
-        }
-      } else if (state.booted && nextMini && Math.abs(nextW - prevW) >= 24) {
-        renderMiniView();
-      }
+      evaluateViewportWidth(w);
     });
     appResizeObserver.observe(dom.app);
   }
@@ -8382,17 +9119,23 @@
           getJson('/api/ui-state').catch(() => null),
           getJson('/api/accounts').catch(() => null),
         ]);
-        normalizeConfigPayload(cfgRes);
+        const hasUiRes = Boolean(uiRes && typeof uiRes === 'object');
+        const hasAccRes = Boolean(accRes && typeof accRes === 'object');
+        normalizeConfigPayload(cfgRes, {
+          initUiRev: hasUiRes,
+          initAccRev: hasAccRes,
+          initDataRev: true,
+        });
         state.configLoaded = true;
         if (!state.userChangedRange) {
           state.rangeKey = state.config.defaultRange || '7d';
         }
-        if (uiRes && typeof uiRes === 'object') {
+        if (hasUiRes) {
           applyRestoredUiState(uiRes);
         } else {
           updateThemeToggleBtn();
         }
-        if (accRes && typeof accRes === 'object') {
+        if (hasAccRes) {
           state.accountsState = accRes;
           reconcileSelectedAccount();
         }
@@ -8409,7 +9152,7 @@
       state.globalError = t('header.configLoadErr', { msg: lastCfgErr.message });
     }
 
-    state.viewportWidth = dom.app?.clientWidth || window.innerWidth || state.viewportWidth || 0;
+    state.viewportWidth = measureEffectiveViewportWidth() || state.viewportWidth || 0;
     syncViewModeLayout();
 
     // Load core session/analytics/quota in parallel while non-blocking metadata loads in background.
@@ -8422,7 +9165,7 @@
     dom.loadingShell.classList.add('hidden');
     dom.app.classList.remove('hidden');
     state.booted = true;
-    state.viewportWidth = dom.app?.clientWidth || window.innerWidth || state.viewportWidth || 0;
+    state.viewportWidth = measureEffectiveViewportWidth() || state.viewportWidth || 0;
     renderAll();
     if (state.query.openSettings) openSettings();
     resetRefreshTimer();

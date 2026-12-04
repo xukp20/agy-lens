@@ -206,7 +206,7 @@ async function main() {
   }
 
   const dstHead = runCmd('git', ['-C', opts.target, 'rev-parse', '--short', 'HEAD'], { allowFail: true }) || '?';
-  const nextSig = computeWebAssetSignature(targetWebDir);
+  const nextSig = computeWebAssetSignature(targetWebDir, { bypassCache: true });
 
   // 3. Validate installed plugin manifest & layout
   try {

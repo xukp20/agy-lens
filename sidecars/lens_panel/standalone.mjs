@@ -186,7 +186,7 @@ function buildStandalonePreloadJs() {
     return m;
   }
   window.__AGY_LENS_STANDALONE__ = true;
-  window.__AGY_LENS_SET_THEME__ = function (mode) { return applyTheme(mode, true); };
+  window.__AGY_LENS_SET_THEME__ = function (mode, persist) { return applyTheme(mode, persist !== false); };
   applyTheme(detectInitialTheme(), false);
 })();
 `;

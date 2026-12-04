@@ -1478,10 +1478,25 @@ export function createAutoQuotaManager({
     return res;
   }
 
-  async function getStatus(cacheDb, pricingState, autoCfg, { forceProbe = false } = {}) {
+  async function getStatus(cacheDb, pricingState, autoCfg, { forceProbe = false, readOnly: reqReadOnly = false } = {}) {
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
     const nowMs = Date.now();
-    const cli = cfg.enabled || forceProbe ? await probe(cfg, { force: forceProbe }) : null;
+    const effReadOnly = Boolean(readOnly || reqReadOnly);
+    let cli = null;
+    if (effReadOnly) {
+      if (lastProbeCache && lastProbeCache.cliPathInput === cfg.cliPath) {
+        cli = lastProbeCache.result;
+      } else if (state.detectedCliPath) {
+        cli = {
+          installed: true,
+          cliPath: state.detectedCliPath,
+          version: state.detectedCliVersion || '',
+          cached: true,
+        };
+      }
+    } else if (cfg.enabled || forceProbe) {
+      cli = await probe(cfg, { force: forceProbe });
+    }
     const gate = evaluateAutoQuotaGate(cacheDb, pricingState, cfg, state, nowMs);
     const normalizedStatus = state.lastStatus === 'mismatch' ? 'idle' : (state.lastStatus || 'idle');
     const normalizedErrCode = state.lastErrorCode === 'suspected_account_mismatch' ? '' : (state.lastErrorCode || '');
@@ -1535,6 +1550,7 @@ export function createAutoQuotaManager({
       let parsed = null;
       let probeEmail = '';
       let probePlanTier = '';
+      let probePrimaryFresh = false;
 
       if (usePtyPrimary) {
         const probePrimary = await probeIdentityOnDemand({
@@ -1550,6 +1566,7 @@ export function createAutoQuotaManager({
           ptyRunnerFn,
         });
         if (probePrimary.ok) {
+          probePrimaryFresh = !probePrimary.cached;
           probeEmail = probePrimary.email || '';
           probePlanTier = probePrimary.plan_tier || '';
           if (Array.isArray(probePrimary.quota) && probePrimary.quota.length > 0) {
@@ -1557,7 +1574,7 @@ export function createAutoQuotaManager({
             parsed = {
               ok: true,
               layer: 'statusline_pty',
-              email: probeEmail,
+              email: probePrimaryFresh ? probeEmail : '',
               buckets: probePrimary.quota,
             };
           }
@@ -1606,17 +1623,32 @@ export function createAutoQuotaManager({
         (cfg.accountMode === 'fixed' && cfg.accountId ? cfg.accountId : accStateNow?.activeBySource?.cli || DEFAULT_ACCOUNT_ID);
       const targetAccObj = accStateNow?.accounts?.find((a) => a.id === targetCliId) || null;
 
-      const identitySnap =
-        !probeEmail && !parsed.email ? getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs) : null;
-      let email = normalizeExternalEmail(probeEmail || parsed.email || identitySnap?.email || '');
-      let planTier = probePlanTier || identitySnap?.plan_tier || '';
+      const liveCliEmail = parsed.layer !== 'statusline_pty' && Boolean(parsed.email);
+      let email = '';
+      let planTier = '';
+      let emailFromLiveOrFreshProbe = false;
+      if (probePrimaryFresh && probeEmail) {
+        email = normalizeExternalEmail(probeEmail);
+        planTier = probePlanTier || '';
+        emailFromLiveOrFreshProbe = Boolean(email);
+      } else if (liveCliEmail) {
+        email = normalizeExternalEmail(parsed.email);
+        planTier = '';
+        emailFromLiveOrFreshProbe = Boolean(email);
+      } else {
+        const identitySnap =
+          !probeEmail ? getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs) : null;
+        email = normalizeExternalEmail(probeEmail || identitySnap?.email || '');
+        planTier = probePlanTier || identitySnap?.plan_tier || '';
+        emailFromLiveOrFreshProbe = false;
+      }
 
       // If user explicitly runs manual sync and the target account has no bound email yet,
       // opportunistically run on-demand PTY identity probe on Linux/macOS to auto-identify & bind it.
       if (
         trigger === 'manual' &&
         !usePtyPrimary &&
-        !email &&
+        !emailFromLiveOrFreshProbe &&
         targetAccObj &&
         !targetAccObj.externalEmail &&
         allowOnDemandProbe &&
@@ -1625,7 +1657,7 @@ export function createAutoQuotaManager({
       ) {
         const probeManual = await probeIdentityOnDemand({
           dataDir,
-          force: false,
+          force: true,
           reason: 'manual_identity_bind',
           cliPath: cfg.cliPath,
           env,
@@ -1635,65 +1667,17 @@ export function createAutoQuotaManager({
           execFileFn,
           ptyRunnerFn,
         });
-        if (probeManual.ok) {
+        if (probeManual.ok && !probeManual.cached && (probeManual.email || probeManual.plan_tier)) {
           email = normalizeExternalEmail(probeManual.email || '');
           planTier = probeManual.plan_tier || planTier;
-        }
-      }
-
-      // Auto-bind unbound email & backfill tier when safe:
-      // 1) Single-account mode with unbound default account; OR
-      // 2) User explicitly triggered manual sync while on an unbound active account,
-      //    and the detected email is not yet bound to any other account.
-      if (!readOnly && hasAccountSchema(cacheDb) && email) {
-        const existingOwner = findAccountByEmail(cacheDb, email);
-        const mappedTier = mapPlanTierString(planTier);
-        if (!existingOwner && targetAccObj && !targetAccObj.externalEmail) {
-          const isSingleAcc = !accStateNow?.multiAccountActive;
-          if (isSingleAcc || trigger === 'manual') {
-            const shouldSetTier = mappedTier !== 'unknown' && (!targetAccObj.tier || targetAccObj.tier === 'unknown');
-            try {
-              updateAccount(
-                cacheDb,
-                {
-                  id: targetAccObj.id,
-                  externalEmail: email,
-                  ...(shouldSetTier ? { tier: mappedTier, tierSource: 'auto_plan_tier' } : {}),
-                },
-                nowMs
-              );
-              autoBoundIdentity = {
-                accountId: targetAccObj.id,
-                accountName: targetAccObj.name,
-                email,
-                tier: shouldSetTier ? mappedTier : targetAccObj.tier,
-              };
-            } catch {
-              // ignore duplicate/constraint race
-            }
-          }
-        } else if (
-          existingOwner &&
-          mappedTier !== 'unknown' &&
-          (!existingOwner.tier || existingOwner.tier === 'unknown')
-        ) {
-          try {
-            updateAccount(
-              cacheDb,
-              { id: existingOwner.id, tier: mappedTier, tierSource: 'auto_plan_tier' },
-              nowMs
-            );
-          } catch {
-            // ignore
-          }
+          emailFromLiveOrFreshProbe = Boolean(email);
         }
       }
 
       if (!explicitManualAcc && cfg.accountMode !== 'fixed') {
-        const emailFromLiveFetch = Boolean(probeEmail || parsed.email);
         // P1 #1 guard: when identity came only from a cached/bridge snapshot (not the live usage fetch),
         // evaluate fresh quota buckets via S2 FIRST so a stale cached A email cannot hide a fresh switch to B!
-        if (!emailFromLiveFetch && email) {
+        if (!emailFromLiveOrFreshProbe && email) {
           const s2Check = evaluateAccountSwitchDetection(cacheDb, pricingState, {
             dataDir,
             buckets: parsed.buckets,
@@ -1719,9 +1703,10 @@ export function createAutoQuotaManager({
                 execFileFn,
                 ptyRunnerFn,
               });
-              if (freshProbe.ok && (freshProbe.email || freshProbe.plan_tier)) {
+              if (freshProbe.ok && !freshProbe.cached && (freshProbe.email || freshProbe.plan_tier)) {
                 email = normalizeExternalEmail(freshProbe.email || '');
                 planTier = freshProbe.plan_tier || '';
+                emailFromLiveOrFreshProbe = Boolean(email);
               }
             }
           }
@@ -1730,15 +1715,16 @@ export function createAutoQuotaManager({
         detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
           dataDir,
           buckets: parsed.buckets,
-          email,
-          planTier,
+          email: emailFromLiveOrFreshProbe ? email : '',
+          planTier: emailFromLiveOrFreshProbe ? planTier : '',
           readOnly,
           nowMs,
         });
 
-        if (detection.shouldProbeIdentity && !email && allowOnDemandProbe && platform !== 'win32' && hasPtyRunner) {
+        if (detection.shouldProbeIdentity && !emailFromLiveOrFreshProbe && allowOnDemandProbe && platform !== 'win32' && hasPtyRunner) {
           const probeRes = await probeIdentityOnDemand({
             dataDir,
+            force: true,
             reason: detection.action === 'idle_uncertain' ? 'idle_uncertain' : 's2_anomaly',
             cliPath: cfg.cliPath,
             env,
@@ -1748,9 +1734,10 @@ export function createAutoQuotaManager({
             execFileFn,
             ptyRunnerFn,
           });
-          if (probeRes.ok && (probeRes.email || probeRes.plan_tier)) {
+          if (probeRes.ok && !probeRes.cached && (probeRes.email || probeRes.plan_tier)) {
             email = normalizeExternalEmail(probeRes.email || '');
             planTier = probeRes.plan_tier || '';
+            emailFromLiveOrFreshProbe = Boolean(email);
             detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
               dataDir,
               buckets: parsed.buckets,
@@ -1783,6 +1770,56 @@ export function createAutoQuotaManager({
 
         if (detection.level === 'A' && detection.accountId) {
           detectedForceAcc = detection.accountId;
+        }
+      }
+
+      // Auto-bind unbound email & backfill tier ONLY from live fetch or fresh probe
+      // (never persist a stale cached identity snapshot as a permanent account binding)
+      // and ONLY after S2 switch detection has cleared contradictions.
+      if (!readOnly && hasAccountSchema(cacheDb) && email && emailFromLiveOrFreshProbe) {
+        const latestAccState = listAccountsState(cacheDb, nowMs);
+        const bindAccId = detectedForceAcc || targetCliId;
+        const bindAccObj = latestAccState?.accounts?.find((a) => a.id === bindAccId) || targetAccObj;
+        const existingOwner = findAccountByEmail(cacheDb, email);
+        const mappedTier = mapPlanTierString(planTier);
+        if (!existingOwner && bindAccObj && !bindAccObj.externalEmail) {
+          const isSingleAcc = !latestAccState?.multiAccountActive;
+          if (isSingleAcc || trigger === 'manual') {
+            const shouldSetTier = mappedTier !== 'unknown' && (!bindAccObj.tier || bindAccObj.tier === 'unknown');
+            try {
+              updateAccount(
+                cacheDb,
+                {
+                  id: bindAccObj.id,
+                  externalEmail: email,
+                  ...(shouldSetTier ? { tier: mappedTier, tierSource: 'auto_plan_tier' } : {}),
+                },
+                nowMs
+              );
+              autoBoundIdentity = {
+                accountId: bindAccObj.id,
+                accountName: bindAccObj.name,
+                email,
+                tier: shouldSetTier ? mappedTier : bindAccObj.tier,
+              };
+            } catch {
+              // ignore duplicate/constraint race
+            }
+          }
+        } else if (
+          existingOwner &&
+          mappedTier !== 'unknown' &&
+          (!existingOwner.tier || existingOwner.tier === 'unknown')
+        ) {
+          try {
+            updateAccount(
+              cacheDb,
+              { id: existingOwner.id, tier: mappedTier, tierSource: 'auto_plan_tier' },
+              nowMs
+            );
+          } catch {
+            // ignore
+          }
         }
       }
 
@@ -1901,15 +1938,21 @@ export function createAutoQuotaManager({
     }
 
     const latestSnap = getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs);
-    const email = usageParsed.email || probeRes?.email || latestSnap?.email || '';
-    const planTier = probeRes?.plan_tier || latestSnap?.plan_tier || '';
+    const probeFresh = Boolean(probeRes?.ok && !probeRes.cached);
+    const liveUsageEmail = Boolean(usageParsed.ok && usageParsed.email);
+    // Only live usage or a freshly executed PTY probe may drive persistent switch detection;
+    // stale cached snapshots must never trigger auto_applied switches when fresh probing fails.
+    const email = liveUsageEmail
+      ? normalizeExternalEmail(usageParsed.email)
+      : probeFresh
+        ? normalizeExternalEmail(probeRes?.email || '')
+        : '';
+    const planTier = !liveUsageEmail && probeFresh ? probeRes?.plan_tier || '' : '';
     const buckets = usageParsed.ok && usageParsed.buckets.length > 0
       ? usageParsed.buckets
-      : Array.isArray(probeRes?.quota)
+      : probeFresh && Array.isArray(probeRes?.quota)
         ? probeRes.quota
-        : Array.isArray(latestSnap?.quota)
-          ? latestSnap.quota
-          : [];
+        : [];
 
     const detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
       dataDir,
@@ -2148,10 +2191,13 @@ function shellEscapePosix(arg) {
  * Build POSIX `script` command arguments supporting both GNU util-linux (`-c`)
  * and macOS/BSD (`script -q /dev/null <cmd> <args...>`).
  */
-export function buildScriptPtyCommandArgs({ cliPath, settingsJson, platform = process.platform, isGnu = null } = {}) {
+export function buildScriptPtyCommandArgs({ cliPath, settingsJson, platform = process.platform, isGnu = null, pidFile = '' } = {}) {
   const useGnu = typeof isGnu === 'boolean' ? isGnu : platform === 'linux';
   if (useGnu) {
-    const cmdLine = `${shellEscapePosix(cliPath)} --settings ${shellEscapePosix(settingsJson)}`;
+    const baseCmd = `${shellEscapePosix(cliPath)} --settings ${shellEscapePosix(settingsJson)}`;
+    const cmdLine = pidFile
+      ? `echo $$ > ${shellEscapePosix(pidFile)}; exec ${baseCmd}`
+      : baseCmd;
     return ['-q', '-f', '-c', cmdLine, '/dev/null'];
   }
   return ['-q', '/dev/null', cliPath, '--settings', settingsJson];
@@ -2240,6 +2286,22 @@ function terminateProcessGroup(pid, signal) {
   }
 }
 
+function isProcessGroupAlive(pid) {
+  if (!pid || pid <= 0) return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    if (err?.code === 'EPERM') return true;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err2) {
+      return err2?.code === 'EPERM';
+    }
+  }
+}
+
 async function runPosixPtyStatusline({
   cliPath,
   env = process.env,
@@ -2273,6 +2335,7 @@ async function runPosixPtyStatusline({
     let spawnCmd = '';
     let spawnArgs = [];
 
+    let cliPidFile = '';
     if (pythonBin) {
       const pyScript = [
         'import json, os, pty, select, subprocess, sys, time',
@@ -2327,8 +2390,9 @@ async function runPosixPtyStatusline({
         return { ok: false, code: 'no_pty_helper', error: 'Neither python3 nor script PTY helper is available' };
       }
       const isGnu = await detectGnuScript(scriptBin, env, execFileFn);
+      if (isGnu) cliPidFile = path.join(tmpDir, 'cli.pid');
       spawnCmd = scriptBin;
-      spawnArgs = buildScriptPtyCommandArgs({ cliPath, settingsJson, platform, isGnu });
+      spawnArgs = buildScriptPtyCommandArgs({ cliPath, settingsJson, platform, isGnu, pidFile: cliPidFile });
     }
 
     const childEnv = { ...env, AGY_PROBE_TIMEOUT_S: String(Math.max(1, (timeoutMs - 500) / 1000)) };
@@ -2354,15 +2418,45 @@ async function runPosixPtyStatusline({
       });
     });
 
-    let killTimer = null;
-    const stopChildGroup = () => {
-      if (!child.pid) return;
-      terminateProcessGroup(child.pid, 'SIGTERM');
-      if (!killTimer && !exited) {
-        killTimer = setTimeout(() => {
-          if (!exited) terminateProcessGroup(child.pid, 'SIGKILL');
-        }, PROBE_SIGKILL_GRACE_MS);
-        killTimer.unref?.();
+    const readTrackedCliPid = () => {
+      if (!cliPidFile || !existsSync(cliPidFile)) return 0;
+      try {
+        const n = Number(readFileSync(cliPidFile, 'utf8').trim());
+        return Number.isInteger(n) && n > 0 ? n : 0;
+      } catch {
+        return 0;
+      }
+    };
+
+    const stopChildGroup = async () => {
+      const pids = new Set();
+      if (child.pid) pids.add(child.pid);
+      const trackedCli = readTrackedCliPid();
+      if (trackedCli) pids.add(trackedCli);
+      if (pids.size === 0) return;
+
+      for (const p of pids) terminateProcessGroup(p, 'SIGTERM');
+      const anyAlive = () => {
+        const lateCli = readTrackedCliPid();
+        if (lateCli) pids.add(lateCli);
+        for (const p of pids) {
+          if (isProcessGroupAlive(p)) return true;
+        }
+        return !exited;
+      };
+
+      const graceEnd = Date.now() + PROBE_SIGKILL_GRACE_MS;
+      while (Date.now() < graceEnd) {
+        if (!anyAlive()) return;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (anyAlive()) {
+        for (const p of pids) terminateProcessGroup(p, 'SIGKILL');
+        const killEnd = Date.now() + 300;
+        while (Date.now() < killEnd) {
+          if (!anyAlive()) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
       }
     };
 
@@ -2408,9 +2502,8 @@ async function runPosixPtyStatusline({
       timedOut = true;
     }
 
-    stopChildGroup();
-    await Promise.race([exitPromise, new Promise((r) => setTimeout(r, PROBE_SIGKILL_GRACE_MS + 300))]);
-    if (killTimer) clearTimeout(killTimer);
+    await stopChildGroup();
+    await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 150))]);
 
     if (!capturedRaw && existsSync(outFile)) {
       try {

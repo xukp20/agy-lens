@@ -180,13 +180,16 @@ test('C9 HTTP routes: /api/ui-state, /api/mini-summary, /api/companion-web and -
   const dataDir = mkdtempSync(join(tmpdir(), 'agy-lens-c9-http-'));
   const { db } = openTelemetryCacheDb(dataDir);
   const now = Date.now();
+  const startOfToday = new Date(now).setHours(0, 0, 0, 0);
+  const t1 = Math.max(startOfToday + 1000, now - 10 * 60 * 1000);
+  const t2 = Math.max(t1 + 4000, now - 5 * 60 * 1000);
   const convId = 'bbbbbbbb-1111-2222-3333-444444444444';
-  // Insert 3 turns within last 5h: turn 1 high hit, turn 2 boundary cut (truncation), turn 3 recovered
+  // Insert 2 turns within both last 5h and today: turn 1 high hit, turn 2 boundary cut (truncation)
   insertTurn(db, {
     conv: convId,
     step: 1,
-    createdMs: now - 3 * 3600 * 1000,
-    completedMs: now - 3 * 3600 * 1000 + 2500,
+    createdMs: t1,
+    completedMs: t1 + 2500,
     ttftMs: 1000,
     genMs: 1000,
     uncached: 10_000,
@@ -197,8 +200,8 @@ test('C9 HTTP routes: /api/ui-state, /api/mini-summary, /api/companion-web and -
   insertTurn(db, {
     conv: convId,
     step: 2,
-    createdMs: now - 2 * 3600 * 1000,
-    completedMs: now - 2 * 3600 * 1000 + 3500,
+    createdMs: t2,
+    completedMs: t2 + 3500,
     ttftMs: 2000,
     genMs: 1500,
     uncached: 80_000,

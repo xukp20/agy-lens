@@ -464,7 +464,7 @@ function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
       state.accountId = 'all';
       return;
     }
-    if (!state.userChangedAccount && state.config?.defaultAccountId) {
+    if (!state.userChangedAccount && !state.uiStateLoaded && state.config?.defaultAccountId) {
       state.accountId = state.config.defaultAccountId;
     }
     if (state.accountId !== 'all') {

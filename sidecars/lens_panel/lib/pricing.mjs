@@ -343,14 +343,26 @@ export function mergeRemoteEntryWithDefault(remoteRate, defEntry, syncDateStr, {
   };
 }
 
+const _rateStateCache = new WeakMap();
+
+function getRateStateCache(state) {
+  if (!state || typeof state !== 'object') return null;
+  let cache = _rateStateCache.get(state);
+  if (!cache) {
+    cache = { slicesByModel: new Map(), byModelDay: new Map() };
+    _rateStateCache.set(state, cache);
+  }
+  return cache;
+}
+
 /**
  * Resolve effective rate for `(canonicalId, timestampMs)`.
  */
 export function resolveRate(canonicalId, timestampMs, state) {
-  const dateStr = timestampMs
-    ? new Date(timestampMs).toISOString().slice(0, 10)
-    : new Date().toISOString().slice(0, 10);
+  const ts = timestampMs ? Number(timestampMs) : Date.now();
+  const dayBucket = Number.isFinite(ts) ? Math.floor(ts / 86_400_000) : Math.floor(Date.now() / 86_400_000);
 
+  // Check overrides directly before memo lookup so even in-place override updates take effect immediately.
   if (state.overrides?.[canonicalId]) {
     const ov = state.overrides[canonicalId];
     return {
@@ -362,46 +374,66 @@ export function resolveRate(canonicalId, timestampMs, state) {
     };
   }
 
-  const defEntry = state.defaults?.models?.[canonicalId];
-  const remoteRateRaw = state.remote?.models?.[canonicalId];
+  const cache = getRateStateCache(state);
+  const memoKey = cache ? `${canonicalId}|${dayBucket}` : null;
+  if (cache && cache.byModelDay.has(memoKey)) {
+    return cache.byModelDay.get(memoKey);
+  }
 
-  const slices = [];
-  if (defEntry && Array.isArray(defEntry.rates)) {
-    for (const r of defEntry.rates) {
+  const dateStr = new Date(dayBucket * 86_400_000).toISOString().slice(0, 10);
+  const remoteRateRaw = state.remote?.models?.[canonicalId];
+  const remoteDependsOnQueryDay = Boolean(
+    remoteRateRaw && !remoteRateRaw.effective_from && !state.remote?.fetchedAt
+  );
+  const sliceKey = remoteDependsOnQueryDay ? `${canonicalId}|${dateStr}` : canonicalId;
+
+  let slices = cache ? cache.slicesByModel.get(sliceKey) : undefined;
+  if (slices === undefined) {
+    const defEntry = state.defaults?.models?.[canonicalId];
+    slices = [];
+    if (defEntry && Array.isArray(defEntry.rates)) {
+      for (const r of defEntry.rates) {
+        slices.push({
+          ...r,
+          discount_multiplier: r.discount_multiplier ?? 1.0,
+          promo_label: r.promo_label ?? null,
+          pool: defEntry.pool || inferPool(canonicalId),
+          source: 'default',
+        });
+      }
+    }
+
+    if (remoteRateRaw) {
+      const fallbackSyncDate = state.remote?.fetchedAt
+        ? new Date(state.remote.fetchedAt).toISOString().slice(0, 10)
+        : dateStr;
+      const legacyCache = Number(state.remote?.cacheVersion || 1) < REMOTE_CACHE_VERSION;
+      const mergedRemote = mergeRemoteEntryWithDefault(remoteRateRaw, defEntry, fallbackSyncDate, {
+        legacyCache,
+      });
       slices.push({
-        ...r,
-        discount_multiplier: r.discount_multiplier ?? 1.0,
-        promo_label: r.promo_label ?? null,
-        pool: defEntry.pool || inferPool(canonicalId),
-        source: 'default',
+        ...mergedRemote,
+        pool: mergedRemote.pool || defEntry?.pool || inferPool(canonicalId),
+        source: 'remote',
       });
     }
+
+    if (slices.length > 1) {
+      // Sort ascending by effective_from; for identical dates, default precedes remote so remote takes >= syncDateStr.
+      slices.sort((a, b) => {
+        const cmp = String(a.effective_from || '').localeCompare(String(b.effective_from || ''));
+        if (cmp !== 0) return cmp;
+        if (a.source === b.source) return 0;
+        return a.source === 'default' ? -1 : 1;
+      });
+    }
+    if (cache) cache.slicesByModel.set(sliceKey, slices);
   }
 
-  if (remoteRateRaw) {
-    const fallbackSyncDate = state.remote?.fetchedAt
-      ? new Date(state.remote.fetchedAt).toISOString().slice(0, 10)
-      : dateStr;
-    const legacyCache = Number(state.remote?.cacheVersion || 1) < REMOTE_CACHE_VERSION;
-    const mergedRemote = mergeRemoteEntryWithDefault(remoteRateRaw, defEntry, fallbackSyncDate, {
-      legacyCache,
-    });
-    slices.push({
-      ...mergedRemote,
-      pool: mergedRemote.pool || defEntry?.pool || inferPool(canonicalId),
-      source: 'remote',
-    });
+  if (slices.length === 0) {
+    if (cache) cache.byModelDay.set(memoKey, null);
+    return null;
   }
-
-  if (slices.length === 0) return null;
-
-  // Sort ascending by effective_from; for identical dates, default precedes remote so remote takes >= syncDateStr.
-  slices.sort((a, b) => {
-    const cmp = String(a.effective_from || '').localeCompare(String(b.effective_from || ''));
-    if (cmp !== 0) return cmp;
-    if (a.source === b.source) return 0;
-    return a.source === 'default' ? -1 : 1;
-  });
 
   let chosen = null;
   for (const s of slices) {
@@ -409,7 +441,12 @@ export function resolveRate(canonicalId, timestampMs, state) {
       chosen = s;
     }
   }
-  return chosen || slices[0];
+  const result = chosen || slices[0];
+  if (cache) {
+    if (cache.byModelDay.size > 4096) cache.byModelDay.clear();
+    cache.byModelDay.set(memoKey, result);
+  }
+  return result;
 }
 
 /**

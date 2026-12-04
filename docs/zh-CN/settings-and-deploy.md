@@ -78,7 +78,7 @@ AGY Lens 独立本地数据目录（~/.gemini/antigravity/sidecar_data/agy-lens/
 </p>
 
 - **服务端 UI 偏好持久化（`ui_state.json`）**：通过 `GET/PATCH /api/ui-state` 持久化全局视图偏好（`viewMode`、`themeMode`、`autoMiniEnabled`、`autoMiniBelowPx`、`autoExpandEnabled`、`autoExpandAbovePx`、`miniModules`、`miniStatsScope`、`activeTab`、`analyticsRange`、`selectedAccountFilter`、`collapsedSections`），侧栏重开即刻毫秒还原，同时**严格不持久化 `conversationId`**，切会话始终自动跟随宿主当前会话。
-- **双向自适应极简模式（`< 300px` / `≥ 320px`）**：支持顶栏一键切换、`?mode=mini`，或默认在侧栏宽 `< 300px` 时自动折叠极简、拉宽至 `≥ 320px` 时自动恢复完整（两项阈值均可在 **自定义极简模式** 中独立开关）；极简与完整模式右上角 5 枚快捷按钮 1:1 严格对齐（`[主题] [极简/展开] [独立小窗] [刷新] [设置/自定义]`），内置常驻 **自动 / 亮色 / 暗色** 三态手动主题切换。
+- **双向自适应极简模式（`≤ 310px` / `≥ 320px`）**：支持顶栏一键切换、`?mode=mini`，或默认在侧栏宽 `≤ 310px` 时自动折叠极简、拉宽至 `≥ 320px` 时自动恢复完整（两项阈值均可在 **自定义极简模式** 中独立开关）；极简与完整模式右上角 5 枚快捷按钮 1:1 严格对齐（`[主题] [极简/展开] [独立小窗] [刷新] [设置/自定义]`），内置常驻 **自动 / 亮色 / 暗色** 三态手动主题切换。
 - **8 项可自由勾选的高密度组件**：包含 `accountHeader`、36px 顺时针 `liveContextRing` 上下文圆环、与完整版 Prompt Cache 同配色的 **68px SVG 堆叠 `cacheChart` 缓存诊断柱状图**（缓存读/未缓存/回落/冷启动 + `max` 与命中均值）、等高颜色区分的 `Gemini` / `第三方` 双轨 `7d`/`5h` `quotaDualBars`，以及支持 **`会话 / 5h / 今日`** 持久切换的统一 **用量统计** 卡片（`缓存 | 截断 | 请求 | 花费`、三色 Token 条与 `TTFT | TPS` + 互补时段汇总）。
 - **127.0.0.1 独立伴随小窗服务**：可选开启仅监听本机回环的伴随 HTTP 服务（默认只读、零数据复制共享同一 Sidecar SQLite 实例、防 DNS 重绑定与跨站 CSRF），自动输出 `companion_server.json` 端口发现文件，并在远程/无桌面 Linux 下自动提供一键复制的 `ssh -N -L` 端口转发命令。
 - **极速切会话与 SIGTERM 无缝自动拉起**：内置前端并行启动、索引化 SQL CTE 会话查询、写/索引失效驱动的短 TTL 读缓存，以及优雅刷盘后重抛 `SIGTERM` 让宿主 Supervisor 自动拉起 Sidecar（消除重连 502）。

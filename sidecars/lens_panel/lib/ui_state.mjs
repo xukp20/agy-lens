@@ -8,7 +8,7 @@
  * - NEVER persists `selectedConversationId` or `conversationId` so host
  *   conversation switching always auto-follows cleanly.
  */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { writeJsonAtomic } from './pricing.mjs';
 
@@ -16,7 +16,7 @@ export const UI_STATE_FILENAME = 'ui_state.json';
 export const UI_STATE_DEBOUNCE_MS = 300;
 export const MINI_AUTO_BELOW_PX_MIN = 200;
 export const MINI_AUTO_BELOW_PX_MAX = 480;
-export const DEFAULT_AUTO_MINI_BELOW_PX = 300;
+export const DEFAULT_AUTO_MINI_BELOW_PX = 310;
 export const EXPAND_AUTO_ABOVE_PX_MIN = 240;
 export const EXPAND_AUTO_ABOVE_PX_MAX = 800;
 export const DEFAULT_AUTO_EXPAND_ABOVE_PX = 320;
@@ -268,27 +268,76 @@ function getUiStatePath(dataDir) {
   return join(resolve(dataDir), UI_STATE_FILENAME);
 }
 
+export function getUiStateDiskSig(dataDir) {
+  const filePath = getUiStatePath(dataDir);
+  try {
+    const st = statSync(filePath, { bigint: true });
+    return `${st.mtimeNs}:${st.size}:${st.ino}`;
+  } catch {
+    return '';
+  }
+}
+
+export function hasUiStateFile(dataDir) {
+  return existsSync(getUiStatePath(dataDir));
+}
+
+function readDiskUiState(filePath, fallback = DEFAULT_UI_STATE) {
+  try {
+    if (!existsSync(filePath)) return cloneState(fallback);
+    const parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
+    return sanitizeUiState(parsed, fallback);
+  } catch {
+    return cloneState(fallback);
+  }
+}
+
+function mergePendingPatch(prevPending, nextPatch) {
+  if (!nextPatch || typeof nextPatch !== 'object') return prevPending;
+  const out = { ...(prevPending || {}), ...nextPatch };
+  if (
+    (prevPending && typeof prevPending.collapsedSections === 'object') ||
+    (nextPatch && typeof nextPatch.collapsedSections === 'object')
+  ) {
+    out.collapsedSections = {
+      ...(prevPending?.collapsedSections || {}),
+      ...(nextPatch?.collapsedSections || {}),
+    };
+  }
+  return out;
+}
+
+function refreshEntryFromDiskIfChanged(entry) {
+  const curSig = getUiStateDiskSig(entry.dataDir);
+  if (curSig === entry.diskSig) return false;
+  const diskState = readDiskUiState(entry.filePath, DEFAULT_UI_STATE);
+  entry.state =
+    entry.dirty && entry.pendingPatch
+      ? sanitizeUiState(entry.pendingPatch, diskState)
+      : diskState;
+  entry.diskSig = curSig;
+  return true;
+}
+
 function getOrLoadEntry(dataDir) {
   const key = resolve(dataDir);
   let entry = storeByDir.get(key);
-  if (entry) return entry;
+  if (entry) {
+    refreshEntryFromDiskIfChanged(entry);
+    return entry;
+  }
 
   const filePath = getUiStatePath(key);
-  let initial = cloneState(DEFAULT_UI_STATE);
-  try {
-    if (existsSync(filePath)) {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
-      initial = sanitizeUiState(parsed, DEFAULT_UI_STATE);
-    }
-  } catch {
-    initial = cloneState(DEFAULT_UI_STATE);
-  }
+  const diskSig = getUiStateDiskSig(key);
+  const initial = readDiskUiState(filePath, DEFAULT_UI_STATE);
 
   entry = {
     dataDir: key,
     filePath,
     state: initial,
+    diskSig,
     dirty: false,
+    pendingPatch: null,
     timer: null,
   };
   storeByDir.set(key, entry);
@@ -298,6 +347,152 @@ function getOrLoadEntry(dataDir) {
 export function getUiState(dataDir) {
   const entry = getOrLoadEntry(dataDir);
   return cloneState(entry.state);
+}
+
+const UI_STATE_LOCK_STALE_MS = 15_000;
+const UI_STATE_LOCK_WAIT_MS = 1000;
+
+function sleepSyncMs(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // fallback busy wait
+    }
+  }
+}
+
+function isLockOwnerAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function isLockDirStale(lockDir, ownerFile) {
+  const st = statSync(lockDir);
+  if (Date.now() - st.mtimeMs <= UI_STATE_LOCK_STALE_MS) return false;
+  if (existsSync(ownerFile)) {
+    try {
+      const meta = JSON.parse(readFileSync(ownerFile, 'utf-8'));
+      if (isLockOwnerAlive(meta?.pid)) return false;
+    } catch {
+      // treat corrupt owner metadata older than stale window as dead
+    }
+  }
+  return true;
+}
+
+function tryReclaimStaleLockDir(lockDir, ownerFile) {
+  const reclaimDir = `${lockDir}.reclaim`;
+  const reclaimOwnerFile = join(reclaimDir, 'owner.json');
+  const reclaimToken = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    mkdirSync(reclaimDir);
+    try {
+      writeFileSync(reclaimOwnerFile, JSON.stringify({ pid: process.pid, token: reclaimToken, at: Date.now() }), 'utf-8');
+    } catch {
+      // ignore metadata write errors
+    }
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      try {
+        // Only clear an orphaned reclaim guard if its recorded owner PID is dead and >15s old.
+        if (isLockDirStale(reclaimDir, reclaimOwnerFile)) {
+          rmSync(reclaimDir, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return false;
+  }
+  const stillOwnsReclaim = () => {
+    try {
+      const meta = JSON.parse(readFileSync(reclaimOwnerFile, 'utf-8'));
+      return meta?.token === reclaimToken;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    // Re-check staleness & live PID inside the exclusive reclaim guard so two
+    // contenders cannot race and delete a freshly acquired lock belonging to a peer.
+    if (stillOwnsReclaim() && isLockDirStale(lockDir, ownerFile)) {
+      rmSync(lockDir, { recursive: true, force: true });
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (stillOwnsReclaim()) {
+      try {
+        rmSync(reclaimDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function withUiStateFileLock(filePath, fn) {
+  const lockDir = `${filePath}.lock`;
+  const ownerFile = join(lockDir, 'owner.json');
+  const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  mkdirSync(dirname(filePath), { recursive: true });
+  const deadline = Date.now() + UI_STATE_LOCK_WAIT_MS;
+  let acquired = false;
+  while (Date.now() <= deadline) {
+    try {
+      mkdirSync(lockDir);
+      try {
+        writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, token, at: Date.now() }), 'utf-8');
+      } catch {
+        // ignore metadata write errors
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') break;
+      try {
+        // Only break a stale lock (>15s & dead PID) under an exclusive reclaim guard.
+        if (isLockDirStale(lockDir, ownerFile) && tryReclaimStaleLockDir(lockDir, ownerFile)) {
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      sleepSyncMs(15);
+    }
+  }
+  if (!acquired) {
+    return { locked: false, value: false };
+  }
+  const stillOwnsLock = () => {
+    try {
+      const meta = JSON.parse(readFileSync(ownerFile, 'utf-8'));
+      return meta?.token === token;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    return { locked: true, value: fn(stillOwnsLock) };
+  } finally {
+    if (stillOwnsLock()) {
+      try {
+        rmSync(lockDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 export function flushUiState(dataDir = null) {
@@ -316,11 +511,34 @@ export function flushUiState(dataDir = null) {
     entry.timer = null;
   }
   if (!entry.dirty) return false;
-  mkdirSync(dirname(entry.filePath), { recursive: true });
-  // Compact JSON keeps ui_state.json well below 1 KB.
-  writeJsonAtomic(entry.filePath, entry.state, false);
-  entry.dirty = false;
-  return true;
+  const res = withUiStateFileLock(entry.filePath, (stillOwnsLock) => {
+    // Re-check disk inside the cross-process lock so concurrent Sidecar/Standalone writes merge cleanly.
+    refreshEntryFromDiskIfChanged(entry);
+    if (!stillOwnsLock()) return false;
+    mkdirSync(dirname(entry.filePath), { recursive: true });
+    // Compact JSON keeps ui_state.json well below 1 KB.
+    writeJsonAtomic(entry.filePath, entry.state, false);
+    entry.diskSig = getUiStateDiskSig(entry.dataDir);
+    entry.pendingPatch = null;
+    entry.dirty = false;
+    return true;
+  });
+  if (!res.locked) {
+    // Never perform an unlocked overwrite; preserve pendingPatch and schedule a short retry.
+    if (!entry.timer) {
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        try {
+          flushUiState(entry.dataDir);
+        } catch {
+          // ignore transient retry errors
+        }
+      }, 200);
+      entry.timer.unref?.();
+    }
+    return false;
+  }
+  return Boolean(res.value);
 }
 
 export function patchUiState(
@@ -337,6 +555,7 @@ export function patchUiState(
     }
   }
 
+  entry.pendingPatch = mergePendingPatch(entry.pendingPatch, cleanPatch);
   entry.state = sanitizeUiState(cleanPatch, entry.state);
   entry.dirty = true;
 

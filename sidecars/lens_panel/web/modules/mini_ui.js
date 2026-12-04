@@ -148,7 +148,7 @@
       if (!state.miniCustomizeOpen) return '';
       const ro = isReadOnlyMode();
       const autoOn = Boolean(state.uiState?.autoMiniEnabled ?? true);
-      const autoPx = Math.max(200, Math.min(480, Math.round(num(state.uiState?.autoMiniBelowPx, 300))));
+      const autoPx = Math.max(200, Math.min(480, Math.round(num(state.uiState?.autoMiniBelowPx, 310))));
       const expandOn = Boolean(state.uiState?.autoExpandEnabled ?? true);
       const expandPx = Math.max(240, Math.min(800, Math.round(num(state.uiState?.autoExpandAbovePx, 320))));
 
@@ -169,16 +169,19 @@
         <div class="mini-customize-pop" role="dialog" aria-label="${esc(t('mini.customizeTitle'))}">
           <div class="mini-cust-head">
             <span class="mini-cust-title">${esc(t('mini.customizeTitle'))}</span>
-            <button type="button" class="icon-btn mini-icon-btn" data-action="mini-toggle-customize" aria-label="${esc(t('common.close'))}">
-              <svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
-            </button>
+            <div style="display:inline-flex;align-items:center;gap:4px">
+              <span class="pill xs outline num" data-live-viewport-width title="${esc(t('mini.currentWidthPrefix'))}">${state.viewportWidth ? `${state.viewportWidth}px` : '—'}</span>
+              <button type="button" class="icon-btn mini-icon-btn" data-action="mini-toggle-customize" aria-label="${esc(t('common.close'))}">
+                <svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+              </button>
+            </div>
           </div>
           <div class="mini-cust-list">${switchesHtml}</div>
           <div class="mini-cust-auto">
             <div class="mini-cust-auto-row">
               <span class="mini-cust-lbl">${esc(t('mini.autoCollapseLabel'))}</span>
               <div class="mini-auto-ctrl">
-                <span class="muted-note">&lt;</span>
+                <span class="muted-note">≤</span>
                 <input id="mini-auto-px-input" class="mini-px-input num" type="number" min="200" max="480" step="10" value="${autoPx}" data-action="mini-set-auto-px" aria-label="${esc(t('mini.autoCollapsePx'))}" ${ro || !autoOn ? 'disabled' : ''}>
                 <span class="muted-note">px</span>
                 <label class="switch switch-sm">
@@ -850,6 +853,17 @@
           </div>
         `;
 
+      const loadedSig = typeof window !== 'undefined' && typeof window.__AGY_LENS_ASSET_SIG__ === 'string'
+        ? window.__AGY_LENS_ASSET_SIG__
+        : '';
+      const staleBannerHtml = `<div data-mini-stale-slot="1">${
+        state.staleAssetsSig && loadedSig && state.staleAssetsSig !== loadedSig
+          ? `<div class="mini-alert-bar" role="status" style="margin-bottom:4px">
+               <span class="mini-alert-text truncate">${esc(t('update.assetsUpdatedBanner'))}</span>
+               <button type="button" class="btn-xs primary" data-action="reload-page">${esc(t('update.reloadBtn'))}</button>
+             </div>`
+          : ''
+      }</div>`;
       const alertHtml = renderMiniSwitchAlert();
       const customizeHtml = renderMiniCustomizePopover(activeSet);
       const blocks = [];
@@ -862,6 +876,7 @@
       return `
         <div class="mini-shell-inner${rail ? ' is-rail' : ''}">
           ${headerHtml}
+          ${staleBannerHtml}
           ${alertHtml}
           ${customizeHtml}
           <div class="mini-body">

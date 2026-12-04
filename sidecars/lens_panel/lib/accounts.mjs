@@ -167,13 +167,19 @@ export function normalizeAccountIdFilter(raw) {
   return s;
 }
 
+const _hasAccountSchemaCache = new WeakMap();
+
 export function hasAccountSchema(db) {
   if (!db) return false;
+  const cached = _hasAccountSchemaCache.get(db);
+  if (cached === true) return true;
   try {
     const row = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'account_intervals'")
       .get();
-    return Boolean(row);
+    const ok = Boolean(row);
+    if (ok) _hasAccountSchemaCache.set(db, true);
+    return ok;
   } catch {
     return false;
   }
@@ -1004,6 +1010,60 @@ export function addAccountSwitch(
   }
 
   const row = db.prepare('SELECT * FROM account_switches WHERE id = ?').get(insertedId);
+  return {
+    switchEntry: formatSwitchRow(row),
+    state: listAccountsState(db, nowMs),
+  };
+}
+
+/**
+ * Atomically validate and update an existing switch record + rebuild intervals
+ * inside a single SQLite transaction so validation errors never delete the original switch.
+ */
+export function updateAccountSwitch(
+  db,
+  { id, accountId, source = 'all', effectiveFromMs = null, note = '' } = {},
+  nowMs = Date.now()
+) {
+  ensureAccountSchema(db, nowMs);
+  const numId = Number(id);
+  if (!Number.isInteger(numId) || numId <= 0) {
+    throw new Error('Invalid switch id');
+  }
+  const existing = db.prepare('SELECT * FROM account_switches WHERE id = ?').get(numId);
+  if (!existing) {
+    throw new Error(`Switch "${numId}" not found`);
+  }
+
+  const accId = String(accountId || '').trim();
+  if (!accId) throw new Error('accountId is required');
+  const acc = db.prepare('SELECT id, archived_at FROM accounts WHERE id = ?').get(accId);
+  if (!acc) throw new Error(`Account "${accId}" not found`);
+  if (acc.archived_at != null) throw new Error('Cannot switch to an archived account');
+
+  const src = normalizeSwitchSource(source);
+  const effMs = parseOptionalEffectiveMs(effectiveFromMs, nowMs);
+  const cleanNote = String(note || '').trim().slice(0, 160);
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(
+      `UPDATE account_switches
+       SET source = ?, account_id = ?, effective_from_ms = ?, note = ?, origin = 'manual', confidence = 'exact', undo_snapshot = NULL
+       WHERE id = ?`
+    ).run(src, accId, effMs, cleanNote, numId);
+    rebuildAccountIntervals(db, { inTx: true });
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+
+  const row = db.prepare('SELECT * FROM account_switches WHERE id = ?').get(numId);
   return {
     switchEntry: formatSwitchRow(row),
     state: listAccountsState(db, nowMs),
