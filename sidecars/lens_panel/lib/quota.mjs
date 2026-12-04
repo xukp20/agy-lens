@@ -214,7 +214,10 @@ export function addQuotaAnchor(cacheDb, payload, nowMs = Date.now()) {
   const hasSourceCol = qaCols.some((c) => c.name === 'anchor_source');
   let accountId = DEFAULT_ACCOUNT_ID;
 
-  if (hasAccCol && hasAccountSchema(cacheDb)) {
+  const requireActiveAccount = Boolean(payload?.requireActiveAccount);
+  const useAccTable = hasAccCol && hasAccountSchema(cacheDb);
+
+  if (useAccTable) {
     const rawAcc = payload?.accountId != null ? String(payload.accountId).trim() : '';
     const totalCnt = Number(
       cacheDb.prepare('SELECT COUNT(*) as cnt FROM accounts').get()?.cnt || 0
@@ -225,8 +228,10 @@ export function addQuotaAnchor(cacheDb, payload, nowMs = Date.now()) {
       }
       accountId = DEFAULT_ACCOUNT_ID;
     } else {
-      const accRow = cacheDb.prepare('SELECT id FROM accounts WHERE id = ?').get(rawAcc);
-      if (!accRow) throw new Error(`Account "${rawAcc}" not found`);
+      if (!requireActiveAccount) {
+        const accRow = cacheDb.prepare('SELECT id FROM accounts WHERE id = ?').get(rawAcc);
+        if (!accRow) throw new Error(`Account "${rawAcc}" not found`);
+      }
       accountId = rawAcc;
     }
   } else if (hasAccCol && payload?.accountId) {
@@ -249,6 +254,27 @@ export function addQuotaAnchor(cacheDb, payload, nowMs = Date.now()) {
   vals.push(note, nowMs);
 
   const placeholders = cols.map(() => '?').join(', ');
+  if (requireActiveAccount && useAccTable) {
+    // Single-statement atomic guard: SQLite verifies the target account still exists and is
+    // unarchived under the same write lock as the INSERT, preventing cross-connection TOCTOU races.
+    const info = cacheDb
+      .prepare(
+        `INSERT INTO quota_anchors (${cols.join(', ')})
+         SELECT ${placeholders}
+         WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ? AND archived_at IS NULL)`
+      )
+      .run(...vals, accountId);
+    if (Number(info?.changes || 0) === 0) {
+      const accRow = cacheDb.prepare('SELECT id, archived_at FROM accounts WHERE id = ?').get(accountId);
+      const err = new Error(
+        accRow ? `Account "${accountId}" is archived` : `Account "${accountId}" not found`
+      );
+      err.code = accRow ? 'ACCOUNT_ARCHIVED' : 'ACCOUNT_MISSING';
+      throw err;
+    }
+    return Number(info.lastInsertRowid);
+  }
+
   const info = cacheDb
     .prepare(`INSERT INTO quota_anchors (${cols.join(', ')}) VALUES (${placeholders})`)
     .run(...vals);
@@ -2566,7 +2592,7 @@ export function linkPool5hAnd7d(
   return coupling;
 }
 
-function applyHierarchicalWindowSummary(summary, hierWin) {
+function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() } = {}) {
   if (!summary || !hierWin) return;
   if (!summary.estimation) summary.estimation = emptyEstimation();
   summary.estimation.legacyEstimate = {
@@ -2580,17 +2606,60 @@ function applyHierarchicalWindowSummary(summary, hierWin) {
   summary.estimation.hierarchical = hierWin;
   summary.hierarchical = hierWin;
 
-  if (hierWin.poolUsd != null) {
+  if (hierWin.poolUsd != null && hierWin.poolUsd > 0) {
     summary.estimation.estimatedPoolUsd = hierWin.poolUsd;
     summary.estimation.ciLowUsd = hierWin.ciLow;
     summary.estimation.ciHighUsd = hierWin.ciHigh;
+
+    // Project real-time remaining % when L0 could not compute one (e.g. a single 100% anchor
+    // right after switching accounts, a single anchor without resetAt, <minThreshold calibrating,
+    // or an expired_inferred rollover cycle with new spend).
+    if (summary.projectedRemainingPct == null) {
+      if (!summary.cycleExpired && summary.latestAnchor?.remainingPct != null) {
+        const baseRem = Number(summary.latestAnchor.remainingPct);
+        const tailUsd = Math.max(0, Number(summary.spendSinceLastUsd || 0));
+        if (Number.isFinite(baseRem) && tailUsd > 0) {
+          const proj = Math.max(0, Math.min(100, baseRem - (tailUsd / hierWin.poolUsd) * 100));
+          summary.projectedRemainingPct = Math.round(proj * 100) / 100;
+        }
+      } else if (
+        summary.cycleExpired &&
+        summary.cycleState === 'expired_inferred' &&
+        Number(summary.cycleSpendUsd || 0) > 0
+      ) {
+        const cycleUsd = Math.max(0, Number(summary.cycleSpendUsd || 0));
+        const proj = Math.max(0, Math.min(100, 100 - (cycleUsd / hierWin.poolUsd) * 100));
+        summary.projectedRemainingPct = Math.round(proj * 100) / 100;
+      }
+    }
+
     if (summary.projectedRemainingPct != null) {
       summary.estimation.impliedRemainingUsd =
         Math.round(hierWin.poolUsd * (summary.projectedRemainingPct / 100) * 100) / 100;
     } else if (summary.latestAnchor?.remainingPct != null && !summary.cycleExpired) {
       summary.estimation.impliedRemainingUsd =
         Math.round(hierWin.poolUsd * (Number(summary.latestAnchor.remainingPct) / 100) * 100) / 100;
+    } else if (summary.cycleExpired && summary.cycleState === 'awaiting_activity') {
+      summary.estimation.impliedRemainingUsd = Math.round(hierWin.poolUsd * 100) / 100;
     }
+
+    if (
+      summary.projectedRemainingPct != null &&
+      summary.cycleResetAt != null &&
+      summary.cycleResetAt > nowMs &&
+      summary.cycleWindowStart != null
+    ) {
+      const winMs = getWindowDurationMs(summary.windowType);
+      if (winMs > 0) {
+        const remMs = summary.cycleResetAt - nowMs;
+        if (remMs <= winMs + HOUR_MS) {
+          const elapsedFrac = Math.max(0.01, Math.min(1, (nowMs - summary.cycleWindowStart) / winMs));
+          const usedFrac = Math.max(0, Math.min(1, (100 - summary.projectedRemainingPct) / 100));
+          summary.evenUsePaceRatio = usedFrac / elapsedFrac;
+        }
+      }
+    }
+
     if (summary.estimation.status === 'no_data' || summary.estimation.status === 'calibrating') {
       summary.estimation.status =
         hierWin.isColdStartPriorOnly || hierWin.totalWeight < 16 ? 'low_confidence' : 'ok';
@@ -3092,8 +3161,8 @@ export function getQuotaStatus(
   function applyHierarchicalToAccountResult(targetAccObj, targetRes, peerList = []) {
     const computed = computeHierarchicalForAccountResult(targetAccObj, targetRes, peerList);
     for (const { sum7d, sum5h, hier, rInfo, manualRatio } of computed) {
-      if (sum7d) applyHierarchicalWindowSummary(sum7d, hier['7d']);
-      if (sum5h) applyHierarchicalWindowSummary(sum5h, hier['5h']);
+      if (sum7d) applyHierarchicalWindowSummary(sum7d, hier['7d'], { nowMs });
+      if (sum5h) applyHierarchicalWindowSummary(sum5h, hier['5h'], { nowMs });
       attachHierarchicalCoupling(sum7d, sum5h, rInfo, manualRatio);
     }
   }
@@ -3173,8 +3242,8 @@ export function getQuotaStatus(
     });
     for (const computedList of stagedHier) {
       for (const { sum7d, sum5h, hier, rInfo, manualRatio } of computedList) {
-        if (sum7d) applyHierarchicalWindowSummary(sum7d, hier['7d']);
-        if (sum5h) applyHierarchicalWindowSummary(sum5h, hier['5h']);
+        if (sum7d) applyHierarchicalWindowSummary(sum7d, hier['7d'], { nowMs });
+        if (sum5h) applyHierarchicalWindowSummary(sum5h, hier['5h'], { nowMs });
         attachHierarchicalCoupling(sum7d, sum5h, rInfo, manualRatio);
       }
     }

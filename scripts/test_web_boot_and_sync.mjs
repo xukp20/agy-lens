@@ -3024,3 +3024,171 @@ setTimeout(() => process.exit(0), 1100);
     }
   }
 });
+
+test('round-6 regressions: hierarchical 5h 100% real-time projection and two-connection atomic archive guard', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { createLensRuntime } = await import('../sidecars/lens_panel/lib/server_core.mjs');
+  const { createAccount, addAccountSwitch, updateAccount } = await import('../sidecars/lens_panel/lib/accounts.mjs');
+  const { loadPricingState } = await import('../sidecars/lens_panel/lib/pricing.mjs');
+  const { addQuotaAnchor, getQuotaStatus } = await import('../sidecars/lens_panel/lib/quota.mjs');
+  const { applyParsedQuotaBuckets } = await import('../sidecars/lens_panel/lib/auto_quota.mjs');
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-r6-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmp, mode: 'sidecar', readOnly: false });
+    const pricing = loadPricingState(tmp);
+    const now = Date.now();
+    const HOUR = 3600_000;
+
+    // 1) Hierarchical 5h single-anchor at 100% must project downward as user spends (never freeze at 100%)
+    const accA = createAccount(rt.cacheDb, { name: 'FreshPro', tier: 'pro', externalEmail: 'fresh@example.com' }, now - 10 * HOUR).account;
+    const accB = createAccount(rt.cacheDb, { name: 'RaceAcc', tier: 'pro', externalEmail: 'race@example.com' }, now - 10 * HOUR).account;
+    addAccountSwitch(rt.cacheDb, { accountId: accA.id, source: 'all', effectiveFromMs: now - 2 * HOUR }, now - 2 * HOUR);
+
+    // Align 5h at 100% right after switching (single anchor, 5h reset in 4h)
+    addQuotaAnchor(
+      rt.cacheDb,
+      {
+        accountId: accA.id,
+        pool: 'gemini',
+        windowType: '5h',
+        remainingPct: 100,
+        capturedAt: now - HOUR,
+        resetAt: now + 4 * HOUR,
+      },
+      now
+    );
+
+    // Before any spend, 5h stays exact 100% (projectedRemainingPct null)
+    const beforeStatus = getQuotaStatus(rt.cacheDb, pricing, { accountId: accA.id, dataDir: tmp }, now);
+    const s5Before = beforeStatus.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.ok(s5Before && s5Before.estimation?.estimatedPoolUsd > 0, 'hierarchical prior should provide 5h poolUsd');
+    assert.equal(s5Before.projectedRemainingPct, null, 'zero spend since 100% anchor keeps exact anchor reading');
+
+    // Now simulate ongoing usage on FreshPro without any further quota sync
+    rt.cacheDb
+      .prepare(
+        `INSERT INTO turns (conversation_id, step_idx, source, completed_at_ms, canonical_model_id, pool, uncached_in, visible_out)
+         VALUES ('conv-r6-1', 1, 'cli', ?, 'gemini-4-neon', 'gemini', 2000000, 100000)`
+      )
+      .run(now - 30 * 60_000);
+
+    const afterStatus = getQuotaStatus(rt.cacheDb, pricing, { accountId: accA.id, dataDir: tmp }, now);
+    const s5After = afterStatus.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.ok(s5After.spendSinceLastUsd > 0, 'turn spend after 100% alignment must accumulate');
+    assert.ok(
+      s5After.projectedRemainingPct != null && s5After.projectedRemainingPct < 100,
+      `5h must project below 100% after spending $${s5After.spendSinceLastUsd.toFixed(2)}, got ${s5After.projectedRemainingPct}`
+    );
+    const expectedProj = Math.round(
+      Math.max(0, Math.min(100, 100 - (s5After.spendSinceLastUsd / s5After.estimation.estimatedPoolUsd) * 100)) * 100
+    ) / 100;
+    assert.equal(s5After.projectedRemainingPct, expectedProj);
+    assert.ok(
+      s5After.estimation.impliedRemainingUsd < s5After.estimation.estimatedPoolUsd,
+      'impliedRemainingUsd must reflect projectedRemainingPct rather than frozen 100%'
+    );
+    assert.ok(s5After.evenUsePaceRatio != null && s5After.evenUsePaceRatio > 0, 'evenUsePaceRatio should update from projectedRemainingPct');
+
+    // 1b) Expired 5h cycle rollover (expired_inferred) in Hierarchical mode must also project below 100%
+    const accRoll = createAccount(rt.cacheDb, { name: 'RolloverPro', tier: 'pro' }, now - 24 * HOUR).account;
+    addAccountSwitch(rt.cacheDb, { accountId: accRoll.id, source: 'all', effectiveFromMs: now - 25 * 60_000 }, now - 25 * 60_000);
+    addQuotaAnchor(
+      rt.cacheDb,
+      {
+        accountId: accRoll.id,
+        pool: 'gemini',
+        windowType: '5h',
+        remainingPct: 60,
+        capturedAt: now - 12 * HOUR,
+        resetAt: now - 8 * HOUR,
+      },
+      now
+    );
+    rt.cacheDb
+      .prepare(
+        `INSERT INTO turns (conversation_id, step_idx, source, completed_at_ms, canonical_model_id, pool, uncached_in, visible_out)
+         VALUES ('conv-r6-roll', 1, 'cli', ?, 'gemini-4-neon', 'gemini', 2000000, 100000)`
+      )
+      .run(now - 20 * 60_000);
+    const rollStatus = getQuotaStatus(rt.cacheDb, pricing, { accountId: accRoll.id, dataDir: tmp }, now);
+    const s5Roll = rollStatus.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5Roll.cycleExpired, true);
+    assert.equal(s5Roll.cycleState, 'expired_inferred');
+    assert.ok(
+      s5Roll.projectedRemainingPct != null && s5Roll.projectedRemainingPct < 100,
+      `expired_inferred 5h must project below 100% using hierarchical poolUsd, got ${s5Roll.projectedRemainingPct}`
+    );
+
+    // 2) Two-connection SQLite concurrent archive race:
+    //    Connection 2 archives accB AFTER Connection 1 passes initial pre-check & getQuotaStatus,
+    //    right before the final write transaction / atomic INSERT. Zero anchors may be written to accB.
+    const dbFile = rt.cacheDbPath || path.join(tmp, 'telemetry_cache.db');
+    const conn2 = new DatabaseSync(dbFile);
+    try {
+      // 2a) Race between applyParsedQuotaBuckets pre-check/getQuotaStatus and BEGIN IMMEDIATE
+      const origExec = rt.cacheDb.exec.bind(rt.cacheDb);
+      let racedOnce = false;
+      rt.cacheDb.exec = (sql) => {
+        if (!racedOnce && String(sql).trim().toUpperCase() === 'BEGIN IMMEDIATE') {
+          racedOnce = true;
+          updateAccount(conn2, { id: accB.id, archived: true }, now);
+        }
+        return origExec(sql);
+      };
+      try {
+        const raceRes = applyParsedQuotaBuckets(
+          rt.cacheDb,
+          pricing,
+          { enabled: true, include5h: true, accountMode: 'timeline' },
+          {
+            email: '',
+            buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 22, precisionStep: 0.01, resetAt: now + 86400_000 }],
+          },
+          { nowMs: now, trigger: 'manual', forceAccountId: accB.id }
+        );
+        assert.equal(racedOnce, true, 'test hook must trigger concurrent archive on conn2 before BEGIN IMMEDIATE');
+        assert.equal(raceRes.skippedByInactiveAccount, 'target_account_archived');
+        assert.equal(raceRes.inserted.length, 0);
+      } finally {
+        rt.cacheDb.exec = origExec;
+      }
+      assert.equal(
+        conn2.prepare('SELECT COUNT(*) AS n FROM quota_anchors WHERE account_id = ?').get(accB.id).n,
+        0,
+        'concurrent archive before write transaction must leave zero anchors on archived accB'
+      );
+
+      // 2b) Direct atomic SQL guard on addQuotaAnchor({ requireActiveAccount: true }) even without outer tx
+      updateAccount(conn2, { id: accB.id, archived: false }, now);
+      updateAccount(conn2, { id: accB.id, archived: true }, now);
+      assert.throws(
+        () =>
+          addQuotaAnchor(
+            rt.cacheDb,
+            {
+              accountId: accB.id,
+              pool: 'gemini',
+              windowType: '7d',
+              remainingPct: 22,
+              capturedAt: now,
+              requireActiveAccount: true,
+            },
+            now
+          ),
+        (err) => err && err.code === 'ACCOUNT_ARCHIVED'
+      );
+      assert.equal(
+        conn2.prepare('SELECT COUNT(*) AS n FROM quota_anchors WHERE account_id = ?').get(accB.id).n,
+        0,
+        'atomic INSERT ... SELECT ... WHERE EXISTS must write zero anchors when archived on conn2'
+      );
+    } finally {
+      conn2.close();
+    }
+
+    rt.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

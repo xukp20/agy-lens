@@ -1493,6 +1493,7 @@ export function applyParsedQuotaBuckets(
 
   const inserted = [];
   const skipped = [];
+  const pendingWrites = [];
 
   for (const bucket of parsed.buckets || []) {
     if (!allowedWindows.has(bucket.windowType)) continue;
@@ -1563,62 +1564,164 @@ export function applyParsedQuotaBuckets(
       }
     }
 
-    let anchorId;
     const rawInputStr =
       bucket.precisionStep <= 0.01
         ? bucket.remainingPct.toFixed(2)
         : bucket.precisionStep <= 0.1
           ? bucket.remainingPct.toFixed(1)
           : String(Math.round(bucket.remainingPct));
-    const basePayload = {
-      accountId: target.accountId,
-      pool: bucket.pool,
-      windowType: bucket.windowType,
-      remainingPct: bucket.remainingPct,
-      rawInput: rawInputStr,
-      precisionStep: bucket.precisionStep,
-      capturedAt: nowMs,
-      resetAt: bucket.resetAt,
-      resetPrecisionMs: bucket.resetPrecisionMs,
-      anchorSource: 'auto_agy_cli',
-      note: '',
+    pendingWrites.push({
+      bucket,
+      basePayload: {
+        accountId: target.accountId,
+        pool: bucket.pool,
+        windowType: bucket.windowType,
+        remainingPct: bucket.remainingPct,
+        rawInput: rawInputStr,
+        precisionStep: bucket.precisionStep,
+        capturedAt: nowMs,
+        resetAt: bucket.resetAt,
+        resetPrecisionMs: bucket.resetPrecisionMs,
+        anchorSource: 'auto_agy_cli',
+        note: '',
+        requireActiveAccount: true,
+      },
+    });
+  }
+
+  if (pendingWrites.length > 0) {
+    const isFixedMode = !forceAccountId && cfg.accountMode === 'fixed';
+    const mapInactiveCode = (errCode) => {
+      if (errCode === 'ACCOUNT_ARCHIVED') {
+        return isFixedMode ? 'fixed_account_archived' : 'target_account_archived';
+      }
+      if (errCode === 'ACCOUNT_MISSING') {
+        return isFixedMode ? 'fixed_account_missing' : 'target_account_missing';
+      }
+      return null;
     };
+
+    // Short write-only transaction around active-account recheck + INSERT batch
+    // (never holds write lock during preceding getQuotaStatus recomputation).
+    let txMode = 'none';
     try {
-      anchorId = addQuotaAnchor(cacheDb, basePayload, nowMs);
+      cacheDb.exec('BEGIN IMMEDIATE');
+      txMode = 'tx';
     } catch {
-      // Fallback: if clock skew puts resetAt slightly outside window bounds, still persist remainingPct.
-      if (basePayload.resetAt != null) {
-        try {
-          anchorId = addQuotaAnchor(cacheDb, { ...basePayload, resetAt: null, resetPrecisionMs: null }, nowMs);
-        } catch (err2) {
-          skipped.push({
-            pool: bucket.pool,
-            windowType: bucket.windowType,
-            remainingPct: bucket.remainingPct,
-            reason: 'insert_failed',
-            error: String(err2?.message || err2 || '').slice(0, 120),
-          });
-          continue;
-        }
-      } else {
-        skipped.push({
-          pool: bucket.pool,
-          windowType: bucket.windowType,
-          remainingPct: bucket.remainingPct,
-          reason: 'insert_failed',
-        });
-        continue;
+      try {
+        cacheDb.exec('SAVEPOINT agy_auto_quota_write');
+        txMode = 'sp';
+      } catch {
+        txMode = 'none';
       }
     }
 
-    inserted.push({
-      id: anchorId,
-      pool: bucket.pool,
-      windowType: bucket.windowType,
-      remainingPct: bucket.remainingPct,
-      precisionStep: bucket.precisionStep,
-      resetAt: bucket.resetAt,
-    });
+    const commitTx = () => {
+      if (txMode === 'tx') cacheDb.exec('COMMIT');
+      else if (txMode === 'sp') cacheDb.exec('RELEASE SAVEPOINT agy_auto_quota_write');
+    };
+    const rollbackTx = () => {
+      try {
+        if (txMode === 'tx') cacheDb.exec('ROLLBACK');
+        else if (txMode === 'sp') {
+          cacheDb.exec('ROLLBACK TO SAVEPOINT agy_auto_quota_write');
+          cacheDb.exec('RELEASE SAVEPOINT agy_auto_quota_write');
+        }
+      } catch {
+        // ignore rollback error
+      }
+    };
+
+    const txInactiveBlock = inspectTargetAccountAvailability(cacheDb, target.accountId, { isFixedMode });
+    if (txInactiveBlock) {
+      rollbackTx();
+      return {
+        ok: true,
+        accountId: target.accountId,
+        matchedBy: target.matchedBy,
+        skippedByNearSwitch: false,
+        skippedByFixedAccount: isFixedMode ? txInactiveBlock : null,
+        skippedByInactiveAccount: txInactiveBlock,
+        inserted: [],
+        skipped: [...skipped, { reason: txInactiveBlock }],
+      };
+    }
+
+    let abortedInactiveCode = null;
+    try {
+      for (const { bucket, basePayload } of pendingWrites) {
+        let anchorId;
+        try {
+          anchorId = addQuotaAnchor(cacheDb, basePayload, nowMs);
+        } catch (err1) {
+          const inactive1 = mapInactiveCode(err1?.code);
+          if (inactive1) {
+            abortedInactiveCode = inactive1;
+            break;
+          }
+          // Fallback: if clock skew puts resetAt slightly outside window bounds, still persist remainingPct.
+          if (basePayload.resetAt != null) {
+            try {
+              anchorId = addQuotaAnchor(
+                cacheDb,
+                { ...basePayload, resetAt: null, resetPrecisionMs: null },
+                nowMs
+              );
+            } catch (err2) {
+              const inactive2 = mapInactiveCode(err2?.code);
+              if (inactive2) {
+                abortedInactiveCode = inactive2;
+                break;
+              }
+              skipped.push({
+                pool: bucket.pool,
+                windowType: bucket.windowType,
+                remainingPct: bucket.remainingPct,
+                reason: 'insert_failed',
+                error: String(err2?.message || err2 || '').slice(0, 120),
+              });
+              continue;
+            }
+          } else {
+            skipped.push({
+              pool: bucket.pool,
+              windowType: bucket.windowType,
+              remainingPct: bucket.remainingPct,
+              reason: 'insert_failed',
+            });
+            continue;
+          }
+        }
+
+        inserted.push({
+          id: anchorId,
+          pool: bucket.pool,
+          windowType: bucket.windowType,
+          remainingPct: bucket.remainingPct,
+          precisionStep: bucket.precisionStep,
+          resetAt: bucket.resetAt,
+        });
+      }
+
+      if (abortedInactiveCode) {
+        rollbackTx();
+        return {
+          ok: true,
+          accountId: target.accountId,
+          matchedBy: target.matchedBy,
+          skippedByNearSwitch: false,
+          skippedByFixedAccount: isFixedMode ? abortedInactiveCode : null,
+          skippedByInactiveAccount: abortedInactiveCode,
+          inserted: [],
+          skipped: [...skipped, { reason: abortedInactiveCode }],
+        };
+      }
+
+      commitTx();
+    } catch (txErr) {
+      rollbackTx();
+      throw txErr;
+    }
   }
 
   return {
