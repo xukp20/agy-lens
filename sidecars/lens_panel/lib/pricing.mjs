@@ -611,7 +611,16 @@ export function buildRangeTurnCostSql(
   }
   const loMs = Number(fromMs);
   const hiMs = Number(toMs);
-  if (!Number.isFinite(loMs) || !Number.isFinite(hiMs) || hiMs < loMs) return null;
+  const MAX_DATE_MS = 8.64e15;
+  if (
+    !Number.isFinite(loMs) ||
+    !Number.isFinite(hiMs) ||
+    hiMs < loMs ||
+    Math.abs(loMs) > MAX_DATE_MS ||
+    Math.abs(hiMs) > MAX_DATE_MS
+  ) {
+    return null;
+  }
 
   const startDay = Math.floor(loMs / 86_400_000);
   const endDay = Math.floor(hiMs / 86_400_000);

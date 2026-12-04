@@ -625,11 +625,17 @@ export function createLensRuntime({
         }
         return false;
       }
-      // Wait until the writer has finished creating the core schema before switching over.
-      const hasTurns = reopened.db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns' LIMIT 1")
-        .get();
-      if (!hasTurns) {
+      // Wait until the writer has finished creating all 5 core schema tables before switching over.
+      const coreCount = Number(
+        reopened.db
+          .prepare(
+            `SELECT COUNT(*) AS c FROM sqlite_master
+             WHERE type = 'table'
+               AND name IN ('indexed_files', 'turns', 'model_enums', 'quota_anchors', 'quota_global_resets')`
+          )
+          .get()?.c || 0
+      );
+      if (coreCount < 5) {
         try {
           reopened.db.close();
         } catch {
@@ -1408,7 +1414,7 @@ export function createLensRuntime({
       const workspace = typeof data?.workspace === 'string' ? data.workspace : '';
       runIncrementalIndex(cacheDb, { sources });
       const idxRev = getDbIndexRevision(cacheDb);
-      const modulesKey = modules ? [...modules].sort().join(',') : '*';
+      const modulesKey = modules ? `set:${[...modules].sort().join(',')}` : 'all';
       const cacheKey = `analytics|${idxRev}|${range}|${fromParam || ''}|${toParam || ''}|${sources.join(',')}|${modulesKey}|${accountId}|${workspace}|${JSON.stringify(config.obsGapBreakpointsSec || [])}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
       const res = getCachedRead(cacheKey, () =>
         getAnalytics(cacheDb, pricingState, {

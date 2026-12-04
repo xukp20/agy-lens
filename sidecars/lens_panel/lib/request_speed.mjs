@@ -728,13 +728,14 @@ export function queryRequestsPage(
     const wantForward = offset + safePageSize <= total - offset;
     const k = Math.min(total, wantForward ? offset + safePageSize : total - offset);
     const heapSign = wantForward ? 1 : -1;
-    const orderCmp = (aCost, aTs, aStep, bCost, bTs, bStep) => {
+    const orderCmp = (aCost, aTs, aStep, aRid, bCost, bTs, bStep, bRid) => {
       if (aCost !== bCost) return (aCost - bCost) * mult;
       if (bTs !== aTs) return bTs - aTs;
-      return bStep - aStep;
+      if (bStep !== aStep) return bStep - aStep;
+      return aRid - bRid;
     };
     const isWorse = (a, b) =>
-      heapSign * orderCmp(a.costUsd, a.tsMs, a.stepIdx, b.costUsd, b.tsMs, b.stepIdx) > 0;
+      heapSign * orderCmp(a.costUsd, a.tsMs, a.stepIdx, a.rid, b.costUsd, b.tsMs, b.stepIdx, b.rid) > 0;
 
     const heap = [];
     const siftUp = (idx) => {
@@ -791,7 +792,7 @@ export function queryRequestsPage(
         heap.push({ rid: row._rid, costUsd, tsMs, stepIdx });
         siftUp(heap.length - 1);
       } else if (
-        heapSign * orderCmp(heap[0].costUsd, heap[0].tsMs, heap[0].stepIdx, costUsd, tsMs, stepIdx) > 0
+        heapSign * orderCmp(heap[0].costUsd, heap[0].tsMs, heap[0].stepIdx, heap[0].rid, costUsd, tsMs, stepIdx, row._rid) > 0
       ) {
         const root = heap[0];
         root.rid = row._rid;
@@ -802,7 +803,7 @@ export function queryRequestsPage(
       }
     }
 
-    heap.sort((a, b) => orderCmp(a.costUsd, a.tsMs, a.stepIdx, b.costUsd, b.tsMs, b.stepIdx));
+    heap.sort((a, b) => orderCmp(a.costUsd, a.tsMs, a.stepIdx, a.rid, b.costUsd, b.tsMs, b.stepIdx, b.rid));
     const pageMeta = wantForward ? heap.slice(offset, offset + safePageSize) : heap.slice(0, safePageSize);
     if (pageMeta.length === 0) {
       return {

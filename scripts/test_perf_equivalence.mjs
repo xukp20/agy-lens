@@ -1227,3 +1227,120 @@ test('Dot audit regressions: read-only memory indexing + hot disk attach, cost/T
   const deltaPp = (res.curSlice.stats.weightedHitRatio - res.prevSlice.stats.weightedHitRatio) * 100;
   assert.ok(Math.abs(deltaPp - -35.0) < 1e-6, `expected -35.0pp vs 09:00, got ${deltaPp}`);
 });
+
+test('Sol review regressions: Top-K tie-breaker total order, read-only getSessionSnapshot, 5-table hot-attach guard, modules=* cache isolation, and huge toMs cost sort', async () => {
+  const now = Date.now();
+
+  // 1. P1 #1: 11 identical-(cost, ts, stepIdx) turns across a pricing date boundary must partition cleanly without duplicates/drops
+  const tieDir = mkdtempSync(join(tmpdir(), 'agy-lens-sol-tie-'));
+  try {
+    const { db } = openTelemetryCacheDb(tieDir);
+    const ps = loadPricingState(tieDir);
+    ps.defaults.models['dated-tie-model'] = {
+      pool: 'gemini',
+      rates: [
+        { effective_from: '2026-01-01', input_per_1m: 1.0, output_per_1m: 4.0, cache_read_per_1m: 0.1, cache_write_per_1m: 1.0 },
+        { effective_from: '2026-10-01', input_per_1m: 5.0, output_per_1m: 20.0, cache_read_per_1m: 0.5, cache_write_per_1m: 5.0 },
+      ],
+    };
+    const tsTie = Date.UTC(2026, 9, 5, 12, 0, 0);
+    const ins = db.prepare(`
+      INSERT INTO turns (
+        conversation_id, step_idx, source, created_at_ms, completed_at_ms,
+        canonical_model_id, raw_model_id, display_name, pool,
+        uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out
+      ) VALUES (?, 0, 'cli', ?, ?, 'dated-tie-model', 'dated-tie-model', 'Tie', 'gemini', 1000, 0, 0, 0, 100, 100)
+    `);
+    for (let i = 1; i <= 11; i++) {
+      ins.run(`conv_tie_${String(i).padStart(2, '0')}`, tsTie - 1000, tsTie);
+    }
+    const crossFrom = Date.UTC(2026, 8, 25, 0, 0, 0);
+    const crossTo = Date.UTC(2026, 9, 10, 0, 0, 0);
+    assert.equal(buildRangeTurnCostSql(ps, ['dated-tie-model'], crossFrom, crossTo), null);
+
+    const p1 = queryRequestsPage(db, ps, { fromMs: crossFrom, toMs: crossTo, sort: 'cost', dir: 'desc', page: 1, pageSize: 10 });
+    const p2 = queryRequestsPage(db, ps, { fromMs: crossFrom, toMs: crossTo, sort: 'cost', dir: 'desc', page: 2, pageSize: 10 });
+    assert.equal(p1.items.length, 10);
+    assert.equal(p2.items.length, 1);
+    const seen = new Set([...p1.items.map((x) => x.conversationId), ...p2.items.map((x) => x.conversationId)]);
+    assert.equal(seen.size, 11, 'all 11 tied rows must appear across pages 1..2 with zero duplicates or drops');
+
+    // 5. P2 #3: Huge finite `toMs` (1e16 > MAX_DATE_MS) must NOT throw Invalid time value in cost sort
+    const huge = queryRequestsPage(db, ps, { fromMs: 0, toMs: 1e16, sort: 'cost', dir: 'desc', page: 1, pageSize: 10 });
+    assert.equal(huge.total, 11);
+    assert.equal(huge.items.length, 10);
+    db.close();
+  } finally {
+    rmSync(tieDir, { recursive: true, force: true });
+  }
+
+  // 2. P1 #2 + P2 #1 + P2 #2:
+  // - Partial-schema DB (turns only, missing quota_anchors) must NOT prematurely hot-attach.
+  // - After full schema is ready, GET /api/session on an unindexed source conversation must NOT 500.
+  // - GET /api/analytics?range=all&modules=* must NOT poison cache for GET /api/analytics?range=all.
+  const partialDir = mkdtempSync(join(tmpdir(), 'agy-lens-sol-hot-'));
+  const fakeHome = mkdtempSync(join(tmpdir(), 'agy-lens-sol-home-'));
+  const prevHome = process.env.HOME;
+  try {
+    const convDir = join(fakeHome, '.gemini', 'antigravity-cli', 'conversations');
+    mkdirSync(convDir, { recursive: true });
+    const convUuid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const srcDb = new DatabaseSync(join(convDir, `${convUuid}.db`));
+    srcDb.exec(`
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+    `);
+    srcDb.close();
+
+    process.env.HOME = fakeHome;
+    const srv = await startStandaloneServer({ host: '127.0.0.1', port: 0, readOnly: true, dataDir: partialDir });
+    try {
+      // Create a half-initialized DB with ONLY `turns` (missing quota_anchors etc.)
+      const halfDb = new DatabaseSync(join(partialDir, 'telemetry_cache.db'));
+      halfDb.exec('CREATE TABLE turns (conversation_id TEXT, step_idx INTEGER);');
+      halfDb.close();
+
+      const hHalf = await fetch(`http://127.0.0.1:${srv.port}/api/health`).then((r) => r.json());
+      assert.equal(hHalf.cacheSource, 'memory', 'half-initialized disk DB missing core tables must NOT hot-attach');
+
+      // Complete schema initialization + insert 1 turn
+      rmSync(join(partialDir, 'telemetry_cache.db'), { force: true });
+      const { db: fullWriter } = openTelemetryCacheDb(partialDir, { readOnly: false });
+      fullWriter
+        .prepare(
+          `INSERT INTO turns (
+            conversation_id, step_idx, source, created_at_ms, completed_at_ms,
+            canonical_model_id, raw_model_id, display_name, pool,
+            uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out
+          ) VALUES ('conv_full', 0, 'cli', ?, ?, 'gemini-4-neon', 'gemini-4-neon', 'Neon', 'gemini', 1000, 500, 0, 100, 200, 300)`
+        )
+        .run(now - 20_000, now - 15_000);
+      fullWriter.close();
+
+      const hFull = await fetch(`http://127.0.0.1:${srv.port}/api/health`).then((r) => r.json());
+      assert.equal(hFull.cacheSource, 'disk', 'fully initialized disk DB must hot-attach');
+
+      // GET /api/session on unindexed conversation must NOT throw 500 readonly error
+      const sessRes = await fetch(`http://127.0.0.1:${srv.port}/api/session?conversationId=${convUuid}`);
+      assert.equal(sessRes.status, 200, 'GET /api/session after hot-attach must return 200, never 500 readonly write');
+
+      // GET /api/analytics?range=all&modules=* must NOT collide with GET /api/analytics?range=all
+      const aStar = await fetch(`http://127.0.0.1:${srv.port}/api/analytics?range=all&modules=*`).then((r) => r.json());
+      const aAll = await fetch(`http://127.0.0.1:${srv.port}/api/analytics?range=all`).then((r) => r.json());
+      assert.equal(aStar.modelCost, null, 'explicit modules=* matches no module name');
+      assert.ok(aAll.modelCost && Array.isArray(aAll.modelCost.models), 'omitted modules must NOT reuse modules=* cache entry');
+      assert.equal(
+        aAll.modelCost.models.reduce((s, m) => s + Number(m.turns || 0), 0),
+        1,
+        'omitted modules must return full modelCost data'
+      );
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    process.env.HOME = prevHome;
+    rmSync(partialDir, { recursive: true, force: true });
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});

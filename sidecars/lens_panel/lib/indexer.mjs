@@ -534,6 +534,9 @@ function loadLearnedEnums(cacheDb) {
 }
 
 function indexSingleDb(cacheDb, entry, summariesMap, learnedEnums) {
+  if (isReadOnlyTelemetryDb(cacheDb) && !isEphemeralMemoryTelemetryDb(cacheDb)) {
+    return { changed: false, readOnly: true };
+  }
   let stats;
   try {
     stats = statDbAndWal(entry.dbPath);
