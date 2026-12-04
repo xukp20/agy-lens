@@ -2904,7 +2904,9 @@
     }
     if (state.proposalModal.open && state.proposalModal.proposalId) {
       const nextId = d.proposal?.id || '';
-      if (nextId !== state.proposalModal.proposalId) {
+      const nextObsAt = Number(d.proposal?.observedAt || 0);
+      const snapObsAt = Number(state.proposalModal.proposalSnapshot?.observedAt || 0);
+      if (nextId !== state.proposalModal.proposalId || nextObsAt !== snapObsAt) {
         state.proposalModal.staleProposal = true;
         renderSwitchProposalModal();
       }
@@ -3666,6 +3668,7 @@
           : t('accounts.confExact');
 
     const propIdAttr = prop.id ? ` data-proposal-id="${esc(prop.id)}"` : '';
+    const propObsAttr = prop.observedAt != null ? ` data-proposal-observed-at="${esc(prop.observedAt)}"` : '';
     const actionsHtml = ro
       ? ''
       : isNewEmail
@@ -3677,7 +3680,7 @@
              <button type="button" class="btn-xs" data-action="open-proposal-modal" data-mode="bind"${propIdAttr}>${esc(t('switchProposal.bannerBindExistingBtn'))}</button>
              <button type="button" class="btn-xs" data-action="dismiss-proposal"${propIdAttr}>${esc(t('switchProposal.bannerDismissBtn'))}</button>`
         : `<button type="button" class="btn-xs primary" data-action="open-proposal-modal" data-mode="pick"${propIdAttr}>${esc(t('switchProposal.bannerReviewBtn'))}</button>
-           ${prop.suggestedAccountId ? `<button type="button" class="btn-xs" data-action="confirm-proposal-quick"${propIdAttr}>${esc(t('switchProposal.bannerConfirmQuickBtn'))}</button>` : ''}
+           ${prop.suggestedAccountId ? `<button type="button" class="btn-xs" data-action="confirm-proposal-quick"${propIdAttr}${propObsAttr}>${esc(t('switchProposal.bannerConfirmQuickBtn'))}</button>` : ''}
            <button type="button" class="btn-xs" data-action="dismiss-proposal"${propIdAttr}>${esc(t('switchProposal.bannerDismissBtn'))}</button>`;
 
     el.innerHTML = `
@@ -3836,7 +3839,10 @@
   }
 
   function resolveDefaultProposalScope() {
-    return state.accountsState?.settings?.syncDesktopAndCliTimeline === false ? 'cli' : 'all';
+    if (state.accountsState?.settings?.syncDesktopAndCliTimeline === false) return 'cli';
+    const cliId = state.accountsState?.activeBySource?.cli || 'default';
+    const desktopId = state.accountsState?.activeBySource?.desktop || 'default';
+    return cliId === desktopId ? 'all' : 'cli';
   }
 
   function resolveProposalBindAccountId(prop, activeAccounts) {
@@ -3997,7 +4003,11 @@
     }
     const liveProp = state.switchProposals?.proposal || null;
     const isStale = Boolean(
-      pm.staleProposal || (pm.proposalId && (!liveProp || liveProp.id !== pm.proposalId))
+      pm.staleProposal ||
+        (pm.proposalId &&
+          (!liveProp ||
+            liveProp.id !== pm.proposalId ||
+            Number(liveProp.observedAt || 0) !== Number(prop.observedAt || 0)))
     );
 
     const activeAccounts = getActiveAccountsList();
@@ -5710,12 +5720,16 @@
 
       if (action === 'confirm-proposal-quick') {
         const renderedId = actionEl.dataset.proposalId || '';
+        const renderedObsAt = actionEl.dataset.proposalObservedAt || '';
         const prop = state.switchProposals?.proposal;
         if (state.query.previewBanners) {
           openProposalModal('pick');
           return;
         }
-        if (renderedId && (!prop || prop.id !== renderedId)) {
+        if (
+          (renderedId && (!prop || prop.id !== renderedId)) ||
+          (renderedObsAt && String(prop?.observedAt ?? '') !== renderedObsAt)
+        ) {
           renderSwitchBanners();
           return;
         }
@@ -5727,6 +5741,7 @@
           const quickScope = resolveDefaultProposalScope();
           const res = await postJson('/api/accounts/switch-proposals/confirm', {
             proposalId: prop.id,
+            ...(prop.observedAt != null ? { expectedObservedAt: prop.observedAt } : {}),
             accountId: prop.suggestedAccountId,
             effectiveFromMs: prop.candidates?.[0]?.ts ?? Date.now(),
             source: quickScope
@@ -5745,6 +5760,7 @@
           await refreshAll(true);
         } catch (err) {
           state.globalError = err.message;
+          await fetchSwitchProposals();
           renderHeader();
         }
       }
@@ -5877,7 +5893,12 @@
       const prop = pm.proposalSnapshot;
       const liveProp = state.switchProposals?.proposal || null;
       if (!prop || !lockedId || pm.busy) return;
-      if (pm.staleProposal || !liveProp || liveProp.id !== lockedId) {
+      if (
+        pm.staleProposal ||
+        !liveProp ||
+        liveProp.id !== lockedId ||
+        Number(liveProp.observedAt || 0) !== Number(prop.observedAt || 0)
+      ) {
         pm.staleProposal = true;
         pm.error = t('switchProposal.staleProposalError');
         renderSwitchProposalModal();
@@ -5905,6 +5926,7 @@
       }
       const payload = {
         proposalId: lockedId,
+        ...(prop.observedAt != null ? { expectedObservedAt: prop.observedAt } : {}),
         effectiveFromMs,
         source: pm.source === 'all' ? 'all' : 'cli'
       };
@@ -5947,6 +5969,10 @@
         await refreshAll(true);
       } catch (err) {
         pm.error = err.message;
+        if (/newer sample|expired or been superseded/i.test(String(err?.message || ''))) {
+          pm.staleProposal = true;
+          await fetchSwitchProposals();
+        }
         renderSwitchProposalModal();
       } finally {
         pm.busy = false;
@@ -7974,6 +8000,8 @@
             }
             as.probeInfo = t('accounts.probeAddFilled', { email: res.email });
           }
+        } else if (res?.code === 'unsupported_platform' || res?.code === 'pty_unavailable') {
+          as.probeInfo = t('accounts.probeAddUnsupported');
         } else {
           as.probeInfo = t('accounts.probeAddNotFound');
         }

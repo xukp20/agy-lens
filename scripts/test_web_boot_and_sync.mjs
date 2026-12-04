@@ -2111,9 +2111,11 @@ test('Codex audit regressions: P0 same-sample detect, P1 email dedup/atomic crea
     // Dismiss p2 before testing P1-5 and P2-2
     await r.get('POST /api/accounts/switch-proposals/dismiss')({ proposalId: p2.proposal.id });
 
-    // P1-5: Newer Desktop switch (5m ago) vs backdated CLI turn (18m ago) must downgrade A-level to B-level AND put detect_time FIRST so default confirm switches BOTH sides
+    // P1-5: Newer Desktop switch (switched to accC at -10m and back to default at -5m, so currently aligned on default)
+    // vs backdated CLI turn (18m ago) must downgrade A-level all-source backdate to B-level AND put detect_time FIRST
     const accC = createAccount(rt.cacheDb, { name: 'AccC', externalEmail: 'c@example.com' }, now - 3600_000).account;
-    addAccountSwitch(rt.cacheDb, { accountId: accC.id, source: 'desktop', effectiveFromMs: now - 5 * 60_000 }, now - 5 * 60_000);
+    addAccountSwitch(rt.cacheDb, { accountId: accC.id, source: 'desktop', effectiveFromMs: now - 10 * 60_000 }, now - 10 * 60_000);
+    addAccountSwitch(rt.cacheDb, { accountId: 'default', source: 'desktop', effectiveFromMs: now - 5 * 60_000 }, now - 5 * 60_000);
     const turnK = now - 18 * 60_000;
     rt.cacheDb.prepare(
       `INSERT INTO turns (conversation_id, source, step_idx, canonical_model_id, raw_model_id, pool, created_at_ms, completed_at_ms, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out)
@@ -2210,8 +2212,269 @@ test('Codex audit regressions: P0 same-sample detect, P1 email dedup/atomic crea
     const probeFailed = await aqProbeFail.probeAccountIdentityOnly(rt.cacheDb, { enabled: true, cliPath: '/fake/agy' }, { force: true });
     assert.equal(probeFailed.ok, false, 'forced probe failure must return ok:false instead of stale cache');
     assert.equal(probeFailed.email, '');
+
+    // Windows platform probe returns explicit unsupported_platform even when cached identity exists
+    const aqProbeWin = createAutoQuotaManager({
+      dataDir: tmpSim,
+      readOnly: false,
+      platform: 'win32',
+      fileExistsFn: () => true,
+    });
+    const probeWin = await aqProbeWin.probeAccountIdentityOnly(rt.cacheDb, { enabled: true, cliPath: 'agy.exe' }, { force: true });
+    assert.equal(probeWin.ok, false);
+    assert.equal(probeWin.code, 'unsupported_platform');
     rt.close();
   } finally {
     fs.rmSync(tmpSim, { recursive: true, force: true });
+  }
+});
+
+test('dot round-3 regressions: confirm email/effective-time guards, proposal sample refresh + stale check, and diverged Desktop protection', async () => {
+  const { createAccount, addAccountSwitch, listAccountsState } = await import('../sidecars/lens_panel/lib/accounts.mjs');
+  const { evaluateAccountSwitchDetection } = await import('../sidecars/lens_panel/lib/switch_detector.mjs');
+  const pricing = { defaults: { version: 'v1', models: {} }, overrides: {}, remote: { models: {} } };
+  const makeRoutes = (rt) => {
+    const map = new Map();
+    rt.registerRoutes((m, p, h) => map.set(`${m} ${p}`, h));
+    return map;
+  };
+
+  // 1) Confirm email mismatch guard (bindEmail: "") + tier guard
+  const tmp1 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot3-email-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmp1, mode: 'sidecar', readOnly: false });
+    const r = makeRoutes(rt);
+    const now = Date.now();
+    const accBob = createAccount(rt.cacheDb, { name: 'Bob', externalEmail: 'bob@example.com', tier: 'unknown' }, now - 3600_000).account;
+    const accUnbound = createAccount(rt.cacheDb, { name: 'Unbound', tier: 'unknown' }, now - 3500_000).account;
+
+    const pCarol = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp1,
+      email: 'carol@example.com',
+      planTier: 'Google AI Ultra (5x)',
+      observedAtMs: now - 5_000,
+      buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 17.4, resetAt: now + 3 * 86400_000, localResetAt: now + 3 * 86400_000 }],
+      nowMs: now,
+    });
+    assert.equal(pCarol.action, 'pending_created');
+
+    // Confirm targeting Bob with bindEmail: "" must allow switch without binding, NEVER write Carol's 17.4% or Ultra tier to Bob
+    const resBob = await r.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: pCarol.proposal.id,
+      expectedObservedAt: pCarol.proposal.observedAt,
+      accountId: accBob.id,
+      bindEmail: '',
+      effectiveFromMs: now - 10_000,
+    });
+    assert.equal(resBob.ok, true);
+    assert.equal(resBob.quotaSync?.skipped, true);
+    assert.equal(resBob.quotaSync?.reason, 'email_mismatch');
+    const bobAnchors = rt.cacheDb.prepare('SELECT * FROM quota_anchors WHERE account_id = ?').all(accBob.id);
+    assert.equal(bobAnchors.length, 0, 'Carol 17.4% must NOT be written into Bob when bindEmail is empty');
+    const bobRow = rt.cacheDb.prepare('SELECT external_email, tier FROM accounts WHERE id = ?').get(accBob.id);
+    assert.equal(bobRow.external_email, 'bob@example.com');
+    assert.equal(bobRow.tier, 'unknown', 'Carol planTier must NOT be auto-applied onto Bob');
+
+    // Also verify bindEmail: "" targeting an unbound account does NOT commit Carol's quota either
+    const pCarol2 = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp1,
+      email: 'carol@example.com',
+      observedAtMs: now - 2_000,
+      buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 17.4, resetAt: now + 3 * 86400_000, localResetAt: now + 3 * 86400_000 }],
+      nowMs: now,
+    });
+    const resUnbound = await r.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: pCarol2.proposal.id,
+      accountId: accUnbound.id,
+      bindEmail: '',
+      effectiveFromMs: now - 5_000,
+    });
+    assert.equal(resUnbound.ok, true);
+    assert.equal(resUnbound.quotaSync?.reason, 'email_mismatch');
+    assert.equal(rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM quota_anchors WHERE account_id = ?').get(accUnbound.id).n, 0);
+    rt.close();
+  } finally {
+    fs.rmSync(tmp1, { recursive: true, force: true });
+  }
+
+  // 2) Dedup refreshes observedBuckets/observedAt atomically on identical identity, blocks email-less overwrite, and enforces expectedObservedAt
+  const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot3-dedup-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmp2, mode: 'sidecar', readOnly: false });
+    const r = makeRoutes(rt);
+    const now = Date.now();
+    createAccount(rt.cacheDb, { name: 'Alice', externalEmail: 'alice@example.com' }, now - 3600_000);
+    // Give default account a distinct active 7d anchor so an email-less poll at Carol's resetAt triggers fingerprint mismatch (pending_deduped)
+    await r.get('POST /api/quota/anchors')({
+      accountId: 'default',
+      pool: 'gemini',
+      windowType: '7d',
+      remainingPct: 80,
+      resetAt: now + 1 * 86400_000,
+      capturedAtMs: now - 3600_000,
+    });
+    const t0 = now - 30_000;
+    const t1 = now - 5_000;
+    const resetAt = now + 4 * 86400_000;
+
+    const d1 = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp2,
+      email: 'carol@example.com',
+      observedAtMs: t0,
+      buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 91, resetAt, localResetAt: resetAt }],
+      nowMs: t0,
+    });
+    assert.equal(d1.action, 'pending_created');
+    const origId = d1.proposal.id;
+    assert.equal(d1.proposal.observedBuckets[0].remainingPct, 91);
+    assert.equal(d1.proposal.observedAt, t0);
+
+    // Same email, same resetAt, 25s later with 64% -> keeps proposal.id and updates full sample atomically
+    const d2 = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp2,
+      email: 'carol@example.com',
+      observedAtMs: t1,
+      buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 64, resetAt, localResetAt: resetAt }],
+      nowMs: t1,
+    });
+    assert.equal(d2.action, 'pending_deduped');
+    assert.equal(d2.proposal.id, origId, 'proposal ID must be preserved on same-identity sample refresh');
+    assert.equal(d2.proposal.observedBuckets[0].remainingPct, 64, 'dedup must refresh stale 91% to fresh 64%');
+    assert.equal(d2.proposal.observedAt, t1);
+
+    // Email-less sample with same fingerprint must NOT overwrite email-verified 64% sample
+    const d3 = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp2,
+      email: '',
+      observedAtMs: now - 1_000,
+      buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 50, resetAt, localResetAt: resetAt }],
+      nowMs: now - 1_000,
+    });
+    assert.equal(d3.action, 'pending_deduped');
+    assert.equal(d3.proposal.observedBuckets[0].remainingPct, 64, 'email-less sample must not overwrite email-verified sample');
+    assert.equal(d3.proposal.observedAt, t1);
+
+    // Stale confirmer holding old observedAt=t0 must be rejected with 400
+    const staleConfirm = await r.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: origId,
+      expectedObservedAt: t0,
+      createAccount: { name: 'Carol', externalEmail: 'carol@example.com' },
+      effectiveFromMs: t0,
+    });
+    assert.equal(staleConfirm.status, 400, 'confirming with stale expectedObservedAt must return 400');
+
+    // Fresh confirmer holding expectedObservedAt=t1 succeeds and writes 64% (NOT 91%)
+    const freshConfirm = await r.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: origId,
+      expectedObservedAt: t1,
+      createAccount: { name: 'Carol', externalEmail: 'carol@example.com' },
+      effectiveFromMs: t0,
+    });
+    assert.equal(freshConfirm.ok, true);
+    const carolAnchors = rt.cacheDb.prepare('SELECT remaining_pct, captured_at FROM quota_anchors WHERE account_id = ?').all(freshConfirm.accountId);
+    assert.equal(carolAnchors.length, 1);
+    assert.equal(carolAnchors[0].remaining_pct, 64);
+    assert.equal(carolAnchors[0].captured_at, t1);
+    rt.close();
+  } finally {
+    fs.rmSync(tmp2, { recursive: true, force: true });
+  }
+
+  // 3) Future effectiveFromMs (+2m) must NOT prematurely write pre-switch quota anchor
+  const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot3-future-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmp3, mode: 'sidecar', readOnly: false });
+    const r = makeRoutes(rt);
+    const now = Date.now();
+    createAccount(rt.cacheDb, { name: 'Alice', externalEmail: 'alice@example.com' }, now - 3600_000);
+    const pFut = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp3,
+      email: 'future@example.com',
+      observedAtMs: now - 5_000,
+      buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 72, resetAt: now + 5 * 86400_000, localResetAt: now + 5 * 86400_000 }],
+      nowMs: now,
+    });
+    const resFut = await r.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: pFut.proposal.id,
+      expectedObservedAt: pFut.proposal.observedAt,
+      createAccount: { name: 'FutureAcc', externalEmail: 'future@example.com' },
+      effectiveFromMs: now + 120_000,
+    });
+    assert.equal(resFut.ok, true);
+    assert.equal(resFut.quotaSync?.skipped, true);
+    assert.equal(resFut.quotaSync?.reason, 'sample_before_effective');
+    assert.equal(
+      rt.cacheDb.prepare('SELECT COUNT(*) AS n FROM quota_anchors WHERE account_id = ?').get(resFut.accountId).n,
+      0,
+      'future effectiveFromMs must NOT write pre-switch quota anchor'
+    );
+    rt.close();
+  } finally {
+    fs.rmSync(tmp3, { recursive: true, force: true });
+  }
+
+  // 4) Diverged Desktop (CLI=A, Desktop=C, no accounts_settings.json) must preserve Desktop=C on CLI switch to B,
+  //    while aligned Desktop (CLI=A, Desktop=A) continues switching both timelines by default.
+  const tmp4 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot3-diverge-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmp4, mode: 'sidecar', readOnly: false });
+    const now = Date.now();
+    const accA = createAccount(rt.cacheDb, { name: 'AccA', externalEmail: 'a@example.com' }, now - 7200_000).account;
+    const accB = createAccount(rt.cacheDb, { name: 'AccB', externalEmail: 'b@example.com' }, now - 7100_000).account;
+    const accC = createAccount(rt.cacheDb, { name: 'AccC', externalEmail: 'c@example.com' }, now - 7000_000).account;
+    // Set up legacy split state: CLI=A, Desktop=C (no accounts_settings.json saved)
+    addAccountSwitch(rt.cacheDb, { accountId: accA.id, source: 'cli', effectiveFromMs: now - 3600_000 }, now - 3600_000);
+    addAccountSwitch(rt.cacheDb, { accountId: accC.id, source: 'desktop', effectiveFromMs: now - 3500_000 }, now - 3500_000);
+
+    const detDiv = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp4,
+      email: 'b@example.com',
+      lastConfirmedAtMs: now - 2 * 60_000,
+      buckets: [],
+      nowMs: now,
+    });
+    assert.equal(detDiv.action, 'auto_applied');
+    assert.equal(detDiv.switchEntry?.source, 'cli', 'diverged Desktop=C must NOT be silently overwritten to B');
+    assert.equal(detDiv.offerDesktopSync, true, 'must offer one-click Sync Desktop notice');
+    const stAfterDiv = listAccountsState(rt.cacheDb, now);
+    assert.equal(stAfterDiv.activeBySource.cli, accB.id);
+    assert.equal(stAfterDiv.activeBySource.desktop, accC.id, 'Desktop must stay on C');
+
+    // Also verify B/C proposal confirm without explicit source defaults to 'cli' when timelines are diverged (CLI=B, Desktop=C)
+    const r4 = makeRoutes(rt);
+    const detDivProp = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp4,
+      email: 'a@example.com',
+      lastConfirmedAtMs: now - 20 * 60_000,
+      buckets: [],
+      nowMs: now + 500,
+    });
+    assert.equal(detDivProp.action, 'pending_created');
+    const confDivProp = await r4.get('POST /api/accounts/switch-proposals/confirm')({
+      proposalId: detDivProp.proposal.id,
+      accountId: accA.id,
+      effectiveFromMs: now + 500,
+    });
+    assert.equal(confDivProp.ok, true);
+    assert.equal(confDivProp.switchEntry?.source, 'cli', 'proposal confirm on diverged timelines must default to cli');
+    assert.equal(confDivProp.state.activeBySource.desktop, accC.id, 'Desktop must still stay on C');
+
+    // Now re-align both sides to accB -> next switch to accA must switch BOTH timelines ('all') by default
+    addAccountSwitch(rt.cacheDb, { accountId: accB.id, source: 'all', effectiveFromMs: now + 1000 }, now + 1000);
+    const detAligned = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
+      dataDir: tmp4,
+      email: 'a@example.com',
+      lastConfirmedAtMs: now + 2000,
+      buckets: [],
+      nowMs: now + 60_000,
+    });
+    assert.equal(detAligned.action, 'auto_applied');
+    assert.equal(detAligned.switchEntry?.source, 'all', 'aligned CLI=B & Desktop=B must switch both sides by default');
+    const stAfterAligned = listAccountsState(rt.cacheDb, now + 60_000);
+    assert.equal(stAfterAligned.activeBySource.cli, accA.id);
+    assert.equal(stAfterAligned.activeBySource.desktop, accA.id);
+    rt.close();
+  } finally {
+    fs.rmSync(tmp4, { recursive: true, force: true });
   }
 });

@@ -61,6 +61,7 @@ import {
   loadAccountsSettings,
   mergeAccount,
   normalizeAccountIdFilter,
+  normalizeExternalEmail,
   previewSwitchImpact,
   resolveActiveAccountAt,
   saveAccountsSettings,
@@ -1207,23 +1208,43 @@ export function createLensRuntime({
             const obsBuckets = Array.isArray(propSnap?.observedBuckets) ? propSnap.observedBuckets : [];
             const sampleAt = Number(propSnap?.observedAt || propSnap?.updatedAt || propSnap?.createdAt || 0);
             const effMs = Number(res.effectiveFromMs || 0);
-            if (obsBuckets.length > 0 && sampleAt > 0 && (!effMs || sampleAt >= effMs - 10 * 60_000)) {
-              const config = loadConfig();
-              const pricingState = loadPricingState(resolvedDataDir);
-              const quotaSync = autoQuotaMgr.commitProposalBuckets(cacheDb, pricingState, config.autoQuota, {
-                accountId: res.accountId,
-                buckets: obsBuckets,
-                observedAtMs: sampleAt,
-                email: propSnap?.email || '',
-              });
-              res.quotaSync = quotaSync;
-              if (quotaSync?.inserted?.length > 0) {
-                bumpStateRev('data');
+            const confirmNowMs = Date.now();
+            if (obsBuckets.length > 0 && sampleAt > 0) {
+              const propEmailNorm = normalizeExternalEmail(propSnap?.email);
+              const targetAccAfter = (res.state?.accounts || []).find((a) => a.id === res.accountId) || null;
+              const targetEmailAfter = normalizeExternalEmail(targetAccAfter?.externalEmail);
+              const identityMatches =
+                res.proposalIdentityMatchesTarget !== false &&
+                (!propEmailNorm || (Boolean(targetEmailAfter) && targetEmailAfter === propEmailNorm));
+
+              if (!identityMatches) {
+                res.quotaSync = { ok: false, skipped: true, reason: 'email_mismatch', inserted: [] };
+              } else if (effMs > confirmNowMs || (effMs > 0 && sampleAt < effMs)) {
+                res.quotaSync = { ok: false, skipped: true, reason: 'sample_before_effective', inserted: [] };
+              } else {
+                const cliActiveAtSample = resolveActiveAccountAt(cacheDb, { source: 'cli', atMs: sampleAt });
+                if (cliActiveAtSample?.accountId !== res.accountId) {
+                  res.quotaSync = { ok: false, skipped: true, reason: 'account_not_active_at_sample', inserted: [] };
+                } else {
+                  const config = loadConfig();
+                  const pricingState = loadPricingState(resolvedDataDir);
+                  const quotaSync = autoQuotaMgr.commitProposalBuckets(cacheDb, pricingState, config.autoQuota, {
+                    accountId: res.accountId,
+                    buckets: obsBuckets,
+                    observedAtMs: sampleAt,
+                    email: propSnap?.email || '',
+                  });
+                  res.quotaSync = quotaSync;
+                  if (quotaSync?.inserted?.length > 0) {
+                    bumpStateRev('data');
+                  }
+                }
               }
             }
           }
-          if (res && typeof res === 'object' && 'proposalSnapshot' in res) {
-            delete res.proposalSnapshot;
+          if (res && typeof res === 'object') {
+            if ('proposalSnapshot' in res) delete res.proposalSnapshot;
+            if ('proposalIdentityMatchesTarget' in res) delete res.proposalIdentityMatchesTarget;
           }
           if (res?.state && typeof res.state === 'object' && !res.state.settings) {
             res.state.settings = loadAccountsSettings(resolvedDataDir);

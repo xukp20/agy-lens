@@ -2411,9 +2411,18 @@ export function createAutoQuotaManager({
     const existingNamesLower = new Set(existingAccs.map((a) => String(a.name || '').trim().toLowerCase()));
     const suggestedName = email ? buildSuggestedAccountNameFromEmail(email, existingNamesLower) : '';
 
+    const unsupportedCode =
+      platform === 'win32'
+        ? 'unsupported_platform'
+        : !hasPtyRunner
+          ? 'pty_unavailable'
+          : !allowOnDemandProbe
+            ? 'probe_disabled'
+            : 'no_identity';
+
     return {
       ok: Boolean(email),
-      code: email ? 'ok' : probeRes?.code || (platform === 'win32' ? 'unsupported_platform' : 'no_identity'),
+      code: email ? 'ok' : probeRes?.code || unsupportedCode,
       error: email ? '' : probeRes?.error || '',
       email,
       planTier,

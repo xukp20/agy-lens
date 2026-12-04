@@ -954,13 +954,49 @@ export function evaluateAccountSwitchDetection(
   }
 
   const accSettingsForStep2 = loadAccountsSettings(dataDir);
-  const autoSourcePlan = accSettingsForStep2.syncDesktopAndCliTimeline ? 'all' : 'cli';
+  const currentDesktopId = accState.activeBySource?.desktop || DEFAULT_ACCOUNT_ID;
+  const timelinesAligned = currentDesktopId === currentCliId;
+  // Default both-sides sync applies only when Desktop & CLI are currently aligned (or Desktop is already
+  // on the target account). If a user intentionally keeps Desktop on a different independent account (e.g.
+  // CLI=A, Desktop=C), never silently overwrite Desktop to B — switch CLI only and offer one-click Sync Desktop.
+  const autoSourcePlan =
+    accSettingsForStep2.syncDesktopAndCliTimeline &&
+    (timelinesAligned || (Boolean(step1.targetAccountId) && currentDesktopId === step1.targetAccountId))
+      ? 'all'
+      : 'cli';
+
+  const observedBuckets = (buckets || [])
+    .filter((b) => b && b.pool && b.windowType && Number.isFinite(Number(b.remainingPct)))
+    .map((b) => {
+      const resetAt = b.localResetAt ?? b.resetAt ?? null;
+      const stepNum = Number(b.precisionStep);
+      const resetPrecNum = Number(b.resetPrecisionMs);
+      return {
+        pool: b.pool,
+        windowType: b.windowType,
+        remainingPct: Number(b.remainingPct),
+        precisionStep: Number.isFinite(stepNum) && stepNum > 0 ? stepNum : 0.01,
+        resetAt,
+        resetPrecisionMs:
+          Number.isFinite(resetPrecNum) && resetPrecNum > 0
+            ? resetPrecNum
+            : resetAt != null
+              ? 1000
+              : null,
+      };
+    });
+
+  const observedAt =
+    Number.isFinite(Number(observedAtMs)) && Number(observedAtMs) > 0
+      ? Math.round(Number(observedAtMs))
+      : nowMs;
+  const detectNowMs = Math.min(observedAt, nowMs);
 
   // Step 2: timestamp inference
   const step2 = evaluateStep2(db, pricingState, {
     step1,
     activeAccountId: currentCliId,
-    nowMs,
+    nowMs: detectNowMs,
     lastConfirmedAtMs,
     includeDesktopSwitches: autoSourcePlan === 'all',
   });
@@ -992,12 +1028,11 @@ export function evaluateAccountSwitchDetection(
     const shouldAutoUpdateTier =
       mappedTier !== 'unknown' && (!targetAcc?.tier || targetAcc.tier === 'unknown');
 
-    const accSettings = loadAccountsSettings(dataDir);
-    const autoSource = accSettings.syncDesktopAndCliTimeline ? 'all' : 'cli';
+    const autoSource = autoSourcePlan;
     const undoSnapshot = {
       prevActiveCliAccountId: currentCliId,
       ...(autoSource === 'all'
-        ? { prevActiveDesktopAccountId: accState.activeBySource?.desktop || DEFAULT_ACCOUNT_ID }
+        ? { prevActiveDesktopAccountId: currentDesktopId }
         : {}),
       ...(shouldAutoUpdateTier
         ? {
@@ -1033,7 +1068,7 @@ export function evaluateAccountSwitchDetection(
       );
     }
 
-    const offerDesktopSync = autoSource === 'cli';
+    const offerDesktopSync = autoSource === 'cli' && currentDesktopId !== targetAcc.id;
     const notice = {
       switchId: swRes.switchEntry.id,
       fromAccountId: currentCliId,
@@ -1099,7 +1134,42 @@ export function evaluateAccountSwitchDetection(
 
     // Avoid duplicate spam AND never weaken a higher-rank pending proposal on the same fingerprint,
     // while always replacing when two different authoritative emails are observed.
+    // When identity is strictly consistent and a newer same-sample quota snapshot arrives, keep the
+    // existing proposal ID while atomically refreshing its observedBuckets/observedAt/fingerprint.
     if (!emailDiffers && rank <= oldRank && (sameFp || (sameIdentity && Object.keys(fpNow).length === 0))) {
+      const existingEmailNorm = normalizeExternalEmail(existingPending.email);
+      const step1EmailNorm = normalizeExternalEmail(step1.email);
+      const prevObsAt = Number(existingPending.observedAt || 0);
+      const identityMatchesForSample = existingEmailNorm
+        ? step1EmailNorm === existingEmailNorm
+        : !step1EmailNorm &&
+          sameFp &&
+          (existingPending.suggestedAccountId || null) === (step1.targetAccountId || null);
+
+      let activeProposal = existingPending;
+      if (identityMatchesForSample && observedBuckets.length > 0 && observedAt >= prevObsAt) {
+        const bucketsChanged =
+          observedAt > prevObsAt ||
+          JSON.stringify(observedBuckets) !== JSON.stringify(existingPending.observedBuckets || []);
+        if (bucketsChanged) {
+          const nextPlanTier = step1EmailNorm
+            ? planTier || existingPending.planTier || ''
+            : existingPending.planTier || '';
+          activeProposal = {
+            ...existingPending,
+            planTier: nextPlanTier,
+            suggestedTier: nextPlanTier
+              ? mapPlanTierString(nextPlanTier)
+              : existingPending.suggestedTier || 'unknown',
+            observedFingerprint: Object.keys(fpNow).length > 0 ? fpNow : existingPending.observedFingerprint,
+            observedBuckets,
+            observedAt,
+            updatedAt: nowMs,
+            expiresAt: nowMs + PENDING_PROPOSAL_TTL_MS,
+          };
+          savePendingProposal(dataDir, activeProposal);
+        }
+      }
       saveDetectorState(dataDir, {
         ...prevDetState,
         ...step1.nextDetectorState,
@@ -1107,45 +1177,19 @@ export function evaluateAccountSwitchDetection(
       });
       return {
         ok: true,
-        level: existingPending.level || level,
+        level: activeProposal.level || level,
         action: 'pending_deduped',
         accountId: currentCliId,
         step1,
         step2,
         shouldProbeIdentity: step1.shouldProbeIdentity,
         pauseAnchorWrite: true,
-        proposal: existingPending,
+        proposal: activeProposal,
         offerDesktopSync: false,
         notice: prevDetState.lastAutoSwitchNotice,
       };
     }
   }
-
-  const observedBuckets = (buckets || [])
-    .filter((b) => b && b.pool && b.windowType && Number.isFinite(Number(b.remainingPct)))
-    .map((b) => {
-      const resetAt = b.localResetAt ?? b.resetAt ?? null;
-      const stepNum = Number(b.precisionStep);
-      const resetPrecNum = Number(b.resetPrecisionMs);
-      return {
-        pool: b.pool,
-        windowType: b.windowType,
-        remainingPct: Number(b.remainingPct),
-        precisionStep: Number.isFinite(stepNum) && stepNum > 0 ? stepNum : 0.01,
-        resetAt,
-        resetPrecisionMs:
-          Number.isFinite(resetPrecNum) && resetPrecNum > 0
-            ? resetPrecNum
-            : resetAt != null
-              ? 1000
-              : null,
-      };
-    });
-
-  const observedAt =
-    Number.isFinite(Number(observedAtMs)) && Number(observedAtMs) > 0
-      ? Math.round(Number(observedAtMs))
-      : nowMs;
 
   const proposalCandidates = desktopNewerConflict
     ? [
@@ -1215,6 +1259,13 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
   if (reqProposalId && (!proposal || proposal.id !== reqProposalId)) {
     throw new Error('Pending switch proposal has expired or been superseded; please refresh.');
   }
+  if (decision === 'confirm' && action.expectedObservedAt != null && action.expectedObservedAt !== '') {
+    const reqObs = Number(action.expectedObservedAt);
+    const curObs = Number(proposal?.observedAt || 0);
+    if (!Number.isFinite(reqObs) || !proposal || Math.round(reqObs) !== Math.round(curObs)) {
+      throw new Error('Pending switch proposal has been updated with a newer sample; please refresh.');
+    }
+  }
 
   if (decision === 'dismiss') {
     clearPendingProposal(dataDir);
@@ -1256,8 +1307,11 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
     throw new Error('Switch timestamp cannot be more than 5 minutes in the future');
   }
 
+  let accState = listAccountsState(db, nowMs);
   const accSettings = loadAccountsSettings(dataDir);
-  const defaultSource = accSettings.syncDesktopAndCliTimeline ? 'all' : 'cli';
+  const preCliId = accState.activeBySource?.cli || DEFAULT_ACCOUNT_ID;
+  const preDesktopId = accState.activeBySource?.desktop || DEFAULT_ACCOUNT_ID;
+  const defaultSource = accSettings.syncDesktopAndCliTimeline && preCliId === preDesktopId ? 'all' : 'cli';
   const source =
     action.source === 'all' || action.source === 'cli' || action.source === 'desktop'
       ? action.source
@@ -1272,7 +1326,6 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
     throw new Error('accountId or createAccount is required to confirm switch proposal');
   }
 
-  let accState = listAccountsState(db, nowMs);
   let targetAcc = null;
   let createdAccount = null;
   let emailToBind = '';
@@ -1339,8 +1392,22 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
     }
   }
 
+  const propEmailNorm = normalizeExternalEmail(proposal?.email);
+  const finalTargetEmailNorm = normalizeExternalEmail(
+    isCreateMode ? targetAcc?.externalEmail : emailToBind || targetAcc?.externalEmail
+  );
+  // Separate "allow switching without binding email" from "allow applying proposal's email-attributed
+  // tier/quota to targetAcc": if the proposal carries an authoritative email, targetAcc's final bound
+  // email MUST match it before auto-applying tier or committing observed quota buckets.
+  const proposalIdentityMatchesTarget = Boolean(
+    !propEmailNorm || (finalTargetEmailNorm && finalTargetEmailNorm === propEmailNorm)
+  );
+
   const tierToApply =
-    proposal?.suggestedTier && proposal.suggestedTier !== 'unknown' && targetAcc.tier === 'unknown'
+    proposalIdentityMatchesTarget &&
+    proposal?.suggestedTier &&
+    proposal.suggestedTier !== 'unknown' &&
+    targetAcc.tier === 'unknown'
       ? proposal.suggestedTier
       : null;
 
@@ -1441,6 +1508,7 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
     notice: confirmNotice,
     proposal: null,
     proposalSnapshot: proposal || null,
+    proposalIdentityMatchesTarget,
     state: listAccountsState(db, nowMs),
   };
 }
