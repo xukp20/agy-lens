@@ -1730,7 +1730,19 @@ test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite rev
     const planRows = rt.cacheDb
       .prepare("EXPLAIN QUERY PLAN SELECT t.completed_at_ms FROM turns t WHERE t.pool IN ('gemini','argon') AND t.completed_at_ms > ? AND t.completed_at_ms <= ? ORDER BY t.completed_at_ms ASC")
       .all(now - 3600_000, now);
-    assert.ok(planRows.some((p) => String(p.detail || '').includes('idx_turns_completed')), 'non-NULL turn query must always use idx_turns_completed');
+    const planText = planRows.map((p) => String(p.detail || '')).join(' | ');
+    assert.ok(
+      planText.includes('idx_turns_completed') || planText.includes('idx_turns_pool_completed_src'),
+      `non-NULL turn query must use a completed_at_ms index, got: ${planText}`
+    );
+    assert.ok(!planText.includes('SCAN t'), `non-NULL turn query must not full-scan t, got: ${planText}`);
+    const singlePoolPlan = rt.cacheDb
+      .prepare("EXPLAIN QUERY PLAN SELECT t.completed_at_ms FROM turns t WHERE t.pool = 'gemini' AND t.completed_at_ms > ? AND t.completed_at_ms <= ? ORDER BY t.completed_at_ms ASC")
+      .all(now - 3600_000, now)
+      .map((p) => String(p.detail || ''))
+      .join(' | ');
+    assert.ok(singlePoolPlan.includes('idx_turns_pool_completed_src'), `single-pool range query must use idx_turns_pool_completed_src, got: ${singlePoolPlan}`);
+    assert.ok(!singlePoolPlan.includes('TEMP B-TREE'), `single-pool ordered query must not sort in TEMP B-TREE, got: ${singlePoolPlan}`);
     rt.close();
   } finally {
     fs.rmSync(tmpQ, { recursive: true, force: true });

@@ -514,11 +514,15 @@ export function createLensRuntime({
 } = {}) {
   const isStandalone = mode === 'standalone';
   const resolvedDataDir = dataDir ? resolve(dataDir) : resolveDataDir();
-  mkdirSync(resolvedDataDir, { recursive: true });
+  if (!readOnly) {
+    mkdirSync(resolvedDataDir, { recursive: true });
+  }
   const settingsFile = join(resolvedDataDir, 'settings.json');
   const logoPath = join(pluginRoot, 'assets', 'logo.svg');
   const runningVersion = getRunningVersion(pluginRoot);
-  const { db: cacheDb, dbPath: cacheDbPath } = openTelemetryCacheDb(resolvedDataDir);
+  const { db: cacheDb, dbPath: cacheDbPath } = openTelemetryCacheDb(resolvedDataDir, {
+    readOnly: Boolean(readOnly),
+  });
   const autoQuotaMgr = createAutoQuotaManager({
     dataDir: resolvedDataDir,
     readOnly,

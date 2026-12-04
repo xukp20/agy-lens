@@ -883,7 +883,9 @@ export function previewSwitchImpact(
   { accountId, source = 'all', effectiveFromMs = null } = {},
   nowMs = Date.now()
 ) {
-  ensureAccountSchema(db, nowMs);
+  if (!hasAccountSchema(db)) {
+    ensureAccountSchema(db, nowMs);
+  }
   const accId = String(accountId || '').trim();
   if (!accId) throw new Error('accountId is required');
   const acc = db.prepare('SELECT id, archived_at FROM accounts WHERE id = ?').get(accId);

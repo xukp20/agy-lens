@@ -57,9 +57,104 @@ export function resolveSourceDirs() {
   return { desktop: desktopDir, cli: cliDir };
 }
 
-export function openTelemetryCacheDb(dataDir) {
-  mkdirSync(dataDir, { recursive: true });
+const readOnlyTelemetryDbs = new WeakSet();
+
+export function isReadOnlyTelemetryDb(db) {
+  return Boolean(db && readOnlyTelemetryDbs.has(db));
+}
+
+export function openTelemetryCacheDb(dataDir, { readOnly = false } = {}) {
   const dbPath = join(dataDir, 'telemetry_cache.db');
+  if (readOnly) {
+    if (existsSync(dbPath)) {
+      const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 8000 });
+      try {
+        db.exec('PRAGMA busy_timeout = 8000;');
+      } catch {
+        // Ignore PRAGMA errors on strictly read-only snapshots.
+      }
+      readOnlyTelemetryDbs.add(db);
+      return { db, dbPath, readOnly: true };
+    }
+    // Empty dataDir in --read-only mode: provide an empty in-memory schema without writing to disk.
+    const db = new DatabaseSync(':memory:');
+    db.exec(`
+      CREATE TABLE indexed_files (
+        db_path TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        db_mtime_ms REAL NOT NULL,
+        db_size INTEGER NOT NULL,
+        wal_mtime_ms REAL NOT NULL,
+        wal_size INTEGER NOT NULL,
+        max_step15_idx INTEGER NOT NULL DEFAULT -1,
+        max_gen_idx INTEGER NOT NULL DEFAULT -1,
+        title TEXT NOT NULL DEFAULT '',
+        workspace TEXT NOT NULL DEFAULT '',
+        last_activity_ms INTEGER NOT NULL DEFAULT 0,
+        indexed_at INTEGER NOT NULL
+      );
+      CREATE TABLE turns (
+        conversation_id TEXT NOT NULL,
+        step_idx INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        created_at_ms INTEGER,
+        first_token_at_ms INTEGER,
+        completed_at_ms INTEGER,
+        ttft_ms INTEGER,
+        gen_ms INTEGER,
+        model_enum INTEGER,
+        raw_model_id TEXT,
+        canonical_model_id TEXT,
+        display_name TEXT,
+        pool TEXT,
+        provider_enum INTEGER,
+        provider_request_id TEXT NOT NULL DEFAULT '',
+        uncached_in INTEGER NOT NULL DEFAULT 0,
+        cache_read INTEGER NOT NULL DEFAULT 0,
+        cache_create INTEGER NOT NULL DEFAULT 0,
+        thinking_out INTEGER NOT NULL DEFAULT 0,
+        visible_out INTEGER NOT NULL DEFAULT 0,
+        total_out INTEGER NOT NULL DEFAULT 0,
+        context_est INTEGER,
+        compact_limit INTEGER,
+        PRIMARY KEY (conversation_id, step_idx)
+      );
+      CREATE TABLE model_enums (
+        model_enum INTEGER PRIMARY KEY,
+        raw_model_id TEXT NOT NULL,
+        display_name TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE quota_anchors (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pool TEXT NOT NULL,
+        window_type TEXT NOT NULL,
+        remaining_pct REAL NOT NULL,
+        precision_step REAL NOT NULL,
+        captured_at INTEGER NOT NULL,
+        reset_at INTEGER,
+        reset_source TEXT NOT NULL DEFAULT '',
+        reset_precision_ms INTEGER,
+        anchor_source TEXT NOT NULL DEFAULT 'manual',
+        note TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE quota_global_resets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        reset_at INTEGER NOT NULL,
+        pools TEXT NOT NULL DEFAULT 'gemini',
+        windows TEXT NOT NULL DEFAULT '7d,5h',
+        note TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
+    `);
+    ensureAccountSchema(db);
+    readOnlyTelemetryDbs.add(db);
+    return { db, dbPath, readOnly: true };
+  }
+
+  mkdirSync(dataDir, { recursive: true });
   const db = new DatabaseSync(dbPath, { timeout: 8000 });
   db.exec('PRAGMA busy_timeout = 8000;');
   const curMode = String(db.prepare('PRAGMA journal_mode').get()?.journal_mode || '').toLowerCase();
@@ -258,7 +353,20 @@ export function openTelemetryCacheDb(dataDir) {
 
   ensureAccountSchema(db);
 
-  return { db, dbPath };
+  // Purely additive composite index for pool-scoped range scans, sparse-pool rollover LIMIT 1 seeks,
+  // and instant legacy pool='argon' checks. Wrapped in try/catch so multi-process write-lock contention
+  // on very large DBs never blocks startup; all queries degrade gracefully if absent.
+  try {
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_turns_pool_completed_src ON turns(pool, completed_at_ms, source);'
+    );
+  } catch (err) {
+    console.warn(
+      `[agy-lens/indexer] Deferred idx_turns_pool_completed_src creation (will retry on next open): ${err?.message || err}`
+    );
+  }
+
+  return { db, dbPath, readOnly: false };
 }
 
 function statDbAndWal(dbPath) {
@@ -632,6 +740,9 @@ export function getDbIndexRevision(cacheDb) {
 }
 
 export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'], force = false } = {}) {
+  if (isReadOnlyTelemetryDb(cacheDb)) {
+    return { scannedDbs: 0, changedDbs: 0, elapsedMs: 0, readOnly: true };
+  }
   const t0 = Date.now();
   const meta = getIndexMeta(cacheDb);
   const sourcesKey = Array.isArray(sources) ? [...sources].sort().join(',') : 'cli,desktop';
