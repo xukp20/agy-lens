@@ -70,6 +70,9 @@ export function resolveSourceDirs() {
 const readOnlyTelemetryDbs = new WeakSet();
 const ephemeralMemoryTelemetryDbs = new WeakSet();
 
+export const INDEX_READY_BIT_CLI = 1;
+export const INDEX_READY_BIT_DESKTOP = 2;
+
 export function isReadOnlyTelemetryDb(db) {
   return Boolean(db && readOnlyTelemetryDbs.has(db));
 }
@@ -78,11 +81,14 @@ export function isEphemeralMemoryTelemetryDb(db) {
   return Boolean(db && ephemeralMemoryTelemetryDbs.has(db));
 }
 
-export function openTelemetryCacheDb(dataDir, { readOnly = false, timeout = 8000 } = {}) {
+export function openTelemetryCacheDb(
+  dataDir,
+  { readOnly = false, timeout = 8000, forceEphemeralMemory = false } = {}
+) {
   const dbPath = join(dataDir, 'telemetry_cache.db');
   const busyTimeout = Number.isFinite(timeout) && timeout >= 0 ? Math.trunc(timeout) : 8000;
   if (readOnly) {
-    if (existsSync(dbPath)) {
+    if (!forceEphemeralMemory && existsSync(dbPath)) {
       let db = new DatabaseSync(dbPath, { readOnly: true, timeout: busyTimeout });
       try {
         db.exec(`PRAGMA busy_timeout = ${busyTimeout};`);
@@ -151,6 +157,7 @@ export function openTelemetryCacheDb(dataDir, { readOnly = false, timeout = 8000
         last_activity_ms INTEGER NOT NULL DEFAULT 0,
         indexed_at INTEGER NOT NULL
       );
+      CREATE INDEX idx_indexed_files_conv ON indexed_files(conversation_id);
       CREATE TABLE turns (
         conversation_id TEXT NOT NULL,
         step_idx INTEGER NOT NULL,
@@ -424,9 +431,12 @@ export function openTelemetryCacheDb(dataDir, { readOnly = false, timeout = 8000
     db.exec(
       'CREATE INDEX IF NOT EXISTS idx_turns_pool_completed_src ON turns(pool, completed_at_ms, source);'
     );
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_indexed_files_conv ON indexed_files(conversation_id);'
+    );
   } catch (err) {
     console.warn(
-      `[agy-lens/indexer] Deferred idx_turns_pool_completed_src creation (will retry on next open): ${err?.message || err}`
+      `[agy-lens/indexer] Deferred additive index creation (will retry on next open): ${err?.message || err}`
     );
   }
 
@@ -806,6 +816,100 @@ export function getDbIndexRevision(cacheDb) {
   return getIndexMeta(cacheDb).revision;
 }
 
+/**
+ * Shared disk-cache readiness check for both `--read-only` startup and hot-attach.
+ * Prevents false-zero drops when a disk DB exists with empty tables, only quota anchors,
+ * or only one source scanned while another required source has unindexed local sessions.
+ */
+export function isDiskCacheReadyForSources(db, requiredSources = ['desktop', 'cli']) {
+  if (!db) return false;
+  try {
+    const coreCount = Number(
+      db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM sqlite_master
+           WHERE type = 'table'
+             AND name IN ('indexed_files', 'turns', 'model_enums', 'quota_anchors', 'quota_global_resets')`
+        )
+        .get()?.c || 0
+    );
+    if (coreCount < 5) return false;
+
+    const req =
+      Array.isArray(requiredSources) && requiredSources.length > 0
+        ? [...new Set(requiredSources.filter((s) => s === 'cli' || s === 'desktop'))]
+        : ['desktop', 'cli'];
+    if (req.length === 0) return true;
+
+    const diskUserVer = Number(db.prepare('PRAGMA user_version').get()?.user_version || 0);
+    const reqMask =
+      (req.includes('cli') ? INDEX_READY_BIT_CLI : 0) |
+      (req.includes('desktop') ? INDEX_READY_BIT_DESKTOP : 0);
+
+    // 1. Writer explicitly completed indexing all required sources (covers truly empty DBs too).
+    if (reqMask > 0 && (diskUserVer & reqMask) === reqMask) {
+      return true;
+    }
+
+    // 2. Check per-source readiness: each required source needs either its completion bit or indexed rows.
+    let anySourceHasRows = false;
+    const unreadySources = [];
+    for (const src of req) {
+      const bit = src === 'cli' ? INDEX_READY_BIT_CLI : INDEX_READY_BIT_DESKTOP;
+      const hasRows = Boolean(
+        db
+          .prepare(
+            'SELECT EXISTS(SELECT 1 FROM turns WHERE source = ?) OR EXISTS(SELECT 1 FROM indexed_files WHERE source = ?) AS ok'
+          )
+          .get(src, src)?.ok
+      );
+      if (hasRows) anySourceHasRows = true;
+      if ((diskUserVer & bit) !== 0 || hasRows) continue;
+      unreadySources.push(src);
+    }
+    if (unreadySources.length === 0) return true;
+
+    // 3. Never switch/bind to disk if ANY unready required source has local conversation DBs on disk
+    //    (would drop real in-memory sessions to 0).
+    const sourceDirs = resolveSourceDirs();
+    for (const src of unreadySources) {
+      if (listConversationDbs(sourceDirs, [src]).length > 0) {
+        return false;
+      }
+    }
+
+    // 4. No unready source has local sessions to lose: allow attach if writer already scanned
+    //    another source, has indexed rows, or has persisted user metadata (legacy DBs / tests on empty HOME).
+    if (diskUserVer > 0 || anySourceHasRows) return true;
+    const hasQuotaMeta = Boolean(
+      db
+        .prepare(
+          'SELECT EXISTS(SELECT 1 FROM quota_anchors) OR EXISTS(SELECT 1 FROM quota_global_resets) AS ok'
+        )
+        .get()?.ok
+    );
+    if (hasQuotaMeta) return true;
+    try {
+      const hasAccountMeta = Boolean(
+        db
+          .prepare(
+            `SELECT
+               EXISTS(SELECT 1 FROM accounts WHERE id != 'default')
+               OR EXISTS(SELECT 1 FROM account_switches)
+               OR EXISTS(SELECT 1 FROM conversation_account_overrides) AS ok`
+          )
+          .get()?.ok
+      );
+      if (hasAccountMeta) return true;
+    } catch {
+      // Pre-M1 DB without accounts tables.
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'], force = false } = {}) {
   const isMemoryDb = isEphemeralMemoryTelemetryDb(cacheDb);
   if (isReadOnlyTelemetryDb(cacheDb) && !isMemoryDb) {
@@ -839,14 +943,21 @@ export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'], for
   if (changedDbs > 0) {
     meta.revision += 1;
   }
-  if (!isMemoryDb && !meta.markedInitialIndexReady && Array.isArray(sources) && sources.length > 0) {
-    try {
-      if (Number(cacheDb.prepare('PRAGMA user_version').get()?.user_version || 0) < 1) {
-        cacheDb.exec('PRAGMA user_version = 1;');
+  if (!isMemoryDb && Array.isArray(sources) && sources.length > 0) {
+    const bitsToSet =
+      (sources.includes('cli') ? INDEX_READY_BIT_CLI : 0) |
+      (sources.includes('desktop') ? INDEX_READY_BIT_DESKTOP : 0);
+    if (bitsToSet > 0 && ((meta.markedSourceBits || 0) & bitsToSet) !== bitsToSet) {
+      try {
+        const curVer = Number(cacheDb.prepare('PRAGMA user_version').get()?.user_version || 0);
+        const nextVer = curVer | bitsToSet;
+        if (nextVer !== curVer) {
+          cacheDb.exec(`PRAGMA user_version = ${nextVer};`);
+        }
+        meta.markedSourceBits = (meta.markedSourceBits || 0) | bitsToSet;
+      } catch {
+        // ignore transient busy/readonly errors; will retry on next scan
       }
-      meta.markedInitialIndexReady = true;
-    } catch {
-      // ignore transient busy/readonly errors; will retry on next scan
     }
   }
   meta.lastScanByKey.set(sourcesKey, { at: Date.now(), scannedDbs: dbList.length });

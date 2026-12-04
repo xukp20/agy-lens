@@ -1468,8 +1468,115 @@ test('Dot round-2 regressions: no 1->0 flicker before writer initial index, empt
     assert.equal(scoped.get('cli:conv_7')?.workspace, '/ws/7_new');
     assert.equal(scoped.get('cli:conv_12')?.title, 'Title 12');
     assert.equal(scoped.has('cli:conv_0'), false);
+
+    // Verify idx_indexed_files_conv avoids full table SCAN on indexed_files
+    const eqp = db
+      .prepare("EXPLAIN QUERY PLAN SELECT conversation_id, source, title, workspace FROM indexed_files WHERE conversation_id IN ('conv_7', 'conv_12')")
+      .all();
+    assert.ok(
+      eqp.some((row) => String(row.detail || '').includes('idx_indexed_files_conv')),
+      `expected idx_indexed_files_conv index search, got: ${JSON.stringify(eqp)}`
+    );
     db.close();
   } finally {
     rmSync(metaDir, { recursive: true, force: true });
+  }
+});
+
+test('Dot round-3 regressions: anchor-only DB, desktop-only scan, and pre-existing empty disk cache never cause false 0', async () => {
+  const now = Date.now();
+  const prevHome = process.env.HOME;
+
+  const fakeHome = mkdtempSync(join(tmpdir(), 'agy-lens-dot3-home-'));
+  try {
+    const convDir = join(fakeHome, '.gemini', 'antigravity-cli', 'conversations');
+    mkdirSync(convDir, { recursive: true });
+    const convUuid = '33333333-4444-5555-6666-777777777777';
+    const srcDb = new DatabaseSync(join(convDir, `${convUuid}.db`));
+    srcDb.exec(`
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+    `);
+    const usageBlob = [
+      ...encodePbVarint(1, 1020),
+      ...encodePbVarint(2, 1200),
+      ...encodePbVarint(3, 400),
+      ...encodePbVarint(5, 800),
+      ...encodePbVarint(9, 100),
+      ...encodePbVarint(10, 300),
+    ];
+    const stepMeta = Buffer.from([
+      ...encodePbBytes(1, encodePbTimestamp(now - 60_000)),
+      ...encodePbBytes(6, encodePbTimestamp(now - 59_000)),
+      ...encodePbBytes(7, encodePbTimestamp(now - 55_000)),
+      ...encodePbBytes(9, usageBlob),
+      ...encodePbVarint(11, 1020),
+    ]);
+    srcDb.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (0, 15, 3, ?)').run(stepMeta);
+    srcDb.close();
+
+    process.env.HOME = fakeHome;
+
+    // Case 1 & Case 2: running --read-only server with 1 CLI session in memory
+    const dir12 = mkdtempSync(join(tmpdir(), 'agy-lens-dot3-c12-'));
+    const srv12 = await startStandaloneServer({ host: '127.0.0.1', port: 0, readOnly: true, dataDir: dir12 });
+    try {
+      const getTurns = async () => {
+        const a = await fetch(`http://127.0.0.1:${srv12.port}/api/analytics?range=7d`).then((r) => r.json());
+        return (a.modelCost?.models || []).reduce((s, m) => s + Number(m.turns || 0), 0);
+      };
+      assert.equal(await getTurns(), 1, 'initial memory view must show 1 CLI turn');
+
+      // Case 1: Writer creates disk DB and adds ONLY a quota anchor (no turns indexed yet)
+      const { db: writer } = openTelemetryCacheDb(dir12, { readOnly: false });
+      try {
+        addQuotaAnchor(writer, { pool: 'gemini', windowType: '7d', remainingPct: 80, capturedAt: now - 30_000 });
+        const hAnchorOnly = await fetch(`http://127.0.0.1:${srv12.port}/api/health`).then((r) => r.json());
+        assert.equal(hAnchorOnly.cacheSource, 'memory', 'anchor-only disk DB must NOT trigger hot-attach');
+        assert.equal(await getTurns(), 1, 'anchor-only disk DB must NOT drop 1 turn -> 0');
+
+        // Case 2: Writer scans ONLY Desktop (0 desktop sessions), never scans CLI
+        runIncrementalIndex(writer, { sources: ['desktop'], force: true });
+        const hDesktopOnly = await fetch(`http://127.0.0.1:${srv12.port}/api/health`).then((r) => r.json());
+        assert.equal(hDesktopOnly.cacheSource, 'memory', 'desktop-only scan must NOT mark CLI ready');
+        assert.equal(await getTurns(), 1, 'desktop-only scan must NOT drop CLI panel from 1 -> 0');
+
+        // Once writer scans CLI, hot-attach happens cleanly and still reports 1 turn
+        runIncrementalIndex(writer, { sources: ['cli'], force: true });
+      } finally {
+        writer.close();
+      }
+
+      const hReady = await fetch(`http://127.0.0.1:${srv12.port}/api/health`).then((r) => r.json());
+      assert.equal(hReady.cacheSource, 'disk', 'after CLI scan completes, panel must hot-attach to disk');
+      assert.equal(await getTurns(), 1, 'after hot-attach, panel must still show 1 CLI turn');
+    } finally {
+      await srv12.close();
+      rmSync(dir12, { recursive: true, force: true });
+    }
+
+    // Case 3: Empty unindexed disk cache ALREADY exists BEFORE serve --read-only starts
+    const dir3 = mkdtempSync(join(tmpdir(), 'agy-lens-dot3-c3-'));
+    try {
+      const { db: preWriter } = openTelemetryCacheDb(dir3, { readOnly: false });
+      preWriter.close();
+
+      const srv3 = await startStandaloneServer({ host: '127.0.0.1', port: 0, readOnly: true, dataDir: dir3 });
+      try {
+        const hInit = await fetch(`http://127.0.0.1:${srv3.port}/api/health`).then((r) => r.json());
+        assert.equal(hInit.cacheSource, 'memory', 'pre-existing empty unindexed disk DB must boot in memory mode');
+        const aInit = await fetch(`http://127.0.0.1:${srv3.port}/api/analytics?range=7d`).then((r) => r.json());
+        const turnsInit = (aInit.modelCost?.models || []).reduce((s, m) => s + Number(m.turns || 0), 0);
+        assert.equal(turnsInit, 1, 'pre-existing empty unindexed disk DB must NOT report 0 on first request');
+      } finally {
+        await srv3.close();
+      }
+    } finally {
+      rmSync(dir3, { recursive: true, force: true });
+    }
+  } finally {
+    process.env.HOME = prevHome;
+    rmSync(fakeHome, { recursive: true, force: true });
   }
 });

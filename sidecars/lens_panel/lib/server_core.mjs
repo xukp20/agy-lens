@@ -14,6 +14,7 @@ import {
   getIndexStatus,
   getMiniSummary,
   getSessionSnapshot,
+  isDiskCacheReadyForSources,
   isValidConversationId,
   isValidCustomRangeBound,
   listRecentConversations,
@@ -520,9 +521,30 @@ export function createLensRuntime({
   const settingsFile = join(resolvedDataDir, 'settings.json');
   const logoPath = join(pluginRoot, 'assets', 'logo.svg');
   const runningVersion = getRunningVersion(pluginRoot);
-  const openedCacheDb = openTelemetryCacheDb(resolvedDataDir, {
+  const normalizedSourcesOverride =
+    Array.isArray(sourcesOverride) && sourcesOverride.length > 0
+      ? sourcesOverride.filter((s) => s === 'desktop' || s === 'cli')
+      : null;
+
+  let openedCacheDb = openTelemetryCacheDb(resolvedDataDir, {
     readOnly: Boolean(readOnly),
   });
+  // Share the exact same per-source readiness check between --read-only startup and hot-attach
+  // so a pre-existing unindexed/anchor-only/single-source disk cache never causes false zeros.
+  if (readOnly && !openedCacheDb.ephemeralMemory) {
+    const startupSources = enabledSourcesList(loadConfig(), null);
+    if (!isDiskCacheReadyForSources(openedCacheDb.db, startupSources)) {
+      try {
+        openedCacheDb.db.close();
+      } catch {
+        // ignore
+      }
+      openedCacheDb = openTelemetryCacheDb(resolvedDataDir, {
+        readOnly: true,
+        forceEphemeralMemory: true,
+      });
+    }
+  }
   let cacheDb = openedCacheDb.db;
   const cacheDbPath = openedCacheDb.dbPath;
   let cacheDbIsEphemeralMemory = Boolean(openedCacheDb.ephemeralMemory);
@@ -538,11 +560,6 @@ export function createLensRuntime({
     canServe: !isStandalone || Boolean(companionOptions?.canServe),
     ...(companionOptions && typeof companionOptions === 'object' ? companionOptions : {}),
   });
-
-  const normalizedSourcesOverride =
-    Array.isArray(sourcesOverride) && sourcesOverride.length > 0
-      ? sourcesOverride.filter((s) => s === 'desktop' || s === 'cli')
-      : null;
 
   const serverBootId = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const stateRevs = {
@@ -625,44 +642,10 @@ export function createLensRuntime({
         }
         return false;
       }
-      // Wait until the writer has finished creating all 5 core schema tables AND either
-      // completed its initial index pass (`PRAGMA user_version >= 1`, covering truly empty DBs)
-      // or populated at least one core table (pre-v1.15.2 writers / direct seeders).
-      // This prevents a running --read-only panel from transiently dropping from N in-memory turns
-      // to 0 while a fresh writer has created empty tables but not yet finished its first scan.
-      const coreCount = Number(
-        reopened.db
-          .prepare(
-            `SELECT COUNT(*) AS c FROM sqlite_master
-             WHERE type = 'table'
-               AND name IN ('indexed_files', 'turns', 'model_enums', 'quota_anchors', 'quota_global_resets')`
-          )
-          .get()?.c || 0
-      );
-      if (coreCount < 5) {
-        try {
-          reopened.db.close();
-        } catch {
-          // ignore
-        }
-        return false;
-      }
-      const diskUserVer = Number(reopened.db.prepare('PRAGMA user_version').get()?.user_version || 0);
-      let isDiskReady = diskUserVer >= 1;
-      if (!isDiskReady) {
-        isDiskReady = Boolean(
-          reopened.db
-            .prepare(
-              `SELECT
-                 EXISTS(SELECT 1 FROM turns)
-                 OR EXISTS(SELECT 1 FROM indexed_files)
-                 OR EXISTS(SELECT 1 FROM quota_anchors)
-                 OR EXISTS(SELECT 1 FROM quota_global_resets) AS ready`
-            )
-            .get()?.ready
-        );
-      }
-      if (!isDiskReady) {
+      // Share the exact same per-source readiness check as startup so we never hot-attach to
+      // half-initialized tables, anchor-only DBs, or a single-source writer missing another active source.
+      const requiredSources = enabledSourcesList(loadConfig(), null);
+      if (!isDiskCacheReadyForSources(reopened.db, requiredSources)) {
         try {
           reopened.db.close();
         } catch {
