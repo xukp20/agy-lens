@@ -1084,20 +1084,57 @@ export function parseAgyUsageOutput(stdout, stderr = '', nowMs = Date.now()) {
 
 function resolveTargetAccount(cacheDb, autoCfg, { email = '', atMs = Date.now() } = {}) {
   if (!hasAccountSchema(cacheDb)) {
-    return { accountId: DEFAULT_ACCOUNT_ID, matchedBy: 'single', blockedByNearSwitch: false, nearSwitch: null };
+    return {
+      accountId: DEFAULT_ACCOUNT_ID,
+      matchedBy: 'single',
+      blockedByNearSwitch: false,
+      blockedByFixedAccount: null,
+      nearSwitch: null,
+    };
   }
   const accState = listAccountsState(cacheDb, atMs);
   const allAccounts = accState.accounts || [];
-  if (!accState.multiAccountActive) {
-    return { accountId: DEFAULT_ACCOUNT_ID, matchedBy: 'single', blockedByNearSwitch: false, nearSwitch: null };
+
+  // 1. Explicit user-fixed account binding for agy CLI takes priority over email & single-account fallback.
+  // If the fixed target account has been archived or deleted, PAUSE sync (never write to an archived account
+  // and never silently fall back to writing onto a different account).
+  if (autoCfg.accountMode === 'fixed' && autoCfg.accountId) {
+    const fixedAcc = allAccounts.find((a) => a.id === autoCfg.accountId) || null;
+    if (!fixedAcc) {
+      return {
+        accountId: autoCfg.accountId,
+        matchedBy: 'fixed',
+        blockedByNearSwitch: false,
+        blockedByFixedAccount: 'fixed_account_missing',
+        nearSwitch: null,
+      };
+    }
+    if (fixedAcc.archivedAt != null) {
+      return {
+        accountId: autoCfg.accountId,
+        matchedBy: 'fixed',
+        blockedByNearSwitch: false,
+        blockedByFixedAccount: 'fixed_account_archived',
+        nearSwitch: null,
+      };
+    }
+    return {
+      accountId: autoCfg.accountId,
+      matchedBy: 'fixed',
+      blockedByNearSwitch: false,
+      blockedByFixedAccount: null,
+      nearSwitch: null,
+    };
   }
 
-  // 1. Explicit user-fixed account binding for agy CLI takes priority over email
-  if (autoCfg.accountMode === 'fixed' && autoCfg.accountId) {
-    const exists = allAccounts.some((a) => a.id === autoCfg.accountId);
-    if (exists) {
-      return { accountId: autoCfg.accountId, matchedBy: 'fixed', blockedByNearSwitch: false, nearSwitch: null };
-    }
+  if (!accState.multiAccountActive) {
+    return {
+      accountId: DEFAULT_ACCOUNT_ID,
+      matchedBy: 'single',
+      blockedByNearSwitch: false,
+      blockedByFixedAccount: null,
+      nearSwitch: null,
+    };
   }
 
   // 2. Forward-compatible exact email match (if future /usage JSON exposes email & account has external_email)
@@ -1113,7 +1150,13 @@ function resolveTargetAccount(cacheDb, autoCfg, { email = '', atMs = Date.now() 
         )
         .get(email.toLowerCase());
       if (match?.id) {
-        return { accountId: match.id, matchedBy: 'email', blockedByNearSwitch: false, nearSwitch: null };
+        return {
+          accountId: match.id,
+          matchedBy: 'email',
+          blockedByNearSwitch: false,
+          blockedByFixedAccount: null,
+          nearSwitch: null,
+        };
       }
     }
   }
@@ -1125,6 +1168,7 @@ function resolveTargetAccount(cacheDb, autoCfg, { email = '', atMs = Date.now() 
       accountId: resolved.accountId || DEFAULT_ACCOUNT_ID,
       matchedBy: 'timeline',
       blockedByNearSwitch: true,
+      blockedByFixedAccount: null,
       nearSwitch: resolved.nearSwitch,
     };
   }
@@ -1132,6 +1176,7 @@ function resolveTargetAccount(cacheDb, autoCfg, { email = '', atMs = Date.now() 
     accountId: resolved.accountId || DEFAULT_ACCOUNT_ID,
     matchedBy: 'timeline',
     blockedByNearSwitch: false,
+    blockedByFixedAccount: null,
     nearSwitch: null,
   };
 }
@@ -1304,6 +1349,7 @@ export function evaluateAutoQuotaGate(
 
   let earlyReason = null;
   if (!cfg.enabled) earlyReason = 'disabled';
+  else if (target.blockedByFixedAccount) earlyReason = target.blockedByFixedAccount;
   else if (target.blockedByNearSwitch) earlyReason = 'near_switch';
   else if (cooldownRemainingMs > 0) earlyReason = failures > 0 ? 'backoff' : 'cooldown';
 
@@ -1321,6 +1367,7 @@ export function evaluateAutoQuotaGate(
       targetAccountId: target.accountId,
       targetMatchedBy: target.matchedBy,
       blockedByNearSwitch: target.blockedByNearSwitch,
+      blockedByFixedAccount: target.blockedByFixedAccount || null,
     };
   }
 
@@ -1349,6 +1396,7 @@ export function evaluateAutoQuotaGate(
     targetAccountId: target.accountId,
     targetMatchedBy: target.matchedBy,
     blockedByNearSwitch: target.blockedByNearSwitch,
+    blockedByFixedAccount: target.blockedByFixedAccount || null,
   };
 }
 
@@ -1364,8 +1412,20 @@ export function applyParsedQuotaBuckets(
 ) {
   const cfg = sanitizeAutoQuotaConfig(autoCfg);
   const target = forceAccountId
-    ? { accountId: forceAccountId, matchedBy: 'explicit', blockedByNearSwitch: false }
+    ? { accountId: forceAccountId, matchedBy: 'explicit', blockedByNearSwitch: false, blockedByFixedAccount: null }
     : resolveTargetAccount(cacheDb, cfg, { email: parsed.email || '', atMs: nowMs });
+
+  if (target.blockedByFixedAccount) {
+    return {
+      ok: true,
+      accountId: target.accountId,
+      matchedBy: target.matchedBy,
+      skippedByNearSwitch: false,
+      skippedByFixedAccount: target.blockedByFixedAccount,
+      inserted: [],
+      skipped: [{ reason: target.blockedByFixedAccount }],
+    };
+  }
 
   if (trigger === 'auto' && target.blockedByNearSwitch) {
     return {
@@ -1681,6 +1741,41 @@ export function createAutoQuotaManager({
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
     const runPromise = (async () => {
       const attemptStartedAt = Date.now();
+      const explicitManualAcc = trigger === 'manual' ? accountId : '';
+
+      // If fixed sync target account is archived or missing, pause sync immediately before spawning CLI/PTY
+      // so we never write quota anchors to an archived account and never silently fall back to another account.
+      if (!explicitManualAcc && cfg.accountMode === 'fixed' && hasAccountSchema(cacheDb)) {
+        const fixedTarget = resolveTargetAccount(cacheDb, cfg, { atMs: attemptStartedAt });
+        if (fixedTarget.blockedByFixedAccount) {
+          const blockCode = fixedTarget.blockedByFixedAccount;
+          const blockMsg =
+            blockCode === 'fixed_account_archived'
+              ? 'Fixed sync target account is archived; please select another account in Settings'
+              : 'Fixed sync target account no longer exists; please select another account in Settings';
+          persistState({
+            lastStatus: 'paused',
+            lastErrorCode: blockCode,
+            lastError: blockMsg,
+            lastAccountId: fixedTarget.accountId,
+          });
+          return {
+            ok: true,
+            code: blockCode,
+            status: blockCode,
+            paused: true,
+            pauseAnchorWrite: true,
+            accountId: fixedTarget.accountId,
+            matchedBy: 'fixed',
+            inserted: [],
+            skipped: [{ reason: blockCode }],
+            summary: [],
+            syncedAt: null,
+            error: blockMsg,
+          };
+        }
+      }
+
       persistState({ lastAttemptAt: attemptStartedAt, lastTrigger: trigger });
 
       const hasPtyRunner =
@@ -1792,7 +1887,6 @@ export function createAutoQuotaManager({
         }
       }
 
-      const explicitManualAcc = trigger === 'manual' ? accountId : '';
       let detection = null;
       let detectedForceAcc = explicitManualAcc;
       let autoBoundIdentity = null;
@@ -2074,6 +2168,35 @@ export function createAutoQuotaManager({
         trigger,
         forceAccountId: detectedForceAcc,
       });
+
+      if (applied.skippedByFixedAccount) {
+        const blockCode = applied.skippedByFixedAccount;
+        const blockMsg =
+          blockCode === 'fixed_account_archived'
+            ? 'Fixed sync target account is archived; please select another account in Settings'
+            : 'Fixed sync target account no longer exists; please select another account in Settings';
+        persistState({
+          lastStatus: 'paused',
+          lastErrorCode: blockCode,
+          lastError: blockMsg,
+          lastAccountId: applied.accountId,
+        });
+        return {
+          ok: true,
+          code: blockCode,
+          status: blockCode,
+          paused: true,
+          pauseAnchorWrite: true,
+          layer: parsed.layer,
+          accountId: applied.accountId,
+          matchedBy: applied.matchedBy,
+          inserted: [],
+          skipped: applied.skipped,
+          summary: [],
+          syncedAt: null,
+          error: blockMsg,
+        };
+      }
 
       if (applied.skippedByNearSwitch) {
         return {
@@ -2897,33 +3020,54 @@ async function runPosixPtyStatusline({
       }
     };
 
+    const readFileWriteTimeMs = (fallbackMs) => {
+      try {
+        const st = statSync(outFile);
+        if (Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) {
+          return Math.min(fallbackMs, Math.round(st.mtimeMs));
+        }
+      } catch {
+        // ignore stat error
+      }
+      return fallbackMs;
+    };
+
     const deadlineAt = Date.now() + timeoutMs;
     let partialSinceMs = 0;
     let bestPartialRaw = '';
     let bestPartialAtMs = 0;
+    let bestPartialMtimeMs = 0;
     let capturedAtMs = 0;
     while (Date.now() < deadlineAt) {
       if (existsSync(outFile)) {
         try {
           const text = readFileSync(outFile, 'utf8').trim();
+          const pollNowMs = Date.now();
           const obj = text ? extractJsonObject(text) : null;
           if (obj) {
+            const fileMtimeMs = readFileWriteTimeMs(pollNowMs);
             const hasEmail = Boolean(extractEmailFromObject(obj) || (typeof obj.email === 'string' && EMAIL_RE.test(obj.email.trim())));
             const q = obj.quota || obj.groups || obj.buckets;
             const hasQuota = Boolean(q && ((Array.isArray(q) && q.length > 0) || (typeof q === 'object' && Object.keys(q).length > 0)));
             const hasTier = Boolean(obj.plan_tier || obj.planTier);
             if (hasEmail && hasQuota) {
               capturedRaw = text;
-              capturedAtMs = Date.now();
+              capturedAtMs = fileMtimeMs;
               break;
             }
             if (hasEmail || hasQuota || hasTier) {
-              bestPartialRaw = text;
-              bestPartialAtMs = Date.now();
+              const isContentChanged = text !== bestPartialRaw;
+              const isMtimeChanged = fileMtimeMs > 0 && fileMtimeMs !== bestPartialMtimeMs;
+              if (!bestPartialRaw || isContentChanged || isMtimeChanged) {
+                bestPartialRaw = text;
+                bestPartialAtMs =
+                  isContentChanged && !isMtimeChanged && bestPartialMtimeMs > 0 ? pollNowMs : fileMtimeMs;
+                bestPartialMtimeMs = fileMtimeMs;
+              }
               if (!partialSinceMs) {
-                partialSinceMs = bestPartialAtMs;
-              } else if (Date.now() - partialSinceMs >= 8500) {
-                capturedRaw = text;
+                partialSinceMs = pollNowMs;
+              } else if (pollNowMs - partialSinceMs >= 8500) {
+                capturedRaw = bestPartialRaw;
                 capturedAtMs = bestPartialAtMs;
                 break;
               }
@@ -2938,7 +3082,7 @@ async function runPosixPtyStatusline({
     }
     if (!capturedRaw && bestPartialRaw) {
       capturedRaw = bestPartialRaw;
-      capturedAtMs = bestPartialAtMs || Date.now();
+      capturedAtMs = bestPartialAtMs || readFileWriteTimeMs(Date.now());
     }
 
     if (!capturedRaw && Date.now() >= deadlineAt) {
@@ -2951,7 +3095,7 @@ async function runPosixPtyStatusline({
     if (!capturedRaw && existsSync(outFile)) {
       try {
         capturedRaw = readFileSync(outFile, 'utf8').trim();
-        if (capturedRaw) capturedAtMs = Date.now();
+        if (capturedRaw) capturedAtMs = readFileWriteTimeMs(Date.now());
       } catch {
         // ignore
       }

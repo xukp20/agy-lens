@@ -2748,3 +2748,166 @@ test('dot round-4 regressions: createAccount tier guard, delayed probe sample ti
     fs.rmSync(tmp3, { recursive: true, force: true });
   }
 });
+
+test('dot round-5 regressions: archived/missing fixed sync target pauses safely and PTY partial read keeps write timestamp', async () => {
+  const { createLensRuntime } = await import('../sidecars/lens_panel/lib/server_core.mjs');
+  const { createAccount, addAccountSwitch, updateAccount } = await import('../sidecars/lens_panel/lib/accounts.mjs');
+  const { loadPricingState } = await import('../sidecars/lens_panel/lib/pricing.mjs');
+  const {
+    createAutoQuotaManager,
+    evaluateAutoQuotaGate,
+    applyParsedQuotaBuckets,
+    probeIdentityOnDemand,
+  } = await import('../sidecars/lens_panel/lib/auto_quota.mjs');
+
+  // 1) Archived & missing fixed sync target must pause sync (never write to archived B and never silently fall back to A)
+  const tmp1 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot5-fixed-'));
+  try {
+    const rt = createLensRuntime({ dataDir: tmp1, mode: 'sidecar', readOnly: false });
+    const pricing = loadPricingState(tmp1);
+    const now = Date.now();
+    const accA = createAccount(rt.cacheDb, { name: 'AccA', externalEmail: 'a@example.com' }, now - 3600_000).account;
+    const accB = createAccount(rt.cacheDb, { name: 'AccB', externalEmail: 'b@example.com' }, now - 3500_000).account;
+    addAccountSwitch(rt.cacheDb, { accountId: accA.id, source: 'all', effectiveFromMs: now - 3000_000 }, now - 3000_000);
+    updateAccount(rt.cacheDb, { id: accB.id, archived: true }, now - 60_000);
+
+    const fixedArchivedCfg = {
+      enabled: true,
+      provider: 'agy_cli',
+      cliPath: '/usr/bin/agy',
+      include5h: true,
+      intervalMinutes: 15,
+      minTurns: 0,
+      minSpendUsd: 0,
+      accountMode: 'fixed',
+      accountId: accB.id,
+    };
+
+    const gateArch = evaluateAutoQuotaGate(rt.cacheDb, pricing, fixedArchivedCfg, {}, now);
+    assert.equal(gateArch.eligible, false);
+    assert.equal(gateArch.reason, 'fixed_account_archived');
+    assert.equal(gateArch.blockedByFixedAccount, 'fixed_account_archived');
+
+    let cliCalls = 0;
+    const mgr = createAutoQuotaManager({
+      dataDir: tmp1,
+      platform: 'linux',
+      fileExistsFn: (p) => String(p).endsWith('/agy'),
+      execFileFn: async () => {
+        cliCalls += 1;
+        return {
+          stdout: JSON.stringify({
+            email: 'a@example.com',
+            quota: { 'gemini-weekly': { remaining_fraction: 0.22, reset_in_seconds: 86400 } },
+          }),
+          stderr: '',
+        };
+      },
+      ptyRunnerFn: async () => {
+        cliCalls += 1;
+        return { ok: false, code: 'should_not_run' };
+      },
+    });
+
+    assert.equal(mgr.maybeTriggerBackgroundSync(rt.cacheDb, pricing, fixedArchivedCfg), false);
+    const autoRes = await mgr.syncNow(rt.cacheDb, pricing, fixedArchivedCfg, { trigger: 'auto' });
+    assert.equal(autoRes.ok, true);
+    assert.equal(autoRes.code, 'fixed_account_archived');
+    assert.equal(autoRes.pauseAnchorWrite, true);
+    assert.equal(autoRes.inserted.length, 0);
+
+    const manualRes = await mgr.syncNow(rt.cacheDb, pricing, fixedArchivedCfg, { trigger: 'manual' });
+    assert.equal(manualRes.ok, true);
+    assert.equal(manualRes.code, 'fixed_account_archived');
+    assert.equal(manualRes.pauseAnchorWrite, true);
+    assert.equal(manualRes.inserted.length, 0);
+    assert.equal(cliCalls, 0, 'paused archived fixed target must not even spawn CLI/PTY');
+
+    // Direct applyParsedQuotaBuckets call (e.g. if B was archived while a probe was in flight) must also refuse
+    const directRes = applyParsedQuotaBuckets(
+      rt.cacheDb,
+      pricing,
+      fixedArchivedCfg,
+      {
+        email: 'a@example.com',
+        buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 22.0, precisionStep: 0.01, resetAt: now + 86400_000 }],
+      },
+      { nowMs: now, trigger: 'auto' }
+    );
+    assert.equal(directRes.skippedByFixedAccount, 'fixed_account_archived');
+    assert.equal(directRes.inserted.length, 0);
+
+    // Zero anchors in DB for both B and A
+    const allAnchors = rt.cacheDb.prepare('SELECT * FROM quota_anchors').all();
+    assert.equal(allAnchors.length, 0, 'must neither write to archived B nor silently fall back to A');
+
+    // Missing/deleted fixed target must also pause with fixed_account_missing
+    const fixedMissingCfg = { ...fixedArchivedCfg, accountId: 'acc_does_not_exist' };
+    const gateMissing = evaluateAutoQuotaGate(rt.cacheDb, pricing, fixedMissingCfg, {}, now);
+    assert.equal(gateMissing.eligible, false);
+    assert.equal(gateMissing.reason, 'fixed_account_missing');
+    const missingRes = await mgr.syncNow(rt.cacheDb, pricing, fixedMissingCfg, { trigger: 'auto' });
+    assert.equal(missingRes.code, 'fixed_account_missing');
+    assert.equal(missingRes.inserted.length, 0);
+    rt.close();
+  } finally {
+    fs.rmSync(tmp1, { recursive: true, force: true });
+  }
+
+  // 2) Real POSIX PTY partial snapshot (quota present, email absent): polling unchanged file must NOT advance capturedAt
+  if (process.platform !== 'win32') {
+    const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot5-pty-'));
+    try {
+      const markerPath = path.join(tmp2, 'written_at.txt');
+      const mockCli = path.join(tmp2, 'mock-agy');
+      fs.writeFileSync(
+        mockCli,
+        `#!/usr/bin/env node
+const fs = require('node:fs');
+const { execSync } = require('node:child_process');
+const idx = process.argv.indexOf('--settings');
+const settings = idx >= 0 ? JSON.parse(process.argv[idx + 1]) : {};
+const cmd = settings?.statusLine?.command;
+if (cmd) {
+  const payload = JSON.stringify({
+    conversation_id: '',
+    quota: { 'gemini-weekly': { remaining_fraction: 0.55, reset_in_seconds: 86400 } },
+  });
+  execSync(cmd, { input: payload, stdio: ['pipe', 'ignore', 'ignore'] });
+  fs.writeFileSync(${JSON.stringify(markerPath)}, String(Date.now()));
+}
+// Stay alive ~1.1s without writing again so the PTY poller reads the unchanged partial file >10 times
+setTimeout(() => process.exit(0), 1100);
+`,
+        { mode: 0o755 }
+      );
+
+      const probeRes = await probeIdentityOnDemand({
+        dataDir: tmp2,
+        force: true,
+        reason: 'dot5_partial_ts_test',
+        cliPath: mockCli,
+        timeoutMs: 4000,
+      });
+      assert.equal(probeRes.ok, true, `real POSIX PTY probe failed: ${probeRes.error || probeRes.code}`);
+      assert.equal(probeRes.quota.length, 1);
+      assert.equal(probeRes.quota[0].remainingPct, 55);
+
+      const writtenAt = Number(fs.readFileSync(markerPath, 'utf8').trim());
+      assert.ok(Number.isFinite(writtenAt) && writtenAt > 0);
+      const driftMs = Math.abs(Number(probeRes.capturedAt) - writtenAt);
+      assert.ok(
+        driftMs < 350,
+        `partial PTY capturedAt (${probeRes.capturedAt}) drifted ${driftMs}ms from actual write time (${writtenAt}); poll loop must not refresh timestamp on unchanged file`
+      );
+      const expectedResetAt = writtenAt + 86400_000;
+      const resetDriftMs = Math.abs(Number(probeRes.quota[0].resetAt) - expectedResetAt);
+      assert.ok(
+        resetDriftMs < 1500,
+        `resetAt (${probeRes.quota[0].resetAt}) drifted ${resetDriftMs}ms from writtenAt + 86400s (${expectedResetAt})`
+      );
+    } finally {
+      fs.rmSync(tmp2, { recursive: true, force: true });
+    }
+  }
+});
