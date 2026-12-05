@@ -455,8 +455,7 @@ function createQuotaUi(ctx) {
     const hasProj =
       s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct));
     const isStaleSuppressed = Boolean(
-      s.hierarchical?.bootstrapRejected ||
-        (s.hierarchical?.cutoffSuppressed && s.hierarchical?.poolUsd == null)
+      s.hierarchical?.bootstrapRejected || s.hierarchical?.cutoffSuppressed
     );
     if (isStaleSuppressed && !hasProj) {
       return {
@@ -1024,8 +1023,7 @@ function createQuotaUi(ctx) {
             }
           } else {
             const sup7 = Boolean(
-              s7.hierarchical?.bootstrapRejected ||
-                (s7.hierarchical?.cutoffSuppressed && s7.hierarchical?.poolUsd == null)
+              s7.hierarchical?.bootstrapRejected || s7.hierarchical?.cutoffSuppressed
             );
             rem7 = s7.projectedRemainingPct ?? (sup7 ? null : (s7.latestAnchor?.remainingPct ?? null));
           }
@@ -1036,8 +1034,7 @@ function createQuotaUi(ctx) {
             rem5 = s5.cycleState === 'awaiting_activity' ? 100 : (s5.projectedRemainingPct ?? null);
           } else {
             const sup5 = Boolean(
-              s5.hierarchical?.bootstrapRejected ||
-                (s5.hierarchical?.cutoffSuppressed && s5.hierarchical?.poolUsd == null)
+              s5.hierarchical?.bootstrapRejected || s5.hierarchical?.cutoffSuppressed
             );
             rem5 = s5.projectedRemainingPct ?? (sup5 ? null : (s5.latestAnchor?.remainingPct ?? null));
           }

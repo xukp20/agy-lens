@@ -1694,6 +1694,51 @@ test('v1.15.3 regressions: weighted tail spend, L2-free cross-window, tier-cutof
       assert.ok(!cutPopHtml.includes(`${t('quota.remaining')} 90.00%`), 'Standard popover Current must NOT display stale pre-cutoff 90.00%');
       assert.ok(cutPopHtml.includes(t('quota.statusCal')), 'Standard popover Current must show calibrating state after custom tier cutoff');
       assert.ok(cutPopHtml.includes('90.00%'), 'Standard popover Last Anchor row must keep timestamped 90.00% snapshot');
+
+      // 6b. Switch same account to 'ultra_20x' (a tier WITH default capacity priors: 7d=$2400, 5h=$600) still without any new anchor:
+      //     keep new Ultra 20x capacity reference (estimatedPoolUsd + CI, status='low_confidence'),
+      //     but clear pre-cutoff projectedRemainingPct, impliedRemainingUsd, evenUsePaceRatio, and limitingWindow.
+      updateAccount(swDb, { id: DEFAULT_ACCOUNT_ID, tier: 'ultra_20x' }, lastSwAnchorAt + 120_000);
+      const stUltraSw = getQuotaStatus(swDb, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: swDir }, now);
+      const s5UltraSw = stUltraSw.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+      const s7UltraSw = stUltraSw.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+      assert.equal(s5UltraSw.hierarchical.poolUsd, 600, '5h must retain new Ultra 20x prior ($600)');
+      assert.equal(s7UltraSw.hierarchical.poolUsd, 2400, '7d must retain new Ultra 20x prior ($2400)');
+      for (const [label, s] of [['5h', s5UltraSw], ['7d', s7UltraSw]]) {
+        assert.equal(s.hierarchical.isColdStartPriorOnly, true, `${label} must be cold-start prior only`);
+        assert.equal(s.hierarchical.cutoffSuppressed, true, `${label} must mark cutoffSuppressed=true`);
+        assert.equal(s.estimation.estimatedPoolUsd, s.hierarchical.poolUsd, `${label} keeps Ultra capacity reference`);
+        assert.equal(s.estimation.status, 'low_confidence', `${label} status must downgrade to low_confidence`);
+        assert.equal(s.projectedRemainingPct, null, `${label} must NOT project from pre-upgrade anchor on Ultra prior`);
+        assert.equal(s.estimation.impliedRemainingUsd, null, `${label} must NOT compute impliedRemainingUsd from pre-upgrade anchor`);
+        assert.equal(s.evenUsePaceRatio, null, `${label} must clear stale pace ratio`);
+        assert.equal(s.coupling?.limitingWindow, null, `${label} must NOT infer bottleneck from pre-upgrade anchors`);
+        assert.ok(s.latestAnchor?.capturedAt > 0, `${label} historical latestAnchor timestamp must remain preserved`);
+      }
+      const ultraState = {
+        ...uiState,
+        accountId: DEFAULT_ACCOUNT_ID,
+        quotaData: { accountId: DEFAULT_ACCOUNT_ID, summaries: [s7UltraSw, s5UltraSw] },
+      };
+      const ultraMiniHtml = uiCtx.__AGY_LENS_MODULES__.miniUi.createMiniUi({
+        state: ultraState,
+        t,
+        isReadOnlyMode: () => false,
+        fmt,
+      }).renderMiniShell();
+      assert.ok(!ultraMiniHtml.includes('>90%<'), 'Mini must NOT show stale 90% anchor after Pro->Ultra upgrade');
+      const ultraPopHtml = uiCtx.__AGY_LENS_MODULES__.quotaUi.createQuotaUi({
+        state: ultraState,
+        t,
+        fmt,
+        isReadOnlyMode: () => false,
+        getActiveAccountId: () => DEFAULT_ACCOUNT_ID,
+        getAccountById: () => ({ id: DEFAULT_ACCOUNT_ID, name: 'Default', color: '#4eb88e' }),
+        onRefresh: () => {},
+      }).buildQuotaDetailPopoverHtml('gemini', true);
+      assert.ok(!ultraPopHtml.includes(`${t('quota.remaining')} 90.00%`), 'Standard popover Current must NOT display stale 90.00% after Pro->Ultra upgrade');
+      assert.ok(ultraPopHtml.includes(t('quota.statusCal')), 'Standard popover Current must show calibrating state after Pro->Ultra upgrade');
+      assert.ok(ultraPopHtml.includes('90.00%'), 'Standard popover Last Anchor row must keep timestamped 90.00% snapshot');
       swDb.close();
     } finally {
       rmSync(swDir, { recursive: true, force: true });

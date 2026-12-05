@@ -2941,7 +2941,14 @@ function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() }
     // Consistently project real-time remaining % using the fused hierarchical poolUsd so
     // headline remaining %, implied remaining $, pace ratio, and ETA always agree with
     // `estimatedPoolUsd` (fixing L0 originBootstrap / low-confidence capacity mismatch).
-    if (!summary.cycleExpired && summary.latestAnchor?.remainingPct != null) {
+    // When the current cycle's latestAnchor predates a tier/pricing cutoff (`cutoffSuppressed`),
+    // keep the new tier's capacity reference (`estimatedPoolUsd` + CI) but clear pre-cutoff
+    // real-time remaining %, implied remaining $, and pace until a post-cutoff snapshot arrives.
+    if (!summary.cycleExpired && hierWin.cutoffSuppressed) {
+      summary.projectedRemainingPct = null;
+      summary.estimation.impliedRemainingUsd = null;
+      summary.evenUsePaceRatio = null;
+    } else if (!summary.cycleExpired && summary.latestAnchor?.remainingPct != null) {
       const baseRem = Number(summary.latestAnchor.remainingPct);
       const tailUsd = Math.max(0, Number(summary.spendSinceLastUsd || 0));
       const hasEffTail = tailEffectiveUsdBySummary.has(summary);
@@ -2960,7 +2967,9 @@ function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() }
       summary.projectedRemainingPct = Math.round(proj * 100) / 100;
     }
 
-    if (summary.projectedRemainingPct != null) {
+    if (!summary.cycleExpired && hierWin.cutoffSuppressed) {
+      summary.estimation.impliedRemainingUsd = null;
+    } else if (summary.projectedRemainingPct != null) {
       summary.estimation.impliedRemainingUsd =
         Math.round(hierWin.poolUsd * (summary.projectedRemainingPct / 100) * 100) / 100;
     } else if (summary.latestAnchor?.remainingPct != null && !summary.cycleExpired) {
@@ -2991,6 +3000,7 @@ function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() }
       summary.estimation.status === 'no_data' ||
       summary.estimation.status === 'calibrating' ||
       hierWin.isColdStartPriorOnly ||
+      hierWin.cutoffSuppressed ||
       (legacyOriginBootstrap && !hasActiveBootstrapL0)
     ) {
       summary.estimation.status =
@@ -3273,10 +3283,7 @@ export function getQuotaStatus(
         return sum.projectedRemainingPct ?? null;
       }
       if (sum.projectedRemainingPct != null) return sum.projectedRemainingPct;
-      if (
-        sum.hierarchical?.bootstrapRejected ||
-        (sum.hierarchical?.cutoffSuppressed && sum.hierarchical?.poolUsd == null)
-      ) {
+      if (sum.hierarchical?.bootstrapRejected || sum.hierarchical?.cutoffSuppressed) {
         return null;
       }
       return sum.latestAnchor?.remainingPct ?? null;

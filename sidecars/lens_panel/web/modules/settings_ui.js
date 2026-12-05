@@ -540,8 +540,7 @@ function createSettingsUi(ctx) {
       const hasProj =
         s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct));
       const isStaleSuppressed = Boolean(
-        s.hierarchical?.bootstrapRejected ||
-          (s.hierarchical?.cutoffSuppressed && s.hierarchical?.poolUsd == null)
+        s.hierarchical?.bootstrapRejected || s.hierarchical?.cutoffSuppressed
       );
       if (isStaleSuppressed && !hasProj) {
         const resetLbl = s.cycleResetAt ? fmtMiniResetTs(s.cycleResetAt) : '';
