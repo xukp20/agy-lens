@@ -1,32 +1,32 @@
 {
-  "updatedAt": "2026-12-04T02:19:28.344Z",
+  "updatedAt": "2026-12-05T09:31:52.115Z",
   "latest": {
-    "capturedAt": "2026-12-04T02:19:28.344Z",
+    "capturedAt": "2026-12-05T09:31:52.115Z",
     "referrers": [
       {
         "referrer": "linux.do",
-        "count": 33,
-        "uniques": 29
+        "count": 40,
+        "uniques": 35
       },
       {
         "referrer": "t.co",
-        "count": 26,
-        "uniques": 24
+        "count": 29,
+        "uniques": 26
       },
       {
         "referrer": "github.com",
-        "count": 68,
+        "count": 65,
         "uniques": 20
       },
       {
         "referrer": "Google",
-        "count": 25,
-        "uniques": 13
+        "count": 30,
+        "uniques": 15
       },
       {
         "referrer": "Bing",
-        "count": 12,
-        "uniques": 3
+        "count": 13,
+        "uniques": 4
       },
       {
         "referrer": "reddit.com",
@@ -38,39 +38,39 @@
   "seenReferrers": {
     "Bing": {
       "firstSeen": "2026-11-24",
-      "lastSeen": "2026-12-04",
-      "max14dCount": 12,
-      "max14dUniques": 3,
-      "lastSeen14dCount": 12,
-      "lastSeen14dUniques": 3
+      "lastSeen": "2026-12-05",
+      "max14dCount": 13,
+      "max14dUniques": 4,
+      "lastSeen14dCount": 13,
+      "lastSeen14dUniques": 4
     },
     "Google": {
       "firstSeen": "2026-11-27",
-      "lastSeen": "2026-12-04",
-      "max14dCount": 25,
-      "max14dUniques": 13,
-      "lastSeen14dCount": 25,
-      "lastSeen14dUniques": 13
+      "lastSeen": "2026-12-05",
+      "max14dCount": 30,
+      "max14dUniques": 15,
+      "lastSeen14dCount": 30,
+      "lastSeen14dUniques": 15
     },
     "github.com": {
       "firstSeen": "2026-11-23",
-      "lastSeen": "2026-12-04",
+      "lastSeen": "2026-12-05",
       "max14dCount": 68,
       "max14dUniques": 20,
-      "lastSeen14dCount": 68,
+      "lastSeen14dCount": 65,
       "lastSeen14dUniques": 20
     },
     "linux.do": {
       "firstSeen": "2026-12-01",
-      "lastSeen": "2026-12-04",
-      "max14dCount": 33,
-      "max14dUniques": 29,
-      "lastSeen14dCount": 33,
-      "lastSeen14dUniques": 29
+      "lastSeen": "2026-12-05",
+      "max14dCount": 40,
+      "max14dUniques": 35,
+      "lastSeen14dCount": 40,
+      "lastSeen14dUniques": 35
     },
     "reddit.com": {
       "firstSeen": "2026-11-30",
-      "lastSeen": "2026-12-04",
+      "lastSeen": "2026-12-05",
       "max14dCount": 2,
       "max14dUniques": 1,
       "lastSeen14dCount": 2,
@@ -78,11 +78,11 @@
     },
     "t.co": {
       "firstSeen": "2026-12-01",
-      "lastSeen": "2026-12-04",
-      "max14dCount": 26,
-      "max14dUniques": 24,
-      "lastSeen14dCount": 26,
-      "lastSeen14dUniques": 24
+      "lastSeen": "2026-12-05",
+      "max14dCount": 29,
+      "max14dUniques": 26,
+      "lastSeen14dCount": 29,
+      "lastSeen14dUniques": 26
     }
   },
   "snapshots": {
@@ -291,6 +291,38 @@
         "referrer": "Bing",
         "count": 12,
         "uniques": 3
+      },
+      {
+        "referrer": "reddit.com",
+        "count": 2,
+        "uniques": 1
+      }
+    ],
+    "2026-12-05": [
+      {
+        "referrer": "linux.do",
+        "count": 40,
+        "uniques": 35
+      },
+      {
+        "referrer": "t.co",
+        "count": 29,
+        "uniques": 26
+      },
+      {
+        "referrer": "github.com",
+        "count": 65,
+        "uniques": 20
+      },
+      {
+        "referrer": "Google",
+        "count": 30,
+        "uniques": 15
+      },
+      {
+        "referrer": "Bing",
+        "count": 13,
+        "uniques": 4
       },
       {
         "referrer": "reddit.com",
