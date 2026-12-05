@@ -522,11 +522,11 @@
       const isExpired = Boolean(s.cycleExpired);
       const isIdle5h =
         s.windowType === '5h' &&
-        isExpired &&
+        (isExpired || (!s.latestAnchor && Boolean(s.cycleInferred))) &&
         s.cycleState === 'awaiting_activity' &&
         s.projectedRemainingPct == null;
       if (isIdle5h) {
-        return { rem: 100, idle: true, hasData: true, resetAt: null, expired: true };
+        return { rem: 100, idle: true, hasData: true, resetAt: null, expired: isExpired };
       }
       if (isExpired) {
         if (s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct))) {
@@ -564,6 +564,7 @@
         return {
           rem: clamp(Number(s.projectedRemainingPct), 0, 100),
           idle: s.cycleState === 'awaiting_activity',
+          inferredNoAnchor: s.cycleState === 'no_anchor_inferred' && !s.latestAnchor,
           hasData: true,
           resetAt: s.cycleResetAt || null,
           expired: false,
@@ -639,7 +640,7 @@
           const tone5 = m5.idle ? 'idle' : toneOf(m5.rem);
 
           const shown7Pct = m7.rem != null ? `${Math.round(pctFromRem(m7.rem))}%` : '—';
-          const shown5Pct = m5.rem != null ? `${Math.round(pctFromRem(m5.rem))}%` : '—';
+          const shown5Pct = m5.rem != null ? `${m5.inferredNoAnchor ? '~' : ''}${Math.round(pctFromRem(m5.rem))}%` : '—';
           const reset7Str = m7.resetAt
             ? fmtCountdownCompact(m7.resetAt, nowMs)
             : m7.idle
@@ -668,8 +669,11 @@
           if (m5.rem != null) {
             const shown5 = mode === 'used' ? 100 - m5.rem : m5.rem;
             tipParts.push(
-              `5h: ${fmtPctDirect(shown5, 0.1)}${m5.idle ? ` (${t('mini.idleShort')})` : ''}${m5.resetAt ? ` · ${fmtTimeShort(m5.resetAt)}` : ''}`
+              `5h: ${m5.inferredNoAnchor ? '~' : ''}${fmtPctDirect(shown5, 0.1)}${m5.idle ? ` (${t('mini.idleShort')})` : m5.inferredNoAnchor ? ` (${t('quota.popInferredNoAnchorTag')})` : ''}${m5.resetAt ? ` · ${fmtTimeShort(m5.resetAt)}` : ''}`
             );
+            if (m5.inferredNoAnchor) {
+              tipParts.push(t('quota.trackTipNoAnchor5h', { usd: fmtUsd(num(s5?.cycleSpendUsd, 0)) }));
+            }
           } else {
             tipParts.push(`5h: ${t('mini.noQuotaData')}`);
           }

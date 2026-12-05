@@ -755,7 +755,10 @@ export function updateAccount(db, payload = {}, nowMs = Date.now()) {
     let nextTierChangedAt = existing.tier_changed_at != null ? Number(existing.tier_changed_at) : null;
     if (payload.tierChangedAt !== undefined) {
       nextTierChangedAt = payload.tierChangedAt != null ? Math.round(Number(payload.tierChangedAt)) : null;
-    } else if (payload.tier !== undefined && nextTier !== existingTier) {
+    } else if (payload.tier !== undefined && nextTier !== existingTier && existingTier !== 'unknown') {
+      // Only stamp a hard regime-shift cutoff when changing away from a previously known tier
+      // (e.g. pro -> ultra_20x, free -> pro). Initial classification from 'unknown' backfills
+      // metadata without suppressing existing snapshots or historical cycles.
       nextTierChangedAt = nowMs;
     }
 

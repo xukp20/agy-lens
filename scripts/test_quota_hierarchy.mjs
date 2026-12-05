@@ -20,7 +20,7 @@ import {
   loadQuotaEstimationSettings,
   saveQuotaEstimationSettings,
 } from '../sidecars/lens_panel/lib/quota_hierarchy.mjs';
-import { addQuotaAnchor, addQuotaGlobalReset, getQuotaStatus } from '../sidecars/lens_panel/lib/quota.mjs';
+import { addQuotaAnchor, addQuotaGlobalReset, computeSummaryForPair, getQuotaStatus } from '../sidecars/lens_panel/lib/quota.mjs';
 import { openTelemetryCacheDb } from '../sidecars/lens_panel/lib/indexer.mjs';
 import { loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
 import {
@@ -1778,6 +1778,376 @@ test('v1.15.3 regressions: weighted tail spend, L2-free cross-window, tier-cutof
       swDb.close();
     } finally {
       rmSync(swDir, { recursive: true, force: true });
+    }
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C10: unknown/custom account with measured 7d derives 5h via pool-level weak structural ratio fallback without freezing at 100%', () => {
+  const now = Date.parse('2026-12-05T08:00:00Z');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-pool-ratio-fb-'));
+  const { db } = openTelemetryCacheDb(dir);
+  const pricing = loadPricingState(dir);
+  try {
+    saveQuotaEstimationSettings(dir, {
+      mode: 'hierarchical',
+      useHistory: true,
+      useCrossWindow: true,
+      useCrossAccount: false,
+      useTierPriors: true,
+    });
+
+    // Archived 7d cycle on default ('unknown' tier) giving ~$100 measured 7d capacity (L1)
+    const prevStart = now - 5 * DAY_MS;
+    const prevReset = now - 1 * DAY_MS;
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', capturedAt: prevStart, remainingPct: 100, resetAt: prevReset }, prevStart);
+    insertGeminiTurn(db, prevStart + 10 * 60_000, 3_333_333, 666_667, 'conv-l1-7d'); // 3.333*3 + 0.667*15 = ~$20 for 20% -> ~$100
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', capturedAt: prevStart + 20 * 60_000, remainingPct: 80, resetAt: prevReset }, prevStart + 20 * 60_000);
+
+    // Current cycle: single 100% 5h anchor + single 99.96% 7d anchor, followed by ~$4.50 spend
+    const curStart = now - 2 * HOUR_MS;
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '5h', capturedAt: curStart, remainingPct: 100, precisionStep: 0.01, resetAt: curStart + 5 * HOUR_MS }, curStart);
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', capturedAt: curStart, remainingPct: 99.96, precisionStep: 0.01, resetAt: curStart + 7 * DAY_MS }, curStart);
+    insertGeminiTurn(db, curStart + 30 * 60_000, 750_000, 150_000, 'conv-cur-5h'); // 0.75*3 + 0.15*15 = $4.50
+
+    const st = getQuotaStatus(db, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: dir }, now);
+    const s5 = st.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    const s7 = st.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+
+    assert.ok(s7.hierarchical.poolUsd > 85 && s7.hierarchical.poolUsd < 115, `expected 7d L1 ~$100, got ${s7.hierarchical.poolUsd}`);
+    assert.equal(s5.hierarchical.crossWindowDirection, '7d->5h');
+    assert.deepEqual(s5.hierarchical.ratioInfo.sources, ['pool_fallback']);
+    assert.equal(s5.hierarchical.ratioInfo.ratio7dTo5h, 4);
+    assert.ok(s5.hierarchical.poolUsd > 20 && s5.hierarchical.poolUsd < 30, `expected derived 5h ~$25, got ${s5.hierarchical.poolUsd}`);
+    assert.ok(
+      s5.projectedRemainingPct != null && s5.projectedRemainingPct < 90 && s5.projectedRemainingPct > 70,
+      `expected live projectedRemainingPct around ~82%, got ${s5.projectedRemainingPct}`
+    );
+
+    // Respects useTierPriors: false -> disables pool_fallback
+    const offRes = computeHierarchicalPoolEstimate({
+      pool: 'gemini',
+      summary7d: s7,
+      summary5h: { ...s5, estimation: s5.estimation.legacyEstimate, hierarchical: undefined },
+      account: { id: DEFAULT_ACCOUNT_ID, tier: 'unknown' },
+      settings: { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: false },
+      nowMs: now,
+    });
+    assert.equal(offRes['5h'].poolUsd, null, 'useTierPriors=false must disable pool_fallback');
+
+    // 3p pool uses 2:1 structural fallback on custom tier when 7d is measured
+    const est3p = computeHierarchicalPoolEstimate({
+      pool: '3p',
+      summary7d: {
+        cycleExpired: false,
+        latestAnchor: { remainingPct: 80, capturedAt: now - 1000 },
+        estimation: { status: 'ok', originBootstrap: false, estimatedPoolUsd: 10, ciLowUsd: 8, ciHighUsd: 12 },
+        cycles: [],
+      },
+      summary5h: {
+        cycleExpired: false,
+        latestAnchor: { remainingPct: 100, capturedAt: now - 1000 },
+        estimation: { status: 'calibrating', estimatedPoolUsd: null },
+        cycles: [],
+      },
+      account: { id: 'custom-3p', tier: 'custom' },
+      settings: { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: true },
+      nowMs: now,
+    });
+    assert.equal(est3p['5h'].crossWindowDirection, '7d->5h');
+    assert.deepEqual(est3p['5h'].ratioInfo.sources, ['pool_fallback']);
+    assert.equal(est3p['5h'].ratioInfo.ratio7dTo5h, 2);
+    assert.equal(est3p['5h'].poolUsd, 5);
+
+    // Known tier ('pro') uses tier_prior, never pool_fallback
+    const estPro = computeHierarchicalPoolEstimate({
+      pool: 'gemini',
+      summary7d: {
+        cycleExpired: false,
+        latestAnchor: { remainingPct: 80, capturedAt: now - 1000 },
+        estimation: { status: 'ok', originBootstrap: false, estimatedPoolUsd: 100, ciLowUsd: 90, ciHighUsd: 110 },
+        cycles: [],
+      },
+      summary5h: {
+        cycleExpired: false,
+        latestAnchor: { remainingPct: 100, capturedAt: now - 1000 },
+        estimation: { status: 'calibrating', estimatedPoolUsd: null },
+        cycles: [],
+      },
+      account: { id: 'pro-acc', tier: 'pro' },
+      settings: { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: true },
+      nowMs: now,
+    });
+    assert.deepEqual(estPro['5h'].ratioInfo.sources, ['tier_prior']);
+
+    // Initial unknown -> pro classification via updateAccount preserves existing anchors & L1 history (no cutoffSuppressed dash)
+    updateAccount(db, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now);
+    const stAfterBackfill = getQuotaStatus(db, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: dir }, now);
+    const s7Backfill = stAfterBackfill.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    const s5Backfill = stAfterBackfill.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s7Backfill.hierarchical.cutoffSuppressed, false, 'unknown->pro backfill must not suppress existing 7d anchor');
+    assert.equal(s5Backfill.hierarchical.cutoffSuppressed, false, 'unknown->pro backfill must not suppress existing 5h anchor');
+    assert.equal(s7Backfill.hierarchical.l0CutoffSuppressed, false);
+    assert.ok(s7Backfill.projectedRemainingPct != null && s7Backfill.projectedRemainingPct > 90, '7d remaining % must remain visible after unknown->pro backfill');
+    assert.ok(s5Backfill.projectedRemainingPct != null && s5Backfill.projectedRemainingPct < 90, '5h remaining % must continue live projection after unknown->pro backfill');
+    assert.deepEqual(s5Backfill.hierarchical.ratioInfo.sources, ['tier_prior']);
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C11: zero-anchor 5h infers rolling 5h window from first post-gap turn, respects tierChangedAt floor, and renders in Standard & Mini UI', () => {
+  const now = Date.parse('2026-12-05T08:30:00Z');
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-no-anchor-5h-'));
+  const { db } = openTelemetryCacheDb(dir);
+  const pricing = loadPricingState(dir);
+  try {
+    saveQuotaEstimationSettings(dir, {
+      mode: 'hierarchical',
+      useHistory: true,
+      useCrossWindow: true,
+      useCrossAccount: false,
+      useTierPriors: true,
+    });
+    updateAccount(db, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 5 * DAY_MS);
+
+    // 1. Tracked 3p 7d anchor with NO 3p 5h anchors and NO recent 3p turns -> 3p 5h is idle awaiting_activity (100%)
+    const a7At = now - 2 * HOUR_MS;
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: '3p', windowType: '7d', capturedAt: a7At, remainingPct: 88.73, precisionStep: 0.01, resetAt: a7At + 2 * DAY_MS }, a7At);
+    const stIdle = getQuotaStatus(db, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: dir }, now);
+    const s5Idle = stIdle.summaries.find((s) => s.pool === '3p' && s.windowType === '5h');
+    assert.equal(s5Idle.latestAnchor, null);
+    assert.equal(s5Idle.cycleState, 'awaiting_activity');
+    assert.equal(s5Idle.cycleInferred, true);
+    assert.equal(s5Idle.estimation.estimatedPoolUsd, 2.5);
+    assert.equal(s5Idle.estimation.impliedRemainingUsd, 2.5);
+
+    // 2. Old 3p turn 2 days ago (>5h gap) + fresh 3p turn 30m ago (~$0.25) -> infers [now-30m, now+4.5h] and ~90% remaining
+    const oldTurnAt = now - 2 * DAY_MS;
+    const freshTurnAt = now - 30 * 60_000;
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'claude-opus-5-5', 'claude-opus-5-5', '3p', 20000, 0, 0, 0, 6000, 6000, ?, ?)`
+    ).run('conv-3p-old', oldTurnAt, oldTurnAt);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'claude-opus-5-5', 'claude-opus-5-5', '3p', 20000, 0, 0, 0, 6000, 6000, ?, ?)`
+    ).run('conv-3p-fresh', freshTurnAt, freshTurnAt);
+
+    const stActive = getQuotaStatus(db, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: dir }, now);
+    const s5Act = stActive.summaries.find((s) => s.pool === '3p' && s.windowType === '5h');
+    assert.equal(s5Act.latestAnchor, null);
+    assert.equal(s5Act.cycleState, 'no_anchor_inferred');
+    assert.equal(s5Act.cycleInferred, true);
+    assert.equal(s5Act.cycleWindowStart, freshTurnAt);
+    assert.equal(s5Act.cycleResetAt, freshTurnAt + 5 * HOUR_MS);
+    assert.ok(s5Act.cycleSpendUsd >= 0.15 && s5Act.cycleSpendUsd < 0.35, `expected ~$0.20 spend, got ${s5Act.cycleSpendUsd}`);
+    assert.ok(
+      s5Act.projectedRemainingPct != null && s5Act.projectedRemainingPct > 80 && s5Act.projectedRemainingPct < 95,
+      `expected inferred 5h ~90%, got ${s5Act.projectedRemainingPct}`
+    );
+    assert.equal(s5Act.cycles.length, 0, 'inferred zero-anchor 5h must not pollute archived L1 cycles');
+
+    // 3. Verify Standard quota_ui & Mini UI both render the inferred 5h % (not coldStartNoAnchor)
+    const webDir = resolve('sidecars/lens_panel/web/modules');
+    const uiCtx = { console, window: {}, Date, Math, Number, String, Array, Object, Set, Map };
+    uiCtx.window = uiCtx;
+    vm.createContext(uiCtx);
+    for (const f of ['i18n.js', 'format.js', 'mini_ui.js', 'quota_ui.js']) {
+      vm.runInContext(readFileSync(join(webDir, f), 'utf8'), uiCtx, { filename: f });
+    }
+    const baseState = {
+      viewportWidth: 320,
+      accountId: DEFAULT_ACCOUNT_ID,
+      query: {},
+      config: { quotaDisplayMode: 'remaining', lang: 'zh' },
+      uiState: { viewMode: 'mini', miniModules: ['quotaDualBars'] },
+      quotaData: stActive,
+      accountsState: {
+        multiAccountActive: false,
+        accounts: [{ id: DEFAULT_ACCOUNT_ID, name: 'Default', tier: 'pro', color: '#4eb88e', archivedAt: null }],
+        activeAccounts: [{ id: DEFAULT_ACCOUNT_ID, name: 'Default', tier: 'pro', color: '#4eb88e', archivedAt: null }],
+        activeBySource: { cli: DEFAULT_ACCOUNT_ID },
+      },
+      miniSummary: null,
+      analytics: null,
+    };
+    const { t } = uiCtx.__AGY_LENS_MODULES__.i18n.createI18n({ state: baseState, normalizeLang: (x) => x });
+    const fmt = uiCtx.__AGY_LENS_MODULES__.format.createFormatHelpers({ state: baseState, DEFAULT_CONFIG: baseState.config, t });
+    const qUi = uiCtx.__AGY_LENS_MODULES__.quotaUi.createQuotaUi({
+      state: baseState,
+      t,
+      fmt,
+      isReadOnlyMode: () => false,
+      getActiveAccountId: () => DEFAULT_ACCOUNT_ID,
+      getAccountById: () => ({ id: DEFAULT_ACCOUNT_ID, name: 'Default', color: '#4eb88e' }),
+      onRefresh: () => {},
+    });
+    const popHtml = qUi.buildQuotaDetailPopoverHtml('3p', true);
+    assert.ok(popHtml.includes(t('quota.popInferredNoAnchorTag')), 'Standard popover must tag zero-anchor 5h as inferred (no snapshot)');
+    assert.ok(!popHtml.includes(t('quotaEst.coldStartNoAnchor')), 'Standard popover must show inferred % instead of coldStartNoAnchor');
+    const miniHtml = uiCtx.__AGY_LENS_MODULES__.miniUi.createMiniUi({
+      state: baseState,
+      t,
+      fmt,
+      isReadOnlyMode: () => false,
+    }).renderMiniShell();
+    assert.ok(miniHtml.includes(`~${Math.round(s5Act.projectedRemainingPct)}%`), 'Mini UI must render ~ prefix for zero-anchor inferred 5h %');
+    assert.ok(miniHtml.includes(t('quota.popInferredNoAnchorTag')), 'Mini tooltip must qualify zero-anchor inferred 5h');
+    const cardsEl = { innerHTML: '' };
+    const qUiWithCards = uiCtx.__AGY_LENS_MODULES__.quotaUi.createQuotaUi({
+      state: baseState,
+      t,
+      fmt,
+      isReadOnlyMode: () => false,
+      getActiveAccountId: () => DEFAULT_ACCOUNT_ID,
+      getAccountById: () => ({ id: DEFAULT_ACCOUNT_ID, name: 'Default', color: '#4eb88e' }),
+      onRefresh: () => {},
+      els: { quotaCards: cardsEl },
+    });
+    if (typeof qUiWithCards.renderQuotaCards === 'function') {
+      qUiWithCards.renderQuotaCards();
+      assert.ok(cardsEl.innerHTML.includes(`~${s5Act.projectedRemainingPct.toFixed(1)}%`), 'Standard quota bar must show ~ prefix for zero-anchor inferred 5h');
+    }
+
+    // 4. Continuous >5h activity rolls forward cleanly: turns at now-6h and now-20m -> window starts at now-20m
+    const contDir = mkdtempSync(join(tmpdir(), 'agy-lens-no-anchor-cont-'));
+    try {
+      const { db: cDb } = openTelemetryCacheDb(contDir);
+      saveQuotaEstimationSettings(contDir, { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: true });
+      updateAccount(cDb, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 2 * DAY_MS);
+      const tFirst = now - 6 * HOUR_MS;
+      const tMid = now - 3 * HOUR_MS;
+      const tSecondWin = now - 20 * 60_000;
+      for (const [cid, ts] of [['c1', tFirst], ['c2', tMid], ['c3', tSecondWin]]) {
+        insertGeminiTurn(cDb, ts, 500_000, 100_000, cid); // $3 each
+      }
+      const stCont = getQuotaStatus(cDb, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: contDir }, now);
+      const s5Cont = stCont.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+      assert.equal(s5Cont.cycleState, 'no_anchor_inferred');
+      assert.equal(s5Cont.cycleWindowStart, tSecondWin, 'continuous >5h chain must roll past [tFirst, tFirst+5h] to tSecondWin');
+      assert.equal(s5Cont.cycleResetAt, tSecondWin + 5 * HOUR_MS);
+      assert.ok(s5Cont.cycleSpendUsd > 2.5 && s5Cont.cycleSpendUsd < 3.5, `only second-window spend (~$3) should count, got ${s5Cont.cycleSpendUsd}`);
+      cDb.close();
+    } finally {
+      rmSync(contDir, { recursive: true, force: true });
+    }
+
+    // 5. Real tier upgrade (pro -> ultra_20x at now-10m) enforces inferredFloorMs so pre-upgrade turns do NOT count
+    updateAccount(db, { id: DEFAULT_ACCOUNT_ID, tier: 'ultra_20x' }, now - 10 * 60_000);
+    const stUpgraded = getQuotaStatus(db, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: dir }, now);
+    const s5Up = stUpgraded.summaries.find((s) => s.pool === '3p' && s.windowType === '5h');
+    assert.equal(s5Up.cycleState, 'no_data', 'pre-upgrade turns before tierChangedAt must not trigger post-upgrade inferred 5h');
+    assert.equal(s5Up.projectedRemainingPct, null);
+
+    // 6. Sol audit regressions:
+    //    6a. Exact-5h boundary (now-6h and now-1h) & 45 turns spaced 3h apart agree between indexed and raw-turn paths
+    const solDir = mkdtempSync(join(tmpdir(), 'agy-lens-sol-c11-'));
+    try {
+      const { db: sDb } = openTelemetryCacheDb(solDir);
+      saveQuotaEstimationSettings(solDir, { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: true });
+      updateAccount(sDb, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 10 * DAY_MS);
+      insertGeminiTurn(sDb, now - 6 * HOUR_MS, 500_000, 100_000, 'exact-5h-a');
+      insertGeminiTurn(sDb, now - 1 * HOUR_MS, 500_000, 100_000, 'exact-5h-b');
+      const stExact = getQuotaStatus(sDb, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: solDir }, now);
+      const s5Exact = stExact.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+      assert.equal(s5Exact.cycleState, 'no_data', 'turns at now-6h and now-1h belong to expired [now-6h, now-1h] window in both indexed and raw paths');
+
+      // 45 turns spaced 3h apart (133h < 7d): backward walk must not truncate at 40 steps
+      const chainDir = mkdtempSync(join(tmpdir(), 'agy-lens-sol-45-'));
+      try {
+        const { db: chDb } = openTelemetryCacheDb(chainDir);
+        saveQuotaEstimationSettings(chainDir, { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: true });
+        updateAccount(chDb, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 10 * DAY_MS);
+        for (let k = 0; k < 45; k++) {
+          insertGeminiTurn(chDb, now - HOUR_MS - k * 3 * HOUR_MS, 500_000, 100_000, `ch-${k}`);
+        }
+        const st45 = getQuotaStatus(chDb, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: chainDir }, now);
+        const s545 = st45.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+        assert.equal(s545.cycleState, 'no_anchor_inferred');
+        assert.equal(s545.cycleWindowStart, now - HOUR_MS, '45 turns spaced 3h apart must land on now-1h window start (not truncated at step 40)');
+        assert.ok(s545.cycleSpendUsd > 2.5 && s545.cycleSpendUsd < 3.5, `only latest single $3 turn should count, got ${s545.cycleSpendUsd}`);
+        chDb.close();
+      } finally {
+        rmSync(chainDir, { recursive: true, force: true });
+      }
+
+      // 6b. Multi-account: NULL completed_at_ms turn with valid created_at_ms is detected by firstTurnAfter,
+      //     AND account=all byAccount matches named-account awaiting_activity + CLI status --json maps remainingPct=100
+      const maDir = mkdtempSync(join(tmpdir(), 'agy-lens-sol-ma-'));
+      try {
+        const { db: maDb } = openTelemetryCacheDb(maDir);
+        saveQuotaEstimationSettings(maDir, { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: true });
+        updateAccount(maDb, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 5 * DAY_MS);
+        const acc2 = createAccount(maDb, { name: 'PeerPro', tier: 'pro', tierChangedAt: now - 5 * DAY_MS }, now - 5 * DAY_MS).account;
+        addAccountSwitch(maDb, { accountId: DEFAULT_ACCOUNT_ID, source: 'cli', effectiveFromMs: now - 4 * DAY_MS }, now - 4 * DAY_MS);
+        addQuotaAnchor(maDb, { accountId: DEFAULT_ACCOUNT_ID, pool: '3p', windowType: '7d', capturedAt: now - 2 * HOUR_MS, remainingPct: 90, resetAt: now + 2 * DAY_MS }, now - 2 * HOUR_MS);
+        addQuotaAnchor(maDb, { accountId: acc2.id, pool: '3p', windowType: '7d', capturedAt: now - 2 * HOUR_MS, remainingPct: 80, resetAt: now + 2 * DAY_MS }, now - 2 * HOUR_MS);
+        // Insert a recent Gemini turn with completed_at_ms = NULL and created_at_ms = now - 30m on DEFAULT_ACCOUNT_ID
+        maDb.prepare(
+          `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+           VALUES ('null-comp', 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 500000, 0, 0, 0, 100000, 100000, ?, NULL)`
+        ).run(now - 30 * 60_000);
+        addQuotaAnchor(maDb, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', capturedAt: now - 2 * HOUR_MS, remainingPct: 95, resetAt: now + 2 * DAY_MS }, now - 2 * HOUR_MS);
+
+        const stNamed = getQuotaStatus(maDb, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: maDir }, now);
+        const stAll = getQuotaStatus(maDb, pricing, { accountId: 'all', dataDir: maDir }, now);
+        const g5Named = stNamed.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+        assert.equal(g5Named.cycleState, 'no_anchor_inferred', 'NULL completed_at_ms turn with valid created_at_ms must trigger no_anchor_inferred, not awaiting_activity');
+        assert.ok(g5Named.cycleSpendUsd > 2.5 && g5Named.cycleSpendUsd < 3.5);
+
+        const p5Named = stNamed.summaries.find((s) => s.pool === '3p' && s.windowType === '5h');
+        const p5InAll = stAll.byAccount.find((e) => e.account.id === DEFAULT_ACCOUNT_ID).summaries.find((s) => s.pool === '3p' && s.windowType === '5h');
+        assert.equal(p5Named.cycleState, 'awaiting_activity');
+        assert.equal(p5InAll.cycleState, 'awaiting_activity', 'account=all byAccount must match named-account awaiting_activity');
+        assert.equal(p5InAll.coupling?.limitingWindow, p5Named.coupling?.limitingWindow);
+
+        // CLI status --json maps non-expired awaiting_activity 5h to remainingPct=100 while keeping projectedRemainingPct=null
+        maDb.close();
+        const cliBin = resolve('bin/agy-lens.mjs');
+        const cliEnv = { ...process.env, HOME: maDir };
+        const cliJson = JSON.parse(
+          execFileSync(process.execPath, [cliBin, 'status', '--data-dir', maDir, '--account', DEFAULT_ACCOUNT_ID, '--json'], {
+            env: cliEnv,
+            encoding: 'utf8',
+          })
+        );
+        const q53p = cliJson.quota5h.find((x) => x.pool === '3p');
+        assert.equal(q53p.cycleState, 'awaiting_activity');
+        assert.equal(q53p.remainingPct, 100);
+        assert.equal(q53p.projectedRemainingPct, null);
+
+        // Raw turnsFn path also honors completed_at_ms = NULL with valid created_at_ms
+        const rawNullTurn = {
+          canonical_model_id: 'gemini-4-neon',
+          raw_model_id: 'gemini-4-neon',
+          pool: 'gemini',
+          uncached_in: 500_000,
+          cache_read: 0,
+          cache_create: 0,
+          thinking_out: 0,
+          visible_out: 100_000,
+          total_out: 100_000,
+          created_at_ms: now - 30 * 60_000,
+          completed_at_ms: null,
+        };
+        const rawSum = computeSummaryForPair(null, pricing, 'gemini', '5h', [], now, {
+          allowNoAnchor5hInference: true,
+          turnsFn: (_p, s, e) => (rawNullTurn.created_at_ms > s && rawNullTurn.created_at_ms <= e ? [rawNullTurn] : []),
+        });
+        assert.equal(rawSum.cycleState, 'no_anchor_inferred', 'raw turnsFn path must fall back to created_at_ms when completed_at_ms is NULL');
+        assert.ok(rawSum.cycleSpendUsd > 2.5 && rawSum.cycleSpendUsd < 3.5);
+      } finally {
+        rmSync(maDir, { recursive: true, force: true });
+      }
+      sDb.close();
+    } finally {
+      rmSync(solDir, { recursive: true, force: true });
     }
 
     db.close();

@@ -53,6 +53,7 @@ const PROBE_STATE_FILENAME = 'statusline_probe_state.json';
 const PROBE_LOCK_FILENAME = 'statusline_probe.lock';
 const PROBE_CACHE_TTL_MS = 60_000;
 const PROBE_TIMEOUT_MS = 18_000;
+const PROBE_TIER_GRACE_MS = 3_000;
 const PROBE_SIGKILL_GRACE_MS = 2_000;
 const PROBE_LOCK_STALE_MS = 30_000;
 const PROBE_BACKOFF_BASE_MS = 30_000;
@@ -3012,11 +3013,25 @@ function isProcessGroupAlive(pid) {
   }
 }
 
+function resolveProbeTierGraceMs(tierGraceMs, env = process.env) {
+  if (tierGraceMs !== undefined && tierGraceMs !== null && tierGraceMs !== '') {
+    const n = Number(tierGraceMs);
+    if (Number.isFinite(n) && n >= 0) return Math.round(n);
+  }
+  const envRaw = env?.AGY_PROBE_TIER_GRACE_S;
+  if (envRaw !== undefined && envRaw !== null && String(envRaw).trim() !== '') {
+    const envSec = Number(envRaw);
+    if (Number.isFinite(envSec) && envSec >= 0) return Math.round(envSec * 1000);
+  }
+  return PROBE_TIER_GRACE_MS;
+}
+
 async function runPosixPtyStatusline({
   cliPath,
   env = process.env,
   platform = process.platform,
   timeoutMs = PROBE_TIMEOUT_MS,
+  tierGraceMs = undefined,
   fileExistsFn = isExecutableFile,
   execFileFn = execFileAsync,
 } = {}) {
@@ -3055,7 +3070,9 @@ async function runPosixPtyStatusline({
         'proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)',
         'os.close(slave)',
         'deadline = time.monotonic() + float(os.environ.get("AGY_PROBE_TIMEOUT_S", "17.5"))',
+        'tier_grace_s = float(os.environ.get("AGY_PROBE_TIER_GRACE_S", "3.0"))',
         'partial_since = None',
+        'ready_no_tier_since = None',
         'while time.monotonic() < deadline:',
         '  if os.path.exists(out_file) and os.path.getsize(out_file) > 2:',
         '    try:',
@@ -3065,10 +3082,15 @@ async function runPosixPtyStatusline({
         '        has_email = isinstance(d.get("email"), str) and "@" in d.get("email", "")',
         '        q = d.get("quota") or d.get("groups") or d.get("buckets")',
         '        has_quota = bool(q) and (isinstance(q, dict) and len(q) > 0 or isinstance(q, list) and len(q) > 0)',
-        '        has_tier = bool(d.get("plan_tier") or d.get("planTier"))',
-        '        if has_email and has_quota:',
+        '        has_tier = bool(str(d.get("plan_tier") or d.get("planTier") or "").strip())',
+        '        if has_email and has_quota and has_tier:',
         '          break',
-        '        if has_email or has_quota or has_tier:',
+        '        if has_email and has_quota and ready_no_tier_since is None:',
+        '          ready_no_tier_since = time.monotonic()',
+        '        if ready_no_tier_since is not None:',
+        '          if time.monotonic() - ready_no_tier_since >= tier_grace_s:',
+        '            break',
+        '        elif has_email or has_quota or has_tier:',
         '          if partial_since is None:',
         '            partial_since = time.monotonic()',
         '          elif time.monotonic() - partial_since >= 8.5:',
@@ -3105,7 +3127,12 @@ async function runPosixPtyStatusline({
       spawnArgs = buildScriptPtyCommandArgs({ cliPath, settingsJson, platform, isGnu, pidFile: cliPidFile });
     }
 
-    const childEnv = { ...env, AGY_PROBE_TIMEOUT_S: String(Math.max(1, (timeoutMs - 500) / 1000)) };
+    const effTierGraceMs = resolveProbeTierGraceMs(tierGraceMs, env);
+    const childEnv = {
+      ...env,
+      AGY_PROBE_TIMEOUT_S: String(Math.max(1, (timeoutMs - 500) / 1000)),
+      AGY_PROBE_TIER_GRACE_S: String(effTierGraceMs / 1000),
+    };
     const child = spawn(spawnCmd, spawnArgs, {
       cwd: tmpDir,
       env: childEnv,
@@ -3182,11 +3209,27 @@ async function runPosixPtyStatusline({
       return fallbackMs;
     };
 
+    const inspectPayload = (obj) => {
+      const hasEmail = Boolean(
+        extractEmailFromObject(obj) || (typeof obj.email === 'string' && EMAIL_RE.test(obj.email.trim()))
+      );
+      const q = obj.quota || obj.groups || obj.buckets;
+      const hasQuota = Boolean(
+        q && ((Array.isArray(q) && q.length > 0) || (typeof q === 'object' && Object.keys(q).length > 0))
+      );
+      const hasTier = Boolean(String(obj.plan_tier ?? obj.planTier ?? '').trim());
+      const score = (hasEmail ? 2 : 0) + (hasQuota ? 2 : 0) + (hasTier ? 1 : 0);
+      return { hasEmail, hasQuota, hasTier, score };
+    };
+
     const deadlineAt = Date.now() + timeoutMs;
     let partialSinceMs = 0;
+    let readyNoTierSinceMs = 0;
     let bestPartialRaw = '';
     let bestPartialAtMs = 0;
     let bestPartialMtimeMs = 0;
+    let bestPartialScore = 0;
+    let capturedScore = 0;
     let capturedAtMs = 0;
     while (Date.now() < deadlineAt) {
       if (existsSync(outFile)) {
@@ -3196,31 +3239,42 @@ async function runPosixPtyStatusline({
           const obj = text ? extractJsonObject(text) : null;
           if (obj) {
             const fileMtimeMs = readFileWriteTimeMs(pollNowMs);
-            const hasEmail = Boolean(extractEmailFromObject(obj) || (typeof obj.email === 'string' && EMAIL_RE.test(obj.email.trim())));
-            const q = obj.quota || obj.groups || obj.buckets;
-            const hasQuota = Boolean(q && ((Array.isArray(q) && q.length > 0) || (typeof q === 'object' && Object.keys(q).length > 0)));
-            const hasTier = Boolean(obj.plan_tier || obj.planTier);
-            if (hasEmail && hasQuota) {
+            const { hasEmail, hasQuota, hasTier, score } = inspectPayload(obj);
+            if (hasEmail && hasQuota && hasTier) {
               capturedRaw = text;
+              capturedScore = score;
               capturedAtMs = fileMtimeMs;
               break;
             }
             if (hasEmail || hasQuota || hasTier) {
               const isContentChanged = text !== bestPartialRaw;
               const isMtimeChanged = fileMtimeMs > 0 && fileMtimeMs !== bestPartialMtimeMs;
-              if (!bestPartialRaw || isContentChanged || isMtimeChanged) {
+              if (!bestPartialRaw || score > bestPartialScore || (score === bestPartialScore && (isContentChanged || isMtimeChanged))) {
                 bestPartialRaw = text;
+                bestPartialScore = score;
                 bestPartialAtMs =
                   isContentChanged && !isMtimeChanged && bestPartialMtimeMs > 0 ? pollNowMs : fileMtimeMs;
                 bestPartialMtimeMs = fileMtimeMs;
               }
-              if (!partialSinceMs) {
-                partialSinceMs = pollNowMs;
-              } else if (pollNowMs - partialSinceMs >= 8500) {
-                capturedRaw = bestPartialRaw;
-                capturedAtMs = bestPartialAtMs;
-                break;
+              if (hasEmail && hasQuota && !readyNoTierSinceMs) {
+                readyNoTierSinceMs = pollNowMs;
               }
+              if (!readyNoTierSinceMs) {
+                if (!partialSinceMs) {
+                  partialSinceMs = pollNowMs;
+                } else if (pollNowMs - partialSinceMs >= 8500) {
+                  capturedRaw = bestPartialRaw;
+                  capturedScore = bestPartialScore;
+                  capturedAtMs = bestPartialAtMs;
+                  break;
+                }
+              }
+            }
+            if (readyNoTierSinceMs > 0 && pollNowMs - readyNoTierSinceMs >= effTierGraceMs) {
+              capturedRaw = bestPartialRaw;
+              capturedScore = bestPartialScore;
+              capturedAtMs = bestPartialAtMs;
+              break;
             }
           }
         } catch {
@@ -3230,25 +3284,44 @@ async function runPosixPtyStatusline({
       if (exited) break;
       await new Promise((r) => setTimeout(r, 80));
     }
-    if (!capturedRaw && bestPartialRaw) {
-      capturedRaw = bestPartialRaw;
-      capturedAtMs = bestPartialAtMs || readFileWriteTimeMs(Date.now());
-    }
 
-    if (!capturedRaw && Date.now() >= deadlineAt) {
+    if (!capturedRaw && Date.now() >= deadlineAt && !bestPartialRaw) {
       timedOut = true;
     }
 
     await stopChildGroup();
     await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 150))]);
 
-    if (!capturedRaw && existsSync(outFile)) {
+    // Final quiescent read after shutdown: upgrade to a more complete frame (e.g. plan_tier
+    // flushed right before SIGTERM) even when an earlier grace-expired partial was selected,
+    // and preserve any parser-supported payload (e.g. nested command.data.quota) when no
+    // earlier candidate was captured.
+    if (capturedScore < 5 && existsSync(outFile)) {
       try {
-        capturedRaw = readFileSync(outFile, 'utf8').trim();
-        if (capturedRaw) capturedAtMs = readFileWriteTimeMs(Date.now());
+        const finalText = readFileSync(outFile, 'utf8').trim();
+        const finalObj = finalText ? extractJsonObject(finalText) : null;
+        if (finalObj) {
+          const { score } = inspectPayload(finalObj);
+          const baselineScore = capturedRaw ? capturedScore : bestPartialScore;
+          if (score > 0 && (capturedRaw ? score > baselineScore : score >= baselineScore)) {
+            capturedRaw = finalText;
+            capturedScore = score;
+            capturedAtMs = readFileWriteTimeMs(Date.now());
+          } else if (!capturedRaw && !bestPartialRaw && finalText) {
+            capturedRaw = finalText;
+            capturedAtMs = readFileWriteTimeMs(Date.now());
+          }
+        } else if (!capturedRaw && !bestPartialRaw && finalText) {
+          capturedRaw = finalText;
+          capturedAtMs = readFileWriteTimeMs(Date.now());
+        }
       } catch {
         // ignore
       }
+    }
+    if (!capturedRaw && bestPartialRaw) {
+      capturedRaw = bestPartialRaw;
+      capturedAtMs = bestPartialAtMs || readFileWriteTimeMs(Date.now());
     }
 
     if (!capturedRaw) {
@@ -3290,6 +3363,7 @@ export async function probeIdentityOnDemand({
   platform = process.platform,
   homeDir = os.homedir(),
   timeoutMs = PROBE_TIMEOUT_MS,
+  tierGraceMs = undefined,
   lockWaitMs = 300,
   nowFn = () => Date.now(),
   fileExistsFn = isExecutableFile,
@@ -3450,6 +3524,7 @@ export async function probeIdentityOnDemand({
         env,
         platform,
         timeoutMs,
+        tierGraceMs,
         fileExistsFn,
         execFileFn,
       });

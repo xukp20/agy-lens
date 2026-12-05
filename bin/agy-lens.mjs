@@ -248,9 +248,11 @@ async function runStatus(argv) {
           remainingPct: s.cycleExpired
             ? null
             : (s.projectedRemainingPct ??
-                (s.hierarchical?.bootstrapRejected || s.hierarchical?.cutoffSuppressed
-                  ? null
-                  : (s.latestAnchor?.remainingPct ?? null))),
+                (s.cycleState === 'awaiting_activity' && s.windowType === '5h'
+                  ? 100
+                  : s.hierarchical?.bootstrapRejected || s.hierarchical?.cutoffSuppressed
+                    ? null
+                    : (s.latestAnchor?.remainingPct ?? null))),
           projectedRemainingPct: s.projectedRemainingPct ?? null,
           estimatedPoolUsd: s.cycleExpired
             ? (s.estimation?.derivedFrom7d || s.hierarchical?.poolUsd != null

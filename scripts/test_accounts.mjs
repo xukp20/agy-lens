@@ -693,3 +693,45 @@ test('C2: HTTP routes expose tier, settings, switches/:id/undo, switches/:id/syn
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('C2b: updateAccount unknown->tier initial classification keeps tierChangedAt null while known->known stamps cutoff', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    ensureAccountSchema(db, 1000);
+
+    // 1. Default account starts as unknown with tierChangedAt = null
+    const before = listAccountsState(db, 1000).accounts.find((a) => a.id === DEFAULT_ACCOUNT_ID);
+    assert.equal(before.tier, 'unknown');
+    assert.equal(before.tierChangedAt, null);
+
+    // 2. Manual unknown -> pro backfill must NOT stamp tierChangedAt
+    const afterBackfill = updateAccount(db, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, 5000).account;
+    assert.equal(afterBackfill.tier, 'pro');
+    assert.equal(afterBackfill.tierSource, 'manual');
+    assert.equal(afterBackfill.tierChangedAt, null);
+
+    // 3. Auto-detected unknown -> pro backfill on a second account also keeps tierChangedAt null
+    const accAuto = createAccount(db, { name: 'Unclassified' }, 2000).account;
+    assert.equal(accAuto.tier, 'unknown');
+    assert.equal(accAuto.tierChangedAt, null);
+    const afterAuto = updateAccount(db, { id: accAuto.id, tier: 'pro', tierSource: 'auto_plan_tier' }, 6000).account;
+    assert.equal(afterAuto.tier, 'pro');
+    assert.equal(afterAuto.tierSource, 'auto_plan_tier');
+    assert.equal(afterAuto.tierChangedAt, null);
+
+    // 4. Real plan change (pro -> ultra_20x) MUST stamp tierChangedAt = nowMs
+    const afterUpgrade = updateAccount(db, { id: DEFAULT_ACCOUNT_ID, tier: 'ultra_20x' }, 9000).account;
+    assert.equal(afterUpgrade.tier, 'ultra_20x');
+    assert.equal(afterUpgrade.tierChangedAt, 9000);
+
+    // 5. Downgrading/resetting from known tier -> unknown stamps tierChangedAt, and subsequent unknown -> ultra_5x preserves that cutoff
+    const afterReset = updateAccount(db, { id: accAuto.id, tier: 'unknown' }, 10_000).account;
+    assert.equal(afterReset.tier, 'unknown');
+    assert.equal(afterReset.tierChangedAt, 10_000);
+    const afterReclassify = updateAccount(db, { id: accAuto.id, tier: 'ultra_5x' }, 12_000).account;
+    assert.equal(afterReclassify.tier, 'ultra_5x');
+    assert.equal(afterReclassify.tierChangedAt, 10_000);
+  } finally {
+    db.close();
+  }
+});

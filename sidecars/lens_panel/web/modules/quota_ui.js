@@ -310,7 +310,7 @@ function createQuotaUi(ctx) {
   function resolveTrackMetrics(s, mode) {
     const isIdle5h =
       s.windowType === '5h' &&
-      Boolean(s.cycleExpired) &&
+      (Boolean(s.cycleExpired) || (!s.latestAnchor && Boolean(s.cycleInferred))) &&
       s.cycleState === 'awaiting_activity' &&
       s.projectedRemainingPct == null;
     const isExpired = Boolean(s.cycleExpired);
@@ -331,6 +331,42 @@ function createQuotaUi(ctx) {
       Number(s.coupling.derived5hPoolUsd) > 0
         ? Number(s.coupling.derived5hPoolUsd)
         : null;
+
+    if (
+      !isIdle5h &&
+      !isExpired &&
+      !s.latestAnchor &&
+      s.cycleState === 'no_anchor_inferred' &&
+      s.projectedRemainingPct != null &&
+      Number.isFinite(Number(s.projectedRemainingPct))
+    ) {
+      const effRem = clamp(Number(s.projectedRemainingPct), 0, 100);
+      const shownVal = mode === 'used' ? 100 - effRem : effRem;
+      const healthCls = effRem <= 15 ? 'bad' : effRem <= 35 ? 'warn' : 'ok';
+      return {
+        isIdle5h: false,
+        isExpired: false,
+        isNoAnchorInferred: true,
+        noPct: false,
+        effRem,
+        anchorRem: null,
+        step: 0.1,
+        isEstimated: true,
+        usedPrevRef: false,
+        driftPp: 0,
+        solidWidth: shownVal,
+        driftStart: 0,
+        driftWidth: 0,
+        healthCls,
+        cycleSpend,
+        estCapUsd:
+          ownCap ??
+          derived5hCap ??
+          (s.hierarchical?.poolUsd != null ? Number(s.hierarchical.poolUsd) : null),
+        paceTickPct: null,
+        pctDisplay: fmtPctDirect(shownVal, 0.1),
+      };
+    }
 
     if (!isIdle5h && !isExpired && !s.latestAnchor && s.hierarchical?.poolUsd != null) {
       return {
@@ -359,7 +395,7 @@ function createQuotaUi(ctx) {
       const shownVal = mode === 'used' ? 0 : 100;
       return {
         isIdle5h: true,
-        isExpired: true,
+        isExpired,
         noPct: false,
         effRem: 100,
         anchorRem: null,
@@ -552,6 +588,8 @@ function createQuotaUi(ctx) {
 
     if (m.isColdStartNoAnchor) {
       lines.push(t('quotaEst.coldStartTip'));
+    } else if (m.isNoAnchorInferred) {
+      lines.push(t('quota.trackTipNoAnchor5h', { usd: fmtUsd(m.cycleSpend) }));
     } else if (m.isExpired) {
       if (m.noPct) {
         lines.push(t('quota.trackTipNoRef', { usd: fmtUsd(m.cycleSpend) }));
@@ -649,7 +687,7 @@ function createQuotaUi(ctx) {
 
     const pctHtml = m.noPct
       ? `<span class="quota-track-status-text">${esc(noPctText)}</span>`
-      : `<span class="quota-track-pct ${pctToneCls} num">${esc(m.pctDisplay)}</span>`;
+      : `<span class="quota-track-pct ${pctToneCls} num">${esc(`${m.isNoAnchorInferred ? '~' : ''}${m.pctDisplay}`)}</span>`;
 
     const spendHtml =
       m.estCapUsd != null
@@ -754,11 +792,13 @@ function createQuotaUi(ctx) {
             : t('quota.trackResetIdle'),
         });
       } else {
-        const tag = m.usedPrevRef
-          ? t('quota.popInferredPrevTag')
-          : m.isEstimated
-            ? t('quota.popProjectedTag')
-            : t('quota.popDirectRead');
+        const tag = m.isNoAnchorInferred
+          ? t('quota.popInferredNoAnchorTag')
+          : m.usedPrevRef
+            ? t('quota.popInferredPrevTag')
+            : m.isEstimated
+              ? t('quota.popProjectedTag')
+              : t('quota.popDirectRead');
         rows.push({
           k: t('quota.popRowCurrent'),
           v: `${modeLbl} ${m.isEstimated ? '~' : ''}${m.pctDisplay}`,
@@ -1006,7 +1046,12 @@ function createQuotaUi(ctx) {
         if (!aid) continue;
         const sums = Array.isArray(entry.summaries) ? entry.summaries : [];
         const s7 = sums.find((s) => s.pool === pool && s.windowType === '7d' && s.latestAnchor != null);
-        const s5 = sums.find((s) => s.pool === pool && s.windowType === '5h' && s.latestAnchor != null);
+        const s5 = sums.find(
+          (s) =>
+            s.pool === pool &&
+            s.windowType === '5h' &&
+            (s.latestAnchor != null || s.projectedRemainingPct != null || s.cycleState === 'awaiting_activity')
+        );
         if (!s7 && !s5) continue;
 
         let rem7 = null;
@@ -1032,6 +1077,8 @@ function createQuotaUi(ctx) {
         if (s5) {
           if (s5.cycleExpired) {
             rem5 = s5.cycleState === 'awaiting_activity' ? 100 : (s5.projectedRemainingPct ?? null);
+          } else if (s5.cycleState === 'awaiting_activity') {
+            rem5 = 100;
           } else {
             const sup5 = Boolean(
               s5.hierarchical?.bootstrapRejected || s5.hierarchical?.cutoffSuppressed
@@ -1267,12 +1314,15 @@ function createQuotaUi(ctx) {
                         : m5.isBootstrapRejected
                           ? t('quota.statusCal')
                           : t('quota.statusNewCycle')
-                      : `${modeLbl} ${m5.pctDisplay}`;
+                      : `${modeLbl} ${m5.isNoAnchorInferred ? '~' : ''}${m5.pctDisplay}${m5.isNoAnchorInferred ? ` (${t('quota.popInferredNoAnchorTag')})` : ''}`;
                     const c5Str =
                       m5.estCapUsd != null
                         ? ` · ${fmtUsd(m5.cycleSpend)} / ~${fmtUsd(m5.estCapUsd)}`
                         : '';
                     tipLines.push(`5h · ${p5Str}${c5Str}`);
+                    if (m5.isNoAnchorInferred) {
+                      tipLines.push(t('quota.trackTipNoAnchor5h', { usd: fmtUsd(m5.cycleSpend) }));
+                    }
                   }
                   const tipAttr = tipLines.length ? ` data-tip="${esc(tipLines.join('\n'))}" data-tip-anchor="1"` : '';
                   const resetStr = pm.isIdle5h

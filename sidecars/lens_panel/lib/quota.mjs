@@ -1190,6 +1190,8 @@ function createScopedQuotaQueryFns(cacheDb, pricingState, accountId, sharedCtx =
         accountId: accFilter,
         startExcl: startExclusiveMs,
         endIncl: endInclusiveMs,
+        includeNullCompleted,
+        hasNullCompleted,
         hasLegacyArgon,
       });
     },
@@ -1489,15 +1491,16 @@ function inferRolloverWindow(
       cycleSpendUsd = sumSpend(pool, Math.max(expiryBoundaryMs, s - 1), upperMs, mixMap);
     }
   } else if (turnsFn) {
-    const postTurns = turnsFn(pool, expiryBoundaryMs, upperMs) || [];
+    const turnTs = (tr) => Number(tr?.completed_at_ms ?? tr?.created_at_ms);
+    const postTurns = (turnsFn(pool, expiryBoundaryMs, upperMs) || []).filter((tr) => Number.isFinite(turnTs(tr)));
     if (postTurns.length > 0 && windowMs > 0) {
-      let s = Number(postTurns[0].completed_at_ms);
+      let s = turnTs(postTurns[0]);
       let r = s + windowMs;
       let idx = 0;
       while (upperMs > r) {
         let nextIdx = -1;
         for (let j = idx + 1; j < postTurns.length; j++) {
-          if (Number(postTurns[j].completed_at_ms) > r) {
+          if (turnTs(postTurns[j]) > r) {
             nextIdx = j;
             break;
           }
@@ -1508,7 +1511,7 @@ function inferRolloverWindow(
           break;
         }
         idx = nextIdx;
-        s = Number(postTurns[idx].completed_at_ms);
+        s = turnTs(postTurns[idx]);
         r = s + windowMs;
       }
       if (s != null) {
@@ -1521,7 +1524,7 @@ function inferRolloverWindow(
         cycleSpendUsd = sumTurnsSpend(activeTurns, pricingState, mixMap);
       }
     } else if (postTurns.length > 0) {
-      inferredStart = Number(postTurns[0].completed_at_ms);
+      inferredStart = turnTs(postTurns[0]);
       cycleState = 'expired_inferred';
       cycleSpendUsd = sumTurnsSpend(postTurns, pricingState, mixMap);
     }
@@ -1547,6 +1550,80 @@ function inferRolloverWindow(
     cycleState,
     mixMap,
   };
+}
+
+/**
+ * Infer the active rolling 5h window when no 5h anchors exist yet (`descriptors.length === 0`).
+ * Fast path: check for any turn within `(max(floorMs, nowMs - 5h), nowMs]`.
+ * If present, step backwards until a >= 5h idle gap (or 7d / floorMs bound) is found, then
+ * roll forward with `inferPostExpiryCycle` so continuous >5h sessions and post-gap sessions
+ * both land on the exact current 5h window.
+ */
+function inferNoAnchor5hCycle(
+  windowMs,
+  pool,
+  pricingState,
+  turnsFn,
+  sumSpend,
+  nowMs,
+  { firstTurnAfterFn = null, floorMs = 0 } = {}
+) {
+  if (!(windowMs > 0)) return null;
+  const cleanFloor = Number.isFinite(Number(floorMs)) && Number(floorMs) > 0 ? Math.round(Number(floorMs)) : 0;
+  const recentStart = Math.max(cleanFloor, nowMs - windowMs);
+  if (recentStart >= nowMs) return null;
+
+  const lookbackFloor = Math.max(cleanFloor, nowMs - 7 * DAY_MS);
+
+  if (firstTurnAfterFn) {
+    const firstRecent = firstTurnAfterFn(pool, recentStart, nowMs);
+    if (firstRecent == null) return null;
+
+    let chainStart = firstRecent;
+    // Every 2 steps advances backwards by at least `windowMs` (5h), so 7d needs <= 68 steps;
+    // 256 guarantees reaching the true >=5h idle gap or `lookbackFloor` without truncation.
+    // Subtract 1ms from `chainStart - windowMs` so an exact-5h-spaced turn (`t === chainStart - windowMs`)
+    // is treated as connected, matching `inferRolloverWindow`'s strict `> r` rollover boundary.
+    for (let iter = 0; iter < 256 && chainStart > lookbackFloor; iter++) {
+      const gapSearchStart = Math.max(lookbackFloor, chainStart - windowMs - 1);
+      if (gapSearchStart >= chainStart - 1) break;
+      const earlier = firstTurnAfterFn(pool, gapSearchStart, chainStart - 1);
+      if (earlier == null || earlier >= chainStart) break;
+      chainStart = earlier;
+    }
+
+    const boundary = Math.max(lookbackFloor, chainStart - 1);
+    const rollover = inferRolloverWindow(
+      boundary,
+      windowMs,
+      pool,
+      pricingState,
+      turnsFn,
+      sumSpend,
+      nowMs,
+      { firstTurnAfterFn }
+    );
+    return rollover.cycleState === 'expired_inferred' && rollover.inferredStart != null ? rollover : null;
+  }
+
+  if (turnsFn) {
+    const recentTurns = turnsFn(pool, recentStart, nowMs) || [];
+    if (recentTurns.length === 0) return null;
+    const allTurns = turnsFn(pool, lookbackFloor, nowMs) || [];
+    if (allTurns.length === 0) return null;
+    const rollover = inferRolloverWindow(
+      lookbackFloor,
+      windowMs,
+      pool,
+      pricingState,
+      () => allTurns,
+      sumSpend,
+      nowMs
+    );
+    return rollover.cycleState === 'expired_inferred' && rollover.inferredStart != null ? rollover : null;
+  }
+
+  return null;
 }
 
 function getNextCycleBoundaryMs(allDescriptors, index) {
@@ -1638,6 +1715,72 @@ export function computeSummaryForPair(
   const descriptors = buildCycleDescriptorsWithResets(orderedAnchors, windowType, activeOfficialResets);
 
   if (descriptors.length === 0) {
+    const trailingOfficial =
+      activeOfficialResets.length > 0 ? activeOfficialResets[activeOfficialResets.length - 1] : 0;
+    const inferredFloor = Math.max(
+      trailingOfficial,
+      Number.isFinite(Number(opts.inferredFloorMs)) && Number(opts.inferredFloorMs) > 0
+        ? Math.round(Number(opts.inferredFloorMs))
+        : 0
+    );
+    const noAnchor5h =
+      windowType === '5h' &&
+      opts.allowNoAnchor5hInference &&
+      windowMs > 0 &&
+      (firstTurnAfterFn || turnsFn)
+        ? inferNoAnchor5hCycle(windowMs, pool, pricingState, turnsFn, sumSpend, nowMs, {
+            firstTurnAfterFn,
+            floorMs: inferredFloor,
+          })
+        : null;
+
+    if (noAnchor5h) {
+      const totalMixUsd = [...noAnchor5h.mixMap.values()].reduce((a, b) => a + b, 0);
+      const modelMix = [...noAnchor5h.mixMap.entries()]
+        .map(([canonicalId, usd]) => ({
+          canonicalId,
+          share: totalMixUsd > 0 ? Number((usd / totalMixUsd).toFixed(4)) : 0,
+        }))
+        .sort((a, b) => b.share - a.share);
+      return {
+        pool,
+        windowType,
+        latestAnchor: null,
+        inheritableResetAt: null,
+        cycleWindowStart: noAnchor5h.inferredStart,
+        cycleWindowStartLo: noAnchor5h.inferredStart,
+        cycleWindowStartHi: noAnchor5h.inferredStart,
+        cycleResetAt: noAnchor5h.inferredEnd,
+        cycleResetLo: noAnchor5h.inferredEndEarliest,
+        cycleResetHi: noAnchor5h.inferredEndLatest,
+        prevCycleWindowStart: null,
+        prevCycleWindowEnd: null,
+        resetSource: 'inferred',
+        resetConflict: false,
+        officialResetAt: trailingOfficial > 0 ? trailingOfficial : null,
+        cycleInferred: true,
+        cycleExpired: false,
+        cycleState: 'no_anchor_inferred',
+        cycleSpendUsd: noAnchor5h.cycleSpendUsd,
+        preFirstAnchorSpendUsd: 0,
+        spendSinceLastUsd: noAnchor5h.cycleSpendUsd,
+        projectedRemainingPct: null,
+        evenUsePaceRatio: null,
+        cycleCount: 0,
+        cycles: [],
+        currentCycleAnchors: [],
+        olderCycleAnchors: [],
+        previousCycleEstimation: null,
+        estimation: {
+          ...emptyEstimation(),
+          windowSpendUsd: noAnchor5h.cycleSpendUsd,
+          cycleSpendUsd: noAnchor5h.cycleSpendUsd,
+          modelMix,
+          mixedModelWarning: modelMix.length > 1 && (modelMix[0]?.share || 0) < 0.8,
+        },
+      };
+    }
+
     return {
       pool,
       windowType,
@@ -2965,6 +3108,15 @@ function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() }
       const cycleUsd = Math.max(0, Number(summary.cycleSpendUsd || 0));
       const proj = Math.max(0, Math.min(100, 100 - (cycleUsd / hierWin.poolUsd) * 100));
       summary.projectedRemainingPct = Math.round(proj * 100) / 100;
+    } else if (
+      !summary.cycleExpired &&
+      summary.latestAnchor == null &&
+      summary.cycleState === 'no_anchor_inferred' &&
+      Number(summary.cycleSpendUsd || 0) >= 0
+    ) {
+      const cycleUsd = Math.max(0, Number(summary.cycleSpendUsd || 0));
+      const proj = Math.max(0, Math.min(100, 100 - (cycleUsd / hierWin.poolUsd) * 100));
+      summary.projectedRemainingPct = Math.round(proj * 100) / 100;
     }
 
     if (!summary.cycleExpired && hierWin.cutoffSuppressed) {
@@ -3116,6 +3268,9 @@ export function getQuotaStatus(
       turnAccFilter,
       sharedQueryCtx
     );
+    const isSingleAccountScope = !accState?.multiAccountActive || (targetAccountId != null && targetAccountId !== 'all');
+    const targetAccMeta = isSingleAccountScope ? findAccountMeta(targetAccountId) : null;
+    const inferredFloorMs = Number(targetAccMeta?.tierChangedAt || 0) || 0;
 
     for (const p of pools) {
       const preferredAnchor =
@@ -3139,6 +3294,8 @@ export function getQuotaStatus(
           accountId: turnAccFilter,
           queryEngine: scopedQueryEngine,
           officialResetTimes: matchingOfficialResetTimes(p, w),
+          allowNoAnchor5hInference: isSingleAccountScope && w === '5h',
+          inferredFloorMs,
         });
         byWin.set(w, summary);
         byPoolWin.set(`${p}|${w}`, summary);
@@ -3284,6 +3441,7 @@ export function getQuotaStatus(
         return sum.projectedRemainingPct ?? null;
       }
       if (sum.projectedRemainingPct != null) return sum.projectedRemainingPct;
+      if (sum.cycleState === 'awaiting_activity' && sum.windowType === '5h') return 100;
       if (sum.hierarchical?.bootstrapRejected || sum.hierarchical?.cutoffSuppressed) {
         return null;
       }
@@ -3346,11 +3504,32 @@ export function getQuotaStatus(
     };
   }
 
+  function promoteIdleNoAnchor5h(sum7d, sum5h, hier5h) {
+    // When a tracked pool (7d has an active/non-suppressed anchor) has never recorded a 5h
+    // anchor and has zero local 5h turns in the last 5h, mark 5h as idle awaiting_activity
+    // (100% fresh) once a 5h pool estimate is available.
+    if (
+      sum5h &&
+      sum5h.latestAnchor == null &&
+      !sum5h.cycleExpired &&
+      sum5h.cycleState === 'no_data' &&
+      hier5h?.poolUsd > 0 &&
+      !hier5h?.cutoffSuppressed &&
+      sum7d?.latestAnchor != null &&
+      !sum7d.hierarchical?.cutoffSuppressed
+    ) {
+      sum5h.cycleState = 'awaiting_activity';
+      sum5h.cycleInferred = true;
+      sum5h.estimation.impliedRemainingUsd = Math.round(hier5h.poolUsd * 100) / 100;
+    }
+  }
+
   function applyHierarchicalToAccountResult(targetAccObj, targetRes, peerList = []) {
     const computed = computeHierarchicalForAccountResult(targetAccObj, targetRes, peerList);
     for (const { sum7d, sum5h, hier, rInfo, manualRatio } of computed) {
       if (sum7d) applyHierarchicalWindowSummary(sum7d, hier['7d'], { nowMs });
       if (sum5h) applyHierarchicalWindowSummary(sum5h, hier['5h'], { nowMs });
+      promoteIdleNoAnchor5h(sum7d, sum5h, hier['5h']);
       attachHierarchicalCoupling(sum7d, sum5h, rInfo, manualRatio);
     }
   }
@@ -3432,6 +3611,7 @@ export function getQuotaStatus(
       for (const { sum7d, sum5h, hier, rInfo, manualRatio } of computedList) {
         if (sum7d) applyHierarchicalWindowSummary(sum7d, hier['7d'], { nowMs });
         if (sum5h) applyHierarchicalWindowSummary(sum5h, hier['5h'], { nowMs });
+        promoteIdleNoAnchor5h(sum7d, sum5h, hier['5h']);
         attachHierarchicalCoupling(sum7d, sum5h, rInfo, manualRatio);
       }
     }

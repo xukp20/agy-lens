@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openTelemetryCacheDb } from '../sidecars/lens_panel/lib/indexer.mjs';
@@ -1266,6 +1266,185 @@ test('C3: readStatuslineBridgeSnapshot, getStatuslineBridgeSnippet, and getLates
     assert.equal(stale.ok, false);
     assert.equal(stale.code, 'stale');
     assert.equal(getLatestIdentitySnapshot(dir, 60_000, nowMs), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('C3b: statusLine PTY probe waits briefly for late-arriving plan_tier after email+quota and falls back cleanly if absent', async () => {
+  if (process.platform === 'win32') return;
+  const dir = makeTempDataDir();
+  try {
+    // 1. Fake CLI that flushes email+quota first, then flushes plan_tier 300ms later (real agy CLI sequence)
+    const fakeCliLateTier = path.join(dir, 'fake-agy-late-tier.mjs');
+    writeFileSync(
+      fakeCliLateTier,
+      `#!${process.execPath}
+import { execFileSync } from 'node:child_process';
+const idx = process.argv.indexOf('--settings');
+const settings = JSON.parse(process.argv[idx + 1]);
+const hook = settings.statusLine.command;
+const base = {
+  email: 'late-tier@example.com',
+  quota: {
+    'gemini-5h': { remaining_fraction: 0.85, reset_in_seconds: 12000 },
+    'gemini-weekly': { remaining_fraction: 0.95, reset_in_seconds: 250000 },
+  },
+};
+execFileSync(hook, [], { input: JSON.stringify(base) });
+setTimeout(() => {
+  execFileSync(hook, [], { input: JSON.stringify({ ...base, plan_tier: 'Google AI Pro' }) });
+}, 300);
+setTimeout(() => process.exit(0), 6000);
+`,
+      { mode: 0o700 }
+    );
+    chmodSync(fakeCliLateTier, 0o700);
+
+    const lateDir = path.join(dir, 'data-late');
+    const resLate = await probeIdentityOnDemand({
+      dataDir: lateDir,
+      force: true,
+      reason: 'test_late_tier',
+      cliPath: fakeCliLateTier,
+      timeoutMs: 8000,
+      tierGraceMs: 2500,
+    });
+    assert.equal(resLate.ok, true);
+    assert.equal(resLate.email, 'late-tier@example.com');
+    assert.equal(resLate.plan_tier, 'Google AI Pro');
+    assert.equal(resLate.tier, 'pro');
+    assert.ok(Array.isArray(resLate.buckets) && resLate.buckets.length === 2);
+
+    // 2. Fake CLI that emits email+quota and NEVER sends plan_tier: returns cleanly after tierGraceMs
+    const fakeCliNoTier = path.join(dir, 'fake-agy-no-tier.mjs');
+    writeFileSync(
+      fakeCliNoTier,
+      `#!${process.execPath}
+import { execFileSync } from 'node:child_process';
+const idx = process.argv.indexOf('--settings');
+const settings = JSON.parse(process.argv[idx + 1]);
+const hook = settings.statusLine.command;
+execFileSync(hook, [], {
+  input: JSON.stringify({
+    email: 'no-tier@example.com',
+    quota: {
+      'gemini-5h': { remaining_fraction: 0.9, reset_in_seconds: 12000 },
+    },
+  }),
+});
+setTimeout(() => process.exit(0), 8000);
+`,
+      { mode: 0o700 }
+    );
+    chmodSync(fakeCliNoTier, 0o700);
+
+    const noTierDir = path.join(dir, 'data-no-tier');
+    const t0 = Date.now();
+    const resNoTier = await probeIdentityOnDemand({
+      dataDir: noTierDir,
+      force: true,
+      reason: 'test_no_tier_grace',
+      cliPath: fakeCliNoTier,
+      timeoutMs: 8000,
+      tierGraceMs: 450,
+    });
+    const elapsedMs = Date.now() - t0;
+    assert.equal(resNoTier.ok, true);
+    assert.equal(resNoTier.email, 'no-tier@example.com');
+    assert.equal(resNoTier.plan_tier, '');
+    assert.equal(resNoTier.tier, 'unknown');
+    assert.ok(Array.isArray(resNoTier.buckets) && resNoTier.buckets.length === 1);
+    assert.ok(elapsedMs < 4000, `expected quick grace-window exit (<4000ms), got ${elapsedMs}ms`);
+
+    // 3. Respects AGY_PROBE_TIER_GRACE_S env var when tierGraceMs option is omitted
+    const envGraceDir = path.join(dir, 'data-env-grace');
+    const resEnvGrace = await probeIdentityOnDemand({
+      dataDir: envGraceDir,
+      force: true,
+      reason: 'test_env_tier_grace',
+      cliPath: fakeCliLateTier,
+      env: { ...process.env, AGY_PROBE_TIER_GRACE_S: '0.05' },
+      timeoutMs: 8000,
+    });
+    assert.equal(resEnvGrace.ok, true);
+    assert.equal(resEnvGrace.email, 'late-tier@example.com');
+    assert.equal(resEnvGrace.tier, 'unknown', 'AGY_PROBE_TIER_GRACE_S=0.05 must cut off before 300ms late tier');
+
+    // 4. Final tier frame written right as SIGTERM arrives after grace expiry must not be discarded
+    const fakeCliSigtermTier = path.join(dir, 'fake-agy-sigterm-tier.mjs');
+    writeFileSync(
+      fakeCliSigtermTier,
+      `#!${process.execPath}
+import { execFileSync } from 'node:child_process';
+const idx = process.argv.indexOf('--settings');
+const settings = JSON.parse(process.argv[idx + 1]);
+const hook = settings.statusLine.command;
+const base = {
+  email: 'sigterm-tier@example.com',
+  quota: { 'gemini-5h': { remaining_fraction: 0.88, reset_in_seconds: 12000 } },
+};
+execFileSync(hook, [], { input: JSON.stringify(base) });
+process.on('SIGTERM', () => {
+  try {
+    execFileSync(hook, [], { input: JSON.stringify({ ...base, plan_tier: 'Google AI Pro' }) });
+  } catch {}
+  process.exit(0);
+});
+setTimeout(() => process.exit(0), 8000);
+`,
+      { mode: 0o700 }
+    );
+    chmodSync(fakeCliSigtermTier, 0o700);
+    const sigtermDir = path.join(dir, 'data-sigterm-tier');
+    const resSigterm = await probeIdentityOnDemand({
+      dataDir: sigtermDir,
+      force: true,
+      reason: 'test_sigterm_tier',
+      cliPath: fakeCliSigtermTier,
+      timeoutMs: 8000,
+      tierGraceMs: 120,
+    });
+    assert.equal(resSigterm.ok, true);
+    assert.equal(resSigterm.plan_tier, 'Google AI Pro', 'final tier frame flushed on SIGTERM must upgrade grace-expired partial');
+    assert.equal(resSigterm.tier, 'pro');
+
+    // 5. Nested command.data.quota payload without top-level quota/email must still be preserved on exit
+    const fakeCliNestedQuota = path.join(dir, 'fake-agy-nested-quota.mjs');
+    writeFileSync(
+      fakeCliNestedQuota,
+      `#!${process.execPath}
+import { execFileSync } from 'node:child_process';
+const idx = process.argv.indexOf('--settings');
+const settings = JSON.parse(process.argv[idx + 1]);
+const hook = settings.statusLine.command;
+execFileSync(hook, [], {
+  input: JSON.stringify({
+    command: {
+      data: {
+        quota: {
+          'gemini-5h': { remaining_fraction: 0.77, reset_in_seconds: 9000 },
+        },
+      },
+    },
+  }),
+});
+process.exit(0);
+`,
+      { mode: 0o700 }
+    );
+    chmodSync(fakeCliNestedQuota, 0o700);
+    const nestedDir = path.join(dir, 'data-nested-quota');
+    const resNested = await probeIdentityOnDemand({
+      dataDir: nestedDir,
+      force: true,
+      reason: 'test_nested_quota',
+      cliPath: fakeCliNestedQuota,
+      timeoutMs: 5000,
+    });
+    assert.equal(resNested.ok, true, 'nested command.data.quota payload must not return probe_empty');
+    assert.equal(resNested.buckets.length, 1);
+    assert.equal(resNested.buckets[0].remainingPct, 77);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

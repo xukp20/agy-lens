@@ -46,6 +46,14 @@ export const HIERARCHY_CONSTANTS = {
 
 const NON_POOLABLE_TIERS = new Set(['unknown', 'custom']);
 
+// Tier-invariant pool-level weak structural ratio fallback (7d / 5h) used only when no observed
+// co-captured pairs, manual ratio, or tier-specific ratio prior exist (e.g. unknown/custom tier
+// where one window already has own-account measured capacity and the other has only a single anchor).
+const POOL_STRUCTURAL_RATIO_FALLBACK = {
+  gemini: { value: 4.0, logSd: 0.40 },
+  '3p': { value: 2.0, logSd: 0.42 },
+};
+
 function clamp(val, min, max) {
   return Math.min(max, Math.max(min, val));
 }
@@ -486,6 +494,7 @@ export function fuseRatioEstimate({
   rInfo = null,
   manualRatio = null,
   tierPriorRatio = null,
+  pool = null,
   useTierPriors = true,
   cutoffMs = 0,
   nowMs = Date.now(),
@@ -531,6 +540,18 @@ export function fuseRatioEstimate({
   if (useTierPriors && tierPriorRatio && tierPriorRatio.value > 0 && tierPriorRatio.logSd > 0) {
     const wPrior = 1 / (tierPriorRatio.logSd * tierPriorRatio.logSd);
     terms.push({ source: 'tier_prior', phi: -Math.log(tierPriorRatio.value), weight: wPrior });
+  }
+
+  // 4. Pool-level weak structural ratio fallback when no observed pairs, manual override,
+  //    or tier-specific ratio prior exist (e.g. unknown/custom accounts with measured 7d but no 5h).
+  //    Step C still requires own-account L0/L1 evidence on the source window, so unmeasured
+  //    accounts never fabricate absolute USD capacity.
+  if (terms.length === 0 && useTierPriors && pool) {
+    const fb = POOL_STRUCTURAL_RATIO_FALLBACK[pool];
+    if (fb && fb.value > 0 && fb.logSd > 0) {
+      const wFb = 1 / (fb.logSd * fb.logSd);
+      terms.push({ source: 'pool_fallback', phi: -Math.log(fb.value), weight: wFb });
+    }
   }
 
   if (terms.length === 0) return null;
@@ -914,6 +935,7 @@ export function computeHierarchicalPoolEstimate({
     rInfo,
     manualRatio,
     tierPriorRatio: priorObj?.ratio7dTo5h || null,
+    pool: normPool,
     useTierPriors: effSettings.useTierPriors,
     cutoffMs: tierChangedAt,
     nowMs,

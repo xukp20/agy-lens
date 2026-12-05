@@ -1208,15 +1208,24 @@ export function findFirstTurnTimestampAfter(
     accountId = 'all',
     startExcl,
     endIncl,
+    includeNullCompleted = false,
+    hasNullCompleted = null,
     hasLegacyArgon = null,
   } = {}
 ) {
   if (!db || endIncl <= startExcl) return null;
 
   return withReadSnapshot(db, () => {
+    const tableMeta = includeNullCompleted ? getTurnsTableMeta(db) : null;
     const resolvedAccCtx = accCtx || loadAccountQueryContext(db);
     const target = normalizeAccountIdFilter(accountId);
     const useAcc = resolvedAccCtx.hasAcc && target !== 'all';
+    const hasNull =
+      includeNullCompleted && tableMeta?.hasCreatedAt
+        ? hasNullCompleted !== null
+          ? Boolean(hasNullCompleted)
+          : dbHasNullCompletedAtTurns(db)
+        : false;
     const hasArgon =
       pool === 'gemini' || pool === 'argon'
         ? hasLegacyArgon !== null
@@ -1244,6 +1253,18 @@ export function findFirstTurnTimestampAfter(
            ORDER BY t.completed_at_ms ASC LIMIT 1`
         ).get(pv, startExcl, endIncl, target);
         consider(row?.completed_at_ms);
+        if (hasNull) {
+          const upper = best !== null ? Math.min(endIncl, best - 1) : endIncl;
+          if (upper > startExcl) {
+            const nullRow = getCachedStmt(
+              db,
+              `SELECT t.created_at_ms FROM turns t ${accSql.joinSql}
+               WHERE t.pool = ? AND t.completed_at_ms IS NULL AND t.created_at_ms > ? AND t.created_at_ms <= ? AND (${accSql.exprSql}) = ?
+               ORDER BY t.created_at_ms ASC LIMIT 1`
+            ).get(pv, startExcl, upper, target);
+            consider(nullRow?.created_at_ms);
+          }
+        }
       }
       return best;
     }
@@ -1257,6 +1278,18 @@ export function findFirstTurnTimestampAfter(
            ORDER BY completed_at_ms ASC LIMIT 1`
         ).get(pv, startExcl, endIncl);
         consider(row?.completed_at_ms);
+        if (hasNull) {
+          const upper = best !== null ? Math.min(endIncl, best - 1) : endIncl;
+          if (upper > startExcl) {
+            const nullRow = getCachedStmt(
+              db,
+              `SELECT created_at_ms FROM turns
+               WHERE pool = ? AND completed_at_ms IS NULL AND created_at_ms > ? AND created_at_ms <= ?
+               ORDER BY created_at_ms ASC LIMIT 1`
+            ).get(pv, startExcl, upper);
+            consider(nullRow?.created_at_ms);
+          }
+        }
       }
       return best;
     }
@@ -1286,6 +1319,23 @@ export function findFirstTurnTimestampAfter(
             break;
           }
         }
+        if (hasNull) {
+          for (const sp of spans) {
+            if (best !== null && sp.loExcl >= best) break;
+            const upper = best !== null ? Math.min(sp.hiIncl, best - 1) : sp.hiIncl;
+            if (upper <= sp.loExcl) continue;
+            const nullRow = getCachedStmt(
+              db,
+              `SELECT t.created_at_ms FROM turns t
+               WHERE t.pool = ? AND t.source = ? AND t.completed_at_ms IS NULL AND t.created_at_ms > ? AND t.created_at_ms <= ? ${excludeOvSql}
+               ORDER BY t.created_at_ms ASC LIMIT 1`
+            ).get(pv, src, sp.loExcl, upper);
+            if (nullRow?.created_at_ms != null) {
+              consider(nullRow.created_at_ms);
+              break;
+            }
+          }
+        }
       }
 
       // Check Set B: target conversation overrides
@@ -1303,6 +1353,19 @@ export function findFirstTurnTimestampAfter(
                ORDER BY t.completed_at_ms ASC LIMIT 1`
             ).get(pv, ...targetOvIds, startExcl, upper);
             consider(row?.completed_at_ms);
+            if (hasNull) {
+              const nullUpper = best !== null ? Math.min(endIncl, best - 1) : endIncl;
+              if (nullUpper > startExcl) {
+                const nullRow = getCachedStmt(
+                  db,
+                  `SELECT t.created_at_ms FROM turns t
+                   WHERE t.pool = ? AND t.conversation_id IN (${ph})
+                     AND t.completed_at_ms IS NULL AND t.created_at_ms > ? AND t.created_at_ms <= ?
+                   ORDER BY t.created_at_ms ASC LIMIT 1`
+                ).get(pv, ...targetOvIds, startExcl, nullUpper);
+                consider(nullRow?.created_at_ms);
+              }
+            }
           } else {
             const row = getCachedStmt(
               db,
@@ -1313,6 +1376,20 @@ export function findFirstTurnTimestampAfter(
                ORDER BY t.completed_at_ms ASC LIMIT 1`
             ).get(pv, target, startExcl, upper);
             consider(row?.completed_at_ms);
+            if (hasNull) {
+              const nullUpper = best !== null ? Math.min(endIncl, best - 1) : endIncl;
+              if (nullUpper > startExcl) {
+                const nullRow = getCachedStmt(
+                  db,
+                  `SELECT t.created_at_ms FROM turns t
+                   WHERE t.pool = ?
+                     AND EXISTS (SELECT 1 FROM conversation_account_overrides _cao WHERE _cao.conversation_id = t.conversation_id AND _cao.account_id = ?)
+                     AND t.completed_at_ms IS NULL AND t.created_at_ms > ? AND t.created_at_ms <= ?
+                   ORDER BY t.created_at_ms ASC LIMIT 1`
+                ).get(pv, target, startExcl, nullUpper);
+                consider(nullRow?.created_at_ms);
+              }
+            }
           }
         }
       }
