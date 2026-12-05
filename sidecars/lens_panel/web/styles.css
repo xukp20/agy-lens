@@ -3698,8 +3698,19 @@ button { cursor: pointer; }
 }
 .req-dd-wrap.full {
   display: flex;
-  flex: 1 1 120px;
+  flex: none;
   width: 100%;
+}
+.session-picker-bar > .req-dd-wrap.full,
+.session-acc-row > .req-dd-wrap.full,
+.obs-ctrl-item > .req-dd-wrap.full {
+  flex: 1 1 120px;
+  width: auto;
+}
+.field > .req-dd-wrap.full > .req-dd-trigger {
+  height: 28px;
+  padding: 0 8px;
+  font-size: var(--text-xs);
 }
 .req-dd-trigger {
   display: inline-flex;

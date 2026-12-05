@@ -816,3 +816,16 @@ test('wide two-column layout ui_state clamping, observatory axis label collision
   );
   assert.match(css, /\.app\.is-single-col-layout\s+\.main[\s\S]*?max-width:\s*860px;/);
 });
+
+test('CSS invariant: full-width dropdown wrap does not stretch vertically inside column .field', () => {
+  const css = readFileSync(join(WEB_DIR, 'styles.css'), 'utf-8');
+  const wrapRule = css.match(/(?:^|\n)\.req-dd-wrap\.full\s*\{([^}]*)\}/);
+  assert.ok(wrapRule, 'styles.css must define .req-dd-wrap.full');
+  assert.match(wrapRule[1], /flex:\s*none;/, '.req-dd-wrap.full must use flex: none so column-flex parents do not stretch its height');
+  assert.doesNotMatch(wrapRule[1], /flex:\s*\d+\s+\d+\s+\d+px/, '.req-dd-wrap.full must not set a pixel flex-basis globally');
+  assert.match(
+    css,
+    /\.field\s*>\s*\.req-dd-wrap\.full\s*>\s*\.req-dd-trigger\s*\{[^}]*height:\s*28px;/,
+    'dropdown trigger inside .field should match the 28px input height'
+  );
+});
