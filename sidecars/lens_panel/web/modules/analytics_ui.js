@@ -414,7 +414,7 @@ function createAnalyticsUi(ctx) {
     const niceMax = niceTokenCeil(rawMax);
     const avgTot = totals.reduce((a, b) => a + b, 0) / totals.length;
 
-    const W = 480;
+    const W = state.singleColWidthTier >= 2 ? 740 : state.singleColWidthTier === 1 ? 620 : 480;
     const H = 128;
     const padL = 32;
     const padR = 4;
@@ -1106,12 +1106,21 @@ function createAnalyticsUi(ctx) {
 
   function renderCalendarExpanded(dayMap) {
     const metric = ['cost', 'tokens', 'turns'].includes(state.calMetric) ? state.calMetric : 'cost';
-    const totalDays = state.widePane ? 168 : 112;
+    // 1:1 fixed-pixel crisp heatmap (11px cells, 3px gap, 10px labels)
+    const cellSz = 11;
+    const gap = 3;
+    const leftPad = getLang() === 'en' ? 24 : 18;
+    const topPad = 16;
+    const numCols =
+      !state.twoColActive && state.singleColCardInnerW > 0
+        ? Math.max(16, Math.min(52, Math.floor((state.singleColCardInnerW - leftPad - 2 + gap) / (cellSz + gap))))
+        : state.twoColActive
+          ? 24
+          : 16;
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
     const todayDow = (today.getDay() + 6) % 7;
-    const numCols = Math.ceil((totalDays + (6 - todayDow)) / 7);
     const startDate = new Date(today);
     startDate.setDate(today.getDate() - (numCols * 7 - 1 - (6 - todayDow)));
 
@@ -1153,11 +1162,6 @@ function createAnalyticsUi(ctx) {
       return 'var(--hm-4)';
     }
 
-    // 1:1 fixed-pixel crisp heatmap (11px cells, 3px gap, 10px labels)
-    const cellSz = 11;
-    const gap = 3;
-    const leftPad = getLang() === 'en' ? 24 : 18;
-    const topPad = 16;
     const svgW = leftPad + numCols * (cellSz + gap) - gap + 2;
     const svgH = topPad + 7 * (cellSz + gap) - gap + 2;
 
@@ -1178,7 +1182,13 @@ function createAnalyticsUi(ctx) {
       const x = leftPad + c * (cellSz + gap);
       if (m !== prevMonth) {
         prevMonth = m;
-        if (x - lastMonthX >= 28) {
+        const nearEnd = x + 24 > svgW;
+        if (nearEnd) {
+          if (svgW - 26 - lastMonthX >= 24) {
+            lastMonthX = svgW - 26;
+            monthMarks += `<text class="hm-label" x="${svgW - 1}" y="11" text-anchor="end">${esc(t('cal.monthLabel', m))}</text>`;
+          }
+        } else if (x - lastMonthX >= 28) {
           lastMonthX = x;
           monthMarks += `<text class="hm-label" x="${x}" y="11">${esc(t('cal.monthLabel', m))}</text>`;
         }

@@ -25,6 +25,7 @@ function createSettingsUi(ctx) {
     renderGrid,
     renderMiniView,
     isMiniModeActive,
+    getEffectiveTwoColPrefs,
     renderAccountSwitchPopover,
     renderSwitchBanners,
     fetchSwitchProposals,
@@ -56,6 +57,7 @@ function createSettingsUi(ctx) {
 
   function renderSettings() {
     if (!state.settingsOpen) return;
+    state.pendingSettingsRerender = false;
 
     const prevBodyScrollTop = dom.settingsBody.scrollTop;
     const prevPricingScrollEl = dom.settingsBody.querySelector('[data-pricing-scroll]');
@@ -256,6 +258,30 @@ function createSettingsUi(ctx) {
               </label>
             </div>
           </div>
+          ${(() => {
+            const twoCol = typeof getEffectiveTwoColPrefs === 'function'
+              ? getEffectiveTwoColPrefs()
+              : {
+                  enabled: Boolean(state.uiState?.autoTwoColEnabled ?? true),
+                  abovePx: Math.max(640, Math.min(1600, Math.round(num(state.uiState?.autoTwoColAbovePx, 680)))),
+                };
+            return `
+          <div class="set-mod-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">${esc(t('layout.autoTwoColLabel'))}</span>
+              <span class="set-mod-desc">${esc(t('layout.autoTwoColDesc'))}</span>
+            </div>
+            <div class="mini-auto-ctrl">
+              <span class="muted-note">≥</span>
+              <input class="mini-px-input num" type="number" min="640" max="1600" step="10" value="${twoCol.abovePx}" data-action="set-auto-two-col-px" ${!twoCol.enabled ? 'disabled' : ''}>
+              <span class="muted-note">px</span>
+              <label class="switch">
+                <input type="checkbox" data-action="set-auto-two-col-enabled" ${twoCol.enabled ? 'checked' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>`;
+          })()}
         </div>
       </section>
 
@@ -892,10 +918,16 @@ function createSettingsUi(ctx) {
     const ddScope = dropdownScopeOf(state.openDropdown);
     const settingsDdMounted = ddScope === 'settings' && Boolean(dom.settingsBody.querySelector('.req-dd-menu'));
     const editingSettings = Boolean(
-      (active && active.closest && active.closest('#settings-body input, #settings-body .req-dd-wrap')) ||
+      state.settingsPointerDown ||
+        (active && active.closest && active.closest('#settings-body input, #settings-body .req-dd-wrap')) ||
         settingsDdMounted
     );
-    if (!editingSettings) renderSettings();
+    if (!editingSettings) {
+      state.pendingSettingsRerender = false;
+      renderSettings();
+    } else {
+      state.pendingSettingsRerender = true;
+    }
   }
 
   async function fetchAutoQuotaStatus({ forceProbe = false } = {}) {
@@ -2044,25 +2076,29 @@ function createSettingsUi(ctx) {
     if (state.openDropdown && ddScope === 'settings' && !settingsDdMounted) state.openDropdown = '';
     const editingQuotaForm = Boolean(
       isBackground &&
-        ((active &&
-          active.closest &&
-          (active.closest('#quota-anchor-form') ||
-            active.closest('.anchor-edit-inline') ||
-            active.closest('.session-acc-editor') ||
-            active.closest('.req-dd-wrap') ||
-            active.closest('[data-obs-gap-input="1"]'))) ||
+        (state.gridPointerDown ||
+          (active &&
+            active.closest &&
+            (active.closest('#quota-anchor-form') ||
+              active.closest('.anchor-edit-inline') ||
+              active.closest('.session-acc-editor') ||
+              active.closest('.req-dd-wrap') ||
+              active.closest('[data-obs-gap-input="1"]'))) ||
           gridDdMounted)
     );
     const editingSettingsInput = Boolean(
       isBackground &&
-        ((active && active.closest && active.closest('#settings-body input, #settings-body .req-dd-wrap')) ||
+        (state.settingsPointerDown ||
+          (active && active.closest && active.closest('#settings-body input, #settings-body .req-dd-wrap')) ||
           settingsDdMounted)
     );
     const editingSwitchPop = Boolean(
       isBackground && active && active.closest && active.closest('#account-switch-popover')
     );
     if (!editingQuotaForm) renderGrid();
+    else state.pendingGridRelayout = true;
     if (!editingSettingsInput) renderSettings();
+    else if (state.settingsOpen) state.pendingSettingsRerender = true;
     if (!editingSwitchPop) renderAccountSwitchPopover();
     if (typeof renderMiniView === 'function' && (!isBackground || !state.miniCustomizeOpen)) {
       renderMiniView();

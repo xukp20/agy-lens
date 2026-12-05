@@ -322,6 +322,7 @@
       openSettings: false,
       hideHeader: false,
       mode: null,
+      layout: null,
       theme: null
     };
     try {
@@ -354,6 +355,9 @@
 
       const qMode = (sp.get('mode') || '').trim().toLowerCase();
       if (qMode === 'mini' || qMode === 'rail' || qMode === 'standard') out.mode = qMode;
+
+      const qLayout = (sp.get('layout') || '').trim().toLowerCase();
+      if (qLayout === 'single') out.layout = 'single';
 
       const qPrev = (sp.get('previewBanners') || sp.get('previewAlerts') || '').trim().toLowerCase();
       if (qPrev === '1' || qPrev === 'true') out.previewBanners = true;
@@ -557,7 +561,20 @@
     modelView: 'models', // 'models' | 'workspaces'
     calMetric: 'cost', // 'cost' | 'tokens' | 'turns'
     calScope: 'today', // 'today' | 'week' | '30d' | 'all'
-    widePane: window.matchMedia('(min-width: 680px)').matches,
+    twoColActive: false,
+    singleColWide: false,
+    singleColCardInnerW: 0,
+    singleColWidthTier: 0,
+    twoColUltraWide: false,
+    pendingGridRelayout: false,
+    pendingSettingsRerender: false,
+    gridPointerDown: false,
+    settingsPointerDown: false,
+    uiStateLocalSeq: 0,
+    localLayoutOverride: {
+      enabled: null,
+      abovePx: null,
+    },
 
     ctxOpenCategories: new Set(),
     selectedDay: null, // { date, loading, error, data }
@@ -716,6 +733,8 @@
       autoMiniBelowPx: 310,
       autoExpandEnabled: true,
       autoExpandAbovePx: 320,
+      autoTwoColEnabled: true,
+      autoTwoColAbovePx: 680,
       autoRailBelowPx: 210,
       miniModules: ['accountHeader', 'liveContextRing', 'cacheChart', 'quotaDualBars', 'recent5hHealth'],
       activeTab: 'overview',
@@ -1253,6 +1272,25 @@
     'todaySpend',
   ]);
 
+  const TWO_COL_MIN_PX = 640;
+  const TWO_COL_MAX_PX = 1600;
+  const DEFAULT_TWO_COL_PX = 680;
+
+  function clampAutoTwoColAbovePx(raw, fallback = DEFAULT_TWO_COL_PX) {
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw)) return fallback;
+      return Math.max(TWO_COL_MIN_PX, Math.min(TWO_COL_MAX_PX, Math.round(raw)));
+    }
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) return fallback;
+      const n = Number(trimmed);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.max(TWO_COL_MIN_PX, Math.min(TWO_COL_MAX_PX, Math.round(n)));
+    }
+    return fallback;
+  }
+
   function normalizeUiStatePayload(raw) {
     const cur = state.uiState || {};
     const validViewMode = (v) => (v === 'mini' || v === 'rail' || v === 'standard' ? v : null);
@@ -1278,6 +1316,14 @@
         }
         return Math.max(240, Math.min(800, Math.round(Number(cur.autoExpandAbovePx ?? 320))));
       })(),
+      autoTwoColEnabled:
+        typeof raw?.autoTwoColEnabled === 'boolean'
+          ? raw.autoTwoColEnabled
+          : Boolean(cur.autoTwoColEnabled ?? true),
+      autoTwoColAbovePx: clampAutoTwoColAbovePx(
+        raw?.autoTwoColAbovePx,
+        clampAutoTwoColAbovePx(cur.autoTwoColAbovePx, DEFAULT_TWO_COL_PX)
+      ),
       autoRailBelowPx: (() => {
         const n = Number(raw?.autoRailBelowPx);
         if (raw?.autoRailBelowPx !== null && raw?.autoRailBelowPx !== undefined && typeof raw?.autoRailBelowPx !== 'boolean' && Number.isFinite(n)) {
@@ -1378,6 +1424,7 @@
       };
     }
     state.uiState = normalizeUiStatePayload({ ...state.uiState, ...localMerged });
+    state.uiStateLocalSeq += 1;
 
     if (isReadOnlyMode()) return;
 
@@ -1404,26 +1451,53 @@
     if (state.uiStatePersistTimer) {
       clearTimeout(state.uiStatePersistTimer);
     }
-    state.uiStatePersistTimer = setTimeout(async () => {
+    state.uiStatePersistTimer = setTimeout(() => {
       state.uiStatePersistTimer = null;
-      const toSend = state.uiStatePendingPatch;
-      state.uiStatePendingPatch = null;
-      if (!toSend || isReadOnlyMode()) return;
-      state.uiStatePatching = true;
-      try {
-        const res = await patchJson('/api/ui-state', toSend);
-        if (res && typeof res === 'object') {
-          state.uiState = normalizeUiStatePayload(res);
-          if (state.syncedRevs.uiState >= 0) {
-            state.syncedRevs.uiState += 1;
-          }
-        }
-      } catch {
-        // ignore transient UI state persistence errors
-      } finally {
-        state.uiStatePatching = false;
-      }
+      void flushPendingUiStatePatches();
     }, 300);
+  }
+
+  async function flushPendingUiStatePatches() {
+    if (state.uiStatePatching) return;
+    state.uiStatePatching = true;
+    try {
+      while (state.uiStatePendingPatch && !isReadOnlyMode()) {
+        if (state.uiStatePersistTimer) {
+          clearTimeout(state.uiStatePersistTimer);
+          state.uiStatePersistTimer = null;
+        }
+        const toSend = state.uiStatePendingPatch;
+        state.uiStatePendingPatch = null;
+        try {
+          const res = await patchJson('/api/ui-state', toSend);
+          if (res && typeof res === 'object') {
+            const pending = state.uiStatePendingPatch;
+            const merged = pending
+              ? {
+                  ...res,
+                  ...pending,
+                  ...(res.collapsedSections || pending.collapsedSections
+                    ? {
+                        collapsedSections: {
+                          ...(res.collapsedSections || {}),
+                          ...(pending.collapsedSections || {}),
+                        },
+                      }
+                    : {}),
+                }
+              : res;
+            state.uiState = normalizeUiStatePayload(merged);
+            if (state.syncedRevs.uiState >= 0) {
+              state.syncedRevs.uiState += 1;
+            }
+          }
+        } catch {
+          // ignore transient UI state persistence errors
+        }
+      }
+    } finally {
+      state.uiStatePatching = false;
+    }
   }
 
   function updateThemeToggleBtn() {
@@ -1534,6 +1608,81 @@
     return false;
   }
 
+  function getEffectiveTwoColPrefs() {
+    const ov = state.localLayoutOverride || {};
+    const abovePx = clampAutoTwoColAbovePx(
+      ov.abovePx !== null && ov.abovePx !== undefined ? ov.abovePx : state.uiState?.autoTwoColAbovePx,
+      DEFAULT_TWO_COL_PX
+    );
+    let enabled;
+    if (typeof ov.enabled === 'boolean') {
+      enabled = ov.enabled;
+    } else if (state.query?.layout === 'single') {
+      enabled = false;
+    } else {
+      enabled = Boolean(state.uiState?.autoTwoColEnabled ?? true);
+    }
+    return { enabled, abovePx };
+  }
+
+  function getActiveStandardModuleIds() {
+    const order = state.config?.moduleOrder || DEFAULT_CONFIG.moduleOrder;
+    return order.filter((id) => ALL_MODULE_IDS.includes(id) && isModuleActiveForView(id));
+  }
+
+  function syncStandardLayoutState(enabledCountOverride = null) {
+    const isMini = isMiniModeActive();
+    const w = state.viewportWidth > 0 ? state.viewportWidth : measureEffectiveViewportWidth();
+    const enabledCount =
+      typeof enabledCountOverride === 'number' ? enabledCountOverride : getActiveStandardModuleIds().length;
+    const prefs = getEffectiveTwoColPrefs();
+
+    const twoColActive = !isMini && enabledCount > 1 && prefs.enabled && w >= prefs.abovePx;
+    const isSingleStd = !isMini && !twoColActive;
+    const cssWidePad =
+      (typeof window !== 'undefined' &&
+        ((typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 680px)').matches) ||
+          Number(window.innerWidth) >= 680)) ||
+      w >= 680;
+    const mainPadX = cssWidePad ? 36 : 24;
+    const cardChromeX = 16; // 2px card border + 14px .card-body horizontal padding
+    const singleColCardInnerW = isSingleStd && w > 0 ? Math.max(0, Math.min(w, 860) - mainPadX - cardChromeX) : 0;
+    const singleColWide = isSingleStd && singleColCardInnerW >= 560;
+    const singleColWidthTier = !singleColWide ? 0 : singleColCardInnerW >= 740 ? 2 : 1;
+    const twoColUltraWide = twoColActive && w >= 1040;
+
+    state.twoColActive = twoColActive;
+    state.singleColCardInnerW = singleColCardInnerW;
+    state.singleColWide = singleColWide;
+    state.singleColWidthTier = singleColWidthTier;
+    state.twoColUltraWide = twoColUltraWide;
+
+    if (dom.app?.classList) {
+      dom.app.classList.toggle('is-two-col-layout', twoColActive);
+      dom.app.classList.toggle('is-single-col-layout', isSingleStd);
+      dom.app.classList.toggle('is-single-wide', singleColWide);
+      dom.app.classList.toggle('is-two-col-ultra-wide', twoColUltraWide);
+    }
+
+    const leftPad = getLang() === 'en' ? 24 : 18;
+    const calFitCols = isSingleStd && singleColCardInnerW > 0
+      ? Math.max(16, Math.min(52, Math.floor((singleColCardInnerW - leftPad - 2 + 3) / 14)))
+      : twoColActive
+        ? 24
+        : 16;
+    state.calFitCols = calFitCols;
+
+    return {
+      isMini,
+      twoColActive,
+      singleColWide,
+      singleColWidthTier,
+      twoColUltraWide,
+      singleColCardInnerW,
+      calFitCols,
+    };
+  }
+
   function syncViewModeLayout() {
     const isMini = isMiniModeActive();
     const isRail = isMini && Boolean(miniUiRef?.isRailLayout?.());
@@ -1551,6 +1700,10 @@
       dom.btnMiniToggle.classList.toggle('active', isMini);
       dom.btnMiniToggle.setAttribute('aria-pressed', isMini ? 'true' : 'false');
     }
+    if (isMini && state.pinnedHelpEl && dom.modulesGrid?.contains?.(state.pinnedHelpEl)) {
+      dismissHelpPin();
+    }
+    syncStandardLayoutState();
     return isMini;
   }
 
@@ -2356,7 +2509,7 @@
         if (Array.isArray(d?.byAccount)) {
           state.quotaOverviewByAccount = d.byAccount;
           if (state.accSwitchOpen) renderAccountSwitchPopover();
-          if (state.settingsOpen) renderSettings();
+          if (state.settingsOpen) renderSettingsIfNotEditing();
           return d.byAccount;
         }
         return null;
@@ -2464,12 +2617,20 @@
       );
     }
 
+    const uiSeqAtFetch = state.uiStateLocalSeq;
     if (uiStateChanged) {
       jobs.push(
         getJson('/api/ui-state')
           .then((uiRes) => {
             if (!uiRes || typeof uiRes !== 'object') return;
-            if (state.uiStatePendingPatch || state.uiStatePersistTimer || state.uiStatePatching) return;
+            if (
+              state.uiStateLocalSeq !== uiSeqAtFetch ||
+              state.uiStatePendingPatch ||
+              state.uiStatePersistTimer ||
+              state.uiStatePatching
+            ) {
+              return;
+            }
             syncedUiRes = uiRes;
             uiOk = true;
           })
@@ -2528,6 +2689,16 @@
     }
 
     // Apply uiState AFTER config so ui_state.json overrides any overlapping legacy config fields cleanly.
+    if (
+      syncedUiRes &&
+      (state.uiStateLocalSeq !== uiSeqAtFetch ||
+        state.uiStatePendingPatch ||
+        state.uiStatePersistTimer ||
+        state.uiStatePatching)
+    ) {
+      syncedUiRes = null;
+      uiOk = false;
+    }
     if (syncedUiRes) {
       const res = applyRestoredUiState(syncedUiRes, { fromCrossSessionSync: true });
       needRender = true;
@@ -4298,7 +4469,7 @@
       state.update.data = await getJson('/api/update/status');
       state.update.lastFetchedAt = Date.now();
       renderUpdateUI();
-      if (state.settingsOpen) renderSettings();
+      if (state.settingsOpen) renderSettingsIfNotEditing();
       if (
         state.update.data?.justUpdated &&
         (!state.configLoaded || !state.analytics || state.analyticsError || state.sessionError)
@@ -4321,7 +4492,16 @@
     } finally {
       state.update.checking = false;
       renderUpdateUI();
-      if (state.settingsOpen) renderSettings();
+      if (state.settingsOpen) {
+        renderSettingsIfNotEditing();
+        if (state.pendingSettingsRerender) {
+          const checkBtn = dom.settingsBody?.querySelector?.('[data-action="check-update"]');
+          if (checkBtn) {
+            checkBtn.disabled = isReadOnlyMode();
+            checkBtn.textContent = t('update.checkBtn');
+          }
+        }
+      }
     }
   }
 
@@ -4536,6 +4716,7 @@
     renderGrid: () => renderGrid(),
     renderMiniView: () => renderMiniView(),
     isMiniModeActive: () => isMiniModeActive(),
+    getEffectiveTwoColPrefs: () => getEffectiveTwoColPrefs(),
     toggleMiniMode: (mode) => toggleMiniMode(mode),
     openPopoutModal: () => openPopoutModal(),
     fetchCompanionStatus: (opts) => fetchCompanionStatus(opts),
@@ -4562,15 +4743,33 @@
   // =========================================================================
   // 17. Rendering: Main Modules Grid
   // =========================================================================
+  function isEditingGridFormElement(el) {
+    return Boolean(
+      el &&
+        el.closest &&
+        (el.closest('#quota-anchor-form') ||
+          el.closest('.anchor-edit-inline') ||
+          el.closest('.session-acc-editor') ||
+          el.closest('[data-obs-gap-input="1"]'))
+    );
+  }
+
   function renderGrid() {
+    if (state.pinnedHelpEl && dom.modulesGrid?.contains?.(state.pinnedHelpEl)) {
+      dismissHelpPin();
+    }
     if (isMiniModeActive()) {
+      state.pendingGridRelayout = false;
+      syncStandardLayoutState(0);
       renderMiniView();
       return;
     }
-    const order = state.config.moduleOrder || DEFAULT_CONFIG.moduleOrder;
-    const enabledIds = order.filter((id) => ALL_MODULE_IDS.includes(id) && isModuleActiveForView(id));
+    state.pendingGridRelayout = false;
+    const enabledIds = getActiveStandardModuleIds();
+    syncStandardLayoutState(enabledIds.length);
 
     if (enabledIds.length === 0) {
+      dom.modulesGrid.classList.remove('is-wide-cols');
       dom.modulesGrid.innerHTML = '';
       dom.emptyModules.classList.remove('hidden');
       return;
@@ -4608,7 +4807,7 @@
       `;
     };
 
-    if (state.widePane && enabledIds.length > 1) {
+    if (state.twoColActive && enabledIds.length > 1) {
       const leftCards = [];
       const rightCards = [];
       enabledIds.forEach((id, idx) => {
@@ -8577,6 +8776,35 @@
       return;
     }
 
+    if (action === 'set-auto-two-col-enabled') {
+      const checked = Boolean(tgt.checked);
+      state.query.layout = null;
+      if (isReadOnlyMode()) {
+        state.localLayoutOverride.enabled = checked;
+      } else {
+        state.localLayoutOverride.enabled = null;
+        schedulePersistUiState({ autoTwoColEnabled: checked });
+      }
+      syncStandardLayoutState();
+      renderAll();
+      return;
+    }
+
+    if (action === 'set-auto-two-col-px') {
+      const curPrefs = getEffectiveTwoColPrefs();
+      const clamped = clampAutoTwoColAbovePx(tgt.value, curPrefs.abovePx);
+      tgt.value = String(clamped);
+      if (isReadOnlyMode()) {
+        state.localLayoutOverride.abovePx = clamped;
+      } else {
+        state.localLayoutOverride.abovePx = null;
+        schedulePersistUiState({ autoTwoColAbovePx: clamped });
+      }
+      syncStandardLayoutState();
+      renderAll();
+      return;
+    }
+
     if (action === 'companion-toggle-enabled') {
       if (isReadOnlyMode()) return;
       const rawPort = Number(state.popout.portDraft);
@@ -9497,6 +9725,10 @@
     const nextW = measureEffectiveViewportWidth(measuredAppW);
     if (!nextW) return;
     const wasMini = isMiniModeActive();
+    const prevTwoCol = state.twoColActive;
+    const prevSingleTier = state.singleColWidthTier;
+    const prevTwoColUltra = state.twoColUltraWide;
+    const prevCalCols = state.calFitCols || 0;
     const prevW = state.viewportWidth || 0;
     state.viewportWidth = nextW;
 
@@ -9550,6 +9782,9 @@
     }
 
     const nextMini = isMiniModeActive();
+    const layoutNext = syncStandardLayoutState();
+    state.calFitCols = layoutNext.calFitCols;
+
     if (state.booted && wasMini !== nextMini) {
       renderAll();
       if (nextMini && !wasMini) {
@@ -9559,7 +9794,81 @@
       }
     } else if (state.booted && nextMini && Math.abs(nextW - prevW) >= 24) {
       renderMiniView();
+    } else if (state.booted && !nextMini) {
+      const calExpanded = isCardExpandedForView('calendar-trends');
+      const layoutTierChanged =
+        prevTwoCol !== layoutNext.twoColActive ||
+        prevSingleTier !== layoutNext.singleColWidthTier ||
+        prevTwoColUltra !== layoutNext.twoColUltraWide ||
+        (calExpanded && !layoutNext.twoColActive && prevCalCols > 0 && prevCalCols !== layoutNext.calFitCols);
+      if (layoutTierChanged || state.pendingGridRelayout) {
+        state.pendingGridRelayout = true;
+        flushDeferredGridRelayout();
+      }
     }
+  }
+
+  function flushDeferredGridRelayout() {
+    if (!state.pendingGridRelayout || !state.booted || isMiniModeActive()) return;
+    if (state.gridPointerDown) return;
+    const active = document.activeElement;
+    if (isEditingGridFormElement(active) || (active && dom.modulesGrid?.contains?.(active))) {
+      return;
+    }
+    state.pendingGridRelayout = false;
+    renderGrid();
+  }
+
+  if (dom.modulesGrid && typeof dom.modulesGrid.addEventListener === 'function') {
+    dom.modulesGrid.addEventListener('pointerdown', () => {
+      state.gridPointerDown = true;
+    });
+    dom.modulesGrid.addEventListener('focusout', (ev) => {
+      if (!state.pendingGridRelayout || !state.booted || isMiniModeActive()) return;
+      if (state.gridPointerDown) return;
+      if (ev?.relatedTarget && dom.modulesGrid?.contains?.(ev.relatedTarget)) return;
+      setTimeout(() => {
+        flushDeferredGridRelayout();
+      }, 0);
+    });
+  }
+  const releasePointerLocks = () => {
+    if (state.gridPointerDown) {
+      state.gridPointerDown = false;
+      if (state.pendingGridRelayout) {
+        setTimeout(() => {
+          flushDeferredGridRelayout();
+        }, 0);
+      }
+    }
+    if (state.settingsPointerDown) {
+      state.settingsPointerDown = false;
+      if (state.pendingSettingsRerender && state.settingsOpen) {
+        setTimeout(() => {
+          if (state.pendingSettingsRerender && state.settingsOpen && !state.settingsPointerDown) {
+            renderSettingsIfNotEditing();
+          }
+        }, 0);
+      }
+    }
+  };
+  window.addEventListener('pointerup', releasePointerLocks);
+  window.addEventListener('pointercancel', releasePointerLocks);
+
+  if (dom.settingsBody && typeof dom.settingsBody.addEventListener === 'function') {
+    dom.settingsBody.addEventListener('pointerdown', () => {
+      state.settingsPointerDown = true;
+    });
+    dom.settingsBody.addEventListener('focusout', (ev) => {
+      if (!state.pendingSettingsRerender || !state.settingsOpen) return;
+      if (state.settingsPointerDown) return;
+      if (ev?.relatedTarget && dom.settingsBody?.contains?.(ev.relatedTarget)) return;
+      setTimeout(() => {
+        if (state.pendingSettingsRerender && state.settingsOpen && !state.settingsPointerDown) {
+          renderSettingsIfNotEditing();
+        }
+      }, 0);
+    });
   }
 
   window.addEventListener('resize', () => {
@@ -9580,14 +9889,6 @@
       repositionPinnedQuotaPopover();
     }
   }, true);
-
-  const mqWide = window.matchMedia('(min-width: 680px)');
-  mqWide.addEventListener('change', (ev) => {
-    if (state.widePane !== ev.matches) {
-      state.widePane = ev.matches;
-      renderGrid();
-    }
-  });
 
   if (typeof ResizeObserver === 'function' && dom.app) {
     const appResizeObserver = new ResizeObserver((entries) => {

@@ -390,30 +390,41 @@ button { cursor: pointer; }
   gap: 10px;
 }
 
+.modules-grid.is-wide-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.modules-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.app.is-single-col-layout .main,
+.app.is-single-col-layout .header-row,
+.app.is-single-col-layout .account-bar,
+.app.is-single-col-layout .range-bar,
+.app.is-single-col-layout .custom-range-row {
+  max-width: 860px;
+}
+
 @media (min-width: 680px) {
   .header { padding: 12px 18px 10px; }
   .header-row, .account-bar, .range-bar, .custom-range-row {
     width: 100%; max-width: 1120px; margin: 0 auto;
   }
+  .app.is-single-col-layout .header-row,
+  .app.is-single-col-layout .account-bar,
+  .app.is-single-col-layout .range-bar,
+  .app.is-single-col-layout .custom-range-row {
+    max-width: 860px;
+  }
   .custom-range-row input[type="datetime-local"] { max-width: 210px; }
   .main { padding: 14px 18px 32px; }
-  .modules-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-    align-items: start;
-  }
-  .modules-grid.is-wide-cols {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-    align-items: start;
-  }
-  .modules-col {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    min-width: 0;
-  }
 }
 
 .session-picker-bar {
@@ -827,6 +838,7 @@ button { cursor: pointer; }
   justify-content: flex-start;
 }
 .hm-svg { display: block; flex: none; overflow: visible; }
+.app.is-single-wide .hm-svg { margin: 0 auto; }
 .hm-label { font-size: 10px; fill: var(--fg-muted); user-select: none; }
 .hm-cell { cursor: pointer; transition: opacity 0.1s ease; }
 .hm-cell:hover { opacity: 0.82; stroke: var(--fg); stroke-width: 1px; }
@@ -1188,6 +1200,10 @@ button { cursor: pointer; }
 .obs-matrix-table thead th:first-child {
   background: color-mix(in srgb, var(--fg) 5%, var(--surface));
   z-index: 3;
+}
+.app.is-single-wide .obs-matrix-table th:first-child,
+.app.is-single-wide .obs-matrix-table td:first-child {
+  max-width: 210px;
 }
 .obs-model-cell {
   display: flex;
@@ -1849,10 +1865,8 @@ button { cursor: pointer; }
 .quota-pool-grid {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px;
 }
-@media (min-width: 680px) {
-  .card.span-wide .quota-pool-grid {
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  }
+.app.is-single-wide .quota-pool-grid {
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
 }
 .quota-pool-card {
   padding: 7px 9px; border-radius: var(--r-md);
@@ -3937,10 +3951,9 @@ button { cursor: pointer; }
   grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
-@media (min-width: 780px) {
-  .req-stats-split {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+.app.is-single-wide .req-stats-split,
+.app.is-two-col-ultra-wide .req-stats-split {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .req-stats-box {
   padding: 8px 10px;
@@ -5130,6 +5143,9 @@ button { cursor: pointer; }
   color: var(--fg);
   font-size: 11px;
   text-align: right;
+}
+.set-card .mini-px-input {
+  width: 64px;
 }
 
 .mini-body {

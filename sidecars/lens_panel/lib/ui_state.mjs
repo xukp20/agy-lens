@@ -20,6 +20,9 @@ export const DEFAULT_AUTO_MINI_BELOW_PX = 310;
 export const EXPAND_AUTO_ABOVE_PX_MIN = 240;
 export const EXPAND_AUTO_ABOVE_PX_MAX = 800;
 export const DEFAULT_AUTO_EXPAND_ABOVE_PX = 320;
+export const TWO_COL_AUTO_ABOVE_PX_MIN = 640;
+export const TWO_COL_AUTO_ABOVE_PX_MAX = 1600;
+export const DEFAULT_AUTO_TWO_COL_ABOVE_PX = 680;
 export const RAIL_AUTO_BELOW_PX_MIN = 140;
 export const RAIL_AUTO_BELOW_PX_MAX = 260;
 export const DEFAULT_AUTO_RAIL_BELOW_PX = 210;
@@ -81,6 +84,8 @@ export const DEFAULT_UI_STATE = Object.freeze({
   autoMiniBelowPx: DEFAULT_AUTO_MINI_BELOW_PX,
   autoExpandEnabled: true,
   autoExpandAbovePx: DEFAULT_AUTO_EXPAND_ABOVE_PX,
+  autoTwoColEnabled: true,
+  autoTwoColAbovePx: DEFAULT_AUTO_TWO_COL_ABOVE_PX,
   autoRailBelowPx: DEFAULT_AUTO_RAIL_BELOW_PX,
   miniModules: Object.freeze([...DEFAULT_MINI_MODULES]),
   activeTab: 'overview',
@@ -98,6 +103,8 @@ function cloneState(st) {
     autoMiniBelowPx: st.autoMiniBelowPx,
     autoExpandEnabled: st.autoExpandEnabled,
     autoExpandAbovePx: st.autoExpandAbovePx,
+    autoTwoColEnabled: st.autoTwoColEnabled,
+    autoTwoColAbovePx: st.autoTwoColAbovePx,
     autoRailBelowPx: st.autoRailBelowPx,
     miniModules: [...st.miniModules],
     activeTab: st.activeTab,
@@ -123,6 +130,21 @@ function clampAutoExpandAbovePx(raw, fallback = DEFAULT_AUTO_EXPAND_ABOVE_PX) {
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(EXPAND_AUTO_ABOVE_PX_MIN, Math.min(EXPAND_AUTO_ABOVE_PX_MAX, Math.round(n)));
+}
+
+function clampAutoTwoColAbovePx(raw, fallback = DEFAULT_AUTO_TWO_COL_ABOVE_PX) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return fallback;
+    return Math.max(TWO_COL_AUTO_ABOVE_PX_MIN, Math.min(TWO_COL_AUTO_ABOVE_PX_MAX, Math.round(raw)));
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(TWO_COL_AUTO_ABOVE_PX_MIN, Math.min(TWO_COL_AUTO_ABOVE_PX_MAX, Math.round(n)));
+  }
+  return fallback;
 }
 
 function clampAutoRailBelowPx(raw, fallback = DEFAULT_AUTO_RAIL_BELOW_PX) {
@@ -213,6 +235,11 @@ export function sanitizeUiState(raw, base = DEFAULT_UI_STATE) {
               ? base.autoExpandEnabled
               : DEFAULT_UI_STATE.autoExpandEnabled,
           autoExpandAbovePx: clampAutoExpandAbovePx(base.autoExpandAbovePx, DEFAULT_AUTO_EXPAND_ABOVE_PX),
+          autoTwoColEnabled:
+            typeof base.autoTwoColEnabled === 'boolean'
+              ? base.autoTwoColEnabled
+              : DEFAULT_UI_STATE.autoTwoColEnabled,
+          autoTwoColAbovePx: clampAutoTwoColAbovePx(base.autoTwoColAbovePx, DEFAULT_AUTO_TWO_COL_ABOVE_PX),
           autoRailBelowPx: clampAutoRailBelowPx(base.autoRailBelowPx, DEFAULT_AUTO_RAIL_BELOW_PX),
           miniModules: sanitizeMiniModules(base.miniModules, DEFAULT_MINI_MODULES),
           activeTab: sanitizeActiveTab(base.activeTab, DEFAULT_UI_STATE.activeTab),
@@ -248,6 +275,9 @@ export function sanitizeUiState(raw, base = DEFAULT_UI_STATE) {
     autoExpandEnabled:
       typeof raw.autoExpandEnabled === 'boolean' ? raw.autoExpandEnabled : safeBase.autoExpandEnabled,
     autoExpandAbovePx: clampAutoExpandAbovePx(raw.autoExpandAbovePx, safeBase.autoExpandAbovePx),
+    autoTwoColEnabled:
+      typeof raw.autoTwoColEnabled === 'boolean' ? raw.autoTwoColEnabled : safeBase.autoTwoColEnabled,
+    autoTwoColAbovePx: clampAutoTwoColAbovePx(raw.autoTwoColAbovePx, safeBase.autoTwoColAbovePx),
     autoRailBelowPx: clampAutoRailBelowPx(raw.autoRailBelowPx, safeBase.autoRailBelowPx),
     miniModules: Array.isArray(raw.miniModules)
       ? sanitizeMiniModules(raw.miniModules, safeBase.miniModules)

@@ -8,6 +8,44 @@ const OBS_MATRIX_METRIC_IDS = ['weightedHit', 'keepRate', 'avgCost', 'totalCost'
 const DEFAULT_OBS_GAP_BREAKPOINTS = [60, 300, 600, 3600];
 const OBS_GAP_PRESETS = [2, 5, 10, 20, 60, 300, 600, 900, 1800, 3600, 7200, 21600];
 
+/**
+ * Select non-overlapping X-axis tick labels using estimated monospace glyph width
+ * and actual SVG text-anchor ('start' | 'middle' | 'end').
+ * Prioritizes keeping the last label, then the first label (unless colliding with last),
+ * then intermediate labels left-to-right that do not overlap any kept interval.
+ */
+function selectNonOverlappingAxisLabels(items, minGapPx = 6) {
+  const kept = new Set();
+  if (!Array.isArray(items) || items.length === 0) return kept;
+  const intervals = items.map((it) => {
+    const text = String(it?.text ?? '');
+    const estW = Math.max(14, text.length * 5.8);
+    const x = Number(it?.x) || 0;
+    const anchor = it?.anchor || 'middle';
+    const left = anchor === 'start' ? x : anchor === 'end' ? x - estW : x - estW / 2;
+    const right = anchor === 'start' ? x + estW : anchor === 'end' ? x : x + estW / 2;
+    return { idx: it.idx, left, right };
+  });
+  const placed = [];
+  const fits = (cand) =>
+    placed.every((p) => cand.right + minGapPx <= p.left || cand.left >= p.right + minGapPx);
+  const tryKeep = (cand) => {
+    if (!cand || !fits(cand)) return false;
+    placed.push(cand);
+    kept.add(cand.idx);
+    return true;
+  };
+  const last = intervals[intervals.length - 1];
+  tryKeep(last);
+  if (intervals.length > 1) {
+    tryKeep(intervals[0]);
+  }
+  for (let i = 1; i < intervals.length - 1; i++) {
+    tryKeep(intervals[i]);
+  }
+  return kept;
+}
+
 function createObservatoryUi(ctx) {
   const {
     state,
@@ -28,6 +66,10 @@ function createObservatoryUi(ctx) {
       shortModelName,
     },
   } = ctx;
+
+  function getObsChartWidth() {
+    return state.singleColWidthTier >= 2 ? 740 : state.singleColWidthTier === 1 ? 620 : 480;
+  }
 
   function sanitizeObsGapBreakpoints(raw) {
     if (!Array.isArray(raw)) return [...DEFAULT_OBS_GAP_BREAKPOINTS];
@@ -570,7 +612,7 @@ function createObservatoryUi(ctx) {
     const compareActive = Boolean(isSliced && state.obsScatterComparePrev && sliceCtx.prevSlice);
     const prevSlicePts = compareActive ? sliceCtx.prevSlice.pts : [];
 
-    const W = 480;
+    const W = getObsChartWidth();
     const H = 152;
     const padL = 32;
     const padR = 12;
@@ -1282,7 +1324,7 @@ function createObservatoryUi(ctx) {
     let mainVizHtml = '';
 
     if (mode === 'chart') {
-      const W = 480;
+      const W = getObsChartWidth();
       const H = 216;
       const padL = 34;
       const padR = 22;
@@ -1368,15 +1410,26 @@ function createObservatoryUi(ctx) {
       }
 
       // Points + interactive hit columns + collision-free X ticks
-      const minLabelPx = gran === '5h' || gran === '7d' ? 68 : 46;
-      const labelStep = Math.max(1, Math.ceil((nSlices * minLabelPx) / plotW));
-      const lastCx = pts[nSlices - 1]?.cx ?? 0;
+      const tlLabelCandidates = pts.map((p) => {
+        const isLast = p.idx === nSlices - 1;
+        const isFirst = p.idx === 0;
+        const anchor = isLast && nSlices > 1 ? 'end' : isFirst && nSlices > 1 ? 'start' : 'middle';
+        const x = isLast && nSlices > 1 ? Math.min(W - 4, p.cx + barW / 2) : isFirst && nSlices > 1 ? Math.max(padL, p.cx - barW / 2) : p.cx;
+        return {
+          idx: p.idx,
+          x,
+          anchor,
+          text: fmtObsSliceLabel(p.item.slice, gran, true),
+        };
+      });
+      const tlKeptLabels = selectNonOverlappingAxisLabels(tlLabelCandidates, 6);
       const dotsAndCols = pts
-        .map((p) => {
+        .map((p, arrIdx) => {
           const isSel = p.item.slice.key === selectedKey;
           const lowN = p.turns < 10;
           const fullLbl = fmtObsSliceLabel(p.item.slice, gran, false);
-          const shortLbl = fmtObsSliceLabel(p.item.slice, gran, true);
+          const lblCand = tlLabelCandidates[arrIdx];
+          const shortLbl = lblCand.text;
           const st = p.item.stats;
           const primaryHitLbl = zone === 'active' ? t('obs.colActiveHit') : t('obs.colOverallHit');
           const primaryMissLbl = zone === 'active' ? t('obs.colActiveMiss') : t('obs.kpiFullMiss');
@@ -1394,14 +1447,9 @@ function createObservatoryUi(ctx) {
             p.hitRatio !== null
               ? `<circle cx="${p.cx.toFixed(1)}" cy="${yHit(p.hitRatio).toFixed(1)}" r="${isSel ? '4.5' : lowN ? '3.2' : '3.5'}" fill="${lowN ? 'var(--surface)' : 'var(--ok)'}" stroke="${isSel ? 'var(--accent)' : 'var(--ok)'}" stroke-width="${isSel ? '2' : lowN ? '1.6' : '1'}"/>`
               : '';
-          const isLast = p.idx === nSlices - 1;
-          const isFirst = p.idx === 0;
-          const tooCloseToLast = !isLast && nSlices > 1 && lastCx - p.cx < minLabelPx * 0.78;
-          const showLabel = isLast || (isFirst && !tooCloseToLast) || (!tooCloseToLast && p.idx % labelStep === 0);
-          const xAnchor = isLast && nSlices > 1 ? 'end' : isFirst && nSlices > 1 ? 'start' : 'middle';
-          const xPos = isLast && nSlices > 1 ? Math.min(W - 4, p.cx + barW / 2) : isFirst && nSlices > 1 ? Math.max(padL, p.cx - barW / 2) : p.cx;
+          const showLabel = tlKeptLabels.has(p.idx);
           const xLbl = showLabel
-            ? `<text class="obs-axis-label mono" x="${xPos.toFixed(1)}" y="${H - 5}" text-anchor="${xAnchor}">${esc(shortLbl)}</text>`
+            ? `<text class="obs-axis-label mono" x="${lblCand.x.toFixed(1)}" y="${H - 5}" text-anchor="${lblCand.anchor}">${esc(shortLbl)}</text>`
             : '';
           const hitCol = `<rect class="obs-tl-col" x="${(padL + p.idx * slotW).toFixed(1)}" y="${topY1}" width="${slotW.toFixed(1)}" height="${(botY2 - topY1).toFixed(1)}" fill="transparent" tabindex="0" data-action="select-obs-slice" data-slice-key="${esc(p.item.slice.key)}" data-tip="${esc(tipLines.join('\n'))}"/>`;
           return `${dotSvg}${xLbl}${hitCol}`;
@@ -1706,7 +1754,7 @@ function createObservatoryUi(ctx) {
     const colors = paletteByLen[periods.length] || ['var(--bad)', 'var(--warn)', 'var(--ch-uncached)', 'var(--ok)'];
 
     // SVG Retention Curve Overlay across gapBuckets
-    const W = 480;
+    const W = getObsChartWidth();
     const H = 172;
     const padL = 34;
     const padR = 24;
@@ -1734,7 +1782,15 @@ function createObservatoryUi(ctx) {
       `;
     }
 
-    const cmpLabelStep = nB > 7 ? Math.max(1, Math.ceil((nB * 48) / plotW)) : 1;
+    const cmpLabelCandidates = buckets.map((bk, idx) => {
+      const x = xForB(idx);
+      const isLast = idx === nB - 1;
+      const isFirst = idx === 0;
+      const anchor = isLast && nB > 1 ? 'end' : isFirst && nB > 1 ? 'start' : 'middle';
+      const tx = isLast && nB > 1 ? Math.min(W - 4, x + 6) : isFirst && nB > 1 ? Math.max(padL - 2, x - 4) : x;
+      return { idx, x: tx, anchor, text: bk };
+    });
+    const cmpKeptLabels = selectNonOverlappingAxisLabels(cmpLabelCandidates, 6);
     const gridSvg = `
       ${[1, 0.5, 0]
         .map((r) => {
@@ -1746,14 +1802,10 @@ function createObservatoryUi(ctx) {
       ${buckets
         .map((bk, idx) => {
           const x = xForB(idx);
-          const isLast = idx === nB - 1;
-          const isFirst = idx === 0;
-          const tooCloseLast = !isLast && nB > 7 && xForB(nB - 1) - x < 42;
-          const showLbl = isLast || isFirst || (!tooCloseLast && idx % cmpLabelStep === 0);
-          const anchor = isLast && nB > 1 ? 'end' : isFirst && nB > 1 ? 'start' : 'middle';
-          const tx = isLast && nB > 1 ? Math.min(W - 4, x + 6) : isFirst && nB > 1 ? Math.max(padL - 2, x - 4) : x;
+          const cand = cmpLabelCandidates[idx];
+          const showLbl = cmpKeptLabels.has(idx);
           return `<line x1="${x.toFixed(1)}" y1="${padT}" x2="${x.toFixed(1)}" y2="${padT + plotH}" stroke="var(--line)" stroke-width="1" stroke-dasharray="2,2"/>
-            ${showLbl ? `<text class="obs-axis-label mono" x="${tx.toFixed(1)}" y="${H - 7}" text-anchor="${anchor}">${esc(bk)}</text>` : ''}`;
+            ${showLbl ? `<text class="obs-axis-label mono" x="${cand.x.toFixed(1)}" y="${H - 7}" text-anchor="${cand.anchor}">${esc(bk)}</text>` : ''}`;
         })
         .join('')}
     `;
@@ -1923,8 +1975,15 @@ function createObservatoryUi(ctx) {
     syncObsScatterStripScroll,
     resolveObsComparePeriods,
     buildObsCompareMarkdown,
+    selectNonOverlappingAxisLabels,
   };
 }
 
-  M.observatory = { OBS_MATRIX_METRIC_IDS, DEFAULT_OBS_GAP_BREAKPOINTS, OBS_GAP_PRESETS, createObservatoryUi };
+  M.observatory = {
+    OBS_MATRIX_METRIC_IDS,
+    DEFAULT_OBS_GAP_BREAKPOINTS,
+    OBS_GAP_PRESETS,
+    selectNonOverlappingAxisLabels,
+    createObservatoryUi,
+  };
 })();

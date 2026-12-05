@@ -2506,7 +2506,7 @@ function createQuotaUi(ctx) {
       `;
     }
 
-    const W = 360;
+    const W = state.singleColWidthTier >= 2 ? 600 : state.singleColWidthTier === 1 ? 500 : 360;
     const H = 100;
     const padL = 28;
     const padR = 8;

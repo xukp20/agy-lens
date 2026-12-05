@@ -3204,3 +3204,437 @@ test('round-6 regressions: hierarchical 5h 100% real-time projection and two-con
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('wide two-column threshold, single-column adaptation, calendar fit, and read-only override survival', async () => {
+  const html = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');
+  const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+  const moduleFiles = [
+    'i18n.js',
+    'format.js',
+    'api_client.js',
+    'observatory.js',
+    'quota_ui.js',
+    'analytics_ui.js',
+    'mini_ui.js',
+    'settings_ui.js',
+  ];
+
+  async function bootHarness({
+    width = 720,
+    clientWidth = null,
+    readOnly = false,
+    search = '',
+    lang = 'zh-CN',
+    initialUiState = {},
+    expanded = { 'live-context': true, 'cache-diagnostics': true, 'calendar-trends': true },
+    onPatchUiState = null,
+  } = {}) {
+    const effClientW = clientWidth ?? width;
+    const root = makeElement('html');
+    const body = makeElement('body');
+    const byId = new Map();
+    const elListeners = new Map();
+    for (const id of ids) {
+      const el = makeElement('div', id);
+      el.clientWidth = effClientW;
+      const map = new Map();
+      elListeners.set(id, map);
+      el.addEventListener = (ev, fn) => {
+        if (!map.has(ev)) map.set(ev, []);
+        map.get(ev).push(fn);
+      };
+      byId.set(id, el);
+    }
+
+    const winListeners = new Map();
+    const intervalCallbacks = [];
+    let uiPatchCount = 0;
+    let lastUiPatch = null;
+    let remoteUiRev = 1;
+    let remoteUiState = {
+      viewMode: 'standard',
+      themeMode: 'auto',
+      miniStatsScope: '5h',
+      autoMiniEnabled: true,
+      autoMiniBelowPx: 310,
+      autoExpandEnabled: true,
+      autoExpandAbovePx: 320,
+      autoTwoColEnabled: true,
+      autoTwoColAbovePx: 680,
+      autoRailBelowPx: 210,
+      miniModules: ['accountHeader', 'liveContextRing', 'cacheChart', 'quotaDualBars', 'recent5hHealth'],
+      activeTab: 'overview',
+      analyticsRange: '7d',
+      selectedAccountFilter: 'all',
+      collapsedSections: {},
+      ...initialUiState,
+    };
+
+    const ctx = {
+      console,
+      setTimeout: (fn) => {
+        return setTimeout(fn, 5);
+      },
+      clearTimeout,
+      setInterval: (fn, ms) => {
+        intervalCallbacks.push({ fn, ms });
+        return intervalCallbacks.length;
+      },
+      clearInterval: () => {},
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+      URL,
+      URLSearchParams,
+      Map,
+      Set,
+      WeakMap,
+      Date,
+      Math,
+      JSON,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      RegExp,
+      Error,
+      Promise,
+      Intl,
+      structuredClone,
+      innerWidth: width,
+      innerHeight: 900,
+      devicePixelRatio: 2,
+      sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      location: { search, href: `http://127.0.0.1:19415/${search}`, pathname: '/', reload: () => {} },
+      matchMedia: (q) => ({
+        matches: q.includes('min-width: 680px') ? ctx.innerWidth >= 680 : false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+      MutationObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      ResizeObserver: class {
+        observe() {}
+        disconnect() {}
+      },
+      getComputedStyle: () => ({ color: 'rgb(20, 21, 23)' }),
+      addEventListener: (ev, fn) => {
+        if (!winListeners.has(ev)) winListeners.set(ev, []);
+        winListeners.get(ev).push(fn);
+      },
+      removeEventListener: () => {},
+      fetch: async (url, opts = {}) => {
+        const u = String(url);
+        const method = String(opts.method || 'GET').toUpperCase();
+        let payload = {};
+        if (u.includes('/api/ui-state')) {
+          if (method === 'PATCH') {
+            uiPatchCount += 1;
+            const patch = JSON.parse(opts.body || '{}');
+            lastUiPatch = patch;
+            if (typeof onPatchUiState === 'function') {
+              payload = await onPatchUiState(patch, () => {
+                remoteUiState = { ...remoteUiState, ...patch };
+                remoteUiRev += 1;
+                return { ...remoteUiState };
+              });
+            } else {
+              remoteUiState = { ...remoteUiState, ...patch };
+              remoteUiRev += 1;
+              payload = { ...remoteUiState };
+            }
+          } else {
+            payload = { ...remoteUiState };
+          }
+        } else if (u.includes('/api/config')) {
+          payload = {
+            config: {
+              lang,
+              modules: {
+                'live-context': true,
+                'cache-diagnostics': true,
+                'io-flow': true,
+                'model-cost': true,
+                'calendar-trends': true,
+                'cache-observatory': true,
+                'request-speed': true,
+                'quota-budget': true,
+              },
+              moduleOrder: [
+                'live-context',
+                'cache-diagnostics',
+                'io-flow',
+                'model-cost',
+                'calendar-trends',
+                'cache-observatory',
+                'request-speed',
+                'quota-budget',
+              ],
+              expanded,
+              sources: { desktop: true, cli: true },
+              refreshSec: 30,
+              defaultRange: '7d',
+            },
+            runtime: { readOnly, standalone: true },
+            revs: { config: 1, uiState: remoteUiRev, accounts: 1, data: 1 },
+            bootId: 'boot-layout-1',
+            assetSig: 'sig-layout-1',
+          };
+        } else if (u.includes('/api/accounts')) {
+          payload = {
+            multiAccountActive: false,
+            accounts: [{ id: 'default', name: 'Default', color: '#4c8bf5', archivedAt: null }],
+            activeAccounts: [{ id: 'default', name: 'Default', color: '#4c8bf5', archivedAt: null }],
+            activeBySource: { cli: 'default', desktop: 'default' },
+          };
+        } else if (u.includes('/api/session')) {
+          payload = {
+            found: true,
+            conversationId: 'conv-1',
+            liveContext: { currentContextTokens: 40000, contextLimit: 200000, turns: 2 },
+            cacheDiagnostics: {
+              turns: [
+                { stepIdx: 1, createdAtMs: Date.now() - 60000, cacheRead: 30000, uncachedIn: 5000, hitRatio: 0.85 },
+                { stepIdx: 2, createdAtMs: Date.now() - 10000, cacheRead: 35000, uncachedIn: 4000, hitRatio: 0.9 },
+              ],
+              overallHitRatio: 0.88,
+            },
+            ioFlow: { totalTokens: 74000, cacheRead: 65000, uncachedIn: 9000, thinkingOut: 500, visibleOut: 1200, costUsd: 0.1 },
+          };
+        } else if (u.includes('/api/analytics')) {
+          payload = {
+            calendarTrends: {
+              days: [{ date: '2026-12-04', costUsd: 1.5, totalTokens: 50000, turns: 10 }],
+              streakDays: 1,
+            },
+          };
+        } else if (u.includes('/api/health')) {
+          payload = {
+            ok: true,
+            assetSig: 'sig-layout-1',
+            bootId: 'boot-layout-1',
+            revs: { config: 1, uiState: remoteUiRev, accounts: 1, data: 1 },
+          };
+        }
+        return { ok: true, status: 200, json: async () => payload, text: async () => JSON.stringify(payload) };
+      },
+      document: {
+        documentElement: root,
+        body,
+        visibilityState: 'visible',
+        hidden: false,
+        activeElement: body,
+        getElementById: (id) => byId.get(id) || null,
+        createElement: (tag) => makeElement(tag),
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      },
+      navigator: { language: lang, clipboard: { writeText: async () => {} } },
+    };
+    ctx.window = ctx;
+    ctx.self = ctx;
+    ctx.globalThis = ctx;
+
+    vm.createContext(ctx);
+    for (const name of moduleFiles) {
+      vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'modules', name), 'utf8'), ctx, { filename: name });
+    }
+    vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'app.js'), 'utf8'), ctx, { filename: 'app.js' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const appEl = byId.get('app');
+    const gridEl = byId.get('modules-grid');
+    const fireResize = (w, cW = null) => {
+      ctx.innerWidth = w;
+      appEl.clientWidth = cW ?? w;
+      for (const fn of winListeners.get('resize') || []) fn();
+    };
+    const fireSettingsChange = (action, props) => {
+      const target = {
+        dataset: { action },
+        closest: () => null,
+        ...props,
+      };
+      for (const fn of elListeners.get('settings-body')?.get('change') || []) {
+        fn({ target });
+      }
+    };
+    const fireGridFocusOut = () => {
+      for (const fn of elListeners.get('modules-grid')?.get('focusout') || []) {
+        fn({ target: body });
+      }
+    };
+    const triggerHeartbeatSync = async () => {
+      const hb = intervalCallbacks.find((x) => x.ms === 5000);
+      assert.ok(hb, '5s heartbeat interval must be registered');
+      hb.fn();
+      await new Promise((r) => setTimeout(r, 40));
+    };
+
+    return {
+      ctx,
+      root,
+      body,
+      appEl,
+      gridEl,
+      fireResize,
+      fireSettingsChange,
+      fireGridFocusOut,
+      triggerHeartbeatSync,
+      getUiPatchCount: () => uiPatchCount,
+      getLastUiPatch: () => lastUiPatch,
+      getRemoteUiState: () => ({ ...remoteUiState }),
+      bumpRemoteUiState: (patch) => {
+        remoteUiState = { ...remoteUiState, ...patch };
+        remoteUiRev += 1;
+      },
+    };
+  }
+
+  // A. Writable mode: default 680px two-col, custom 1000px threshold, single-col SVG & calendar fit
+  const h = await bootHarness({ width: 720, lang: 'en' });
+  assert.equal(h.appEl.classList.contains('is-two-col-layout'), true, '720px >= 680px should boot two-col');
+  assert.equal(h.gridEl.classList.contains('is-wide-cols'), true);
+
+  // Shrink to 660px -> single-col wide tier 1 (SVG W=620)
+  h.fireResize(660);
+  assert.equal(h.appEl.classList.contains('is-single-col-layout'), true);
+  assert.equal(h.appEl.classList.contains('is-single-wide'), true);
+  assert.equal(h.gridEl.classList.contains('is-wide-cols'), false);
+  assert.ok(h.gridEl.innerHTML.includes('viewBox="0 0 620 128"'), 'tier 1 single-col should render 620px cache chart');
+
+  // Raise threshold to 1000px, widen to 780px -> stays single-col, English calendar heatmap fits <= 728px
+  h.fireSettingsChange('set-auto-two-col-px', { value: '1000' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(h.getLastUiPatch()?.autoTwoColAbovePx, 1000);
+  h.fireResize(780);
+  assert.equal(h.appEl.classList.contains('is-single-col-layout'), true, '780px < 1000px threshold must stay single-col');
+  const hmMatch780 = h.gridEl.innerHTML.match(/class="hm-svg" width="(\d+)"/);
+  assert.ok(hmMatch780, 'expanded calendar heatmap must render');
+  assert.ok(Number(hmMatch780[1]) <= 728, `780px English heatmap svgW (${hmMatch780[1]}) must fit within 728px inner width`);
+
+  // Widen to 860px -> tier 2 (SVG W=740) and full 52-week heatmap <= 808px
+  h.fireResize(860);
+  assert.ok(h.gridEl.innerHTML.includes('viewBox="0 0 740 128"'), 'tier 2 single-col should render 740px cache chart');
+  const hmMatch860 = h.gridEl.innerHTML.match(/class="hm-svg" width="(\d+)"/);
+  assert.ok(hmMatch860 && Number(hmMatch860[1]) <= 808 && Number(hmMatch860[1]) >= 740, `860px heatmap should render 52 weeks cleanly, got ${hmMatch860?.[1]}`);
+
+  // Widen across 1000px -> two-col + ultra-wide
+  h.fireResize(1050);
+  assert.equal(h.appEl.classList.contains('is-two-col-layout'), true);
+  assert.equal(h.appEl.classList.contains('is-two-col-ultra-wide'), true);
+  assert.equal(h.gridEl.classList.contains('is-wide-cols'), true);
+
+  // Disable two-col -> stays single-col even at 1400px
+  h.fireSettingsChange('set-auto-two-col-enabled', { checked: false });
+  h.fireResize(1400);
+  assert.equal(h.appEl.classList.contains('is-single-col-layout'), true);
+  assert.equal(h.gridEl.classList.contains('is-wide-cols'), false);
+
+  // B. Read-only mode: local toggle & threshold work with 0 PATCH and survive real 5s heartbeat sync
+  const ro = await bootHarness({ width: 900, readOnly: true });
+  assert.equal(ro.appEl.classList.contains('is-two-col-layout'), true);
+  ro.fireSettingsChange('set-auto-two-col-px', { value: '1100' });
+  assert.equal(ro.appEl.classList.contains('is-single-col-layout'), true, 'read-only local threshold must apply immediately');
+  assert.equal(ro.getUiPatchCount(), 0, 'read-only mode must never emit PATCH /api/ui-state');
+  ro.bumpRemoteUiState({ themeMode: 'dark', autoTwoColEnabled: true, autoTwoColAbovePx: 680 });
+  await ro.triggerHeartbeatSync();
+  assert.equal(ro.root.dataset.theme, 'dark', 'heartbeat sync must actually apply remote themeMode');
+  assert.equal(
+    ro.appEl.classList.contains('is-single-col-layout'),
+    true,
+    'remote ui_state heartbeat must not clobber read-only local threshold override'
+  );
+  assert.equal(ro.getUiPatchCount(), 0);
+
+  // C. ?layout=single query override forces single-col at 1200px with 0 PATCH
+  const qs = await bootHarness({ width: 1200, search: '?layout=single' });
+  assert.equal(qs.appEl.classList.contains('is-single-col-layout'), true);
+  assert.equal(qs.gridEl.classList.contains('is-wide-cols'), false);
+  assert.equal(qs.getUiPatchCount(), 0);
+
+  // D. ?only=calendar-trends single active module uses full single-col layout at 900px
+  const onlyOne = await bootHarness({ width: 900, search: '?only=calendar-trends' });
+  assert.equal(onlyOne.appEl.classList.contains('is-single-col-layout'), true);
+  assert.equal(onlyOne.appEl.classList.contains('is-single-wide'), true);
+  assert.equal(onlyOne.gridEl.classList.contains('is-wide-cols'), false);
+
+  // E. Sol audit #1 & R2 #1: resizing across threshold while editing defers relayout,
+  //    does NOT swallow in-grid pointer click or Tab focus inside grid, and flushes once focus leaves grid
+  const ed = await bootHarness({ width: 720 });
+  assert.equal(ed.gridEl.classList.contains('is-wide-cols'), true);
+  const inGridBtn = { tagName: 'BUTTON', closest: () => null };
+  ed.gridEl.contains = (node) => node === inGridBtn;
+  ed.ctx.document.activeElement = { closest: (sel) => (sel === '[data-obs-gap-input="1"]' ? {} : null) };
+  ed.fireResize(660);
+  assert.equal(ed.gridEl.classList.contains('is-wide-cols'), true, 'grid must not rebuild while editing gap input');
+  // Tab to an in-grid button (e.g. "Add") must keep relayout deferred even across subsequent resize
+  ed.ctx.document.activeElement = inGridBtn;
+  ed.fireGridFocusOut();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(ed.gridEl.classList.contains('is-wide-cols'), true, 'moving focus to in-grid button must not wipe button before click');
+  ed.fireResize(659);
+  assert.equal(ed.gridEl.classList.contains('is-wide-cols'), true, 'subsequent 1px resize while focus is on in-grid button must not drop focus');
+  // Leaving the grid completely flushes the deferred single-col relayout
+  ed.ctx.document.activeElement = ed.body;
+  ed.fireGridFocusOut();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(ed.gridEl.classList.contains('is-wide-cols'), false, 'grid must apply deferred single-col relayout after focus leaves grid');
+
+  // F. Sol audit #2 & R2 test gap: serialized UI PATCH preserves newer pending threshold immediately
+  //    when first slow response lands (even while second PATCH is still pending in-flight)
+  let releaseFirstPatch = null;
+  let releaseSecondPatch = null;
+  let patchSeq = 0;
+  const ser = await bootHarness({
+    width: 900,
+    onPatchUiState: async (patch, apply) => {
+      patchSeq += 1;
+      const mySeq = patchSeq;
+      if (mySeq === 1) {
+        await new Promise((resolve) => {
+          releaseFirstPatch = resolve;
+        });
+      } else if (mySeq === 2) {
+        await new Promise((resolve) => {
+          releaseSecondPatch = resolve;
+        });
+      }
+      return apply();
+    },
+  });
+  ser.fireSettingsChange('set-auto-two-col-px', { value: '1000' });
+  await new Promise((r) => setTimeout(r, 20)); // first PATCH now in-flight
+  assert.equal(patchSeq, 1);
+  ser.fireSettingsChange('set-auto-two-col-px', { value: '800' });
+  await new Promise((r) => setTimeout(r, 20)); // second PATCH must stay queued while first is in-flight
+  assert.equal(patchSeq, 1, 'second PATCH must wait for first in-flight PATCH');
+  releaseFirstPatch();
+  await new Promise((r) => setTimeout(r, 20)); // first PATCH landed (1000), second PATCH (800) now in-flight
+  assert.equal(patchSeq, 2);
+  ser.fireResize(899);
+  assert.equal(
+    ser.appEl.classList.contains('is-two-col-layout'),
+    true,
+    'when first PATCH (1000) lands while second PATCH (800) is still pending, layout must stay on newer 800px threshold'
+  );
+  releaseSecondPatch();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(ser.getRemoteUiState().autoTwoColAbovePx, 800);
+  ser.fireResize(898);
+  assert.equal(ser.appEl.classList.contains('is-two-col-layout'), true, 'newer 800px threshold must hold after both PATCHes settle');
+
+  // G. Sol audit #3: classic scrollbar at innerWidth=680, clientWidth=670 accounts for 36px @media(min-width:680px) padding
+  const sb = await bootHarness({ width: 680, clientWidth: 670, lang: 'en', search: '?layout=single' });
+  const hmMatch680 = sb.gridEl.innerHTML.match(/class="hm-svg" width="(\d+)"/);
+  assert.ok(hmMatch680, 'calendar heatmap must render at 680px with scrollbar');
+  assert.ok(
+    Number(hmMatch680[1]) <= 618,
+    `680px scrollbar English heatmap svgW (${hmMatch680[1]}) must fit within 670 - 36 - 16 = 618px`
+  );
+});

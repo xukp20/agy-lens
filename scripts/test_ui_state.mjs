@@ -656,3 +656,163 @@ test('C9 UI: WEB_MODULE_FILES, cache-bust, ZH/EN i18n parity, CSP, api_client & 
     assert.ok(fallbackHtml.includes('data-action="mini-expand"'));
   }
 });
+
+test('wide two-column layout ui_state clamping, observatory axis label collision guard, and CSS invariants', () => {
+  // 1. Default values & legacy ui_state.json compatibility + clamping [640, 1600]
+  assert.equal(DEFAULT_UI_STATE.autoTwoColEnabled, true);
+  assert.equal(DEFAULT_UI_STATE.autoTwoColAbovePx, 680);
+
+  const dataDir = mkdtempSync(join(tmpdir(), 'agy-lens-twocol-'));
+  try {
+    // Legacy file without autoTwoCol* fields falls back to defaults
+    writeFileSync(join(dataDir, 'ui_state.json'), JSON.stringify({ themeMode: 'dark' }), 'utf-8');
+    const legacy = getUiState(dataDir);
+    assert.equal(legacy.autoTwoColEnabled, true);
+    assert.equal(legacy.autoTwoColAbovePx, 680);
+
+    // Clamp below min (520 -> 640) & disable two-col
+    const low = patchUiState(
+      dataDir,
+      { autoTwoColEnabled: false, autoTwoColAbovePx: 520 },
+      { debounceMs: 50 }
+    );
+    assert.equal(low.autoTwoColEnabled, false);
+    assert.equal(low.autoTwoColAbovePx, 640);
+
+    // Clamp above max (2400 -> 1600) & re-enable
+    const high = patchUiState(
+      dataDir,
+      { autoTwoColEnabled: true, autoTwoColAbovePx: 2400 },
+      { debounceMs: 50 }
+    );
+    assert.equal(high.autoTwoColEnabled, true);
+    assert.equal(high.autoTwoColAbovePx, 1600);
+
+    // Pure theme PATCH omitting autoTwoCol* preserves custom threshold
+    const themeOnly = patchUiState(dataDir, { themeMode: 'light' }, { debounceMs: 50 });
+    assert.equal(themeOnly.themeMode, 'light');
+    assert.equal(themeOnly.autoTwoColAbovePx, 1600);
+    assert.equal(themeOnly.autoTwoColEnabled, true);
+
+    // Invalid / blank / array threshold inputs must preserve prior value instead of coercing to 640 or 900
+    for (const badVal of ['', '   ', [], [900], {}, true, false, null, 'abc']) {
+      const res = patchUiState(dataDir, { autoTwoColAbovePx: badVal }, { debounceMs: 50 });
+      assert.equal(
+        res.autoTwoColAbovePx,
+        1600,
+        `invalid autoTwoColAbovePx (${JSON.stringify(badVal)}) must preserve 1600`
+      );
+    }
+
+    flushUiState(dataDir);
+    closeUiState(dataDir);
+    const reloaded = getUiState(dataDir);
+    assert.equal(reloaded.autoTwoColEnabled, true);
+    assert.equal(reloaded.autoTwoColAbovePx, 1600);
+    const rawSize = readFileSync(join(dataDir, 'ui_state.json')).length;
+    assert.ok(rawSize < 1024, `ui_state.json should stay < 1KB, got ${rawSize}`);
+  } finally {
+    closeUiState(dataDir);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+
+  // 2. Observatory X-axis label collision guard at W=740
+  const obsCtx = { window: {} };
+  vm.createContext(obsCtx);
+  vm.runInContext(readFileSync(join(WEB_DIR, 'modules', 'observatory.js'), 'utf-8'), obsCtx);
+  const { selectNonOverlappingAxisLabels } = obsCtx.window.__AGY_LENS_MODULES__.observatory;
+  assert.equal(typeof selectNonOverlappingAxisLabels, 'function');
+
+  // Counterexample A: 13 custom hourly buckets at W=740 (plotW=682, step=56.83px, label ~75px)
+  const longBuckets = [
+    '<10h55m',
+    '10h55m-11h55m',
+    '11h55m-12h55m',
+    '12h55m-13h55m',
+    '13h55m-14h55m',
+    '14h55m-15h55m',
+    '15h55m-16h55m',
+    '16h55m-17h55m',
+    '17h55m-18h55m',
+    '18h55m-19h55m',
+    '19h55m-20h55m',
+    '20h55m-21h55m',
+    '>21h55m',
+  ];
+  const cmpItems = longBuckets.map((bk, idx) => {
+    const x = 34 + (idx / (longBuckets.length - 1)) * 682;
+    const isLast = idx === longBuckets.length - 1;
+    const isFirst = idx === 0;
+    return {
+      idx,
+      x: isLast ? Math.min(736, x + 6) : isFirst ? Math.max(32, x - 4) : x,
+      anchor: isLast ? 'end' : isFirst ? 'start' : 'middle',
+      text: bk,
+    };
+  });
+  const cmpKept = selectNonOverlappingAxisLabels(cmpItems, 6);
+  assert.ok(cmpKept.has(0) && cmpKept.has(longBuckets.length - 1), 'first and last labels must be kept');
+  const cmpMiddleCount = [...cmpKept].filter((i) => i > 0 && i < longBuckets.length - 1).length;
+  assert.ok(cmpMiddleCount >= 4, `expected multiple intermediate compare labels to fit at 740px, got ${cmpMiddleCount}`);
+  const cmpIntervals = cmpItems
+    .filter((it) => cmpKept.has(it.idx))
+    .map((it) => {
+      const w = Math.max(14, it.text.length * 5.8);
+      return it.anchor === 'start'
+        ? [it.x, it.x + w]
+        : it.anchor === 'end'
+          ? [it.x - w, it.x]
+          : [it.x - w / 2, it.x + w / 2];
+    })
+    .sort((a, b) => a[0] - b[0]);
+  for (let i = 1; i < cmpIntervals.length; i++) {
+    assert.ok(
+      cmpIntervals[i][0] >= cmpIntervals[i - 1][1] + 5.9,
+      `compare axis labels overlap: ${JSON.stringify(cmpIntervals[i - 1])} vs ${JSON.stringify(cmpIntervals[i])}`
+    );
+  }
+
+  // Counterexample B: 10 x 5h timeline slices at W=740 (MM-DD HH:mm with end-anchored last label)
+  const tlItems = Array.from({ length: 10 }, (_, idx) => {
+    const cx = 34 + idx * (684 / 10) + 684 / 20;
+    const isLast = idx === 9;
+    const isFirst = idx === 0;
+    return {
+      idx,
+      x: isLast ? Math.min(736, cx + 10) : isFirst ? Math.max(34, cx - 10) : cx,
+      anchor: isLast ? 'end' : isFirst ? 'start' : 'middle',
+      text: `12-0${idx + 1} 05:00`.slice(0, 11),
+    };
+  });
+  const tlKept = selectNonOverlappingAxisLabels(tlItems, 6);
+  assert.ok(tlKept.has(9), 'last timeline label must be kept');
+  assert.equal(tlKept.has(8), false, 'penultimate 5h label colliding with end-anchored last label must be skipped');
+  const tlMiddleCount = [...tlKept].filter((i) => i > 0 && i < 9).length;
+  assert.ok(tlMiddleCount >= 3, `expected intermediate timeline labels to be retained at 740px, got ${tlMiddleCount}`);
+
+  // Single-point & colliding first/last boundary cases
+  const singleKept = selectNonOverlappingAxisLabels([{ idx: 0, x: 100, anchor: 'middle', text: 'only' }], 6);
+  assert.deepEqual([...singleKept], [0]);
+  const collideEnds = selectNonOverlappingAxisLabels(
+    [
+      { idx: 0, x: 40, anchor: 'start', text: '12-01 05:00' },
+      { idx: 1, x: 80, anchor: 'end', text: '12-01 10:00' },
+    ],
+    6
+  );
+  assert.deepEqual([...collideEnds], [1], 'when first and last collide, last label must win');
+
+  // 3. CSS invariants: decoupled from @media (min-width: 680px), .app unbounded, single-col capped at 860px
+  const css = readFileSync(join(WEB_DIR, 'styles.css'), 'utf-8');
+  assert.equal(
+    /@media \(min-width: 680px\)\s*\{[\s\S]*?\.modules-grid\s*\{[^}]*repeat\(2/.test(css),
+    false,
+    '@media (min-width: 680px) must not hardcode .modules-grid to 2 columns'
+  );
+  assert.equal(
+    /\.app(?:\.[a-z-]+)*\s*\{[^}]*max-width:/m.test(css),
+    false,
+    '.app element itself must never set max-width (preserves ResizeObserver clientWidth)'
+  );
+  assert.match(css, /\.app\.is-single-col-layout\s+\.main[\s\S]*?max-width:\s*860px;/);
+});

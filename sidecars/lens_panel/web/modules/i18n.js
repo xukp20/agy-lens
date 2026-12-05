@@ -1346,6 +1346,10 @@ const I18N = {
       alwaysOnTopTip: '可在浏览器地址栏选择「作为独立窗口打开 / 安装应用 (PWA)」，再配合系统置顶（macOS 窗口置顶工具、Windows PowerToys Win+Ctrl+T、Linux KWin/GNOME Keep Above）实现悬浮盯盘。',
       standaloneNote: '当前已在独立 Web 服务模式运行，可直接打开当前地址附加 ?mode=mini。',
       applyBtn: '应用配置'
+    },
+    layout: {
+      autoTwoColLabel: '宽屏自动双栏',
+      autoTwoColDesc: '窗口 ≥ 阈值时分两栏，关闭则始终单栏'
     }
   },
   en: {
@@ -2689,6 +2693,10 @@ const I18N = {
       alwaysOnTopTip: 'Use your browser\'s "Open as window / Install app (PWA)" with an OS pin shortcut (PowerToys Win+Ctrl+T on Windows, KWin/GNOME Keep Above on Linux, or a macOS window pin utility) for floating monitoring.',
       standaloneNote: 'Already running in Standalone Web mode — append ?mode=mini to the current URL.',
       applyBtn: 'Apply'
+    },
+    layout: {
+      autoTwoColLabel: 'Wide two-column layout',
+      autoTwoColDesc: 'Split into 2 columns at ≥ threshold; off = always single column'
     }
   }
 };
