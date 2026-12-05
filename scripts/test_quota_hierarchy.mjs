@@ -2145,6 +2145,82 @@ test('C11: zero-anchor 5h infers rolling 5h window from first post-gap turn, res
       } finally {
         rmSync(maDir, { recursive: true, force: true });
       }
+
+      // 7. dot audit regressions on 6793a90:
+      //    7a. Single-account mode (multiAccountActive=false) counts recent completed_at_ms=NULL turn via created_at_ms
+      const saNullDir = mkdtempSync(join(tmpdir(), 'agy-lens-dot-sa-null-'));
+      try {
+        const { db: saDb } = openTelemetryCacheDb(saNullDir);
+        saveQuotaEstimationSettings(saNullDir, { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: true });
+        updateAccount(saDb, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 5 * DAY_MS);
+        addQuotaAnchor(saDb, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', capturedAt: now - 2 * HOUR_MS, remainingPct: 95, resetAt: now + 2 * DAY_MS }, now - 2 * HOUR_MS);
+        saDb.prepare(
+          `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+           VALUES ('sa-null-comp', 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 500000, 0, 0, 0, 100000, 100000, ?, NULL)`
+        ).run(now - 30 * 60_000);
+        const stSaNull = getQuotaStatus(saDb, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: saNullDir }, now);
+        assert.equal(stSaNull.multiAccountActive, false);
+        const g5Sa = stSaNull.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+        assert.equal(g5Sa.cycleState, 'no_anchor_inferred', 'single-account mode must detect NULL completed_at_ms turn via created_at_ms');
+        assert.ok(g5Sa.cycleSpendUsd > 2.5 && g5Sa.cycleSpendUsd < 3.5);
+        assert.ok(g5Sa.projectedRemainingPct != null && g5Sa.projectedRemainingPct > 84 && g5Sa.projectedRemainingPct < 92, `expected ~88% remaining, got ${g5Sa.projectedRemainingPct}`);
+        saDb.close();
+      } finally {
+        rmSync(saNullDir, { recursive: true, force: true });
+      }
+
+      //    7b. Continuous activity >7 days (every 30m for 8d, no >=5h idle gap, no 5h anchors):
+      //        must mark cycleState='no_anchor_uncertain' with null resetAt and null projectedRemainingPct
+      //        (no drifting countdown, no upward-jumping % on +1m refresh, and never falsely awaiting_activity 100%).
+      const cont8dDir = mkdtempSync(join(tmpdir(), 'agy-lens-dot-8d-'));
+      try {
+        const { db: c8Db } = openTelemetryCacheDb(cont8dDir);
+        saveQuotaEstimationSettings(cont8dDir, { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: true });
+        updateAccount(c8Db, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 10 * DAY_MS);
+        addQuotaAnchor(c8Db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', capturedAt: now - 2 * HOUR_MS, remainingPct: 70, resetAt: now + 2 * DAY_MS }, now - 2 * HOUR_MS);
+        const insTurn = c8Db.prepare(
+          `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+           VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 200000, 0, 0, 0, 40000, 40000, ?, ?)`
+        );
+        const rawTurns8d = [];
+        c8Db.exec('BEGIN');
+        for (let step = 1; step <= 8 * 48; step++) {
+          const ts = now - step * 30 * 60_000;
+          insTurn.run(`c8-${step}`, ts, ts);
+          rawTurns8d.push({
+            canonical_model_id: 'gemini-4-neon',
+            raw_model_id: 'gemini-4-neon',
+            pool: 'gemini',
+            uncached_in: 200_000,
+            cache_read: 0,
+            cache_create: 0,
+            thinking_out: 0,
+            visible_out: 40_000,
+            total_out: 40_000,
+            created_at_ms: ts,
+            completed_at_ms: ts,
+          });
+        }
+        c8Db.exec('COMMIT');
+        rawTurns8d.reverse();
+
+        for (const tCheck of [now, now + 60_000]) {
+          const st8d = getQuotaStatus(c8Db, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: cont8dDir }, tCheck);
+          const s58d = st8d.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+          assert.equal(s58d.cycleState, 'no_anchor_uncertain', 'unbounded >7d continuous usage must be no_anchor_uncertain');
+          assert.equal(s58d.cycleResetAt, null, 'unbounded >7d continuous usage must not fabricate a drifting countdown');
+          assert.equal(s58d.projectedRemainingPct, null, 'unbounded >7d continuous usage must not emit drifting remaining %');
+        }
+        const raw8d = computeSummaryForPair(null, pricing, 'gemini', '5h', [], now, {
+          allowNoAnchor5hInference: true,
+          turnsFn: (_p, s, e) => rawTurns8d.filter((tr) => tr.completed_at_ms > s && tr.completed_at_ms <= e),
+        });
+        assert.equal(raw8d.cycleState, 'no_anchor_uncertain', 'raw turnsFn path must also mark unbounded >7d continuous chain as no_anchor_uncertain');
+        assert.equal(raw8d.cycleResetAt, null);
+        c8Db.close();
+      } finally {
+        rmSync(cont8dDir, { recursive: true, force: true });
+      }
       sDb.close();
     } finally {
       rmSync(solDir, { recursive: true, force: true });

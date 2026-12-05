@@ -1085,13 +1085,28 @@ function getPoolTurnsInInterval(cacheDb, pool, startExclusiveMs, endInclusiveMs,
     }
     return rows;
   }
-  return cacheDb
+  const rows = cacheDb
     .prepare(
       `SELECT ${cols.plain} FROM turns
        WHERE ${poolCondSql} AND completed_at_ms > ? AND completed_at_ms <= ?
        ORDER BY completed_at_ms ASC`
     )
     .all(...poolParams, startExclusiveMs, endInclusiveMs);
+  if (cols.hasCreatedAt && dbHasNullCompletedAtTurns(cacheDb)) {
+    const nullRows = cacheDb
+      .prepare(
+        `SELECT ${cols.plain} FROM turns
+         WHERE ${poolCondSql} AND completed_at_ms IS NULL
+           AND COALESCE(created_at_ms, 0) > ? AND COALESCE(created_at_ms, 0) <= ?
+         ORDER BY COALESCE(created_at_ms, 0) ASC`
+      )
+      .all(...poolParams, startExclusiveMs, endInclusiveMs);
+    if (nullRows.length > 0) {
+      rows.push(...nullRows);
+      rows.sort((a, b) => Number(a.completed_at_ms ?? a.created_at_ms ?? 0) - Number(b.completed_at_ms ?? b.created_at_ms ?? 0));
+    }
+  }
+  return rows;
 }
 
 function sumTurnsSpend(turns, pricingState, modelSpendMap) {
@@ -1154,13 +1169,11 @@ function createScopedQuotaQueryFns(cacheDb, pricingState, accountId, sharedCtx =
   if (!cacheDb) return null;
   const accCtx = sharedCtx?.accCtx || loadAccountQueryContext(cacheDb);
   const accFilter = normalizeAccountIdFilter(accountId);
-  const includeNullCompleted = Boolean(accCtx.hasAcc && accFilter !== 'all');
+  const includeNullCompleted = true;
   const hasNullCompleted =
     sharedCtx?.hasNullCompleted !== undefined
       ? sharedCtx.hasNullCompleted
-      : includeNullCompleted
-        ? tqHasNullCompletedAtTurns(cacheDb)
-        : false;
+      : tqHasNullCompletedAtTurns(cacheDb);
   const hasLegacyArgon =
     sharedCtx?.hasLegacyArgon !== undefined
       ? sharedCtx.hasLegacyArgon
@@ -1573,7 +1586,9 @@ function inferNoAnchor5hCycle(
   const recentStart = Math.max(cleanFloor, nowMs - windowMs);
   if (recentStart >= nowMs) return null;
 
-  const lookbackFloor = Math.max(cleanFloor, nowMs - 7 * DAY_MS);
+  const rollingHorizon = nowMs - 7 * DAY_MS;
+  const hasFixedFloor = cleanFloor > 0 && cleanFloor >= rollingHorizon;
+  const lookbackFloor = Math.max(cleanFloor, rollingHorizon);
 
   if (firstTurnAfterFn) {
     const firstRecent = firstTurnAfterFn(pool, recentStart, nowMs);
@@ -1592,6 +1607,17 @@ function inferNoAnchor5hCycle(
       chainStart = earlier;
     }
 
+    // If the continuous chain hits the rolling 7-day lookback horizon without a fixed floor
+    // (tierChangedAt / officialReset) AND turns continue immediately before the horizon (no >=5h
+    // idle gap), the 5h window phase is genuinely unidentifiable: return `{ unbounded: true }`
+    // so we never fabricate a drifting countdown or phantom upward-jumping remaining %.
+    if (!hasFixedFloor && chainStart - windowMs - 1 < lookbackFloor) {
+      const beforeHorizon = firstTurnAfterFn(pool, chainStart - windowMs - 1, lookbackFloor);
+      if (beforeHorizon != null) {
+        return { unbounded: true };
+      }
+    }
+
     const boundary = Math.max(lookbackFloor, chainStart - 1);
     const rollover = inferRolloverWindow(
       boundary,
@@ -1607,16 +1633,33 @@ function inferNoAnchor5hCycle(
   }
 
   if (turnsFn) {
-    const recentTurns = turnsFn(pool, recentStart, nowMs) || [];
+    const turnTs = (tr) => Number(tr?.completed_at_ms ?? tr?.created_at_ms);
+    const recentTurns = (turnsFn(pool, recentStart, nowMs) || []).filter((tr) => Number.isFinite(turnTs(tr)));
     if (recentTurns.length === 0) return null;
-    const allTurns = turnsFn(pool, lookbackFloor, nowMs) || [];
+    const probeFloor = hasFixedFloor ? lookbackFloor : lookbackFloor - windowMs - 1;
+    const allTurns = (turnsFn(pool, probeFloor, nowMs) || [])
+      .filter((tr) => Number.isFinite(turnTs(tr)))
+      .sort((a, b) => turnTs(a) - turnTs(b));
     if (allTurns.length === 0) return null;
+
+    // Walk backwards from the earliest recent turn to detect whether a genuine >5h idle gap
+    // exists within the 7-day lookback or if continuous activity extends beyond the horizon.
+    let idx = allTurns.findIndex((tr) => turnTs(tr) > recentStart);
+    if (idx < 0) return null;
+    while (idx > 0 && turnTs(allTurns[idx]) - turnTs(allTurns[idx - 1]) <= windowMs) {
+      idx--;
+      if (!hasFixedFloor && turnTs(allTurns[idx]) <= lookbackFloor) {
+        return { unbounded: true };
+      }
+    }
+    const chainTurns = allTurns.slice(idx);
+    const boundary = Math.max(lookbackFloor, turnTs(chainTurns[0]) - 1);
     const rollover = inferRolloverWindow(
-      lookbackFloor,
+      boundary,
       windowMs,
       pool,
       pricingState,
-      () => allTurns,
+      () => chainTurns,
       sumSpend,
       nowMs
     );
@@ -1733,6 +1776,40 @@ export function computeSummaryForPair(
             floorMs: inferredFloor,
           })
         : null;
+
+    if (noAnchor5h?.unbounded) {
+      return {
+        pool,
+        windowType,
+        latestAnchor: null,
+        inheritableResetAt: null,
+        cycleWindowStart: null,
+        cycleWindowStartLo: null,
+        cycleWindowStartHi: null,
+        cycleResetAt: null,
+        cycleResetLo: null,
+        cycleResetHi: null,
+        prevCycleWindowStart: null,
+        prevCycleWindowEnd: null,
+        resetSource: '',
+        resetConflict: false,
+        officialResetAt: trailingOfficial > 0 ? trailingOfficial : null,
+        cycleInferred: true,
+        cycleExpired: false,
+        cycleState: 'no_anchor_uncertain',
+        cycleSpendUsd: 0,
+        preFirstAnchorSpendUsd: 0,
+        spendSinceLastUsd: 0,
+        projectedRemainingPct: null,
+        evenUsePaceRatio: null,
+        cycleCount: 0,
+        cycles: [],
+        currentCycleAnchors: [],
+        olderCycleAnchors: [],
+        previousCycleEstimation: null,
+        estimation: emptyEstimation(),
+      };
+    }
 
     if (noAnchor5h) {
       const totalMixUsd = [...noAnchor5h.mixMap.values()].reduce((a, b) => a + b, 0);
