@@ -245,10 +245,14 @@ async function runStatus(argv) {
           cycleExpired: s.cycleExpired,
           cycleSpendUsd: s.cycleSpendUsd,
           cycleResetAt: s.cycleResetAt ?? null,
-          remainingPct: s.cycleExpired ? null : (s.projectedRemainingPct ?? s.latestAnchor?.remainingPct ?? null),
+          remainingPct: s.cycleExpired
+            ? null
+            : (s.projectedRemainingPct ?? (s.hierarchical?.bootstrapRejected ? null : (s.latestAnchor?.remainingPct ?? null))),
           projectedRemainingPct: s.projectedRemainingPct ?? null,
           estimatedPoolUsd: s.cycleExpired
-            ? (s.estimation?.derivedFrom7d ? s.estimation?.estimatedPoolUsd : s.previousCycleEstimation?.estimatedPoolUsd) ?? null
+            ? (s.estimation?.derivedFrom7d || s.hierarchical?.poolUsd != null
+                ? s.estimation?.estimatedPoolUsd
+                : s.previousCycleEstimation?.estimatedPoolUsd) ?? null
             : s.estimation?.estimatedPoolUsd ?? null,
           ratioTo7d: win === '5h' ? (s.coupling?.ratio ?? null) : undefined,
           limitingWindow: s.coupling?.limitingWindow ?? null,
@@ -303,8 +307,9 @@ async function runStatus(argv) {
             : q5.cycleExpired
               ? `new cycle (${fmtUsd(q5.cycleSpendUsd)} spent)`
               : '—';
+      const estPart = q5.estimatedPoolUsd != null ? ` · est ~${fmtUsd(q5.estimatedPoolUsd)}` : '';
       const resetPart = q5.cycleResetAt ? ` reset ${fmtClock(q5.cycleResetAt)}` : '';
-      return ` | 5h: ${pctPart}${resetPart}`;
+      return ` | 5h: ${pctPart}${estPart}${resetPart}`;
     };
     const printPoolLines = (q7List, q5List, indent) => {
       const q5Map = new Map((q5List || []).map((x) => [x.pool, x]));
@@ -313,13 +318,16 @@ async function runStatus(argv) {
         const q5 = q5Map.get(q.pool);
         if (q.cycleState === 'no_data' && (!q5 || q5.cycleState === 'no_data')) continue;
         poolsSeen.add(q.pool);
+        const eff7dPct = q.remainingPct ?? q.projectedRemainingPct;
         const pctStr = q.cycleState === 'no_data'
           ? 'no 7d snapshot'
-          : q.remainingPct != null
-            ? `${q.remainingPct.toFixed(1)}% left`
-            : q.cycleExpired
-              ? 'new cycle (no snapshot)'
-              : '—';
+          : eff7dPct != null
+            ? `${eff7dPct.toFixed(1)}% left`
+            : q.cycleExpired && q.cycleState === 'awaiting_activity'
+              ? 'ready (100%)'
+              : q.cycleExpired
+                ? 'new cycle (no snapshot)'
+                : '—';
         const estStr = q.estimatedPoolUsd != null ? ` · est ~${fmtUsd(q.estimatedPoolUsd)}` : '';
         const tail5h = fmtPool5hTail(q5);
         process.stdout.write(`${indent}7d ${q.pool.padEnd(6)}: ${pctStr} · cycle spent ${fmtUsd(q.cycleSpendUsd)}${estStr}${tail5h}\n`);

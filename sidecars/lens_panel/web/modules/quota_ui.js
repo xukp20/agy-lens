@@ -454,6 +454,28 @@ function createQuotaUi(ctx) {
     const step = num(latest.precisionStep ?? latest.precision_step, 1);
     const hasProj =
       s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct));
+    if (Boolean(s.hierarchical?.bootstrapRejected) && !hasProj) {
+      return {
+        isIdle5h: false,
+        isExpired: false,
+        isBootstrapRejected: true,
+        noPct: true,
+        effRem: null,
+        anchorRem,
+        step,
+        isEstimated: false,
+        usedPrevRef: false,
+        driftPp: 0,
+        solidWidth: 0,
+        driftStart: 0,
+        driftWidth: 0,
+        healthCls: 'muted',
+        cycleSpend,
+        estCapUsd: ownCap,
+        paceTickPct: null,
+        pctDisplay: '',
+      };
+    }
     const effRem = hasProj ? clamp(Number(s.projectedRemainingPct), 0, 100) : anchorRem;
     const driftPp = hasProj ? Math.max(0, anchorRem - effRem) : 0;
     const hasDrift = hasProj && driftPp >= 0.05;
@@ -604,7 +626,11 @@ function createQuotaUi(ctx) {
     const m = resolveTrackMetrics(s, mode);
     const tip = buildTrackHoverTip(s, m, mode);
     const modeLbl = mode === 'used' ? t('quota.used') : t('quota.remaining');
-    const noPctText = m.isColdStartNoAnchor ? t('quotaEst.coldStartNoAnchor') : t('quota.trackNewCycleNoRef');
+    const noPctText = m.isColdStartNoAnchor
+      ? t('quotaEst.coldStartNoAnchor')
+      : m.isBootstrapRejected
+        ? t('quota.statusCal')
+        : t('quota.trackNewCycleNoRef');
     const ariaLabel = m.noPct
       ? `${s.windowType} ${noPctText}`
       : `${s.windowType} ${modeLbl} ${m.isEstimated ? '~' : ''}${m.pctDisplay}`;
@@ -714,7 +740,7 @@ function createQuotaUi(ctx) {
       } else if (m.noPct) {
         rows.push({
           k: t('quota.popRowCurrent'),
-          v: t('quota.trackNewCycleNoRef'),
+          v: m.isBootstrapRejected ? t('quota.statusCal') : t('quota.trackNewCycleNoRef'),
         });
       } else if (m.isResetIdle) {
         rows.push({
@@ -993,7 +1019,9 @@ function createQuotaUi(ctx) {
               rem7 = prevCap > 0 && spent > 0 ? clamp(100 - (spent / prevCap) * 100, 0, 100) : null;
             }
           } else {
-            rem7 = s7.projectedRemainingPct ?? s7.latestAnchor?.remainingPct ?? null;
+            rem7 =
+              s7.projectedRemainingPct ??
+              (s7.hierarchical?.bootstrapRejected ? null : (s7.latestAnchor?.remainingPct ?? null));
           }
         }
         let rem5 = null;
@@ -1001,7 +1029,9 @@ function createQuotaUi(ctx) {
           if (s5.cycleExpired) {
             rem5 = s5.cycleState === 'awaiting_activity' ? 100 : (s5.projectedRemainingPct ?? null);
           } else {
-            rem5 = s5.projectedRemainingPct ?? s5.latestAnchor?.remainingPct ?? null;
+            rem5 =
+              s5.projectedRemainingPct ??
+              (s5.hierarchical?.bootstrapRejected ? null : (s5.latestAnchor?.remainingPct ?? null));
           }
         }
         if (pool === 'gemini' && rem7 != null) geminiRemByAcc.set(aid, num(rem7, 0));
@@ -1199,7 +1229,7 @@ function createQuotaUi(ctx) {
                           ? 'warn'
                           : '';
                   const pctHtml = pm.noPct
-                    ? `<span class="quota-acc-pct muted">${esc(pm.isColdStartNoAnchor ? t('quotaEst.coldStartBadge') : t('quota.statusNewCycle'))}</span>`
+                    ? `<span class="quota-acc-pct muted">${esc(pm.isColdStartNoAnchor ? t('quotaEst.coldStartBadge') : pm.isBootstrapRejected ? t('quota.statusCal') : t('quota.statusNewCycle'))}</span>`
                     : `<span class="quota-acc-pct ${pctToneCls} num">${esc(pm.pctDisplay)}</span>`;
 
                   const spendHtml =
@@ -1227,7 +1257,11 @@ function createQuotaUi(ctx) {
                     const m5 = resolveTrackMetrics(s5, mode);
                     const modeLbl = mode === 'used' ? t('quota.used') : t('quota.remaining');
                     const p5Str = m5.noPct
-                      ? t('quota.statusNewCycle')
+                      ? m5.isColdStartNoAnchor
+                        ? t('quotaEst.coldStartBadge')
+                        : m5.isBootstrapRejected
+                          ? t('quota.statusCal')
+                          : t('quota.statusNewCycle')
                       : `${modeLbl} ${m5.pctDisplay}`;
                     const c5Str =
                       m5.estCapUsd != null

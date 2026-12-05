@@ -569,6 +569,9 @@
           expired: false,
         };
       }
+      if (s.hierarchical?.bootstrapRejected) {
+        return { rem: null, idle: false, hasData: false, resetAt: s.cycleResetAt || null, expired: false };
+      }
       if (s.latestAnchor && s.latestAnchor.remainingPct != null) {
         return {
           rem: clamp(Number(s.latestAnchor.remainingPct), 0, 100),
@@ -599,7 +602,12 @@
         const s5 = summaries.find((s) => s.pool === p.key && s.windowType === '5h') || null;
         const m7 = resolveMiniSummaryRem(s7);
         const m5 = resolveMiniSummaryRem(s5);
-        const limitingWin = s7?.limitingWindow || s5?.limitingWindow || null;
+        const limitingWin =
+          s7?.coupling?.limitingWindow ||
+          s5?.coupling?.limitingWindow ||
+          s7?.limitingWindow ||
+          s5?.limitingWindow ||
+          null;
         const remVals = [m7.rem, m5.rem].filter((v) => v != null);
         const minRem = remVals.length ? Math.min(...remVals) : null;
         return { ...p, s7, s5, m7, m5, limitingWin, minRem };

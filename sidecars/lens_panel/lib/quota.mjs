@@ -22,6 +22,7 @@ import {
 } from './accounts.mjs';
 import {
   DEFAULT_QUOTA_ESTIMATION_SETTINGS,
+  HIERARCHY_CONSTANTS,
   computeHierarchicalPoolEstimate,
   loadQuotaEstimationSettings,
   sanitizeQuotaEstimationSettings,
@@ -35,6 +36,8 @@ import {
   queryRawTurnsInRange,
   withReadSnapshot,
 } from './turn_query.mjs';
+
+const tailEffectiveUsdBySummary = new WeakMap();
 
 export const VALID_POOLS = ['gemini', '3p'];
 export const VALID_WINDOWS = ['5h', '7d'];
@@ -1227,6 +1230,49 @@ function sliceSortedTurnsRange(turns, tsArr, startExclusiveMs, endInclusiveMs) {
   return turns.slice(startIdx, lo);
 }
 
+function resolveInferredBoundsForDescriptor(
+  cycleDesc,
+  prevDesc,
+  windowMs,
+  pool,
+  pricingState,
+  turnsFn,
+  sumSpend,
+  firstTurnAfterFn
+) {
+  if (cycleDesc.startHi != null) {
+    return { startHi: cycleDesc.startHi, resetHi: cycleDesc.resetHi };
+  }
+  const prevBoundaryCandidates = [
+    prevDesc?.resetHi ?? null,
+    prevDesc?.officialResetEndedAt ?? null,
+    cycleDesc.officialResetStartAt ?? null,
+  ].filter((v) => v != null && Number.isFinite(v));
+  const prevBoundaryMs = prevBoundaryCandidates.length > 0 ? Math.max(...prevBoundaryCandidates) : null;
+  const firstRow = cycleDesc.anchors[0];
+  if (prevBoundaryMs == null || firstRow.captured_at <= prevBoundaryMs) {
+    return { startHi: null, resetHi: cycleDesc.resetHi };
+  }
+  const inferred = inferRolloverWindow(
+    prevBoundaryMs,
+    windowMs,
+    pool,
+    pricingState,
+    turnsFn,
+    sumSpend,
+    firstRow.captured_at,
+    { firstTurnAfterFn }
+  );
+  const hasActivityOrDrop = inferred.inferredStart != null || firstRow.remaining_pct < 99.995;
+  if (!hasActivityOrDrop) return { startHi: null, resetHi: cycleDesc.resetHi };
+  const inferredStart = inferred.inferredStart ?? prevBoundaryMs;
+  const inferredEnd = inferred.inferredEnd ?? (windowMs > 0 ? inferredStart + windowMs : null);
+  return {
+    startHi: inferredStart,
+    resetHi: inferred.inferredEndLatest ?? inferredEnd,
+  };
+}
+
 function computeCycleBriefAndSpend(
   cycleDesc,
   pool,
@@ -1235,7 +1281,7 @@ function computeCycleBriefAndSpend(
   sumSpend,
   nowMs,
   nextCycleBoundaryMs = null,
-  { preferSumSpend = false } = {}
+  { preferSumSpend = false, prevDesc = null, windowMs = 0, firstTurnAfterFn = null } = {}
 ) {
   const anchors = cycleDesc.anchors;
   const firstRow = anchors[0];
@@ -1317,6 +1363,61 @@ function computeCycleBriefAndSpend(
     originBootstrap = true;
   }
 
+  const qEff = precisionStepPct / 100;
+  const minDiffThreshold = qEff <= 0.00015 ? 0.002 : qEff <= 0.0015 ? 0.005 : 0.02;
+  let bootPreSpend = preSpend;
+  let bootTotalSpend = totalSpend;
+  let effBootDeltaU = bootDeltaU;
+  if (
+    cycleDesc.startHi == null &&
+    !(realDeltaU >= minDiffThreshold && segSpend > 0) &&
+    Number(lastRow.remaining_pct) > 0 &&
+    Number(lastRow.remaining_pct) < 100
+  ) {
+    const infBounds = resolveInferredBoundsForDescriptor(
+      cycleDesc,
+      prevDesc,
+      windowMs,
+      pool,
+      pricingState,
+      turnsFn,
+      sumSpend,
+      firstTurnAfterFn
+    );
+    if (infBounds.startHi != null) {
+      effBootDeltaU = (100 - lastRow.remaining_pct) / 100;
+      const infPreStart = Math.min(infBounds.startHi - 1, firstRow.captured_at);
+      bootPreSpend =
+        firstRow.captured_at > infPreStart
+          ? !preferSumSpend && turnsFn
+            ? sumTurnsSpend(turnsFn(pool, infPreStart, firstRow.captured_at) || [], pricingState)
+            : sumSpend(pool, infPreStart, firstRow.captured_at)
+          : 0;
+      let infUpperEnd = nowMs;
+      if (infBounds.resetHi != null) infUpperEnd = Math.min(infUpperEnd, infBounds.resetHi);
+      if (nextCycleBoundaryMs != null) infUpperEnd = Math.min(infUpperEnd, nextCycleBoundaryMs);
+      const infTailEnd = Math.max(lastRow.captured_at, infUpperEnd);
+      const infTailSpend =
+        infTailEnd > lastRow.captured_at
+          ? !preferSumSpend && turnsFn
+            ? sumTurnsSpend(turnsFn(pool, lastRow.captured_at, infTailEnd) || [], pricingState)
+            : sumSpend(pool, lastRow.captured_at, infTailEnd)
+          : 0;
+      bootTotalSpend = bootPreSpend + segSpend + infTailSpend;
+    }
+  }
+  const activeUsedBootstrap =
+    !(realDeltaU >= minDiffThreshold && segSpend > 0) &&
+    effBootDeltaU > 0 &&
+    bootPreSpend + segSpend > 0;
+  const activeBootPoolUsd = activeUsedBootstrap ? (bootPreSpend + segSpend) / effBootDeltaU : null;
+  const bootstrapFalsified =
+    activeUsedBootstrap &&
+    activeBootPoolUsd != null &&
+    activeBootPoolUsd > 0 &&
+    Number(lastRow.remaining_pct) > 0 &&
+    bootTotalSpend > activeBootPoolUsd * HIERARCHY_CONSTANTS.BOOTSTRAP_FALSIFY_RATIO;
+
   return {
     spendUsd: totalSpend,
     estimationBrief: {
@@ -1325,6 +1426,7 @@ function computeCycleBriefAndSpend(
       totalDeltaPct,
       segmentsUsed: segCount > 0 ? segCount : estimatedPoolUsd != null ? 1 : 0,
       originBootstrap,
+      bootstrapFalsified,
       precisionStepPct,
       cycleWindowStart: cycleDesc.startMs,
       cycleResetAt: cycleDesc.endMs,
@@ -1602,7 +1704,12 @@ export function computeSummaryForPair(
           sumSpend,
           nowMs,
           nextBoundary,
-          { preferSumSpend: preferSqlAgg }
+          {
+            preferSumSpend: preferSqlAgg,
+            prevDesc: idx > 0 ? descriptors[idx - 1] : null,
+            windowMs,
+            firstTurnAfterFn,
+          }
         );
         return {
           key: makeCycleKey(pool, windowType, d.startMs, d.endMs, d.anchors),
@@ -1636,6 +1743,8 @@ export function computeSummaryForPair(
             status: prevBrief.status,
             totalDeltaPct: prevBrief.totalDeltaPct,
             segmentsUsed: prevBrief.segmentsUsed,
+            originBootstrap: Boolean(prevBrief.originBootstrap),
+            bootstrapFalsified: Boolean(prevBrief.bootstrapFalsified),
             cycleWindowStart: prevBrief.cycleWindowStart,
             cycleResetAt: prevBrief.cycleResetAt,
             spendUsd: historyCycles[0].spendUsd,
@@ -1951,6 +2060,7 @@ export function computeSummaryForPair(
   let ciHighUsd = null;
   let impliedRemainingUsd = null;
   let projectedRemainingPct = null;
+  let tailEffectiveUsd = null;
   let status = 'calibrating';
   let originBootstrap = false;
   let totalDeltaPct = Math.max(0, Number((sumDeltaU * 100).toFixed(4)));
@@ -2011,6 +2121,7 @@ export function computeSummaryForPair(
       Math.min(100, latestRow.remaining_pct - (tailWeighted / activeAnchor) * 100)
     );
     projectedRemainingPct = Math.round(projectedRemainingPct * 100) / 100;
+    tailEffectiveUsd = Math.max(0, tailWeighted * (activeEquiv / activeAnchor));
     impliedRemainingUsd = activeEquiv * (projectedRemainingPct / 100);
   } else if (cycleOriginRefPoolUsd != null) {
     // Origin bootstrap fallback (single anchor OR multi-anchor before real Δu reaches minThreshold).
@@ -2028,6 +2139,7 @@ export function computeSummaryForPair(
       Math.min(100, latestRow.remaining_pct - (spendSinceLastUsd / estimatedPoolUsd) * 100)
     );
     projectedRemainingPct = Math.round(projectedRemainingPct * 100) / 100;
+    tailEffectiveUsd = Math.max(0, spendSinceLastUsd);
     impliedRemainingUsd = estimatedPoolUsd * (projectedRemainingPct / 100);
   } else if (
     sumDeltaU > 0 &&
@@ -2045,6 +2157,10 @@ export function computeSummaryForPair(
       Math.min(100, latestRow.remaining_pct - (tailWeighted / activeMeta.anchorPoolUsd) * 100)
     );
     projectedRemainingPct = Math.round(projectedRemainingPct * 100) / 100;
+    tailEffectiveUsd = Math.max(
+      0,
+      tailWeighted * (activeMeta.equivalentMixPoolUsd / activeMeta.anchorPoolUsd)
+    );
     impliedRemainingUsd = estimatedPoolUsd * (projectedRemainingPct / 100);
   }
 
@@ -2137,7 +2253,12 @@ export function computeSummaryForPair(
         sumSpend,
         nowMs,
         nextBoundary,
-        { preferSumSpend: preferSqlAgg }
+        {
+          preferSumSpend: preferSqlAgg,
+          prevDesc: idx > 0 ? descriptors[idx - 1] : null,
+          windowMs,
+          firstTurnAfterFn,
+        }
       );
       return {
         key: makeCycleKey(pool, windowType, d.startMs, d.endMs, d.anchors),
@@ -2171,13 +2292,15 @@ export function computeSummaryForPair(
           status: prevEstBrief.status,
           totalDeltaPct: prevEstBrief.totalDeltaPct,
           segmentsUsed: prevEstBrief.segmentsUsed,
+          originBootstrap: Boolean(prevEstBrief.originBootstrap),
+          bootstrapFalsified: Boolean(prevEstBrief.bootstrapFalsified),
           cycleWindowStart: prevEstBrief.cycleWindowStart,
           cycleResetAt: prevEstBrief.cycleResetAt,
           spendUsd: olderCycleEntries[0].spendUsd,
         }
       : null;
 
-  return {
+  const summaryOut = {
     pool,
     windowType,
     latestAnchor,
@@ -2227,6 +2350,10 @@ export function computeSummaryForPair(
       calibration,
     },
   };
+  if (tailEffectiveUsd != null && Number.isFinite(tailEffectiveUsd)) {
+    tailEffectiveUsdBySummary.set(summaryOut, tailEffectiveUsd);
+  }
+  return summaryOut;
 }
 
 const PAIR_TOL_MS = 2 * MIN_MS;
@@ -2786,34 +2913,43 @@ function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() }
     impliedRemainingUsd: summary.estimation.impliedRemainingUsd,
     originBootstrap: Boolean(summary.estimation.originBootstrap),
   };
+  const legacyOriginBootstrap = Boolean(summary.estimation.originBootstrap);
   summary.estimation.hierarchical = hierWin;
   summary.hierarchical = hierWin;
+  if (summary.previousCycleEstimation?.bootstrapFalsified) {
+    summary.previousCycleEstimation = null;
+  }
 
   if (hierWin.poolUsd != null && hierWin.poolUsd > 0) {
     summary.estimation.estimatedPoolUsd = hierWin.poolUsd;
     summary.estimation.ciLowUsd = hierWin.ciLow;
     summary.estimation.ciHighUsd = hierWin.ciHigh;
+    const hasActiveBootstrapL0 = Boolean(
+      Array.isArray(hierWin.breakdown) &&
+        hierWin.breakdown.some((b) => b.layer === 'L0' && b.detail?.originBootstrap)
+    );
+    summary.estimation.originBootstrap = hasActiveBootstrapL0;
 
-    // Project real-time remaining % when L0 could not compute one (e.g. a single 100% anchor
-    // right after switching accounts, a single anchor without resetAt, <minThreshold calibrating,
-    // or an expired_inferred rollover cycle with new spend).
-    if (summary.projectedRemainingPct == null) {
-      if (!summary.cycleExpired && summary.latestAnchor?.remainingPct != null) {
-        const baseRem = Number(summary.latestAnchor.remainingPct);
-        const tailUsd = Math.max(0, Number(summary.spendSinceLastUsd || 0));
-        if (Number.isFinite(baseRem) && tailUsd > 0) {
-          const proj = Math.max(0, Math.min(100, baseRem - (tailUsd / hierWin.poolUsd) * 100));
-          summary.projectedRemainingPct = Math.round(proj * 100) / 100;
-        }
-      } else if (
-        summary.cycleExpired &&
-        summary.cycleState === 'expired_inferred' &&
-        Number(summary.cycleSpendUsd || 0) > 0
-      ) {
-        const cycleUsd = Math.max(0, Number(summary.cycleSpendUsd || 0));
-        const proj = Math.max(0, Math.min(100, 100 - (cycleUsd / hierWin.poolUsd) * 100));
+    // Consistently project real-time remaining % using the fused hierarchical poolUsd so
+    // headline remaining %, implied remaining $, pace ratio, and ETA always agree with
+    // `estimatedPoolUsd` (fixing L0 originBootstrap / low-confidence capacity mismatch).
+    if (!summary.cycleExpired && summary.latestAnchor?.remainingPct != null) {
+      const baseRem = Number(summary.latestAnchor.remainingPct);
+      const tailUsd = Math.max(0, Number(summary.spendSinceLastUsd || 0));
+      const hasEffTail = tailEffectiveUsdBySummary.has(summary);
+      const effTailUsd = hasEffTail ? Math.max(0, Number(tailEffectiveUsdBySummary.get(summary))) : tailUsd;
+      if (Number.isFinite(baseRem) && tailUsd > 0) {
+        const proj = Math.max(0, Math.min(100, baseRem - (effTailUsd / hierWin.poolUsd) * 100));
         summary.projectedRemainingPct = Math.round(proj * 100) / 100;
       }
+    } else if (
+      summary.cycleExpired &&
+      summary.cycleState === 'expired_inferred' &&
+      Number(summary.cycleSpendUsd || 0) > 0
+    ) {
+      const cycleUsd = Math.max(0, Number(summary.cycleSpendUsd || 0));
+      const proj = Math.max(0, Math.min(100, 100 - (cycleUsd / hierWin.poolUsd) * 100));
+      summary.projectedRemainingPct = Math.round(proj * 100) / 100;
     }
 
     if (summary.projectedRemainingPct != null) {
@@ -2843,10 +2979,26 @@ function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() }
       }
     }
 
-    if (summary.estimation.status === 'no_data' || summary.estimation.status === 'calibrating') {
+    if (
+      summary.estimation.status === 'no_data' ||
+      summary.estimation.status === 'calibrating' ||
+      (legacyOriginBootstrap && !hasActiveBootstrapL0)
+    ) {
       summary.estimation.status =
         hierWin.isColdStartPriorOnly || hierWin.totalWeight < 16 ? 'low_confidence' : 'ok';
     }
+  } else if (hierWin.bootstrapRejected) {
+    // Sole single-anchor bootstrap estimate was falsified by subsequent cycle spend and no
+    // fallback layer (L1/L2/L3/cross-window) was available: clear stale top-level point
+    // estimate & 0% projection while preserving the raw estimate under `legacyEstimate`.
+    summary.estimation.status = 'calibrating';
+    summary.estimation.originBootstrap = false;
+    summary.estimation.estimatedPoolUsd = null;
+    summary.estimation.ciLowUsd = null;
+    summary.estimation.ciHighUsd = null;
+    summary.estimation.impliedRemainingUsd = null;
+    summary.projectedRemainingPct = null;
+    summary.evenUsePaceRatio = null;
   }
 }
 
@@ -3104,8 +3256,18 @@ export function getQuotaStatus(
           : null;
 
     let limitingWindow = null;
-    const rem7dPct = sum7d.projectedRemainingPct ?? sum7d.latestAnchor?.remainingPct ?? null;
-    const rem5hPct = sum5h.projectedRemainingPct ?? sum5h.latestAnchor?.remainingPct ?? null;
+    const resolveEffectiveRemPct = (sum) => {
+      if (!sum) return null;
+      if (sum.cycleExpired) {
+        if (sum.cycleState === 'awaiting_activity') return 100;
+        return sum.projectedRemainingPct ?? null;
+      }
+      if (sum.projectedRemainingPct != null) return sum.projectedRemainingPct;
+      if (sum.hierarchical?.bootstrapRejected) return null;
+      return sum.latestAnchor?.remainingPct ?? null;
+    };
+    const rem7dPct = resolveEffectiveRemPct(sum7d);
+    const rem5hPct = resolveEffectiveRemPct(sum5h);
     if (rem7dPct != null && rem5hPct != null) {
       const rem7dUsd =
         sum7d.estimation?.impliedRemainingUsd != null

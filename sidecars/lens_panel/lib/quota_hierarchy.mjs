@@ -37,6 +37,11 @@ export const HIERARCHY_CONSTANTS = {
   SIGMA_5H_LOAD: 0.25,
   MAX_5H_CYCLES_PER_DAY: 1.5,
   REGIME_SHIFT_MIN_LOG_DELTA: Math.log(1.25),
+  BOOTSTRAP_STRUCT_BASE_SE: 0.40,
+  BOOTSTRAP_MISSING_SPEND_K: 0.08,
+  BOOTSTRAP_MIN_SE: 0.50,
+  BOOTSTRAP_MAX_SE: 2.50,
+  BOOTSTRAP_FALSIFY_RATIO: 1.10,
 };
 
 const NON_POOLABLE_TIERS = new Set(['unknown', 'custom']);
@@ -152,9 +157,45 @@ export function extractL0FromSummary(summary) {
   const theta = Math.log(poolUsd);
 
   if (est.originBootstrap) {
+    const rawRem = summary.latestAnchor?.remainingPct ?? summary.latestAnchor?.remaining_pct;
+    const hasAnchorRem = rawRem !== null && rawRem !== undefined && rawRem !== '' && Number.isFinite(Number(rawRem));
+    const anchorRem = hasAnchorRem ? Number(rawRem) : null;
+    const cycleSpendUsd = Number(summary.cycleSpendUsd ?? est.cycleSpendUsd ?? 0);
+    // Heuristic physical contradiction guard: if recorded cycle spend already clearly exceeds the
+    // single-anchor bootstrap pool estimate while the anchor itself was non-zero, reject this noisy L0.
+    if (
+      anchorRem != null &&
+      anchorRem > 0 &&
+      Number.isFinite(cycleSpendUsd) &&
+      cycleSpendUsd > poolUsd * HIERARCHY_CONSTANTS.BOOTSTRAP_FALSIFY_RATIO
+    ) {
+      return {
+        layer: 'L0',
+        rejected: true,
+        reason: 'spend_exceeded_bootstrap',
+        originBootstrap: true,
+        poolUsd,
+        status: est.status,
+      };
+    }
+
+    const rawDeltaPct = Number(est.totalDeltaPct);
+    const deltaU =
+      Number.isFinite(rawDeltaPct) && rawDeltaPct > 0
+        ? clamp(rawDeltaPct / 100, 0.001, 1.0)
+        : anchorRem != null
+          ? clamp((100 - anchorRem) / 100, 0.001, 1.0)
+          : 0.05;
     const lowUsd = Number(est.ciLowUsd);
     const lowHalf = lowUsd > 0 && lowUsd < poolUsd ? theta - Math.log(lowUsd) : 0.35;
-    const seLog = clamp((lowHalf / 1.96) * 2.0, 0.35, 1.5);
+    const seQuant = (lowHalf / 1.96) * 2.0;
+    // Fixed-magnitude unrecorded/boundary spend translates to log-error scaling as k / Δu.
+    const seMissing = HIERARCHY_CONSTANTS.BOOTSTRAP_MISSING_SPEND_K / Math.max(deltaU, 0.005);
+    const seLog = clamp(
+      Math.hypot(seQuant, HIERARCHY_CONSTANTS.BOOTSTRAP_STRUCT_BASE_SE, seMissing),
+      HIERARCHY_CONSTANTS.BOOTSTRAP_MIN_SE,
+      HIERARCHY_CONSTANTS.BOOTSTRAP_MAX_SE
+    );
     const varLog = seLog * seLog;
     return {
       layer: 'L0',
@@ -163,6 +204,7 @@ export function extractL0FromSummary(summary) {
       weight: 1 / varLog,
       poolUsd,
       originBootstrap: true,
+      deltaU,
       status: est.status,
     };
   }
@@ -273,7 +315,12 @@ function collectValidCyclesForCollapse(
     const isArchived = c.expired === true || c.isCurrent === false;
     if (!isArchived && !includeCurrentOk) continue;
     const brief = c.estimationBrief;
-    if (!brief || brief.status !== 'ok' || brief.originBootstrap) continue;
+    if (!brief || brief.status !== 'ok' || brief.originBootstrap || brief.bootstrapFalsified) continue;
+    if (brief.totalDeltaPct != null && Number.isFinite(Number(brief.totalDeltaPct))) {
+      const briefQ = Number(brief.precisionStepPct || 1) / 100;
+      const minDiffPct = briefQ <= 0.00015 ? 0.2 : briefQ <= 0.0015 ? 0.5 : 2.0;
+      if (Number(brief.totalDeltaPct) < minDiffPct) continue;
+    }
     const estUsd = Number(brief.estimatedPoolUsd);
     if (!Number.isFinite(estUsd) || estUsd <= 0) continue;
     const cycleStart = Number.isFinite(Number(c.startMs)) ? Number(c.startMs) : Number(c.endMs || 0);
@@ -519,9 +566,13 @@ function buildLocalWindowEstimate(
   const layers = [];
 
   const rawL0 = extractL0FromSummary(summary);
+  const bootstrapRejected = Boolean(rawL0?.rejected);
   // Suppress pre-cutoff L0 evidence (e.g. anchors captured before a tier upgrade)
   const latestCapMs = Number(summary?.latestAnchor?.capturedAt ?? summary?.latestAnchor?.captured_at ?? 0);
-  const l0 = rawL0 && !(cutoffMs > 0 && latestCapMs > 0 && latestCapMs < cutoffMs) ? rawL0 : null;
+  const l0 =
+    rawL0 && !rawL0.rejected && !(cutoffMs > 0 && latestCapMs > 0 && latestCapMs < cutoffMs)
+      ? rawL0
+      : null;
   if (l0) {
     layers.push({
       layer: 'L0',
@@ -586,21 +637,41 @@ function buildLocalWindowEstimate(
     });
   }
 
-  if (layers.length === 0) return null;
+  if (layers.length === 0) {
+    return bootstrapRejected
+      ? {
+          theta: null,
+          W: 0,
+          layers: [],
+          measuredOnly: null,
+          hasMeasuredEvidence: false,
+          hasL2: false,
+          bootstrapRejected: true,
+        }
+      : null;
+  }
 
   let wTotal = 0;
   let wTheta = 0;
+  let wMeas = 0;
+  let wMeasTheta = 0;
   for (const l of layers) {
     wTotal += l.weight;
     wTheta += l.weight * l.theta;
+    if (l.layer === 'L0' || l.layer === 'L1') {
+      wMeas += l.weight;
+      wMeasTheta += l.weight * l.theta;
+    }
   }
 
   return {
     theta: wTheta / wTotal,
     W: wTotal,
     layers,
+    measuredOnly: wMeas > 0 ? { theta: wMeasTheta / wMeas, W: wMeas } : null,
     hasMeasuredEvidence: Boolean(l0 || layers.some((l) => l.layer === 'L1')),
     hasL2: layers.some((l) => l.layer === 'L2'),
+    bootstrapRejected,
   };
 }
 
@@ -627,6 +698,7 @@ function finalizeWindowOutput({
       totalWeight: 0,
       mode: 'hierarchical',
       isColdStartPriorOnly: false,
+      bootstrapRejected: Boolean(local?.bootstrapRejected),
       approximateAttribution: true,
       crossWindowDirection: null,
       ratioInfo: null,
@@ -646,6 +718,26 @@ function finalizeWindowOutput({
   const thetaFinal = wTheta / wTotal;
   const seFinal = Math.sqrt(1 / wTotal);
   const poolUsd = roundNum(Math.exp(thetaFinal), 2);
+  if (!(poolUsd > 0)) {
+    return {
+      poolUsd: null,
+      ciLow: null,
+      ciHigh: null,
+      logMean: null,
+      logSd: null,
+      totalWeight: 0,
+      mode: 'hierarchical',
+      isColdStartPriorOnly: false,
+      bootstrapRejected: Boolean(local?.bootstrapRejected),
+      approximateAttribution: true,
+      crossWindowDirection: null,
+      ratioInfo: null,
+      cutoffMs,
+      tier,
+      pricingMismatch,
+      breakdown: [],
+    };
+  }
   const ciLow = roundNum(Math.exp(thetaFinal - 1.96 * seFinal), 2);
   const ciHigh = roundNum(Math.exp(thetaFinal + 1.96 * seFinal), 2);
 
@@ -803,13 +895,17 @@ export function computeHierarchicalPoolEstimate({
   let dir5h = null;
 
   if (effSettings.useCrossWindow && ratioInfo) {
-    const w7 = local7d?.W || 0;
-    const w5 = local5h?.W || 0;
-    const has5hMeasured = Boolean(local5h?.hasMeasuredEvidence);
-    const has7dMeasured = Boolean(local7d?.hasMeasuredEvidence);
+    // Use own-account measured evidence only (L0 + L1, excluding L2/L3 priors) for cross-window
+    // linking so tier priors and peer pools are never double-counted across 7d and 5h.
+    const src7 = local7d?.measuredOnly || null;
+    const src5 = local5h?.measuredOnly || null;
+    const w7 = src7?.W || 0;
+    const w5 = src5?.W || 0;
+    const has5hMeasured = Boolean(local5h?.hasMeasuredEvidence && src5 && w5 > 0);
+    const has7dMeasured = Boolean(local7d?.hasMeasuredEvidence && src7 && w7 > 0);
 
-    if (w7 < w5 && has5hMeasured && local5h) {
-      const thetaFrom5h = local5h.theta - ratioInfo.phiHat;
+    if (w7 < w5 && has5hMeasured) {
+      const thetaFrom5h = src5.theta - ratioInfo.phiHat;
       const varFrom5h =
         1 / w5 + ratioInfo.varPhi + HIERARCHY_CONSTANTS.SIGMA_5H_LOAD * HIERARCHY_CONSTANTS.SIGMA_5H_LOAD;
       inject7d = {
@@ -819,14 +915,14 @@ export function computeHierarchicalPoolEstimate({
         poolUsd: Math.exp(thetaFrom5h),
         detail: {
           direction: '5h->7d',
-          sourcePoolUsd: roundNum(Math.exp(local5h.theta), 2),
+          sourcePoolUsd: roundNum(Math.exp(src5.theta), 2),
           ratio7dTo5h: roundNum(ratioInfo.ratio7dTo5h, 4),
           sigma5hLoad: HIERARCHY_CONSTANTS.SIGMA_5H_LOAD,
         },
       };
       dir7d = '5h->7d';
-    } else if (w5 < w7 && has7dMeasured && local7d) {
-      const thetaFrom7d = local7d.theta + ratioInfo.phiHat;
+    } else if (w5 < w7 && has7dMeasured) {
+      const thetaFrom7d = src7.theta + ratioInfo.phiHat;
       const varFrom7d =
         1 / w7 + ratioInfo.varPhi + HIERARCHY_CONSTANTS.SIGMA_5H_LOAD * HIERARCHY_CONSTANTS.SIGMA_5H_LOAD;
       inject5h = {
@@ -836,7 +932,7 @@ export function computeHierarchicalPoolEstimate({
         poolUsd: Math.exp(thetaFrom7d),
         detail: {
           direction: '7d->5h',
-          sourcePoolUsd: roundNum(Math.exp(local7d.theta), 2),
+          sourcePoolUsd: roundNum(Math.exp(src7.theta), 2),
           ratio7dTo5h: roundNum(ratioInfo.ratio7dTo5h, 4),
           sigma5hLoad: HIERARCHY_CONSTANTS.SIGMA_5H_LOAD,
         },

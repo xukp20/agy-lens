@@ -525,10 +525,22 @@ function createSettingsUi(ctx) {
           tipDetail: s.cycleResetAt ? t('quota.resetAt', { time: fmtMiniResetTs(s.cycleResetAt) }) : t('quota.statusReset'),
         };
       }
-      const rawRem =
-        s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct))
-          ? Number(s.projectedRemainingPct)
-          : num(s.latestAnchor?.remainingPct, 0);
+      const hasProj =
+        s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct));
+      if (Boolean(s.hierarchical?.bootstrapRejected) && !hasProj) {
+        const resetLbl = s.cycleResetAt ? fmtMiniResetTs(s.cycleResetAt) : '';
+        return {
+          rem: null,
+          shown: null,
+          health: 'muted',
+          isReset: false,
+          pctText: '—',
+          tipPctText: t('quota.statusCal'),
+          resetLbl,
+          tipDetail: resetLbl ? t('quota.resetAt', { time: resetLbl }) : '',
+        };
+      }
+      const rawRem = hasProj ? Number(s.projectedRemainingPct) : num(s.latestAnchor?.remainingPct, 0);
       const rem = Math.max(0, Math.min(100, rawRem));
       const shown = mode === 'used' ? 100 - rem : rem;
       const health = rem <= 15 ? 'bad' : rem <= 35 ? 'warn' : 'ok';
@@ -558,7 +570,8 @@ function createSettingsUi(ctx) {
       for (const s of [s7g, s7p].filter(Boolean)) {
         const it = resolveMini7dInfo(s);
         const modeLbl = state.config.quotaDisplayMode === 'used' ? t('quota.used') : t('quota.remaining');
-        tipLines.push(`${poolLabel(s.pool)} 7d · ${modeLbl} ${it.tipPctText}${it.tipDetail ? ` · ${it.tipDetail}` : ''}`);
+        const pctDesc = it.rem == null ? it.tipPctText : `${modeLbl} ${it.tipPctText}`;
+        tipLines.push(`${poolLabel(s.pool)} 7d · ${pctDesc}${it.tipDetail ? ` · ${it.tipDetail}` : ''}`);
       }
       return `
         <span class="acc-mini-quota num" data-tip="${esc(tipLines.join('\n'))}" data-tip-anchor="1">

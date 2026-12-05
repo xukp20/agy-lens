@@ -3,6 +3,7 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import http from 'node:http';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -845,6 +846,772 @@ test('C7 polish: two-pass multi-account L2 pooling is symmetric and order-indepe
       bSingle.hierarchical.poolUsd,
       'account B L2 estimate in accountId=all must match isolated accountId=B (no pass-1 mutation contamination!)'
     );
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.15.3: hierarchical projectedRemainingPct sync, 1/Δu bootstrap downweighting, falsification guard, and L3-free cross-window', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-hier-v1153-'));
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    const pricing = loadPricingState(dir);
+    const now = Date.parse('2026-12-05T03:00:00Z');
+    const reset7d = now + 5 * DAY_MS;
+    const reset5h = now + 4 * 3600_000;
+
+    // 1. Repro Acc#2 scenario: Pro account with solid 7d (~$100), noisy single-anchor 5h originBootstrap (~$5.65)
+    //    and subsequent spend of $3.13 (not yet falsified) vs $9.10 (falsified > 1.10x $5.65).
+    updateAccount(db, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 10 * DAY_MS);
+
+    // 7d measured evidence: 2 anchors ($10 spend -> 10% drop => $100 pool)
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 2000000, 0, 0, 0, 400000, 400000, ?, ?)`
+    ).run('conv-7d', now - 24 * 3600_000, now - 24 * 3600_000);
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 100, capturedAt: now - 30 * 3600_000, resetAt: reset7d }, now);
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 90, capturedAt: now - 20 * 3600_000, resetAt: reset7d }, now);
+
+    // 5h single anchor: 10:00 cycle start (reset5h - 5h), tiny ~$0.315 pre-anchor spend (+5m, safely past cycleWindowStartHi) -> 94.46% => legacy ~$5.69
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 70000, 0, 0, 0, 7000, 7000, ?, ?)`
+    ).run('conv-5h-pre', reset5h - 5 * 3600_000 + 5 * 60_000, reset5h - 5 * 3600_000 + 5 * 60_000);
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '5h', remainingPct: 94.46, precisionStep: 0.01, capturedAt: reset5h - 5 * 3600_000 + 12 * 60_000, resetAt: reset5h }, now);
+
+    // Add tail spend of ~$2.50 after 5h anchor (still < 1.10 * legacy -> downweighted by 1/Δu, NOT falsified yet)
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 2, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 400000, 0, 0, 0, 50000, 50000, ?, ?)`
+    ).run('conv-5h-tail1', now - 10 * 60_000, now - 10 * 60_000);
+
+    const stMid = getQuotaStatus(db, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: dir }, now);
+    const s5Mid = stMid.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.ok(s5Mid?.hierarchical?.poolUsd > 20, `1/Δu downweighting should keep 5h near $25, got $${s5Mid?.hierarchical?.poolUsd}`);
+    const l0Bd = s5Mid.hierarchical.breakdown.find((b) => b.layer === 'L0');
+    assert.ok(l0Bd && l0Bd.sharePct < 10, `small Δu=5.54% bootstrap should get <10% weight, got ${l0Bd?.sharePct}%`);
+    // P0 invariant: projectedRemainingPct must match fused hierarchical poolUsd, NOT legacy ~$5.65!
+    const expectedProjMid = Math.round(
+      Math.max(0, Math.min(100, 94.46 - (s5Mid.spendSinceLastUsd / s5Mid.hierarchical.poolUsd) * 100)) * 100
+    ) / 100;
+    assert.equal(s5Mid.projectedRemainingPct, expectedProjMid, 'projectedRemainingPct must use fused hierarchical poolUsd');
+    assert.ok(s5Mid.projectedRemainingPct > 75, `projectedRemainingPct should stay realistic (>75%), got ${s5Mid.projectedRemainingPct}%`);
+
+    // Add additional ~$7 spend -> total cycle spend now exceeds 1.10 * legacy ~$5.65 (Legacy saturates to 0%!)
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 3, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 2500000, 0, 0, 0, 250000, 250000, ?, ?)`
+    ).run('conv-5h-tail2', now - 2 * 60_000, now - 2 * 60_000);
+
+    const stHigh = getQuotaStatus(db, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: dir }, now);
+    const s5High = stHigh.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(
+      s5High.hierarchical.breakdown.some((b) => b.layer === 'L0'),
+      false,
+      'falsified single-anchor bootstrap (cycleSpend > 1.10x legacy pool) must be dropped from hierarchical breakdown'
+    );
+    assert.equal(s5High.estimation.originBootstrap, false, 'top-level originBootstrap badge must clear once other layers take over');
+    assert.ok(s5High.projectedRemainingPct > 40, `must recover positive projection from saturated 0% legacy, got ${s5High.projectedRemainingPct}%`);
+
+    // 1b. accountId='all' vs single-account projectedRemainingPct parity with non-zero tail spend
+    createAccount(db, { name: 'PeerPro', tier: 'pro' }, now - 5 * DAY_MS);
+    const stAll = getQuotaStatus(db, pricing, { accountId: 'all', dataDir: dir }, now);
+    const defaultInAll = stAll.byAccount.find((a) => a.account?.id === DEFAULT_ACCOUNT_ID);
+    const s5InAll = defaultInAll?.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.ok(s5InAll && s5High.spendSinceLastUsd > 0);
+    assert.equal(s5InAll.hierarchical.poolUsd, s5High.hierarchical.poolUsd, 'accountId=all poolUsd must match single-account');
+    assert.equal(s5InAll.projectedRemainingPct, s5High.projectedRemainingPct, 'accountId=all projectedRemainingPct must match single-account');
+
+    // 2. Sole falsified bootstrap with NO L1/L2/L3/cross-window (unknown tier, no 7d) must clear stale top-level 0%
+    const accUnk = createAccount(db, { name: 'UnkSolo', tier: 'unknown' }, now - 2 * DAY_MS).account;
+    addAccountSwitch(db, { accountId: accUnk.id, source: 'cli', effectiveFromMs: reset5h - 5 * 3600_000 }, now);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 70000, 0, 0, 0, 7000, 7000, ?, ?)`
+    ).run('conv-unk-pre', reset5h - 5 * 3600_000 + 5 * 60_000, reset5h - 5 * 3600_000 + 5 * 60_000);
+    addQuotaAnchor(db, { accountId: accUnk.id, pool: 'gemini', windowType: '5h', remainingPct: 94.46, precisionStep: 0.01, capturedAt: reset5h - 5 * 3600_000 + 12 * 60_000, resetAt: reset5h }, now);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 2, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 3000000, 0, 0, 0, 300000, 300000, ?, ?)`
+    ).run('conv-unk-tail', now - 60_000, now - 60_000);
+
+    const stUnk = getQuotaStatus(db, pricing, { accountId: accUnk.id, dataDir: dir }, now);
+    const s5Unk = stUnk.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5Unk.hierarchical.poolUsd, null);
+    assert.equal(s5Unk.hierarchical.bootstrapRejected, true);
+    assert.equal(s5Unk.estimation.estimatedPoolUsd, null, 'sole rejected bootstrap must not leave stale legacy poolUsd at top level');
+    assert.equal(s5Unk.projectedRemainingPct, null, 'sole rejected bootstrap must not leave stale 0% projection');
+    assert.ok(s5Unk.estimation.legacyEstimate?.estimatedPoolUsd > 0, 'legacyEstimate must still retain raw pre-rejection value');
+
+    // 3. Cross-window L3 dedup: changing 7d L3 tier prior USD must NOT alter 7d->5h injected cross_window poolUsd
+    const mk7dSum = {
+      cycleExpired: false,
+      latestAnchor: { remainingPct: 60, capturedAt: now - 1000 },
+      estimation: { status: 'ok', originBootstrap: false, estimatedPoolUsd: 80, ciLowUsd: 65, ciHighUsd: 98 },
+      cycles: [],
+    };
+    const mk5hSum = { cycleExpired: false, latestAnchor: null, estimation: { status: 'no_data' }, cycles: [] };
+    const estPriorA = computeHierarchicalPoolEstimate({
+      pool: 'gemini',
+      summary7d: mk7dSum,
+      summary5h: mk5hSum,
+      account: { id: 'a1', tier: 'pro' },
+      tierPriorsOverride: {
+        '7d': { usd: 100, logSd: 0.35 },
+        '5h': { usd: 25, logSd: 0.48 },
+        ratio7dTo5h: { value: 4.0, logSd: 0.28 },
+      },
+      nowMs: now,
+    });
+    const estPriorB = computeHierarchicalPoolEstimate({
+      pool: 'gemini',
+      summary7d: mk7dSum,
+      summary5h: mk5hSum,
+      account: { id: 'a1', tier: 'pro' },
+      tierPriorsOverride: {
+        '7d': { usd: 400, logSd: 0.35 },
+        '5h': { usd: 25, logSd: 0.48 },
+        ratio7dTo5h: { value: 4.0, logSd: 0.28 },
+      },
+      nowMs: now,
+    });
+    const cwA = estPriorA['5h'].breakdown.find((b) => b.layer === 'cross_window');
+    const cwB = estPriorB['5h'].breakdown.find((b) => b.layer === 'cross_window');
+    assert.ok(cwA && cwB);
+    assert.equal(cwA.poolUsd, cwB.poolUsd, '7d->5h cross_window injection must strip 7d L3 prior (zero double counting)');
+    assert.equal(cwA.detail.sourcePoolUsd, 80, 'cross_window detail.sourcePoolUsd must reflect measured-only 7d pool ($80)');
+
+    // 4. awaiting_activity expired 5h must NOT use stale 0% previous-cycle anchor to falsely declare 5h bottleneck
+    const accWait = createAccount(db, { name: 'WaitPro', tier: 'pro' }, now - 5 * DAY_MS).account;
+    addAccountSwitch(db, { accountId: accWait.id, source: 'cli', effectiveFromMs: now - 3 * DAY_MS }, now);
+    addQuotaAnchor(db, { accountId: accWait.id, pool: 'gemini', windowType: '7d', remainingPct: 10, capturedAt: now - 2 * 3600_000, resetAt: now + 3 * DAY_MS }, now);
+    addQuotaAnchor(db, { accountId: accWait.id, pool: 'gemini', windowType: '5h', remainingPct: 0, capturedAt: now - 8 * 3600_000, resetAt: now - 3 * 3600_000 }, now);
+    const stWait = getQuotaStatus(db, pricing, { accountId: accWait.id, dataDir: dir }, now);
+    const s5Wait = stWait.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5Wait.cycleState, 'awaiting_activity');
+    assert.equal(s5Wait.coupling?.limitingWindow, '7d', 'awaiting_activity 5h (100% fresh pool) must not falsely bind over 10% remaining 7d');
+
+    db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.15.3 regressions: weighted tail spend, L2-free cross-window, tier-cutoff/rollover/coupling/UI/CLI bootstrapRejected', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-v1153-sol-'));
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    const pricing = loadPricingState(dir);
+    const now = Date.now();
+    saveQuotaEstimationSettings(dir, {
+      mode: 'hierarchical',
+      useHistory: true,
+      useCrossWindow: true,
+      useCrossAccount: true,
+      useTierPriors: true,
+    });
+
+    // 1. Weighted tail spend under hierarchical fusion (effTailUsd !== raw spendSinceLastUsd)
+    updateAccount(db, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 5 * DAY_MS);
+    const reset7d = now + 5 * DAY_MS;
+    const t0 = now - 40 * HOUR_MS;
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 100, precisionStep: 0.01, capturedAt: t0, resetAt: reset7d }, now);
+    // Seg 1: pure uncached (~$10) -> drop 12% (100 -> 88)
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 4000000, 0, 0, 0, 0, 0, ?, ?)`
+    ).run('c-seg1', t0 + HOUR_MS, t0 + HOUR_MS);
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 88, precisionStep: 0.01, capturedAt: t0 + 2 * HOUR_MS, resetAt: reset7d }, now);
+    // Seg 2: pure cache_read (~$10 raw) -> drop 2.5% (88 -> 85.5) => cache weight ~0.25x
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 0, 40000000, 0, 0, 0, 0, ?, ?)`
+    ).run('c-seg2', t0 + 3 * HOUR_MS, t0 + 3 * HOUR_MS);
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 85.5, precisionStep: 0.01, capturedAt: t0 + 4 * HOUR_MS, resetAt: reset7d }, now);
+    // Seg 3: pure uncached (~$10) -> drop 8% (85.5 -> 77.5)
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 4000000, 0, 0, 0, 0, 0, ?, ?)`
+    ).run('c-seg3', t0 + 5 * HOUR_MS, t0 + 5 * HOUR_MS);
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 77.5, precisionStep: 0.01, capturedAt: t0 + 6 * HOUR_MS, resetAt: reset7d }, now);
+    // Seg 4: pure cache_read (~$10 raw) -> drop 2.5% (77.5 -> 75.0)
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 0, 40000000, 0, 0, 0, 0, ?, ?)`
+    ).run('c-seg4', t0 + 7 * HOUR_MS, t0 + 7 * HOUR_MS);
+    addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 75.0, precisionStep: 0.01, capturedAt: t0 + 8 * HOUR_MS, resetAt: reset7d }, now);
+    // Tail: pure cache_read (~$10 raw, but calibrated effTailUsd ~$2.50!)
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 0, 40000000, 0, 0, 0, 0, ?, ?)`
+    ).run('c-tail', now - 10 * 60_000, now - 10 * 60_000);
+
+    const stWeighted = getQuotaStatus(db, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: dir, forceSubset: 'C' }, now);
+    const s7Weighted = stWeighted.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    assert.ok(s7Weighted?.hierarchical?.poolUsd > 0 && s7Weighted.spendSinceLastUsd > 5);
+    // Ultra L3 prior ($250) shifts fused poolUsd away from legacy ~$100
+    assert.notEqual(
+      Math.round(s7Weighted.hierarchical.poolUsd),
+      Math.round(s7Weighted.estimation.legacyEstimate.estimatedPoolUsd),
+      'fused hierarchical poolUsd should differ from legacy so projection recomputation is exercised'
+    );
+    assert.equal(s7Weighted.estimation?.calibration?.activeSubset, 'C', 'C calibration must be active');
+    const rawTailProj =
+      Math.round(Math.max(0, Math.min(100, 75.0 - (s7Weighted.spendSinceLastUsd / s7Weighted.hierarchical.poolUsd) * 100)) * 100) / 100;
+    assert.ok(
+      s7Weighted.projectedRemainingPct > rawTailProj + 1.0,
+      `hierarchical projection (${s7Weighted.projectedRemainingPct}%) must use calibrated weighted tail spend, not raw tail (${rawTailProj}%)`
+    );
+
+    // 2. L2-excluded measuredOnly cross-window invariance (using real peerEntries + useCrossAccount=true)
+    const target7d = {
+      cycleExpired: false,
+      latestAnchor: { remainingPct: 60, capturedAt: now - 1000 },
+      estimation: { status: 'ok', originBootstrap: false, estimatedPoolUsd: 80, ciLowUsd: 65, ciHighUsd: 98 },
+      cycles: [],
+    };
+    const emptyWin = { cycleExpired: false, latestAnchor: null, estimation: { status: 'no_data' }, cycles: [] };
+    const l2Settings = {
+      mode: 'hierarchical',
+      useHistory: true,
+      useCrossWindow: true,
+      useCrossAccount: true,
+      useTierPriors: true,
+    };
+    const mkPeerEntry = (id, poolUsd) => ({
+      account: { id, tier: 'pro', archivedAt: null },
+      summary7d: {
+        cycles: [
+          {
+            isCurrent: false,
+            expired: true,
+            startMs: now - 9 * DAY_MS,
+            endMs: now - 2 * DAY_MS,
+            estimationBrief: {
+              status: 'ok',
+              originBootstrap: false,
+              estimatedPoolUsd: poolUsd,
+              totalDeltaPct: 30,
+              precisionStepPct: 0.01,
+            },
+          },
+        ],
+      },
+      summary5h: null,
+      cutoff7dMs: 0,
+      cutoff5hMs: 0,
+    });
+    const estL2Low = computeHierarchicalPoolEstimate({
+      pool: 'gemini',
+      summary7d: target7d,
+      summary5h: emptyWin,
+      account: { id: 'target', tier: 'pro' },
+      peerEntries: [mkPeerEntry('peer-a', 40)],
+      settings: l2Settings,
+      nowMs: now,
+    });
+    const estL2High = computeHierarchicalPoolEstimate({
+      pool: 'gemini',
+      summary7d: target7d,
+      summary5h: emptyWin,
+      account: { id: 'target', tier: 'pro' },
+      peerEntries: [mkPeerEntry('peer-a', 240)],
+      settings: l2Settings,
+      nowMs: now,
+    });
+    assert.ok(estL2Low['7d'].breakdown.some((b) => b.layer === 'L2'), '7d source window must genuinely include L2');
+    assert.ok(estL2High['7d'].breakdown.some((b) => b.layer === 'L2'), '7d source window must genuinely include L2');
+    assert.notEqual(estL2Low['7d'].poolUsd, estL2High['7d'].poolUsd, 'different peer L2 values must shift 7d fused poolUsd');
+    const cwLow = estL2Low['5h'].breakdown.find((b) => b.layer === 'cross_window');
+    const cwHigh = estL2High['5h'].breakdown.find((b) => b.layer === 'cross_window');
+    assert.ok(cwLow && cwHigh);
+    assert.equal(estL2Low['5h'].crossWindowDirection, estL2High['5h'].crossWindowDirection);
+    assert.equal(cwLow.weight, cwHigh.weight, 'peer L2 change must NOT affect cross_window weight');
+    assert.equal(cwLow.poolUsd, cwHigh.poolUsd, 'peer L2 change must NOT affect cross_window injected poolUsd');
+    assert.equal(cwLow.detail.sourcePoolUsd, 80, 'cross_window sourcePoolUsd must stay own measured-only $80');
+    assert.equal(cwHigh.detail.sourcePoolUsd, 80);
+
+    // Peer L2 alone (zero own L0/L1 on both windows) must NOT trigger cross-window injection
+    const estL2Only = computeHierarchicalPoolEstimate({
+      pool: 'gemini',
+      summary7d: emptyWin,
+      summary5h: emptyWin,
+      account: { id: 'target', tier: 'pro' },
+      peerEntries: [mkPeerEntry('peer-a', 120)],
+      settings: l2Settings,
+      nowMs: now,
+    });
+    assert.ok(estL2Only['7d'].breakdown.some((b) => b.layer === 'L2'), '7d must have L2 from peer');
+    assert.equal(estL2Only['5h'].crossWindowDirection, null, 'peer L2 alone must not trigger 7d->5h cross-window injection');
+    assert.equal(estL2Only['5h'].breakdown.some((b) => b.layer === 'cross_window'), false);
+
+    // 3. Falsified sole bootstrap: coupling skips stale anchor, tier switch to custom preserves rejection, rollover skips falsified prevRef
+    const accSolo = createAccount(db, { name: 'SoloFalsified', tier: 'unknown' }, now - 3 * DAY_MS).account;
+    const reset5h = now + 4 * HOUR_MS;
+    const cycle5hStart = reset5h - 5 * HOUR_MS;
+    const anchor5hAt = cycle5hStart + 12 * 60_000;
+    addAccountSwitch(db, { accountId: accSolo.id, source: 'cli', effectiveFromMs: cycle5hStart - HOUR_MS }, now);
+    // Valid 7d anchor at 80% remaining (with known manual ratio 0.25 so coupling WOULD fire if stale 94.46% were used)
+    addQuotaAnchor(db, { accountId: accSolo.id, pool: 'gemini', windowType: '7d', remainingPct: 80, precisionStep: 0.01, capturedAt: anchor5hAt, resetAt: now + 5 * DAY_MS }, now);
+    // Single 5h anchor at 94.46% with tiny ~$0.315 pre-anchor spend -> legacy ~$5.69, then +$13.50 tail spend (falsified!)
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 70000, 0, 0, 0, 7000, 7000, ?, ?)`
+    ).run('solo-5h-pre', cycle5hStart + 5 * 60_000, cycle5hStart + 5 * 60_000);
+    addQuotaAnchor(db, { accountId: accSolo.id, pool: 'gemini', windowType: '5h', remainingPct: 94.46, precisionStep: 0.01, capturedAt: anchor5hAt, resetAt: reset5h }, now);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 2, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 3000000, 0, 0, 0, 300000, 300000, ?, ?)`
+    ).run('solo-5h-tail', now - 5 * 60_000, now - 5 * 60_000);
+
+    const stSolo = getQuotaStatus(
+      db,
+      pricing,
+      { accountId: accSolo.id, dataDir: dir, quota5hRatioByPool: { gemini: 0.25 } },
+      now
+    );
+    const s5Solo = stSolo.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5Solo.hierarchical.bootstrapRejected, true);
+    assert.equal(s5Solo.projectedRemainingPct, null);
+    assert.equal(s5Solo.estimation.estimatedPoolUsd, null);
+    assert.equal(s5Solo.coupling?.limitingWindow, null, 'coupling must skip stale 94.46% anchor when bootstrapRejected is true');
+
+    // 3b. Switch tier to 'custom' AFTER anchor5hAt -> cutoff must NOT swallow bootstrapRejected
+    updateAccount(db, { id: accSolo.id, tier: 'custom' }, anchor5hAt + 60_000);
+    const stCustomCut = getQuotaStatus(db, pricing, { accountId: accSolo.id, dataDir: dir }, now);
+    const s5CustomCut = stCustomCut.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5CustomCut.hierarchical.bootstrapRejected, true, 'tier switch cutoff must preserve bootstrapRejected');
+    assert.equal(s5CustomCut.estimation.estimatedPoolUsd, null, 'tier switch cutoff must not leak stale $5.69 back to top level');
+    assert.equal(s5CustomCut.projectedRemainingPct, null, 'tier switch cutoff must not leak stale 0% back to top level');
+
+    // 3c. Rollover past reset5h + spend $4.50 in new cycle -> hierarchical must NOT reuse falsified $5.69 previousCycleEstimation
+    const afterReset = reset5h + 30 * 60_000;
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 3, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 1000000, 0, 0, 0, 100000, 100000, ?, ?)`
+    ).run('solo-5h-new', reset5h + 10 * 60_000, reset5h + 10 * 60_000);
+    const stRollHier = getQuotaStatus(db, pricing, { accountId: accSolo.id, dataDir: dir }, afterReset);
+    const s5RollHier = stRollHier.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5RollHier.cycleExpired, true);
+    assert.equal(s5RollHier.previousCycleEstimation, null, 'hierarchical rollover must skip falsified previousCycleEstimation');
+    assert.equal(s5RollHier.projectedRemainingPct, null);
+    const stRollLegacy = getQuotaStatus(
+      db,
+      pricing,
+      { accountId: accSolo.id, dataDir: dir, estimationSettings: { mode: 'legacy' } },
+      afterReset
+    );
+    const s5RollLegacy = stRollLegacy.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.ok(s5RollLegacy.previousCycleEstimation?.estimatedPoolUsd > 0, 'legacy mode keeps raw previousCycleEstimation');
+
+    // 3d. Sub-threshold multi-anchor cycle (1% step: 95% -> 94%, <2% minDiffThreshold -> active used bootstrap & falsified)
+    //     must be skipped by BOTH L1 and rollover in hierarchical mode, while preserving legacy output.
+    const accSub = createAccount(db, { name: 'SubThreshFalsified', tier: 'unknown' }, now - 3 * DAY_MS).account;
+    const subReset = now + 4 * HOUR_MS;
+    const subStart = subReset - 5 * HOUR_MS;
+    addAccountSwitch(db, { accountId: accSub.id, source: 'cli', effectiveFromMs: subStart - HOUR_MS }, now);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 70000, 0, 0, 0, 7000, 7000, ?, ?)`
+    ).run('sub-pre', subStart + 5 * 60_000, subStart + 5 * 60_000);
+    addQuotaAnchor(db, { accountId: accSub.id, pool: 'gemini', windowType: '5h', remainingPct: 95, precisionStep: 1, capturedAt: subStart + 10 * 60_000, resetAt: subReset }, now);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 2, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 30000, 0, 0, 0, 3000, 3000, ?, ?)`
+    ).run('sub-mid', subStart + 15 * 60_000, subStart + 15 * 60_000);
+    addQuotaAnchor(db, { accountId: accSub.id, pool: 'gemini', windowType: '5h', remainingPct: 94, precisionStep: 1, capturedAt: subStart + 20 * 60_000, resetAt: subReset }, now);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 3, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 3000000, 0, 0, 0, 300000, 300000, ?, ?)`
+    ).run('sub-tail', now - 5 * 60_000, now - 5 * 60_000);
+    // Active phase: falsified bootstrap cleared
+    const stSubAct = getQuotaStatus(db, pricing, { accountId: accSub.id, dataDir: dir }, now);
+    const s5SubAct = stSubAct.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5SubAct.hierarchical.bootstrapRejected, true);
+    assert.equal(s5SubAct.estimation.estimatedPoolUsd, null);
+    // Rollover phase: spend $4.50 in new cycle -> archived sub-threshold falsified cycle must NOT enter L1 or rollover prevRef
+    const subAfter = subReset + 30 * 60_000;
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 4, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 1000000, 0, 0, 0, 100000, 100000, ?, ?)`
+    ).run('sub-new', subReset + 10 * 60_000, subReset + 10 * 60_000);
+    const stSubRoll = getQuotaStatus(db, pricing, { accountId: accSub.id, dataDir: dir }, subAfter);
+    const s5SubRoll = stSubRoll.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5SubRoll.hierarchical.poolUsd, null, 'falsified sub-threshold archived cycle must NOT enter L1');
+    assert.equal(s5SubRoll.previousCycleEstimation, null, 'hierarchical rollover must skip falsified sub-threshold previousCycleEstimation');
+    assert.equal(s5SubRoll.projectedRemainingPct, null);
+    const stSubRollLegacy = getQuotaStatus(
+      db,
+      pricing,
+      { accountId: accSub.id, dataDir: dir, estimationSettings: { mode: 'legacy' } },
+      subAfter
+    );
+    const s5SubRollLegacy = stSubRollLegacy.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.ok(s5SubRollLegacy.previousCycleEstimation?.estimatedPoolUsd > 0, 'legacy rollover output must stay unchanged');
+
+    // 3e. Cross-window injection rounding to $0.00 must be treated as null poolUsd & preserve bootstrapRejected
+    const tiny7dSum = {
+      cycleExpired: false,
+      latestAnchor: { remainingPct: 60, capturedAt: now - 1000 },
+      estimation: { status: 'ok', originBootstrap: false, estimatedPoolUsd: 0.01, ciLowUsd: 0.008, ciHighUsd: 0.012 },
+      cycles: [],
+    };
+    const rej5hSum = {
+      cycleExpired: false,
+      cycleSpendUsd: 13.8,
+      latestAnchor: { remainingPct: 94.46, capturedAt: now - 1000 },
+      estimation: { status: 'low_confidence', originBootstrap: true, estimatedPoolUsd: 5.69, totalDeltaPct: 5.54 },
+      cycles: [],
+    };
+    const estTinyCw = computeHierarchicalPoolEstimate({
+      pool: 'gemini',
+      summary7d: tiny7dSum,
+      summary5h: rej5hSum,
+      manualRatio: 0.25,
+      account: { id: 'tiny-acc', tier: 'unknown' },
+      settings: { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: false },
+      nowMs: now,
+    });
+    assert.equal(estTinyCw['5h'].poolUsd, null, 'rounded-to-zero cross-window pool must collapse to null');
+    assert.equal(estTinyCw['5h'].bootstrapRejected, true, 'rounded-to-zero fallback must preserve bootstrapRejected');
+
+    // 3f. No-resetAt cycle with 1% step 95% -> 94% (inferred start from previous cycle resetAt, falsified by $13.95 spend)
+    //     must NOT enter L1 or leak previousCycleEstimation after rollover (both with and without a new cycle snapshot).
+    const accNoReset = createAccount(db, { name: 'NoResetFalsified', tier: 'unknown' }, now - 3 * DAY_MS).account;
+    const prevReset = now - 6 * HOUR_MS;
+    const infStart = prevReset + 30 * 60_000;
+    addAccountSwitch(db, { accountId: accNoReset.id, source: 'cli', effectiveFromMs: prevReset - 6 * HOUR_MS }, now);
+    // Cycle 0: explicit resetAt = prevReset
+    addQuotaAnchor(db, { accountId: accNoReset.id, pool: 'gemini', windowType: '5h', remainingPct: 100, precisionStep: 1, capturedAt: prevReset - 4 * HOUR_MS, resetAt: prevReset }, now);
+    // Cycle 1 (no resetAt): first turn at infStart -> inferred start = infStart, preSpend ~$0.315, segSpend ~$0.135 -> boot pool ~$7.50, then +$13.50 tail -> falsified!
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 70000, 0, 0, 0, 7000, 7000, ?, ?)`
+    ).run('nr-pre', infStart, infStart);
+    addQuotaAnchor(db, { accountId: accNoReset.id, pool: 'gemini', windowType: '5h', remainingPct: 95, precisionStep: 1, capturedAt: infStart + 10 * 60_000 }, now);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 2, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 30000, 0, 0, 0, 3000, 3000, ?, ?)`
+    ).run('nr-mid', infStart + 15 * 60_000, infStart + 15 * 60_000);
+    addQuotaAnchor(db, { accountId: accNoReset.id, pool: 'gemini', windowType: '5h', remainingPct: 94, precisionStep: 1, capturedAt: infStart + 20 * 60_000 }, now);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 3, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 3000000, 0, 0, 0, 300000, 300000, ?, ?)`
+    ).run('nr-tail', infStart + 60 * 60_000, infStart + 60 * 60_000);
+    // Active phase check at infStart + 2h
+    const stNrAct = getQuotaStatus(db, pricing, { accountId: accNoReset.id, dataDir: dir }, infStart + 2 * HOUR_MS);
+    const s5NrAct = stNrAct.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5NrAct.hierarchical.bootstrapRejected, true, 'no-resetAt cycle must falsify bootstrap during active phase');
+    assert.equal(s5NrAct.estimation.estimatedPoolUsd, null);
+    // Cycle 2: log a new snapshot at infStart + 6h (forces Cycle 1 to archive) + $4.50 spend
+    const c2At = infStart + 6 * HOUR_MS;
+    addQuotaAnchor(db, { accountId: accNoReset.id, pool: 'gemini', windowType: '5h', remainingPct: 100, precisionStep: 1, capturedAt: c2At, resetAt: c2At + 5 * HOUR_MS }, c2At);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 4, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 1000000, 0, 0, 0, 100000, 100000, ?, ?)`
+    ).run('nr-c2-turn', c2At + 10 * 60_000, c2At + 10 * 60_000);
+    const stNrRoll = getQuotaStatus(db, pricing, { accountId: accNoReset.id, dataDir: dir }, c2At + 20 * 60_000);
+    const s5NrRoll = stNrRoll.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.equal(s5NrRoll.hierarchical.poolUsd, null, 'archived no-resetAt falsified cycle must NOT enter L1');
+    assert.equal(s5NrRoll.previousCycleEstimation, null, 'hierarchical mode must clear falsified no-resetAt previousCycleEstimation');
+    const stNrLegacy = getQuotaStatus(
+      db,
+      pricing,
+      { accountId: accNoReset.id, dataDir: dir, estimationSettings: { mode: 'legacy' } },
+      c2At + 20 * 60_000
+    );
+    const s5NrLegacy = stNrLegacy.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.ok(s5NrLegacy.previousCycleEstimation?.estimatedPoolUsd > 0, 'legacy mode keeps raw previousCycleEstimation for no-resetAt cycle');
+
+    // 3g. Same no-resetAt 1% step 95% -> 94% cycle with smaller $4.50 tail (NOT falsified when triggering first turn is included: $4.95 < $7.50*1.10)
+    //     keeps previousCycleEstimation in hierarchical rollover while STILL staying excluded from L1 due to sub-threshold 1% < 2%.
+    const accNoResetOk = createAccount(db, { name: 'NoResetNotFalsified', tier: 'unknown' }, now - 3 * DAY_MS).account;
+    const okPrevReset = c2At + 6 * HOUR_MS;
+    const okInfStart = okPrevReset + 30 * 60_000;
+    const okC2At = okInfStart + 6 * HOUR_MS;
+    addAccountSwitch(db, { accountId: accNoResetOk.id, source: 'cli', effectiveFromMs: okPrevReset - 4 * HOUR_MS }, okPrevReset);
+    addQuotaAnchor(db, { accountId: accNoResetOk.id, pool: 'gemini', windowType: '5h', remainingPct: 100, precisionStep: 1, capturedAt: okPrevReset - 3 * HOUR_MS, resetAt: okPrevReset }, okPrevReset);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 70000, 0, 0, 0, 7000, 7000, ?, ?)`
+    ).run('nrok-pre', okInfStart, okInfStart);
+    addQuotaAnchor(db, { accountId: accNoResetOk.id, pool: 'gemini', windowType: '5h', remainingPct: 95, precisionStep: 1, capturedAt: okInfStart + 10 * 60_000 }, okInfStart + 10 * 60_000);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 2, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 30000, 0, 0, 0, 3000, 3000, ?, ?)`
+    ).run('nrok-mid', okInfStart + 15 * 60_000, okInfStart + 15 * 60_000);
+    addQuotaAnchor(db, { accountId: accNoResetOk.id, pool: 'gemini', windowType: '5h', remainingPct: 94, precisionStep: 1, capturedAt: okInfStart + 20 * 60_000 }, okInfStart + 20 * 60_000);
+    db.prepare(
+      `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+       VALUES (?, 3, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 1000000, 0, 0, 0, 100000, 100000, ?, ?)`
+    ).run('nrok-tail', okInfStart + 60 * 60_000, okInfStart + 60 * 60_000);
+    addQuotaAnchor(db, { accountId: accNoResetOk.id, pool: 'gemini', windowType: '5h', remainingPct: 100, precisionStep: 1, capturedAt: okC2At, resetAt: okC2At + 5 * HOUR_MS }, okC2At);
+    const stNrOkRoll = getQuotaStatus(db, pricing, { accountId: accNoResetOk.id, dataDir: dir }, okC2At + 20 * 60_000);
+    const s5NrOkRoll = stNrOkRoll.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+    assert.ok(s5NrOkRoll.previousCycleEstimation?.estimatedPoolUsd > 0, 'non-falsified no-resetAt cycle (including -1ms triggering turn) must keep previousCycleEstimation');
+    assert.equal(s5NrOkRoll.hierarchical.poolUsd, null, 'sub-threshold 1% drop must still stay excluded from L1 even when not falsified');
+
+    // 4. Standard UI + Mini UI rendering for bootstrapRejected & Mini coupling.limitingWindow
+    const webDir = resolve('sidecars/lens_panel/web/modules');
+    const i18nSrc = readFileSync(join(webDir, 'i18n.js'), 'utf8');
+    const fmtSrc = readFileSync(join(webDir, 'format.js'), 'utf8');
+    const miniSrc = readFileSync(join(webDir, 'mini_ui.js'), 'utf8');
+    const quotaUiSrc = readFileSync(join(webDir, 'quota_ui.js'), 'utf8');
+    const settingsUiSrc = readFileSync(join(webDir, 'settings_ui.js'), 'utf8');
+    const uiCtx = { console, window: {}, Date, Math, Number, String, Array, Object, Set, Map };
+    uiCtx.window = uiCtx;
+    vm.createContext(uiCtx);
+    vm.runInContext(i18nSrc, uiCtx, { filename: 'i18n.js' });
+    vm.runInContext(fmtSrc, uiCtx, { filename: 'format.js' });
+    vm.runInContext(miniSrc, uiCtx, { filename: 'mini_ui.js' });
+    vm.runInContext(quotaUiSrc, uiCtx, { filename: 'quota_ui.js' });
+    vm.runInContext(settingsUiSrc, uiCtx, { filename: 'settings_ui.js' });
+
+    const rejectedSummary = {
+      ...s5Solo,
+      cycleExpired: false,
+      projectedRemainingPct: null,
+      latestAnchor: { remainingPct: 94.46, precisionStep: 0.01, capturedAt: anchor5hAt },
+      hierarchical: { ...(s5Solo.hierarchical || {}), poolUsd: null, bootstrapRejected: true },
+    };
+    const uiState = {
+      viewportWidth: 320,
+      accountId: accSolo.id,
+      query: {},
+      config: { quotaDisplayMode: 'remaining', lang: 'en' },
+      uiState: { viewMode: 'mini', miniModules: ['quotaDualBars'] },
+      accountsState: {
+        multiAccountActive: true,
+        accounts: [
+          { id: accSolo.id, name: 'SoloFalsified', color: '#4eb88e', archivedAt: null },
+          { id: 'acc_other', name: 'Other', color: '#8888ff', archivedAt: null },
+        ],
+        activeAccounts: [
+          { id: accSolo.id, name: 'SoloFalsified', color: '#4eb88e', archivedAt: null },
+          { id: 'acc_other', name: 'Other', color: '#8888ff', archivedAt: null },
+        ],
+        activeBySource: { cli: accSolo.id },
+      },
+      quotaData: {
+        summaries: [
+          rejectedSummary,
+          {
+            pool: '3p',
+            windowType: '7d',
+            cycleExpired: false,
+            projectedRemainingPct: 80,
+            latestAnchor: { remainingPct: 80, precisionStep: 1, capturedAt: anchor5hAt },
+            coupling: { limitingWindow: '5h' },
+          },
+          {
+            pool: '3p',
+            windowType: '5h',
+            cycleExpired: false,
+            projectedRemainingPct: 20,
+            latestAnchor: { remainingPct: 20, precisionStep: 1, capturedAt: anchor5hAt },
+            coupling: { limitingWindow: '5h' },
+          },
+        ],
+      },
+    };
+    const { t } = uiCtx.__AGY_LENS_MODULES__.i18n.createI18n({ state: uiState, normalizeLang: (x) => x });
+    const fmt = uiCtx.__AGY_LENS_MODULES__.format.createFormatHelpers({ state: uiState, DEFAULT_CONFIG: uiState.config, t });
+    const miniUi = uiCtx.__AGY_LENS_MODULES__.miniUi.createMiniUi({ state: uiState, t, isReadOnlyMode: () => false, fmt });
+    const miniHtml = miniUi.renderMiniShell();
+    assert.ok(!miniHtml.includes('>94%<') && !miniHtml.includes('94.46%'), 'Mini must NOT show stale 94% anchor when bootstrapRejected is true');
+    assert.ok(
+      miniHtml.includes('5h') && miniHtml.includes(`${t('mini.bottleneckLabel')}: 5h`),
+      'Mini must read coupling.limitingWindow=5h for bottleneck highlight/tooltip'
+    );
+
+    const quotaUi = uiCtx.__AGY_LENS_MODULES__.quotaUi.createQuotaUi({
+      state: uiState,
+      t,
+      fmt,
+      isReadOnlyMode: () => false,
+      getActiveAccountId: () => accSolo.id,
+      getAccountById: () => uiState.accountsState.accounts[0],
+      onRefresh: () => {},
+    });
+    const popHtml = quotaUi.buildQuotaDetailPopoverHtml('gemini', true);
+    assert.ok(
+      !popHtml.includes(`${t('quota.remaining')} 94.46%`),
+      'Standard popover Current row must NOT render stale 94.46% when bootstrapRejected is true'
+    );
+    assert.ok(popHtml.includes(t('quota.statusCal')), 'Standard popover Current row must show calibrating/unknown state');
+    assert.ok(popHtml.includes('94.46%'), 'Standard popover Last Anchor row must still preserve 94.46% snapshot');
+    const recs = quotaUi.computeRecommendedAccounts([
+      { account: { id: accSolo.id }, summaries: [rejectedSummary] },
+      {
+        account: { id: 'acc_other' },
+        summaries: [
+          {
+            pool: 'gemini',
+            windowType: '5h',
+            cycleExpired: false,
+            projectedRemainingPct: 60,
+            latestAnchor: { remainingPct: 60, precisionStep: 1, capturedAt: anchor5hAt },
+          },
+        ],
+      },
+    ]);
+    assert.notEqual(
+      recs.bestGeminiId,
+      accSolo.id,
+      'account recommendation scoring must skip stale 94.46% anchor when bootstrapRejected is true'
+    );
+
+    // 4b. Settings drawer account mini-7d bar must NOT display stale 94% / 94.46% when bootstrapRejected is true
+    const settingsDom = { settingsBody: { innerHTML: '', scrollTop: 0, querySelector: () => null } };
+    const rejected7dSummary = { ...rejectedSummary, windowType: '7d' };
+    const settingsState = {
+      ...uiState,
+      settingsOpen: true,
+      pendingSettingsRerender: false,
+      runningVersion: '1.15.2',
+      config: {
+        ...uiState.config,
+        moduleOrder: ['quota-budget'],
+        modules: { 'quota-budget': true },
+        refreshIntervalMs: 30000,
+        pricing: { models: {} },
+        updateMode: 'notify',
+      },
+      accSettings: {
+        editingId: null,
+        mergingId: null,
+        adding: false,
+        switchesOpen: false,
+        busy: false,
+        error: '',
+      },
+      quotaData: { accountId: accSolo.id, summaries: [rejected7dSummary] },
+      quotaOverviewByAccount: [{ account: { id: accSolo.id }, summaries: [rejected7dSummary] }],
+      quotaEstimation: { data: { mode: 'hierarchical' }, loading: false, saving: false, error: '' },
+      pricing: { data: null, loading: false, saving: false, msg: '', msgTone: '' },
+      paths: {},
+      globalResetUi: { formOpen: false, saving: false, msg: '', msgTone: '' },
+      autoQuota: { data: null, loading: false, syncing: false, probing: false, msg: '', msgTone: '' },
+      update: { data: null, checking: false, applying: false, msg: '', msgTone: '' },
+      popout: { data: null, loading: false, busy: false, error: '', copySshStatus: '' },
+    };
+    const settingsUi = uiCtx.__AGY_LENS_MODULES__.settingsUi.createSettingsUi({
+      state: settingsState,
+      dom: settingsDom,
+      ALL_MODULE_IDS: ['quota-budget'],
+      DEFAULT_CONFIG: settingsState.config,
+      getLang: () => 'en',
+      t,
+      getJson: async () => ({}),
+      postJson: async () => ({}),
+      isReadOnlyMode: () => false,
+      isModuleActiveForView: () => true,
+      getRefreshOptions: () => [{ value: '30', label: '30s' }],
+      getUpdateBlockedMessage: () => '',
+      getUpdateInstallLabel: () => '',
+      dropdownScopeOf: () => '',
+      renderCustomDropdown: () => '',
+      renderHeader: () => {},
+      renderGrid: () => {},
+      renderMiniView: () => {},
+      isMiniModeActive: () => false,
+      getEffectiveTwoColPrefs: () => ({ thresholdPx: 980, forceSingleCol: false, usingCustomThreshold: false }),
+      renderAccountSwitchPopover: () => {},
+      renderSwitchBanners: () => {},
+      fetchSwitchProposals: async () => {},
+      getRecentUnboundIdentity: () => null,
+      getReqSpeedAggMode: () => 'weighted',
+      formatPromoLabel: () => '',
+      fmt,
+    });
+    settingsUi.renderSettings();
+    assert.ok(
+      !settingsDom.settingsBody.innerHTML.includes('>94%<') && !settingsDom.settingsBody.innerHTML.includes('94.46%'),
+      'Settings account mini quota bar must NOT render stale 94% / 94.46% when bootstrapRejected is true'
+    );
+    assert.ok(
+      settingsDom.settingsBody.innerHTML.includes(t('quota.statusCal')),
+      'Settings account mini quota tooltip must show calibrating status when bootstrapRejected is true'
+    );
+
+    // 5. CLI status JSON + text: bootstrapRejected & dual-window expired_inferred pairing
+    const cliDir = mkdtempSync(join(tmpdir(), 'agy-lens-cli-v1153-'));
+    try {
+      const { db: cliDb } = openTelemetryCacheDb(cliDir);
+      saveQuotaEstimationSettings(cliDir, {
+        mode: 'hierarchical',
+        useHistory: true,
+        useCrossWindow: true,
+        useCrossAccount: false,
+        useTierPriors: true,
+      });
+      // Account 1 (default): Pro dual-window expired_inferred (7d spent $4.50 -> 95.5% / $100; 5h spent $4.50 -> 82.0% / $25)
+      updateAccount(cliDb, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 10 * DAY_MS);
+      addQuotaAnchor(cliDb, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 50, capturedAt: now - 3 * DAY_MS, resetAt: now - 2 * HOUR_MS }, now);
+      addQuotaAnchor(cliDb, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '5h', remainingPct: 50, capturedAt: now - 4 * HOUR_MS, resetAt: now - 2 * HOUR_MS }, now);
+      cliDb.prepare(
+        `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+         VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 1000000, 0, 0, 0, 100000, 100000, ?, ?)`
+      ).run('cli-roll-turn', now - 30 * 60_000, now - 30 * 60_000);
+      cliDb.close();
+
+      const cliBin = resolve('bin/agy-lens.mjs');
+      const cliEnv = { ...process.env, HOME: '/tmp/agy-test-empty-home' };
+      const cliText = execFileSync(process.execPath, [cliBin, 'status', '--data-dir', cliDir], {
+        env: cliEnv,
+        encoding: 'utf8',
+      });
+      assert.ok(!cliText.includes('new cycle (no snapshot)'), `CLI text should display projected % on expired_inferred 7d, got:\n${cliText}`);
+      assert.match(cliText, /7d gemini:\s+\d+\.\d+% left .* est ~\$100\.00/, `CLI text must pair 7d % and $100 pool, got:\n${cliText}`);
+      assert.match(cliText, /\| 5h:\s+\d+\.\d+% left · est ~\$25\.00/, `CLI text must pair 5h % and $25 pool, got:\n${cliText}`);
+
+      // CLI on falsified sole bootstrap (reset accSolo db without rollover turn)
+      const cliRejDir = mkdtempSync(join(tmpdir(), 'agy-lens-cli-rej-'));
+      try {
+        const { db: rDb } = openTelemetryCacheDb(cliRejDir);
+        saveQuotaEstimationSettings(cliRejDir, {
+          mode: 'hierarchical',
+          useHistory: true,
+          useCrossWindow: true,
+          useCrossAccount: false,
+          useTierPriors: true,
+        });
+        updateAccount(rDb, { id: DEFAULT_ACCOUNT_ID, tier: 'unknown' }, now - 2 * DAY_MS);
+        const rReset = now + 4 * HOUR_MS;
+        const rStart = rReset - 5 * HOUR_MS;
+        rDb.prepare(
+          `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+           VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 70000, 0, 0, 0, 7000, 7000, ?, ?)`
+        ).run('rej-pre', rStart + 5 * 60_000, rStart + 5 * 60_000);
+        addQuotaAnchor(rDb, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '5h', remainingPct: 94.46, precisionStep: 0.01, capturedAt: rStart + 12 * 60_000, resetAt: rReset }, now);
+        rDb.prepare(
+          `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+           VALUES (?, 2, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 3000000, 0, 0, 0, 300000, 300000, ?, ?)`
+        ).run('rej-tail', now - 5 * 60_000, now - 5 * 60_000);
+        rDb.close();
+
+        const rejJson = JSON.parse(
+          execFileSync(process.execPath, [cliBin, 'status', '--data-dir', cliRejDir, '--json'], {
+            env: cliEnv,
+            encoding: 'utf8',
+          })
+        );
+        const q5Rej = rejJson.quota5h.find((x) => x.pool === 'gemini');
+        assert.equal(q5Rej.remainingPct, null, 'CLI JSON must NOT return stale 94.46% when bootstrapRejected is true');
+        assert.equal(q5Rej.estimatedPoolUsd, null);
+        const rejText = execFileSync(process.execPath, [cliBin, 'status', '--data-dir', cliRejDir], {
+          env: cliEnv,
+          encoding: 'utf8',
+        });
+        assert.ok(!rejText.includes('94.5% left'), `CLI text must NOT print stale 94.5% left when bootstrapRejected is true, got:\n${rejText}`);
+      } finally {
+        rmSync(cliRejDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(cliDir, { recursive: true, force: true });
+    }
+
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
