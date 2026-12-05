@@ -1739,6 +1739,42 @@ test('v1.15.3 regressions: weighted tail spend, L2-free cross-window, tier-cutof
       assert.ok(!ultraPopHtml.includes(`${t('quota.remaining')} 90.00%`), 'Standard popover Current must NOT display stale 90.00% after Pro->Ultra upgrade');
       assert.ok(ultraPopHtml.includes(t('quota.statusCal')), 'Standard popover Current must show calibrating state after Pro->Ultra upgrade');
       assert.ok(ultraPopHtml.includes('90.00%'), 'Standard popover Last Anchor row must keep timestamped 90.00% snapshot');
+
+      // 6c. Log 1st post-upgrade snapshot (5h=25%, 7d=80%) with NO new spend:
+      //     new measured 25%/80% must display, while mixed-cycle L0 (contaminated by pre-upgrade Pro anchors)
+      //     must stay excluded so capacity remains Ultra 20x prior ($600 / $2400, low_confidence) instead of dropping to Pro ~$28/$121.
+      const postUpAt = now - 60_000;
+      addQuotaAnchor(swDb, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '5h', remainingPct: 25, precisionStep: 0.01, capturedAt: postUpAt, resetAt: swReset5h }, now);
+      addQuotaAnchor(swDb, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 80, precisionStep: 0.01, capturedAt: postUpAt, resetAt: swReset7d }, now);
+      const stUltraFirst = getQuotaStatus(swDb, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: swDir }, now);
+      const s5UltraFirst = stUltraFirst.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+      const s7UltraFirst = stUltraFirst.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+      assert.equal(s5UltraFirst.hierarchical.poolUsd, 600, '1st post-upgrade 5h snapshot must keep Ultra 20x prior ($600), not mix pre-upgrade Pro L0');
+      assert.equal(s7UltraFirst.hierarchical.poolUsd, 2400, '1st post-upgrade 7d snapshot must keep Ultra 20x prior ($2400), not mix pre-upgrade Pro L0');
+      assert.equal(s5UltraFirst.hierarchical.cutoffSuppressed, false);
+      assert.equal(s5UltraFirst.hierarchical.l0CutoffSuppressed, true);
+      assert.equal(s5UltraFirst.estimation.status, 'low_confidence');
+      assert.equal(s7UltraFirst.estimation.status, 'low_confidence');
+      assert.equal(s5UltraFirst.estimation.impliedRemainingUsd, 150, '25% * $600 = $150');
+      assert.equal(s7UltraFirst.estimation.impliedRemainingUsd, 1920, '80% * $2400 = $1920');
+      const ultraFirstMiniHtml = uiCtx.__AGY_LENS_MODULES__.miniUi.createMiniUi({
+        state: { ...uiState, accountId: DEFAULT_ACCOUNT_ID, quotaData: { accountId: DEFAULT_ACCOUNT_ID, summaries: [s7UltraFirst, s5UltraFirst] } },
+        t,
+        isReadOnlyMode: () => false,
+        fmt,
+      }).renderMiniShell();
+      assert.ok(ultraFirstMiniHtml.includes('>25%<') && ultraFirstMiniHtml.includes('>80%<'), 'Mini must immediately display new post-upgrade 25% / 80% snapshots');
+
+      // Same 1st post-upgrade snapshot on 'custom' (no prior): keeps capacity null/calibrating instead of reviving old Pro capacity
+      updateAccount(swDb, { id: DEFAULT_ACCOUNT_ID, tier: 'custom' }, lastSwAnchorAt + 120_000);
+      const stCustomFirst = getQuotaStatus(swDb, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: swDir }, now);
+      const s5CustomFirst = stCustomFirst.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+      const s7CustomFirst = stCustomFirst.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+      assert.equal(s5CustomFirst.hierarchical.cutoffSuppressed, false);
+      assert.equal(s5CustomFirst.hierarchical.l0CutoffSuppressed, true);
+      assert.equal(s5CustomFirst.estimation.estimatedPoolUsd, null, 'custom tier must not revive old Pro 5h capacity on 1st new snapshot');
+      assert.equal(s7CustomFirst.estimation.estimatedPoolUsd, null, 'custom tier must not revive old Pro 7d capacity on 1st new snapshot');
+      assert.equal(s5CustomFirst.estimation.status, 'calibrating');
       swDb.close();
     } finally {
       rmSync(swDir, { recursive: true, force: true });

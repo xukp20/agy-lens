@@ -3001,12 +3001,13 @@ function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() }
       summary.estimation.status === 'calibrating' ||
       hierWin.isColdStartPriorOnly ||
       hierWin.cutoffSuppressed ||
+      hierWin.l0CutoffSuppressed ||
       (legacyOriginBootstrap && !hasActiveBootstrapL0)
     ) {
       summary.estimation.status =
         hierWin.isColdStartPriorOnly || hierWin.totalWeight < 16 ? 'low_confidence' : 'ok';
     }
-  } else if (hierWin.bootstrapRejected || hierWin.cutoffSuppressed) {
+  } else if (hierWin.bootstrapRejected || hierWin.cutoffSuppressed || hierWin.l0CutoffSuppressed) {
     // Either sole single-anchor bootstrap was falsified by subsequent cycle spend, or
     // current-cycle evidence was excluded by a tier/pricing cutoff with no fallback layer
     // (L1/L2/L3/cross-window): clear stale top-level estimate & projection while keeping

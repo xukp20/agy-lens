@@ -567,10 +567,33 @@ function buildLocalWindowEstimate(
 
   const rawL0 = extractL0FromSummary(summary);
   const bootstrapRejected = Boolean(rawL0?.rejected);
-  // Suppress pre-cutoff L0 evidence (e.g. anchors captured before a tier upgrade)
+  // Separate anchor freshness from mixed-cycle L0 contamination:
+  // - `cutoffSuppressed`: even latestAnchor predates cutoffMs -> hide pre-cutoff anchor as current %
+  // - `l0CutoffSuppressed`: current cycle mixes pre-cutoff anchors (or pre-cutoff bootstrap spend)
+  //   -> suppress mixed L0 from capacity fusion while allowing post-cutoff latestAnchor % to display.
   const latestCapMs = Number(summary?.latestAnchor?.capturedAt ?? summary?.latestAnchor?.captured_at ?? 0);
   const cutoffSuppressed = Boolean(cutoffMs > 0 && latestCapMs > 0 && latestCapMs < cutoffMs);
-  const l0 = rawL0 && !rawL0.rejected && !cutoffSuppressed ? rawL0 : null;
+  let earliestAnchorMs = latestCapMs;
+  if (Array.isArray(summary?.currentCycleAnchors) && summary.currentCycleAnchors.length > 0) {
+    let minCap = Infinity;
+    for (const a of summary.currentCycleAnchors) {
+      const ts = Number(a?.capturedAt ?? a?.captured_at ?? 0);
+      if (ts > 0 && ts < minCap) minCap = ts;
+    }
+    if (Number.isFinite(minCap)) earliestAnchorMs = minCap;
+  }
+  const curCycleStartMs = Number(
+    summary?.cycleWindowStart ??
+      (Array.isArray(summary?.cycles) ? summary.cycles.find((c) => c?.isCurrent)?.startMs : 0) ??
+      0
+  );
+  const l0CutoffSuppressed = Boolean(
+    cutoffSuppressed ||
+      (cutoffMs > 0 &&
+        ((earliestAnchorMs > 0 && earliestAnchorMs < cutoffMs) ||
+          (Boolean(rawL0?.originBootstrap) && curCycleStartMs > 0 && curCycleStartMs < cutoffMs)))
+  );
+  const l0 = rawL0 && !rawL0.rejected && !l0CutoffSuppressed ? rawL0 : null;
   if (l0) {
     layers.push({
       layer: 'L0',
@@ -636,7 +659,7 @@ function buildLocalWindowEstimate(
   }
 
   if (layers.length === 0) {
-    return bootstrapRejected || cutoffSuppressed
+    return bootstrapRejected || cutoffSuppressed || l0CutoffSuppressed
       ? {
           theta: null,
           W: 0,
@@ -646,6 +669,7 @@ function buildLocalWindowEstimate(
           hasL2: false,
           bootstrapRejected,
           cutoffSuppressed,
+          l0CutoffSuppressed,
         }
       : null;
   }
@@ -672,6 +696,7 @@ function buildLocalWindowEstimate(
     hasL2: layers.some((l) => l.layer === 'L2'),
     bootstrapRejected,
     cutoffSuppressed,
+    l0CutoffSuppressed,
   };
 }
 
@@ -700,6 +725,7 @@ function finalizeWindowOutput({
       isColdStartPriorOnly: false,
       bootstrapRejected: Boolean(local?.bootstrapRejected),
       cutoffSuppressed: Boolean(local?.cutoffSuppressed),
+      l0CutoffSuppressed: Boolean(local?.l0CutoffSuppressed),
       approximateAttribution: true,
       crossWindowDirection: null,
       ratioInfo: null,
@@ -731,6 +757,7 @@ function finalizeWindowOutput({
       isColdStartPriorOnly: false,
       bootstrapRejected: Boolean(local?.bootstrapRejected),
       cutoffSuppressed: Boolean(local?.cutoffSuppressed),
+      l0CutoffSuppressed: Boolean(local?.l0CutoffSuppressed),
       approximateAttribution: true,
       crossWindowDirection: null,
       ratioInfo: null,
@@ -767,6 +794,7 @@ function finalizeWindowOutput({
     mode: 'hierarchical',
     isColdStartPriorOnly,
     cutoffSuppressed: Boolean(local?.cutoffSuppressed),
+    l0CutoffSuppressed: Boolean(local?.l0CutoffSuppressed),
     approximateAttribution: true,
     crossWindowDirection,
     ratioInfo: ratioInfo
