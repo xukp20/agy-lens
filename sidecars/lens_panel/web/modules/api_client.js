@@ -47,7 +47,9 @@
         } catch {
           // ignore non-json error body
         }
-        throw new Error(`${path}: ${msg}`);
+        const err = new Error(`${path}: ${msg}`);
+        err.status = Number(res?.status || 0);
+        throw err;
       }
       return res.json();
     }

@@ -247,7 +247,11 @@ async function runStatus(argv) {
           cycleResetAt: s.cycleResetAt ?? null,
           remainingPct: s.cycleExpired
             ? null
-            : (s.projectedRemainingPct ?? (s.hierarchical?.bootstrapRejected ? null : (s.latestAnchor?.remainingPct ?? null))),
+            : (s.projectedRemainingPct ??
+                (s.hierarchical?.bootstrapRejected ||
+                (s.hierarchical?.cutoffSuppressed && s.hierarchical?.poolUsd == null)
+                  ? null
+                  : (s.latestAnchor?.remainingPct ?? null))),
           projectedRemainingPct: s.projectedRemainingPct ?? null,
           estimatedPoolUsd: s.cycleExpired
             ? (s.estimation?.derivedFrom7d || s.hierarchical?.poolUsd != null

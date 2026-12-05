@@ -1349,7 +1349,9 @@ const I18N = {
     },
     layout: {
       autoTwoColLabel: '宽屏自动双栏',
-      autoTwoColDesc: '窗口 ≥ 阈值时分两栏，关闭则始终单栏'
+      autoTwoColDesc: '窗口 ≥ 阈值时分两栏，关闭则始终单栏',
+      saveFailed: '界面布局设置尚未保存，请稍后重试',
+      retrySaveBtn: '重试保存'
     }
   },
   en: {
@@ -2696,7 +2698,9 @@ const I18N = {
     },
     layout: {
       autoTwoColLabel: 'Wide two-column layout',
-      autoTwoColDesc: 'Split into 2 columns at ≥ threshold; off = always single column'
+      autoTwoColDesc: 'Split into 2 columns at ≥ threshold; off = always single column',
+      saveFailed: 'Layout settings not saved yet. Please retry.',
+      retrySaveBtn: 'Retry'
     }
   }
 };

@@ -770,6 +770,10 @@
     uiStateLoaded: false,
     uiStatePersistTimer: null,
     uiStatePendingPatch: null,
+    uiStateRetryTimer: null,
+    uiStateRetryCount: 0,
+    uiStateFailedPatch: null,
+    uiStateSaveError: '',
     viewportWidth: typeof window !== 'undefined' ? window.innerWidth || 0 : 0,
     narrowForcedStandard: false,
     wideAutoExpandedStandard: false,
@@ -1407,6 +1411,28 @@
     };
   }
 
+  const UI_STATE_RETRY_DELAYS_MS = [150, 350, 700];
+
+  function mergeUiStatePatchObjects(base, overlay) {
+    const a = base && typeof base === 'object' ? base : null;
+    const b = overlay && typeof overlay === 'object' ? overlay : null;
+    if (!a && !b) return null;
+    if (!a) return { ...b, ...(b.collapsedSections ? { collapsedSections: { ...b.collapsedSections } } : {}) };
+    if (!b) return { ...a, ...(a.collapsedSections ? { collapsedSections: { ...a.collapsedSections } } : {}) };
+    return {
+      ...a,
+      ...b,
+      ...(a.collapsedSections || b.collapsedSections
+        ? {
+            collapsedSections: {
+              ...(a.collapsedSections || {}),
+              ...(b.collapsedSections || {}),
+            },
+          }
+        : {}),
+    };
+  }
+
   function schedulePersistUiState(patch) {
     if (!patch || typeof patch !== 'object') return;
     const cleanDelta = {};
@@ -1434,19 +1460,22 @@
     }
     if (Object.keys(netPatch).length === 0) return;
 
-    const prevPending = state.uiStatePendingPatch || {};
-    state.uiStatePendingPatch = {
-      ...prevPending,
-      ...netPatch,
-      ...(prevPending.collapsedSections || netPatch.collapsedSections
-        ? {
-            collapsedSections: {
-              ...(prevPending.collapsedSections || {}),
-              ...(netPatch.collapsedSections || {}),
-            },
-          }
-        : {}),
-    };
+    if (state.uiStateRetryTimer) {
+      clearTimeout(state.uiStateRetryTimer);
+      state.uiStateRetryTimer = null;
+    }
+    state.uiStateRetryCount = 0;
+    const hadError = Boolean(state.uiStateSaveError);
+    state.uiStateSaveError = '';
+    const carryFailed = state.uiStateFailedPatch;
+    state.uiStateFailedPatch = null;
+
+    const basePending = mergeUiStatePatchObjects(carryFailed, state.uiStatePendingPatch);
+    state.uiStatePendingPatch = mergeUiStatePatchObjects(basePending, netPatch);
+    if (hadError) {
+      renderHeader();
+      if (state.settingsOpen) renderSettingsIfNotEditing();
+    }
 
     if (state.uiStatePersistTimer) {
       clearTimeout(state.uiStatePersistTimer);
@@ -1466,33 +1495,50 @@
           clearTimeout(state.uiStatePersistTimer);
           state.uiStatePersistTimer = null;
         }
+        if (state.uiStateRetryTimer) {
+          clearTimeout(state.uiStateRetryTimer);
+          state.uiStateRetryTimer = null;
+        }
         const toSend = state.uiStatePendingPatch;
         state.uiStatePendingPatch = null;
         try {
           const res = await patchJson('/api/ui-state', toSend);
+          state.uiStateRetryCount = 0;
+          state.uiStateFailedPatch = null;
+          const hadError = Boolean(state.uiStateSaveError);
+          state.uiStateSaveError = '';
           if (res && typeof res === 'object') {
             const pending = state.uiStatePendingPatch;
-            const merged = pending
-              ? {
-                  ...res,
-                  ...pending,
-                  ...(res.collapsedSections || pending.collapsedSections
-                    ? {
-                        collapsedSections: {
-                          ...(res.collapsedSections || {}),
-                          ...(pending.collapsedSections || {}),
-                        },
-                      }
-                    : {}),
-                }
-              : res;
+            const merged = pending ? mergeUiStatePatchObjects(res, pending) : res;
             state.uiState = normalizeUiStatePayload(merged);
             if (state.syncedRevs.uiState >= 0) {
               state.syncedRevs.uiState += 1;
             }
           }
-        } catch {
-          // ignore transient UI state persistence errors
+          if (hadError) {
+            renderHeader();
+            if (state.settingsOpen) renderSettingsIfNotEditing();
+          }
+        } catch (err) {
+          const requeued = mergeUiStatePatchObjects(toSend, state.uiStatePendingPatch);
+          const status = Number(err?.status || 0);
+          const isRetryable = status === 0 || status === 429 || status === 503 || status >= 500;
+          if (isRetryable && state.uiStateRetryCount < UI_STATE_RETRY_DELAYS_MS.length && !isReadOnlyMode()) {
+            const delayMs = UI_STATE_RETRY_DELAYS_MS[state.uiStateRetryCount] || 700;
+            state.uiStateRetryCount += 1;
+            state.uiStatePendingPatch = requeued;
+            state.uiStateRetryTimer = setTimeout(() => {
+              state.uiStateRetryTimer = null;
+              void flushPendingUiStatePatches();
+            }, delayMs);
+            break;
+          }
+          state.uiStatePendingPatch = null;
+          state.uiStateFailedPatch = requeued;
+          state.uiStateSaveError = err?.message || String(err || 'save failed');
+          renderHeader();
+          if (state.settingsOpen) renderSettingsIfNotEditing();
+          break;
         }
       }
     } finally {
@@ -2552,7 +2598,11 @@
     }
 
     const uiWriteBusy = Boolean(
-      state.uiStatePendingPatch || state.uiStatePersistTimer || state.uiStatePatching
+      state.uiStatePendingPatch ||
+        state.uiStatePersistTimer ||
+        state.uiStateRetryTimer ||
+        state.uiStateFailedPatch ||
+        state.uiStatePatching
     );
     const configChanged = restarted || next.config !== prev.config;
     const uiStateChanged = (restarted || next.uiState !== prev.uiState) && !uiWriteBusy;
@@ -2627,6 +2677,8 @@
               state.uiStateLocalSeq !== uiSeqAtFetch ||
               state.uiStatePendingPatch ||
               state.uiStatePersistTimer ||
+              state.uiStateRetryTimer ||
+              state.uiStateFailedPatch ||
               state.uiStatePatching
             ) {
               return;
@@ -2694,6 +2746,8 @@
       (state.uiStateLocalSeq !== uiSeqAtFetch ||
         state.uiStatePendingPatch ||
         state.uiStatePersistTimer ||
+        state.uiStateRetryTimer ||
+        state.uiStateFailedPatch ||
         state.uiStatePatching)
     ) {
       syncedUiRes = null;
@@ -3267,8 +3321,11 @@
       else dom.sourcesBadge.textContent = t('header.sourcesNone');
     }
 
-    if (state.globalError) {
-      dom.globalBanner.textContent = state.globalError;
+    const globalErrMsg =
+      state.globalError ||
+      (state.uiStateSaveError ? `${t('layout.saveFailed')} (${state.uiStateSaveError})` : '');
+    if (globalErrMsg) {
+      dom.globalBanner.textContent = globalErrMsg;
       dom.globalBanner.classList.remove('hidden');
     } else {
       dom.globalBanner.classList.add('hidden');
@@ -7774,6 +7831,27 @@
     const actionEl = e.target.closest('[data-action]');
     if (!actionEl) return;
     const action = actionEl.dataset.action;
+
+    if (action === 'retry-ui-state-save') {
+      e.stopPropagation();
+      if (!isReadOnlyMode() && (state.uiStateFailedPatch || state.uiStatePendingPatch)) {
+        if (state.uiStateRetryTimer) {
+          clearTimeout(state.uiStateRetryTimer);
+          state.uiStateRetryTimer = null;
+        }
+        state.uiStateRetryCount = 0;
+        state.uiStatePendingPatch = mergeUiStatePatchObjects(
+          state.uiStateFailedPatch,
+          state.uiStatePendingPatch
+        );
+        state.uiStateFailedPatch = null;
+        state.uiStateSaveError = '';
+        renderHeader();
+        if (state.settingsOpen) renderSettingsIfNotEditing();
+        void flushPendingUiStatePatches();
+      }
+      return;
+    }
 
     if (action === 'toggle-custom-dd') {
       e.stopPropagation();

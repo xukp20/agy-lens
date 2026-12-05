@@ -454,7 +454,11 @@ function createQuotaUi(ctx) {
     const step = num(latest.precisionStep ?? latest.precision_step, 1);
     const hasProj =
       s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct));
-    if (Boolean(s.hierarchical?.bootstrapRejected) && !hasProj) {
+    const isStaleSuppressed = Boolean(
+      s.hierarchical?.bootstrapRejected ||
+        (s.hierarchical?.cutoffSuppressed && s.hierarchical?.poolUsd == null)
+    );
+    if (isStaleSuppressed && !hasProj) {
       return {
         isIdle5h: false,
         isExpired: false,
@@ -1019,9 +1023,11 @@ function createQuotaUi(ctx) {
               rem7 = prevCap > 0 && spent > 0 ? clamp(100 - (spent / prevCap) * 100, 0, 100) : null;
             }
           } else {
-            rem7 =
-              s7.projectedRemainingPct ??
-              (s7.hierarchical?.bootstrapRejected ? null : (s7.latestAnchor?.remainingPct ?? null));
+            const sup7 = Boolean(
+              s7.hierarchical?.bootstrapRejected ||
+                (s7.hierarchical?.cutoffSuppressed && s7.hierarchical?.poolUsd == null)
+            );
+            rem7 = s7.projectedRemainingPct ?? (sup7 ? null : (s7.latestAnchor?.remainingPct ?? null));
           }
         }
         let rem5 = null;
@@ -1029,9 +1035,11 @@ function createQuotaUi(ctx) {
           if (s5.cycleExpired) {
             rem5 = s5.cycleState === 'awaiting_activity' ? 100 : (s5.projectedRemainingPct ?? null);
           } else {
-            rem5 =
-              s5.projectedRemainingPct ??
-              (s5.hierarchical?.bootstrapRejected ? null : (s5.latestAnchor?.remainingPct ?? null));
+            const sup5 = Boolean(
+              s5.hierarchical?.bootstrapRejected ||
+                (s5.hierarchical?.cutoffSuppressed && s5.hierarchical?.poolUsd == null)
+            );
+            rem5 = s5.projectedRemainingPct ?? (sup5 ? null : (s5.latestAnchor?.remainingPct ?? null));
           }
         }
         if (pool === 'gemini' && rem7 != null) geminiRemByAcc.set(aid, num(rem7, 0));

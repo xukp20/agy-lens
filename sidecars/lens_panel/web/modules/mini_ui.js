@@ -569,7 +569,10 @@
           expired: false,
         };
       }
-      if (s.hierarchical?.bootstrapRejected) {
+      if (
+        s.hierarchical?.bootstrapRejected ||
+        (s.hierarchical?.cutoffSuppressed && s.hierarchical?.poolUsd == null)
+      ) {
         return { rem: null, idle: false, hasData: false, resetAt: s.cycleResetAt || null, expired: false };
       }
       if (s.latestAnchor && s.latestAnchor.remainingPct != null) {

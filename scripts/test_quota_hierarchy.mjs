@@ -1612,6 +1612,93 @@ test('v1.15.3 regressions: weighted tail spend, L2-free cross-window, tier-cutof
       rmSync(cliDir, { recursive: true, force: true });
     }
 
+    // 6. dot P1: switching tier to 'custom' AFTER multi-anchor calibration (5h ~$24, 7d ~$90) with no new anchors
+    //    must clear stale top-level poolUsd/projection/pace/status/limitingWindow while preserving timestamped latestAnchor.
+    const swDir = mkdtempSync(join(tmpdir(), 'agy-lens-dot-p1-'));
+    try {
+      const { db: swDb } = openTelemetryCacheDb(swDir);
+      saveQuotaEstimationSettings(swDir, {
+        mode: 'hierarchical',
+        useHistory: true,
+        useCrossWindow: true,
+        useCrossAccount: false,
+        useTierPriors: true,
+      });
+      updateAccount(swDb, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 10 * DAY_MS);
+      const swReset7d = now + 5 * DAY_MS;
+      const swReset5h = now + 3 * HOUR_MS;
+      const swBase = now - 30 * HOUR_MS;
+      // 7d: 2 anchors ($9 spend -> 10% drop => ~$90 pool), then +$18 tail -> ~70% projected
+      addQuotaAnchor(swDb, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 100, precisionStep: 0.01, capturedAt: swBase, resetAt: swReset7d }, now);
+      swDb.prepare(
+        `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+         VALUES (?, 1, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 2000000, 0, 0, 0, 200000, 200000, ?, ?)`
+      ).run('sw-7d-seg', swBase + HOUR_MS, swBase + HOUR_MS);
+      addQuotaAnchor(swDb, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 90, precisionStep: 0.01, capturedAt: swBase + 2 * HOUR_MS, resetAt: swReset7d }, now);
+      // 5h: 2 anchors ($2.40 spend -> 10% drop => ~$24 pool), then +$18 tail -> ~15% projected
+      const sw5hStart = swReset5h - 5 * HOUR_MS;
+      addQuotaAnchor(swDb, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '5h', remainingPct: 100, precisionStep: 0.01, capturedAt: sw5hStart + 5 * 60_000, resetAt: swReset5h }, now);
+      swDb.prepare(
+        `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+         VALUES (?, 2, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 533333, 0, 0, 0, 53333, 53333, ?, ?)`
+      ).run('sw-5h-seg', sw5hStart + 15 * 60_000, sw5hStart + 15 * 60_000);
+      const lastSwAnchorAt = sw5hStart + 25 * 60_000;
+      addQuotaAnchor(swDb, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '5h', remainingPct: 90, precisionStep: 0.01, capturedAt: lastSwAnchorAt, resetAt: swReset5h }, now);
+      swDb.prepare(
+        `INSERT INTO turns (conversation_id, step_idx, source, raw_model_id, canonical_model_id, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, created_at_ms, completed_at_ms)
+         VALUES (?, 3, 'cli', 'gemini-4-neon', 'gemini-4-neon', 'gemini', 4000000, 0, 0, 0, 400000, 400000, ?, ?)`
+      ).run('sw-tail', now - 5 * 60_000, now - 5 * 60_000);
+
+      // Before tier switch: both 5h and 7d are ok with projections and a limitingWindow
+      const stBeforeSw = getQuotaStatus(swDb, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: swDir }, now);
+      const s5BeforeSw = stBeforeSw.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+      const s7BeforeSw = stBeforeSw.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+      assert.ok(s5BeforeSw.estimation.estimatedPoolUsd > 15 && s7BeforeSw.estimation.estimatedPoolUsd > 70);
+      assert.ok(s5BeforeSw.projectedRemainingPct != null && s7BeforeSw.projectedRemainingPct != null);
+      assert.ok(s5BeforeSw.coupling?.limitingWindow != null);
+
+      // Switch same account to 'custom' AFTER the last anchor without adding any new anchor
+      updateAccount(swDb, { id: DEFAULT_ACCOUNT_ID, tier: 'custom' }, lastSwAnchorAt + 60_000);
+      const stAfterSw = getQuotaStatus(swDb, pricing, { accountId: DEFAULT_ACCOUNT_ID, dataDir: swDir }, now);
+      const s5AfterSw = stAfterSw.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
+      const s7AfterSw = stAfterSw.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+      for (const [label, s] of [['5h', s5AfterSw], ['7d', s7AfterSw]]) {
+        assert.equal(s.hierarchical.poolUsd, null, `${label} hierarchical poolUsd must be null after custom tier cutoff`);
+        assert.equal(s.hierarchical.cutoffSuppressed, true, `${label} hierarchical must mark cutoffSuppressed=true`);
+        assert.equal(s.estimation.estimatedPoolUsd, null, `${label} top-level estimatedPoolUsd must be cleared after custom tier cutoff`);
+        assert.equal(s.estimation.status, 'calibrating', `${label} top-level status must be calibrating, not stale ok`);
+        assert.equal(s.projectedRemainingPct, null, `${label} stale projectedRemainingPct must be cleared`);
+        assert.equal(s.evenUsePaceRatio, null, `${label} stale evenUsePaceRatio must be cleared`);
+        assert.equal(s.coupling?.limitingWindow, null, `${label} coupling.limitingWindow must be null after tier cutoff`);
+        assert.ok(s.latestAnchor?.capturedAt > 0, `${label} historical latestAnchor timestamp must remain preserved`);
+      }
+      // UI checks for cutoffSuppressed: Standard popover Current=calibrating while preserving snapshot row; Mini hides stale %
+      const cutState = {
+        ...uiState,
+        accountId: DEFAULT_ACCOUNT_ID,
+        quotaData: { accountId: DEFAULT_ACCOUNT_ID, summaries: [s7AfterSw, s5AfterSw] },
+      };
+      const cutMiniUi = uiCtx.__AGY_LENS_MODULES__.miniUi.createMiniUi({ state: cutState, t, isReadOnlyMode: () => false, fmt });
+      const cutMiniHtml = cutMiniUi.renderMiniShell();
+      assert.ok(!cutMiniHtml.includes('>90%<'), 'Mini must NOT show stale pre-cutoff 90% anchor after custom tier switch');
+      const cutQuotaUi = uiCtx.__AGY_LENS_MODULES__.quotaUi.createQuotaUi({
+        state: cutState,
+        t,
+        fmt,
+        isReadOnlyMode: () => false,
+        getActiveAccountId: () => DEFAULT_ACCOUNT_ID,
+        getAccountById: () => ({ id: DEFAULT_ACCOUNT_ID, name: 'Default', color: '#4eb88e' }),
+        onRefresh: () => {},
+      });
+      const cutPopHtml = cutQuotaUi.buildQuotaDetailPopoverHtml('gemini', true);
+      assert.ok(!cutPopHtml.includes(`${t('quota.remaining')} 90.00%`), 'Standard popover Current must NOT display stale pre-cutoff 90.00%');
+      assert.ok(cutPopHtml.includes(t('quota.statusCal')), 'Standard popover Current must show calibrating state after custom tier cutoff');
+      assert.ok(cutPopHtml.includes('90.00%'), 'Standard popover Last Anchor row must keep timestamped 90.00% snapshot');
+      swDb.close();
+    } finally {
+      rmSync(swDir, { recursive: true, force: true });
+    }
+
     db.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

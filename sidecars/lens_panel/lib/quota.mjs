@@ -2916,8 +2916,16 @@ function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() }
   const legacyOriginBootstrap = Boolean(summary.estimation.originBootstrap);
   summary.estimation.hierarchical = hierWin;
   summary.hierarchical = hierWin;
-  if (summary.previousCycleEstimation?.bootstrapFalsified) {
-    summary.previousCycleEstimation = null;
+  if (summary.previousCycleEstimation) {
+    const prevResetMs = Number(
+      summary.previousCycleEstimation.cycleResetAt ?? summary.previousCycleEstimation.cycleWindowStart ?? 0
+    );
+    if (
+      summary.previousCycleEstimation.bootstrapFalsified ||
+      (hierWin.cutoffMs > 0 && prevResetMs > 0 && prevResetMs <= hierWin.cutoffMs)
+    ) {
+      summary.previousCycleEstimation = null;
+    }
   }
 
   if (hierWin.poolUsd != null && hierWin.poolUsd > 0) {
@@ -2982,15 +2990,17 @@ function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() }
     if (
       summary.estimation.status === 'no_data' ||
       summary.estimation.status === 'calibrating' ||
+      hierWin.isColdStartPriorOnly ||
       (legacyOriginBootstrap && !hasActiveBootstrapL0)
     ) {
       summary.estimation.status =
         hierWin.isColdStartPriorOnly || hierWin.totalWeight < 16 ? 'low_confidence' : 'ok';
     }
-  } else if (hierWin.bootstrapRejected) {
-    // Sole single-anchor bootstrap estimate was falsified by subsequent cycle spend and no
-    // fallback layer (L1/L2/L3/cross-window) was available: clear stale top-level point
-    // estimate & 0% projection while preserving the raw estimate under `legacyEstimate`.
+  } else if (hierWin.bootstrapRejected || hierWin.cutoffSuppressed) {
+    // Either sole single-anchor bootstrap was falsified by subsequent cycle spend, or
+    // current-cycle evidence was excluded by a tier/pricing cutoff with no fallback layer
+    // (L1/L2/L3/cross-window): clear stale top-level estimate & projection while keeping
+    // the raw estimate under `legacyEstimate` and preserving `latestAnchor` as a historical snapshot.
     summary.estimation.status = 'calibrating';
     summary.estimation.originBootstrap = false;
     summary.estimation.estimatedPoolUsd = null;
@@ -3263,7 +3273,12 @@ export function getQuotaStatus(
         return sum.projectedRemainingPct ?? null;
       }
       if (sum.projectedRemainingPct != null) return sum.projectedRemainingPct;
-      if (sum.hierarchical?.bootstrapRejected) return null;
+      if (
+        sum.hierarchical?.bootstrapRejected ||
+        (sum.hierarchical?.cutoffSuppressed && sum.hierarchical?.poolUsd == null)
+      ) {
+        return null;
+      }
       return sum.latestAnchor?.remainingPct ?? null;
     };
     const rem7dPct = resolveEffectiveRemPct(sum7d);

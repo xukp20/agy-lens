@@ -569,10 +569,8 @@ function buildLocalWindowEstimate(
   const bootstrapRejected = Boolean(rawL0?.rejected);
   // Suppress pre-cutoff L0 evidence (e.g. anchors captured before a tier upgrade)
   const latestCapMs = Number(summary?.latestAnchor?.capturedAt ?? summary?.latestAnchor?.captured_at ?? 0);
-  const l0 =
-    rawL0 && !rawL0.rejected && !(cutoffMs > 0 && latestCapMs > 0 && latestCapMs < cutoffMs)
-      ? rawL0
-      : null;
+  const cutoffSuppressed = Boolean(cutoffMs > 0 && latestCapMs > 0 && latestCapMs < cutoffMs);
+  const l0 = rawL0 && !rawL0.rejected && !cutoffSuppressed ? rawL0 : null;
   if (l0) {
     layers.push({
       layer: 'L0',
@@ -638,7 +636,7 @@ function buildLocalWindowEstimate(
   }
 
   if (layers.length === 0) {
-    return bootstrapRejected
+    return bootstrapRejected || cutoffSuppressed
       ? {
           theta: null,
           W: 0,
@@ -646,7 +644,8 @@ function buildLocalWindowEstimate(
           measuredOnly: null,
           hasMeasuredEvidence: false,
           hasL2: false,
-          bootstrapRejected: true,
+          bootstrapRejected,
+          cutoffSuppressed,
         }
       : null;
   }
@@ -672,6 +671,7 @@ function buildLocalWindowEstimate(
     hasMeasuredEvidence: Boolean(l0 || layers.some((l) => l.layer === 'L1')),
     hasL2: layers.some((l) => l.layer === 'L2'),
     bootstrapRejected,
+    cutoffSuppressed,
   };
 }
 
@@ -699,6 +699,7 @@ function finalizeWindowOutput({
       mode: 'hierarchical',
       isColdStartPriorOnly: false,
       bootstrapRejected: Boolean(local?.bootstrapRejected),
+      cutoffSuppressed: Boolean(local?.cutoffSuppressed),
       approximateAttribution: true,
       crossWindowDirection: null,
       ratioInfo: null,
@@ -729,6 +730,7 @@ function finalizeWindowOutput({
       mode: 'hierarchical',
       isColdStartPriorOnly: false,
       bootstrapRejected: Boolean(local?.bootstrapRejected),
+      cutoffSuppressed: Boolean(local?.cutoffSuppressed),
       approximateAttribution: true,
       crossWindowDirection: null,
       ratioInfo: null,
@@ -764,6 +766,7 @@ function finalizeWindowOutput({
     totalWeight: roundNum(wTotal, 4),
     mode: 'hierarchical',
     isColdStartPriorOnly,
+    cutoffSuppressed: Boolean(local?.cutoffSuppressed),
     approximateAttribution: true,
     crossWindowDirection,
     ratioInfo: ratioInfo

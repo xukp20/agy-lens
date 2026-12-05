@@ -3341,6 +3341,11 @@ test('wide two-column threshold, single-column adaptation, calendar fit, and rea
                 remoteUiRev += 1;
                 return { ...remoteUiState };
               });
+              if (payload && payload.__httpStatus && payload.__httpStatus >= 400) {
+                const st = payload.__httpStatus;
+                const errBody = { error: payload.error || `HTTP ${st}` };
+                return { ok: false, status: st, json: async () => errBody, text: async () => JSON.stringify(errBody) };
+              }
             } else {
               remoteUiState = { ...remoteUiState, ...patch };
               remoteUiRev += 1;
@@ -3464,6 +3469,16 @@ test('wide two-column threshold, single-column adaptation, calendar fit, and rea
         fn({ target });
       }
     };
+    const fireSettingsClick = (action) => {
+      const actionEl = { dataset: { action } };
+      const target = {
+        dataset: { action },
+        closest: (sel) => (sel === '[data-action]' ? actionEl : null),
+      };
+      for (const fn of elListeners.get('settings-body')?.get('click') || []) {
+        fn({ target, stopPropagation: () => {} });
+      }
+    };
     const fireGridFocusOut = () => {
       for (const fn of elListeners.get('modules-grid')?.get('focusout') || []) {
         fn({ target: body });
@@ -3482,8 +3497,11 @@ test('wide two-column threshold, single-column adaptation, calendar fit, and rea
       body,
       appEl,
       gridEl,
+      globalBannerEl: byId.get('global-banner'),
+      settingsBodyEl: byId.get('settings-body'),
       fireResize,
       fireSettingsChange,
+      fireSettingsClick,
       fireGridFocusOut,
       triggerHeartbeatSync,
       getUiPatchCount: () => uiPatchCount,
@@ -3637,4 +3655,55 @@ test('wide two-column threshold, single-column adaptation, calendar fit, and rea
     Number(hmMatch680[1]) <= 618,
     `680px scrollbar English heatmap svgW (${hmMatch680[1]}) must fit within 670 - 36 - 16 = 618px`
   );
+
+  // H. dot P2: 503 on PATCH /api/ui-state retries with backoff (auto-recovering transient lock contention),
+  //    and surfaces an explicit unsaved notice + manual Retry action when retries exhaust.
+  let transientAttempts = 0;
+  const r503 = await bootHarness({
+    width: 900,
+    onPatchUiState: async (patch, apply) => {
+      transientAttempts += 1;
+      if (transientAttempts === 1) {
+        return { __httpStatus: 503, error: 'ui_state lock busy' };
+      }
+      return apply();
+    },
+  });
+  assert.equal(r503.appEl.classList.contains('is-two-col-layout'), true);
+  r503.fireSettingsChange('set-auto-two-col-px', { value: '1001' });
+  assert.equal(r503.appEl.classList.contains('is-two-col-layout'), false, 'layout switches to single-column immediately at 900px');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(transientAttempts, 2, 'single transient 503 must trigger automatic retry');
+  assert.equal(r503.getRemoteUiState().autoTwoColAbovePx, 1001, 'transient 503 retry must persist 1001 to server');
+  assert.equal(r503.globalBannerEl.classList.contains('hidden'), true, 'no unsaved error banner after retry succeeds');
+
+  let persistAttempts = 0;
+  let allowSave = false;
+  const fail503 = await bootHarness({
+    width: 900,
+    onPatchUiState: async (patch, apply) => {
+      persistAttempts += 1;
+      if (!allowSave) {
+        return { __httpStatus: 503, error: 'ui_state lock busy' };
+      }
+      return apply();
+    },
+  });
+  // Open settings drawer so inline unsaved banner renders too
+  for (const fn of fail503.ctx.document.getElementById('btn-settings').__listeners?.get('click') || []) fn();
+  fail503.fireSettingsChange('set-auto-two-col-px', { value: '1001' });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(persistAttempts, 4, 'must make 1 initial attempt + 3 bounded retries before surfacing failure');
+  assert.equal(fail503.getRemoteUiState().autoTwoColAbovePx, 680, 'server still holds 680 while failing');
+  assert.equal(fail503.globalBannerEl.classList.contains('hidden'), false, 'global banner must surface unsaved error instead of silent loss');
+  assert.ok(
+    fail503.globalBannerEl.textContent.includes('未保存') || fail503.globalBannerEl.textContent.includes('not saved'),
+    `global banner must tell user layout settings were not saved, got: ${fail503.globalBannerEl.textContent}`
+  );
+  // Manual retry after server recovers persists 1001 and clears the banner
+  allowSave = true;
+  fail503.fireSettingsClick('retry-ui-state-save');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(fail503.getRemoteUiState().autoTwoColAbovePx, 1001, 'manual retry must persist pending 1001 threshold');
+  assert.equal(fail503.globalBannerEl.classList.contains('hidden'), true, 'global banner must clear once manual retry succeeds');
 });

@@ -282,6 +282,18 @@ function createSettingsUi(ctx) {
             </div>
           </div>`;
           })()}
+          ${
+            state.uiStateSaveError
+              ? `<div class="banner error" style="margin:4px 0 0;padding:6px 8px;display:flex;align-items:center;justify-content:space-between;gap:8px">
+                   <span>${esc(t('layout.saveFailed'))}</span>
+                   ${
+                     !ro && state.uiStateFailedPatch
+                       ? `<button type="button" class="btn-xs" data-action="retry-ui-state-save">${esc(t('layout.retrySaveBtn'))}</button>`
+                       : ''
+                   }
+                 </div>`
+              : ''
+          }
         </div>
       </section>
 
@@ -527,7 +539,11 @@ function createSettingsUi(ctx) {
       }
       const hasProj =
         s.projectedRemainingPct != null && Number.isFinite(Number(s.projectedRemainingPct));
-      if (Boolean(s.hierarchical?.bootstrapRejected) && !hasProj) {
+      const isStaleSuppressed = Boolean(
+        s.hierarchical?.bootstrapRejected ||
+          (s.hierarchical?.cutoffSuppressed && s.hierarchical?.poolUsd == null)
+      );
+      if (isStaleSuppressed && !hasProj) {
         const resetLbl = s.cycleResetAt ? fmtMiniResetTs(s.cycleResetAt) : '';
         return {
           rem: null,
