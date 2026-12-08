@@ -44,7 +44,12 @@ import {
   previewPairingProfile,
 } from '../sidecars/lens_panel/lib/sync_bootstrap.mjs';
 import { queryRemoteQuotaSpend, FINE_BUCKET_MS, COARSE_BUCKET_MS } from '../sidecars/lens_panel/lib/sync_schema.mjs';
-import { SyncReadOnlyError, computeDestinationBinding } from '../sidecars/lens_panel/lib/sync_store.mjs';
+import {
+  SyncReadOnlyError,
+  computeDestinationBinding,
+  isPrivateOrMetadataHostname,
+  validateImportedRemoteStore,
+} from '../sidecars/lens_panel/lib/sync_store.mjs';
 
 let passed = 0;
 let failed = 0;
@@ -837,6 +842,98 @@ await test('11. mergeAccount auto-inheritance into unbound placeholder Default w
   } finally {
     dbWin.close();
     dbMac.close();
+  }
+});
+
+await test('12. Shared cloud remote profiles: SSRF rejection, opt-in E2EE creds, tombstones, offline secret isolation & migration follow', async () => {
+  // 12a. Pure static SSRF validator must reject fs, non-HTTPS, userinfo, loopback, private IPv4/IPv6 & cloud metadata
+  assert.throws(() => validateImportedRemoteStore({ type: 'fs', rootPath: '/tmp/x' }), /cannot be synced/i);
+  assert.throws(() => validateImportedRemoteStore({ type: 'webdav', url: 'http://dav.example.com/dav/' }), /https/i);
+  assert.throws(() => validateImportedRemoteStore({ type: 'webdav', url: 'https://user:pass@dav.example.com/dav/' }), /Embedded credentials/i);
+  assert.throws(() => validateImportedRemoteStore({ type: 'http', url: 'https://127.0.0.1:4329/' }), /not publicly routable/i);
+  assert.throws(() => validateImportedRemoteStore({ type: 'http', url: 'https://169.254.169.254/latest/meta-data/' }), /not publicly routable/i);
+  assert.throws(() => validateImportedRemoteStore({ type: 'http', url: 'https://10.0.0.5/' }), /not publicly routable/i);
+  assert.throws(() => validateImportedRemoteStore({ type: 'http', url: 'https://[::ffff:169.254.169.254]/' }), /not publicly routable/i);
+  assert.equal(isPrivateOrMetadataHostname('192.168.1.10'), true);
+  assert.equal(isPrivateOrMetadataHostname('dav.jianguoyun.com'), false);
+
+  const dirA = mkTmp('shprof-a');
+  const dirB = mkTmp('shprof-b');
+  const remote1 = mkTmp('shprof-r1');
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+  try {
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB });
+
+    // Default: shareRemoteProfiles=true, shareRemoteCredentials=false!
+    assert.equal(engA.getStatus().config.shareRemoteProfiles, true);
+    assert.equal(engA.getStatus().config.shareRemoteCredentials, false);
+
+    await engA.configure({ enabled: true, store: { type: 'fs', rootPath: remote1 }, passphrase: 'shared-prof-pass', rememberMasterKey: true });
+    await engB.configure({ enabled: true, store: { type: 'fs', rootPath: remote1 }, passphrase: 'shared-prof-pass', rememberMasterKey: true });
+
+    // Save cloud profiles + local fs + gh_cli on A
+    const jgSaved = await engA.saveProfile({
+      name: '坚果云',
+      store: { type: 'webdav', preset: 'jianguoyun', url: 'https://dav.jianguoyun.com/dav/我的坚果云/', prefix: 'agy-lens-sync' },
+      storeAuth: { username: 'user@example.com', password: 'SUPER_SECRET_DAV_PASSWORD_999' },
+    });
+    const ghSaved = await engA.saveProfile({
+      name: 'GitHub Local',
+      store: { type: 'github', preset: 'github', owner: 'xukp20', repo: 'agy-lens-sync', branch: 'agy-lens-sync', authMode: 'gh_cli' },
+    });
+    await engA.saveProfile({
+      name: 'Win Local Drive',
+      store: { type: 'fs', preset: 'gdrive', rootPath: mkTmp('shprof-winonly') },
+    });
+
+    // Offline bundle MUST NEVER contain remote_profiles or cloud storage secrets!
+    const plainBundle = await exportOfflineBundle(engA, { plaintext: true });
+    const bundleStr = JSON.stringify(plainBundle);
+    assert.equal(bundleStr.includes('SUPER_SECRET_DAV_PASSWORD_999'), false, 'Offline export must never leak cloud credentials');
+    assert.equal(bundleStr.includes('dav.jianguoyun.com'), false, 'Offline export must never include remote_profiles');
+
+    // Push with default shareRemoteCredentials=false -> B receives cloud profile metadata WITHOUT credentials, and NEVER receives fs!
+    await engA.push();
+    await engB.pull();
+    const stB1 = engB.getStatus();
+    const bJg1 = stB1.profiles.find((p) => p.name === '坚果云');
+    const bGh1 = stB1.profiles.find((p) => p.name === 'GitHub Local');
+    const bFs1 = stB1.profiles.find((p) => p.name === 'Win Local Drive');
+    assert.ok(bJg1, 'B must receive shared WebDAV cloud profile structure');
+    assert.equal(bJg1.hasCredentials, false, 'With shareRemoteCredentials=false, B must NOT receive credentials');
+    assert.ok(bGh1 && bGh1.store.authMode === 'gh_cli' && !bGh1.hasCredentials, 'B receives gh_cli repo template without tokens');
+    assert.equal(bFs1, undefined, 'Local fs sync folders must NEVER sync to peers');
+
+    // Now opt-in shareRemoteCredentials=true on BOTH A and B -> B receives E2EE credentials cleanly!
+    await engA.configure({ shareRemoteCredentials: true });
+    await engB.configure({ shareRemoteCredentials: true });
+    await engA.push();
+    await engB.pull();
+    const bJg2 = engB.getStatus().profiles.find((p) => p.name === '坚果云');
+    assert.equal(bJg2.hasCredentials, true, 'With opt-in shareRemoteCredentials=true on both peers, B receives bound credentials');
+
+    // Deleting a cloud profile on A propagates deletion tombstone to B!
+    await engA.deleteProfile(ghSaved.profileId);
+    await engA.push();
+    await engB.pull();
+    assert.equal(engB.getStatus().profiles.find((p) => p.name === 'GitHub Local'), undefined, 'Deleted cloud profile must propagate to B');
+
+    // Re-saving a deleted profile on A cleanly supersedes tombstone
+    await engA.saveProfile({
+      name: 'GitHub Local',
+      store: { type: 'github', preset: 'github', owner: 'xukp20', repo: 'agy-lens-sync', branch: 'agy-lens-sync', authMode: 'gh_cli' },
+    });
+    await engA.push();
+    await engB.pull();
+    assert.ok(engB.getStatus().profiles.find((p) => p.name === 'GitHub Local'), 'Re-created profile must supersede older deletion tombstone');
+
+    // Cleanup jgSaved reference check
+    assert.ok(jgSaved.profileId);
+  } finally {
+    dbA.close();
+    dbB.close();
   }
 });
 

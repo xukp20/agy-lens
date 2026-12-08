@@ -87,6 +87,8 @@ import {
   computeDestinationBinding,
   normalizePrefix,
   runWithConcurrency,
+  sanitizeImportedStoreAuth,
+  validateImportedRemoteStore,
 } from './sync_store.mjs';
 import { createBlobStore } from './sync_store_factory.mjs';
 import { probeGhCliStatus } from './sync_store_github.mjs';
@@ -344,6 +346,11 @@ export function defaultSyncConfig() {
     defaultAnalyticsDeviceScope: 'local_only',
     probeRole: 'auto', // 'auto' | 'primary' | 'passive'
     rememberMasterKey: false,
+    shareRemoteProfiles: true,
+    shareRemoteCredentials: false, // Claude P0-1: strict opt-in for E2EE credential sharing across peers
+    profileTombstones: {}, // destinationBinding -> { deletedAt, originMachineId }
+    pendingMigrationNotice: null,
+    dismissedMigrationNoticeIds: [],
     localSeq: 0,
     lastManifestSha256: '',
     lastManifestEtag: '',
@@ -364,6 +371,14 @@ export function loadSyncConfig(dataDir) {
     kdfParams: raw.kdfParams || { ...DEFAULT_KDF_PARAMS },
     activeProfileId: String(raw.activeProfileId || ''),
     profiles: Array.isArray(raw.profiles) ? raw.profiles.filter((p) => p && typeof p === 'object' && p.id && p.store?.type) : [],
+    shareRemoteProfiles: raw.shareRemoteProfiles !== false,
+    shareRemoteCredentials: Boolean(raw.shareRemoteCredentials),
+    profileTombstones: raw.profileTombstones && typeof raw.profileTombstones === 'object' ? raw.profileTombstones : {},
+    pendingMigrationNotice:
+      raw.pendingMigrationNotice && typeof raw.pendingMigrationNotice === 'object' ? raw.pendingMigrationNotice : null,
+    dismissedMigrationNoticeIds: Array.isArray(raw.dismissedMigrationNoticeIds)
+      ? raw.dismissedMigrationNoticeIds.map(String).slice(-50)
+      : [],
     uploadedBlobs: raw.uploadedBlobs && typeof raw.uploadedBlobs === 'object' ? raw.uploadedBlobs : {},
     prevManifestBlobs: Array.isArray(raw.prevManifestBlobs) ? raw.prevManifestBlobs : [],
     defaultAnalyticsDeviceScope: normalizeDeviceScope(raw.defaultAnalyticsDeviceScope, 'local_only'),
@@ -384,6 +399,26 @@ function patchSyncConfig(dataDir, mutator) {
   mutator(fresh);
   saveSyncConfig(dataDir, fresh);
   return fresh;
+}
+
+/**
+ * Atomic locked read-modify-write for BOTH sync_credentials.json and sync_config.json (Claude P1-7).
+ * Writes credentials first (with private ACL) then config so a crash never leaves config pointing to missing creds.
+ */
+function patchSyncConfigAndCredentials(dataDir, mutator) {
+  const release = acquireInterprocessWriterLock(dataDir);
+  try {
+    const freshCfg = loadSyncConfig(dataDir);
+    const freshCreds = loadSyncCredentials(dataDir);
+    const mutated = mutator(freshCfg, freshCreds);
+    if (mutated !== false) {
+      saveSyncCredentials(dataDir, freshCreds);
+      saveSyncConfig(dataDir, freshCfg);
+    }
+    return { cfg: freshCfg, creds: freshCreds };
+  } finally {
+    release();
+  }
 }
 
 export function loadSyncCredentials(dataDir) {
@@ -1921,6 +1956,7 @@ export function createSyncEngine({
   readOnly = false,
   appVersion = '',
   onDataChanged = null,
+  allowPrivateImportForTest = false,
 } = {}) {
   let identity = loadOrCreateIdentity(dataDir, { readOnly });
   if (!readOnly && cacheDb) {
@@ -2046,9 +2082,22 @@ export function createSyncEngine({
         destinationBinding: binding,
         hasCredentials: hasProfileCreds,
         isActive: Boolean(cfg.activeProfileId && cfg.activeProfileId === p.id),
+        isLocalOnly: Boolean(p.store?.type === 'fs' || (p.store?.type === 'github' && p.store?.authMode === 'gh_cli')),
+        pendingRemoteDelete: Boolean(p.pendingRemoteDelete),
         updatedAt: Number(p.updatedAt || 0),
       };
     });
+
+    const activeBinding = cfg.store ? computeDestinationBinding(cfg.store) : '';
+    const notice = cfg.pendingMigrationNotice;
+    const validNotice =
+      notice &&
+      notice.toBinding &&
+      notice.fromBinding === activeBinding &&
+      notice.toBinding !== activeBinding &&
+      !(cfg.dismissedMigrationNoticeIds || []).includes(String(notice.noticeId || ''))
+        ? notice
+        : null;
 
     return {
       readOnly,
@@ -2063,12 +2112,15 @@ export function createSyncEngine({
         defaultAnalyticsDeviceScope: cfg.defaultAnalyticsDeviceScope,
         probeRole: cfg.probeRole || 'auto',
         rememberMasterKey: Boolean(cfg.rememberMasterKey),
+        shareRemoteProfiles: cfg.shareRemoteProfiles !== false,
+        shareRemoteCredentials: Boolean(cfg.shareRemoteCredentials),
         localSeq: Number(cfg.localSeq || 0),
         lastPushAt: Number(cfg.lastPushAt || 0),
         lastPullAt: Number(cfg.lastPullAt || 0),
         lastError: cfg.lastError || '',
       },
       profiles,
+      pendingMigrationNotice: validNotice,
       hasCredentials,
       hasPassphrase: Boolean(creds.keyCheckHmacB64),
       unlocked,
@@ -2238,7 +2290,7 @@ export function createSyncEngine({
    * Implements Codex P0-7: verifies backend connection & remote meta.json auth BEFORE committing config/creds!
    */
   async function configure({
-    enabled = true,
+    enabled = undefined,
     store: storeConfig,
     storeAuth = null,
     passphrase = '',
@@ -2246,6 +2298,8 @@ export function createSyncEngine({
     defaultAnalyticsDeviceScope = undefined,
     probeRole = undefined,
     rememberMasterKey = undefined,
+    shareRemoteProfiles = undefined,
+    shareRemoteCredentials = undefined,
     profileId = '',
     profileName = '',
   } = {}) {
@@ -2254,9 +2308,15 @@ export function createSyncEngine({
       const cfg = loadSyncConfig(dataDir);
       const creds = loadSyncCredentials(dataDir);
 
-      // Handle pure disable or non-backend preference updates cleanly
-      if (enabled === false && !storeConfig) {
-        cfg.enabled = false;
+      const isPurePrefUpdate =
+        !storeConfig &&
+        (!storeAuth || Object.keys(storeAuth).length === 0) &&
+        !passphrase &&
+        (enabled === false || enabled === undefined);
+
+      // Handle pure disable or non-backend preference updates cleanly without redundant network I/O
+      if (isPurePrefUpdate) {
+        if (enabled === false) cfg.enabled = false;
         if (autoSyncMinutes !== undefined) cfg.autoSyncMinutes = Math.max(0, Number(autoSyncMinutes) || 0);
         if (defaultAnalyticsDeviceScope !== undefined) {
           cfg.defaultAnalyticsDeviceScope = normalizeDeviceScope(defaultAnalyticsDeviceScope, 'local_only');
@@ -2264,10 +2324,18 @@ export function createSyncEngine({
         if (probeRole !== undefined && ['auto', 'primary', 'passive'].includes(probeRole)) {
           cfg.probeRole = probeRole;
         }
+        if (shareRemoteProfiles !== undefined) {
+          cfg.shareRemoteProfiles = Boolean(shareRemoteProfiles);
+          if (!cfg.shareRemoteProfiles) cfg.shareRemoteCredentials = false;
+        }
+        if (shareRemoteCredentials !== undefined) {
+          cfg.shareRemoteCredentials = Boolean(shareRemoteCredentials) && cfg.shareRemoteProfiles !== false;
+        }
         saveSyncConfig(dataDir, cfg);
         rescheduleBackground();
         return getStatus();
       }
+      const nextEnabled = enabled === undefined ? true : Boolean(enabled);
 
       const nextStore = storeConfig ? { ...storeConfig } : cfg.store ? { ...cfg.store } : null;
       if (!nextStore || !nextStore.type) {
@@ -2384,18 +2452,36 @@ export function createSyncEngine({
         profileName || (matchedIdx >= 0 ? existingProfiles[matchedIdx].name : ''),
         nextStore
       );
+      const nowTs = Date.now();
+      const prevTombTs = Number(cfg.profileTombstones?.[nextBinding]?.deletedAt || 0);
+      const nextUpdatedAt = Math.max(nowTs, prevTombTs + 1);
+      const prevProf = matchedIdx >= 0 ? existingProfiles[matchedIdx] : null;
+      const suppliedCreds = Boolean(storeAuth && Object.keys(storeAuth).length > 0);
       const profileEntry = {
         id: activeProfileId,
         name: resolvedProfileName,
         store: nextStore,
-        updatedAt: Date.now(),
+        updatedAt: nextUpdatedAt,
+        originMachineId: identity.machineId,
+        credsUpdatedAt: suppliedCreds
+          ? nextUpdatedAt
+          : prevProf && computeDestinationBinding(prevProf.store || {}) === nextBinding
+            ? Number(prevProf.credsUpdatedAt || (Object.keys(nextAuth).length > 0 ? nextUpdatedAt : 0))
+            : Object.keys(nextAuth).length > 0
+              ? nextUpdatedAt
+              : 0,
+        credsClearedAt: 0,
+        pendingRemoteDelete: false,
       };
       if (matchedIdx >= 0) existingProfiles[matchedIdx] = profileEntry;
       else existingProfiles.push(profileEntry);
 
+      const nextTombstones = { ...(cfg.profileTombstones || {}) };
+      delete nextTombstones[nextBinding];
+
       const nextCfg = {
         ...cfg,
-        enabled: Boolean(enabled),
+        enabled: nextEnabled,
         syncGroupId,
         keyEpoch,
         kdfParams,
@@ -2403,6 +2489,7 @@ export function createSyncEngine({
         store: nextStore,
         activeProfileId,
         profiles: existingProfiles,
+        profileTombstones: nextTombstones,
         autoSyncMinutes:
           autoSyncMinutes !== undefined ? Math.max(0, Number(autoSyncMinutes) || 0) : cfg.autoSyncMinutes,
         defaultAnalyticsDeviceScope:
@@ -2414,6 +2501,12 @@ export function createSyncEngine({
             ? probeRole
             : cfg.probeRole,
         rememberMasterKey: nextRemember,
+        shareRemoteProfiles:
+          shareRemoteProfiles !== undefined ? Boolean(shareRemoteProfiles) : cfg.shareRemoteProfiles !== false,
+        shareRemoteCredentials:
+          shareRemoteCredentials !== undefined
+            ? Boolean(shareRemoteCredentials)
+            : Boolean(cfg.shareRemoteCredentials),
         lastError: '',
       };
       if (bindingChanged || cfg.syncGroupId !== syncGroupId) {
@@ -2506,16 +2599,33 @@ export function createSyncEngine({
             };
       createBlobStore(nextStore, validationAuth);
 
+      const nowTs = Date.now();
+      const prevProf = idx >= 0 ? profiles[idx] : null;
+      const prevTombTs = Number(cfg.profileTombstones?.[nextBinding]?.deletedAt || 0);
+      const nextUpdatedAt = Math.max(nowTs, prevTombTs + 1);
+      const suppliedCreds = Boolean(storeAuth && Object.keys(storeAuth).length > 0);
+      const clearedCreds = Boolean(prevAuthEntry && prevAuthEntry.destinationBinding !== nextBinding && !suppliedCreds);
       const entry = {
         id: profileId,
         name: sanitizeProfileName(name || (idx >= 0 ? profiles[idx].name : ''), nextStore),
         store: nextStore,
-        updatedAt: Date.now(),
+        updatedAt: nextUpdatedAt,
+        originMachineId: identity.machineId,
+        credsUpdatedAt: suppliedCreds
+          ? nextUpdatedAt
+          : clearedCreds
+            ? 0
+            : Number(prevProf?.credsUpdatedAt || (Object.keys(nextAuth).length > 0 ? nextUpdatedAt : 0)),
+        credsClearedAt: clearedCreds ? nextUpdatedAt : 0,
+        pendingRemoteDelete: false,
       };
       if (idx >= 0) profiles[idx] = entry;
       else profiles.push(entry);
 
       cfg.profiles = profiles;
+      if (cfg.profileTombstones && cfg.profileTombstones[nextBinding]) {
+        delete cfg.profileTombstones[nextBinding];
+      }
       creds.profileAuthById = {
         ...(creds.profileAuthById || {}),
         [profileId]: { destinationBinding: nextBinding, storeAuth: nextAuth },
@@ -2528,6 +2638,7 @@ export function createSyncEngine({
 
   /**
    * Delete a saved inactive remote profile and its destination-bound credentials.
+   * Records a deletion tombstone for shareable cloud profiles so peers converge cleanly.
    */
   async function deleteProfile(id) {
     assertWritable();
@@ -2541,8 +2652,20 @@ export function createSyncEngine({
         });
       }
       const creds = loadSyncCredentials(dataDir);
+      const targetProf = (cfg.profiles || []).find((p) => p.id === pid);
       cfg.profiles = (cfg.profiles || []).filter((p) => p.id !== pid);
       if (cfg.activeProfileId === pid) cfg.activeProfileId = '';
+      if (targetProf?.store && targetProf.store.type !== 'fs') {
+        const b = computeDestinationBinding(targetProf.store);
+        const tombs = { ...(cfg.profileTombstones || {}) };
+        tombs[b] = {
+          deletedAt: Math.max(Date.now(), Number(targetProf.updatedAt || 0) + 1),
+          originMachineId: identity.machineId,
+        };
+        // Bound tombstone table to 200 most recent deletions
+        const entries = Object.entries(tombs).sort((a, b2) => Number(b2[1]?.deletedAt || 0) - Number(a[1]?.deletedAt || 0));
+        cfg.profileTombstones = Object.fromEntries(entries.slice(0, 200));
+      }
       if (creds.profileAuthById && Object.prototype.hasOwnProperty.call(creds.profileAuthById, pid)) {
         delete creds.profileAuthById[pid];
       }
@@ -2584,6 +2707,7 @@ export function createSyncEngine({
     }
 
     const targetBinding = computeDestinationBinding(target.store || {});
+    const oldBinding = cfgBefore.store ? computeDestinationBinding(cfgBefore.store) : '';
     const authEntry = credsBefore.profileAuthById?.[pid];
     const boundAuth =
       authEntry && authEntry.destinationBinding === targetBinding && authEntry.storeAuth
@@ -2601,20 +2725,371 @@ export function createSyncEngine({
     });
 
     let pushedSeq = null;
+    let migrationNoticePublished = false;
     if (migrateFromCurrent) {
       const pushRes = await push({ passphrase });
       pushedSeq = pushRes?.seq ?? null;
+
+      // Best-effort: publish a signed migration notice on the OLD remote so peers still on the old
+      // remote see an explicit "Group migrated to <target>" confirmation banner (never auto-switched!).
+      if (
+        cfgBefore.enabled &&
+        cfgBefore.store &&
+        oldBinding &&
+        oldBinding !== targetBinding &&
+        target.store?.type !== 'fs' &&
+        cfgBefore.shareRemoteProfiles !== false
+      ) {
+        try {
+          const cleanToStore = validateImportedRemoteStore(target.store, {
+            allowPrivateForTest: allowPrivateImportForTest,
+          });
+          const afterCfg = loadSyncConfig(dataDir);
+          const mk = getEffectiveMasterKey(afterCfg, loadSyncCredentials(dataDir));
+          if (mk && afterCfg.syncGroupId) {
+            const notice = {
+              noticeId: `mig_${randomBytes(6).toString('hex')}`,
+              syncGroupId: afterCfg.syncGroupId,
+              keyEpoch: Number(afterCfg.keyEpoch || 1),
+              fromBinding: oldBinding,
+              toBinding: computeDestinationBinding(cleanToStore),
+              toName: target.name || defaultProfileName(cleanToStore),
+              toStore: cleanToStore,
+              migratedAt: Date.now(),
+              originMachineId: identity.machineId,
+            };
+            const oldAuth = credsBefore.destinationBinding === oldBinding ? credsBefore.storeAuth || {} : {};
+            const oldStore = createBlobStore(cfgBefore.store, oldAuth);
+            const oldKey = `machines/${identity.machineId}/migration_notice.enc`;
+            const noticeEnc = encryptBlob(notice, mk, cfgBefore.kdfSaltB64, {
+              syncGroupId: cfgBefore.syncGroupId,
+              keyEpoch: cfgBefore.keyEpoch,
+              machineId: identity.machineId,
+              kind: 'migration_notice',
+              objectKey: oldKey,
+            });
+            await oldStore.put(oldKey, noticeEnc.wire);
+            migrationNoticePublished = true;
+          }
+        } catch {
+          // Best-effort notice only; never fail a completed migration if old remote is offline/read-only
+        }
+      }
     }
 
     return {
       ok: true,
       migrated: Boolean(migrateFromCurrent),
+      migrationNoticePublished,
       fromProfileId,
       toProfileId: pid,
       pulledPeersBeforeMigrate,
       pushedSeq,
       status: getStatus(),
     };
+  }
+
+  /**
+   * Explicitly follow a peer-published migration notice after user confirmation.
+   * Re-validates target store statically, verifies target remote `meta.json` group/epoch/HMAC,
+   * activates the target profile, clears the notice, and pulls latest peers.
+   */
+  async function followMigration({ passphrase = '', storeAuth = null, rememberMasterKey = undefined } = {}) {
+    assertWritable();
+    const cfg = loadSyncConfig(dataDir);
+    const creds = loadSyncCredentials(dataDir);
+    const notice = cfg.pendingMigrationNotice;
+    if (!notice || !notice.toStore) {
+      throw new SyncNotFoundError('No pending migration notice to follow');
+    }
+    const cleanToStore = validateImportedRemoteStore(notice.toStore, {
+      allowPrivateForTest: allowPrivateImportForTest,
+    });
+    const toBinding = computeDestinationBinding(cleanToStore);
+    if (toBinding !== notice.toBinding) {
+      throw new SyncStoreError('Migration notice destination binding mismatch', { code: 'INVALID_MIGRATION' });
+    }
+
+    // Resolve destination-bound credentials (supplied or pre-synced for that exact binding)
+    const matchedProf = (cfg.profiles || []).find((p) => computeDestinationBinding(p.store || {}) === toBinding);
+    const savedAuthEntry = matchedProf ? creds.profileAuthById?.[matchedProf.id] : null;
+    const effectiveAuth =
+      storeAuth && Object.keys(storeAuth).length > 0
+        ? { ...storeAuth }
+        : savedAuthEntry && savedAuthEntry.destinationBinding === toBinding && savedAuthEntry.storeAuth
+          ? { ...savedAuthEntry.storeAuth }
+          : {};
+
+    const masterKey = passphrase
+      ? await resolveMasterKeyInput(passphrase, {
+          saltB64: cfg.kdfSaltB64,
+          kdfParams: cfg.kdfParams,
+          syncGroupId: cfg.syncGroupId,
+          keyEpoch: cfg.keyEpoch,
+          allowRecoveryKey: true,
+        })
+      : getEffectiveMasterKey(cfg, creds);
+    if (!masterKey) {
+      throw new SyncAuthError('Sync key is locked; unlock with your E2EE passphrase first');
+    }
+
+    // Read-only verification against target store meta.json BEFORE switching!
+    const targetStore = createBlobStore(cleanToStore, effectiveAuth);
+    const rawMeta = await targetStore.get('meta.json');
+    const targetMeta = JSON.parse(rawMeta.data.toString('utf-8'));
+    if (
+      targetMeta.syncGroupId !== cfg.syncGroupId ||
+      Number(targetMeta.keyEpoch) !== Number(cfg.keyEpoch) ||
+      !verifyMetaHeaderMac(masterKey, targetMeta)
+    ) {
+      throw new SyncAuthError('Target remote sync group or HMAC verification failed; refusing migration');
+    }
+
+    await configure({
+      enabled: true,
+      store: cleanToStore,
+      storeAuth: Object.keys(effectiveAuth).length > 0 ? effectiveAuth : null,
+      passphrase,
+      rememberMasterKey,
+      profileId: matchedProf?.id || '',
+      profileName: notice.toName || matchedProf?.name || defaultProfileName(cleanToStore),
+    });
+
+    patchSyncConfig(dataDir, (fresh) => {
+      const dismissed = new Set(fresh.dismissedMigrationNoticeIds || []);
+      if (notice.noticeId) dismissed.add(String(notice.noticeId));
+      fresh.dismissedMigrationNoticeIds = [...dismissed].slice(-50);
+      fresh.pendingMigrationNotice = null;
+    });
+
+    const pullRes = await pull({ passphrase });
+    return { ok: true, followedTo: notice.toName || toBinding, pull: pullRes, status: getStatus() };
+  }
+
+  function dismissMigrationNotice() {
+    assertWritable();
+    patchSyncConfig(dataDir, (fresh) => {
+      const notice = fresh.pendingMigrationNotice;
+      const dismissed = new Set(fresh.dismissedMigrationNoticeIds || []);
+      if (notice?.noticeId) dismissed.add(String(notice.noticeId));
+      fresh.dismissedMigrationNoticeIds = [...dismissed].slice(-50);
+      fresh.pendingMigrationNotice = null;
+    });
+    return { ok: true, status: getStatus() };
+  }
+
+  /**
+   * Build the E2EE `remote_profiles` payload for live cloud push ONLY (never offline bundles or SSH!).
+   */
+  function buildSharedRemoteProfilesPayload(cfg, creds) {
+    if (cfg.shareRemoteProfiles === false) return null;
+    const shareCreds = Boolean(cfg.shareRemoteCredentials);
+    const items = [];
+    for (const p of cfg.profiles || []) {
+      if (!p?.store?.type || p.store.type === 'fs' || p.pendingRemoteDelete) continue;
+      let cleanStore;
+      try {
+        cleanStore = validateImportedRemoteStore(p.store, { allowPrivateForTest: allowPrivateImportForTest });
+      } catch {
+        continue; // skip non-shareable or private/local profiles silently
+      }
+      const binding = computeDestinationBinding(cleanStore);
+      const entry = {
+        destinationBinding: binding,
+        name: sanitizeProfileName(p.name, cleanStore),
+        store: cleanStore,
+        updatedAt: Number(p.updatedAt || Date.now()),
+        originMachineId: String(p.originMachineId || identity.machineId),
+        credsUpdatedAt: Number(p.credsUpdatedAt || 0),
+        credsClearedAt: Number(p.credsClearedAt || 0),
+      };
+      if (shareCreds && !(cleanStore.type === 'github' && cleanStore.authMode === 'gh_cli')) {
+        const pa = creds.profileAuthById?.[p.id];
+        if (pa && pa.destinationBinding === binding && pa.storeAuth) {
+          const cleanAuth = sanitizeImportedStoreAuth(cleanStore, pa.storeAuth);
+          if (Object.keys(cleanAuth).length > 0) {
+            entry.storeAuth = cleanAuth;
+          }
+        }
+      }
+      items.push(entry);
+    }
+
+    const tombstones = [];
+    for (const [binding, info] of Object.entries(cfg.profileTombstones || {})) {
+      if (!binding || binding.startsWith('fs:')) continue;
+      tombstones.push({
+        destinationBinding: binding,
+        deletedAt: Number(info?.deletedAt || 0),
+        originMachineId: String(info?.originMachineId || identity.machineId),
+      });
+    }
+
+    if (items.length === 0 && tombstones.length === 0) return null;
+    return { v: SYNC_CRYPTO_VERSION, items, tombstones };
+  }
+
+  /**
+   * Deterministic, SSRF-safe CRDT merge of peer `remote_profiles` into local config + credentials.
+   * Uses a single locked atomic critical section (`patchSyncConfigAndCredentials`).
+   */
+  function applyImportedRemoteProfiles(peerId, payloads, nowMs) {
+    if (!Array.isArray(payloads) || payloads.length === 0) return { changed: false };
+    const maxAllowedTs = nowMs + FUTURE_SKEW_POLICY_MS;
+    const clampTs = (raw) => Math.max(0, Math.min(Number(raw || 0), maxAllowedTs));
+    let changed = false;
+
+    patchSyncConfigAndCredentials(dataDir, (freshCfg, freshCreds) => {
+      if (freshCfg.shareRemoteProfiles === false) return false;
+      const acceptCreds = Boolean(freshCfg.shareRemoteCredentials);
+      const profiles = Array.isArray(freshCfg.profiles) ? [...freshCfg.profiles] : [];
+      const tombstones = { ...(freshCfg.profileTombstones || {}) };
+      const authById = { ...(freshCreds.profileAuthById || {}) };
+
+      // Step 1: Merge incoming deletion tombstones first
+      for (const pl of payloads) {
+        for (const t of Array.isArray(pl?.tombstones) ? pl.tombstones : []) {
+          const binding = String(t?.destinationBinding || '').trim();
+          if (!binding || binding.startsWith('fs:')) continue;
+          const delTs = clampTs(t.deletedAt);
+          if (!delTs) continue;
+          const origin = String(t.originMachineId || peerId);
+          const prevT = tombstones[binding];
+          if (!prevT || delTs > Number(prevT.deletedAt || 0) || (delTs === Number(prevT.deletedAt || 0) && origin > String(prevT.originMachineId || ''))) {
+            tombstones[binding] = { deletedAt: delTs, originMachineId: origin };
+            changed = true;
+          }
+        }
+      }
+
+      // Apply tombstones against local profiles
+      for (let i = profiles.length - 1; i >= 0; i--) {
+        const prof = profiles[i];
+        if (!prof?.store || prof.store.type === 'fs') continue;
+        const b = computeDestinationBinding(prof.store);
+        const tb = tombstones[b];
+        if (!tb) continue;
+        const profTs = Number(prof.updatedAt || 0);
+        if (Number(tb.deletedAt || 0) > profTs) {
+          if (freshCfg.enabled && freshCfg.activeProfileId === prof.id) {
+            // Claude P1-6: never silently kill an active local sync; mark pendingRemoteDelete instead
+            if (!prof.pendingRemoteDelete) {
+              profiles[i] = { ...prof, pendingRemoteDelete: true };
+              changed = true;
+            }
+          } else {
+            profiles.splice(i, 1);
+            delete authById[prof.id];
+            if (freshCfg.activeProfileId === prof.id) freshCfg.activeProfileId = '';
+            changed = true;
+          }
+        }
+      }
+
+      // Step 2: Merge incoming cloud remote profiles with static SSRF validation + LWW
+      for (const pl of payloads) {
+        for (const item of Array.isArray(pl?.items) ? pl.items : []) {
+          let cleanStore;
+          try {
+            cleanStore = validateImportedRemoteStore(item?.store, { allowPrivateForTest: allowPrivateImportForTest });
+          } catch {
+            continue; // Silently reject SSRF/fs/non-HTTPS/malformed peer store
+          }
+          const binding = computeDestinationBinding(cleanStore);
+          if (binding !== String(item?.destinationBinding || '')) continue;
+
+          const inUpdatedAt = clampTs(item.updatedAt);
+          const inOrigin = String(item.originMachineId || peerId);
+          const inCredsUpdatedAt = clampTs(item.credsUpdatedAt);
+          const inCredsClearedAt = clampTs(item.credsClearedAt);
+
+          // Skip if superseded by a newer tombstone
+          const tb = tombstones[binding];
+          if (tb && Number(tb.deletedAt || 0) >= inUpdatedAt) continue;
+
+          const idx = profiles.findIndex((p) => computeDestinationBinding(p.store || {}) === binding);
+          const cleanName = sanitizeProfileName(item.name, cleanStore);
+
+          let targetId;
+          if (idx < 0) {
+            targetId = `prof_${randomBytes(6).toString('hex')}`;
+            profiles.push({
+              id: targetId,
+              name: cleanName,
+              store: cleanStore,
+              updatedAt: inUpdatedAt,
+              originMachineId: inOrigin,
+              credsUpdatedAt: 0,
+              credsClearedAt: inCredsClearedAt,
+              pendingRemoteDelete: false,
+            });
+            changed = true;
+          } else {
+            const loc = profiles[idx];
+            targetId = loc.id;
+            const locTs = Number(loc.updatedAt || 0);
+            const locOrigin = String(loc.originMachineId || '');
+            const inHash = sha256Hex(JSON.stringify({ name: cleanName, store: cleanStore }));
+            const locHash = sha256Hex(JSON.stringify({ name: loc.name, store: loc.store }));
+            const incomingWins =
+              inUpdatedAt > locTs ||
+              (inUpdatedAt === locTs &&
+                (inOrigin > locOrigin || (inOrigin === locOrigin && inHash > locHash)));
+            if (incomingWins) {
+              profiles[idx] = {
+                ...loc,
+                name: cleanName,
+                store: cleanStore,
+                updatedAt: inUpdatedAt,
+                originMachineId: inOrigin,
+                pendingRemoteDelete: false,
+              };
+              changed = true;
+            }
+          }
+
+          // Optional E2EE credential merge (strictly gated on local `shareRemoteCredentials === true`)
+          if (acceptCreds && !(cleanStore.type === 'github' && cleanStore.authMode === 'gh_cli')) {
+            const profRef = profiles.find((p) => p.id === targetId);
+            const locCredsTs = Number(profRef?.credsUpdatedAt || 0);
+            if (inCredsClearedAt > locCredsTs && !(freshCfg.enabled && freshCfg.activeProfileId === targetId)) {
+              authById[targetId] = { destinationBinding: binding, storeAuth: {} };
+              if (profRef) {
+                profRef.credsUpdatedAt = 0;
+                profRef.credsClearedAt = inCredsClearedAt;
+              }
+              changed = true;
+            } else if (item.storeAuth && typeof item.storeAuth === 'object') {
+              const cleanAuth = sanitizeImportedStoreAuth(cleanStore, item.storeAuth);
+              const effInCredsTs = inCredsUpdatedAt || inUpdatedAt;
+              const existingAuth = authById[targetId];
+              const hasLocalAuth = Boolean(
+                existingAuth && existingAuth.destinationBinding === binding && Object.keys(existingAuth.storeAuth || {}).length > 0
+              );
+              if (Object.keys(cleanAuth).length > 0 && (!hasLocalAuth || effInCredsTs > locCredsTs)) {
+                authById[targetId] = { destinationBinding: binding, storeAuth: cleanAuth };
+                if (profRef) {
+                  profRef.credsUpdatedAt = effInCredsTs;
+                  profRef.credsClearedAt = 0;
+                }
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (!changed) return false;
+      const tombEntries = Object.entries(tombstones).sort(
+        (a, b) => Number(b[1]?.deletedAt || 0) - Number(a[1]?.deletedAt || 0)
+      );
+      freshCfg.profiles = profiles;
+      freshCfg.profileTombstones = Object.fromEntries(tombEntries.slice(0, 200));
+      freshCreds.profileAuthById = authById;
+      return true;
+    });
+
+    return { changed };
   }
 
   /**
@@ -3019,6 +3494,48 @@ export function createSyncEngine({
         addChunkedSection('recent_rollups', generation.recentRollups);
         for (const [month, rows] of Object.entries(generation.monthlyRollups)) {
           addChunkedSection('month_rollups', rows, { month });
+        }
+
+        // Live-cloud-only shared remote profiles blob (structurally excluded from offline/SSH exports!)
+        const sharedRemotesPayload = buildSharedRemoteProfilesPayload(cfg, creds);
+        if (sharedRemotesPayload) {
+          const payloadObj = { kind: 'remote_profiles', chunkIndex: 0, chunkTotal: 1, ...sharedRemotesPayload };
+          const cacheSig = sha256Hex(JSON.stringify({ kind: 'remote_profiles', payloadObj }));
+          const existingBlob = cfg.uploadedBlobs[cacheSig];
+          if (existingBlob && existingBlob.key && existingBlob.sha256) {
+            blobSpecs.push({
+              kind: 'remote_profiles',
+              key: existingBlob.key,
+              sha256: existingBlob.sha256,
+              bytes: existingBlob.bytes || 0,
+              month: null,
+              chunkIndex: 0,
+              chunkTotal: 1,
+              wire: null,
+              cacheKey: cacheSig,
+            });
+          } else {
+            const keyHash = sha256Hex(`${cfg.syncGroupId}|${cfg.keyEpoch}|remote_profiles|${cacheSig}`).slice(0, 32);
+            const objKey = `machines/${identity.machineId}/blobs/${keyHash}.enc`;
+            const enc = encryptBlob(payloadObj, masterKey, cfg.kdfSaltB64, {
+              syncGroupId: cfg.syncGroupId,
+              keyEpoch: cfg.keyEpoch,
+              machineId: identity.machineId,
+              kind: 'remote_profiles',
+              objectKey: objKey,
+            });
+            blobSpecs.push({
+              kind: 'remote_profiles',
+              key: objKey,
+              sha256: enc.sha256,
+              bytes: enc.bytes,
+              month: null,
+              chunkIndex: 0,
+              chunkTotal: 1,
+              wire: enc.wire,
+              cacheKey: cacheSig,
+            });
+          }
         }
 
         const manifestPayload = {
@@ -3474,6 +3991,7 @@ export function createSyncEngine({
             resets: [],
             recent_rollups: [],
             months: {},
+            remote_profiles: [],
           };
 
           const blobsToFetch = manifestBlobs.filter(
@@ -3496,11 +4014,13 @@ export function createSyncEngine({
               kind: b.kind,
               objectKey: b.key,
             });
-            return { b, arr: Array.isArray(dec?.items) ? dec.items : [] };
+            return { b, dec, arr: Array.isArray(dec?.items) ? dec.items : [] };
           });
-          for (const { b, arr } of decodedBlobs) {
+          for (const { b, dec, arr } of decodedBlobs) {
             if (b.kind === 'month_rollups' && b.month) {
               sections.months[b.month] = (sections.months[b.month] || []).concat(arr);
+            } else if (b.kind === 'remote_profiles' && dec && typeof dec === 'object') {
+              sections.remote_profiles.push(dec);
             } else if (sections[b.kind]) {
               sections[b.kind] = sections[b.kind].concat(arr);
             }
@@ -3533,6 +4053,9 @@ export function createSyncEngine({
             rollupHashes: nextMonthHashes,
           });
           if (applied.applied) anyMutated = true;
+          if (!dryRun && !applied.skipped && sections.remote_profiles.length > 0) {
+            applyImportedRemoteProfiles(peerId, sections.remote_profiles, nowMs);
+          }
           results.push(applied);
         } catch (err) {
           const msg = redactSecrets(err?.message || err);
@@ -3546,6 +4069,69 @@ export function createSyncEngine({
               .run(peerId, peerId, nowMs, msg);
           }
           results.push({ machineId: peerId, error: msg });
+        }
+      }
+
+      // Check for peer-published active-remote migration notices (`machines/<peer>/migration_notice.enc`)
+      if (!dryRun && cfg.shareRemoteProfiles !== false) {
+        const noticeRe = /^machines\/(m_[a-f0-9]+)\/migration_notice\.enc$/;
+        const activeBindingNow = cfg.store ? computeDestinationBinding(cfg.store) : '';
+        const dismissedSet = new Set(cfg.dismissedMigrationNoticeIds || []);
+        let newestNotice = null;
+        for (const item of listed.items || []) {
+          const nm = item.key.match(noticeRe);
+          if (!nm) continue;
+          const noticePeerId = nm[1];
+          if (noticePeerId === identity.machineId) continue;
+          try {
+            const nObj = await store.get(item.key);
+            const dec = decryptBlob(nObj.data, masterKey, cfg.kdfSaltB64, {
+              syncGroupId: cfg.syncGroupId,
+              keyEpoch: cfg.keyEpoch,
+              machineId: noticePeerId,
+              kind: 'migration_notice',
+              objectKey: item.key,
+            });
+            if (
+              !dec ||
+              dec.syncGroupId !== cfg.syncGroupId ||
+              Number(dec.keyEpoch) !== Number(cfg.keyEpoch) ||
+              dec.fromBinding !== activeBindingNow ||
+              !dec.toBinding ||
+              dec.toBinding === activeBindingNow ||
+              !dec.noticeId ||
+              dismissedSet.has(String(dec.noticeId))
+            ) {
+              continue;
+            }
+            const cleanToStore = validateImportedRemoteStore(dec.toStore, {
+              allowPrivateForTest: allowPrivateImportForTest,
+            });
+            if (computeDestinationBinding(cleanToStore) !== dec.toBinding) continue;
+            const migTs = Math.min(Number(dec.migratedAt || 0), nowMs + FUTURE_SKEW_POLICY_MS);
+            if (!newestNotice || migTs > newestNotice.migratedAt) {
+              newestNotice = {
+                noticeId: String(dec.noticeId),
+                syncGroupId: dec.syncGroupId,
+                keyEpoch: Number(dec.keyEpoch),
+                fromBinding: dec.fromBinding,
+                toBinding: dec.toBinding,
+                toName: sanitizeProfileName(dec.toName, cleanToStore),
+                toStore: cleanToStore,
+                migratedAt: migTs,
+                originMachineId: String(dec.originMachineId || noticePeerId),
+              };
+            }
+          } catch {
+            // ignore undecryptable/invalid/stale migration notices
+          }
+        }
+        if (newestNotice) {
+          patchSyncConfig(dataDir, (fresh) => {
+            if (!(fresh.dismissedMigrationNoticeIds || []).includes(newestNotice.noticeId)) {
+              fresh.pendingMigrationNotice = newestNotice;
+            }
+          });
         }
       }
 
@@ -3821,6 +4407,8 @@ export function createSyncEngine({
     saveProfile,
     deleteProfile,
     activateProfile,
+    followMigration,
+    dismissMigrationNotice,
     rotateKey,
     resetRemoteGroup,
     push,

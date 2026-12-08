@@ -72,6 +72,22 @@
       masterToggleNeedRemoteTip: '尚未配置远端存储：请先在下方「远端存储配置」填写并保存至少一个远端后，再开启同步开关。',
       autoDetectedHint: '已从本机配置自动填充默认值（{detail}），可按需修改。',
       autoSyncPausedNote: '当前云端同步未启用，定时同步暂不运行；开启上方同步开关后自动生效。',
+      shareProfilesLabel: '同步组内共享云端远端配置',
+      shareProfilesTip: '自动在同组机器之间同步云端远端清单（S3/R2、WebDAV、自建 HTTP、GitHub 仓库模板）与删除状态。本机同步盘目录（Google Drive/OneDrive/iCloud）与本机 gh CLI 授权永远不同步。',
+      shareCredsLabel: '同时加密同步云端凭据（默认关闭）',
+      shareCredsTip: '开启后，各云端远端的 Access Key / 应用密码 / Token 会随同远端清单一起用同步组 E2EE 主密钥加密同步，免去在每台新机器重复填密钥。',
+      shareCredsExplainTitle: '实现方式与开启须知',
+      shareCredsExplainBody: '凭据仅在活云端同步时随 remote_profiles 分片使用同步组 E2EE 主密钥（per-blob HKDF + AES-256-GCM + AAD）端到端加密传输，云端看不到明文；绝不写入离线备份或 SSH 引导；严格按目标地址绑定（防跨域名复用），且强制拦截内网/非 HTTPS 地址。须知：E2EE 仅防云端服务商窃听，无法防范同组内已被攻破的设备；建议仅在全部为本人信任的自有设备时开启，若任一设备丢失请同时吊销各云端密钥并轮换同步口令。',
+      profileLocalTag: '仅本机',
+      profileSharedTag: '云端共享',
+      profilePendingDelTag: '对端已删',
+      migBannerTitle: '同组设备已将主力远端迁移至「{name}」',
+      migBannerFollowBtn: '一键跟随切换',
+      migBannerFollowingBtn: '校验并切换中…',
+      migBannerDismissBtn: '忽略',
+      msgSharePrefsSaved: '远端配置共享设置已更新。',
+      msgMigrationFollowed: '已验证目标同步组并跟随切换至「{name}」。',
+      msgMigrationDismissed: '已忽略本次远端迁移提示。',
       needEnableHint: '请先在设置中启用并解锁云端同步',
       msgNeedRemoteFirst: '尚未配置远端存储，请先在下方填写并启用一个远端。',
       msgSavedToPath: '已保存至：{path}',
@@ -379,6 +395,22 @@
       masterToggleNeedRemoteTip: 'No remote saved yet: configure and save at least one remote below before enabling sync.',
       autoDetectedHint: 'Auto-filled from local environment ({detail}); edit freely if needed.',
       autoSyncPausedNote: 'Cloud sync is currently off, so background auto-sync is paused until sync is enabled above.',
+      shareProfilesLabel: 'Share cloud remote configs across group',
+      shareProfilesTip: 'Syncs cloud remote definitions (S3/R2, WebDAV, HTTP, GitHub repo templates) and deletions across devices in this group. Local sync folders (Google Drive/OneDrive/iCloud) and local gh CLI auth never sync.',
+      shareCredsLabel: 'Also sync encrypted cloud credentials (Off by default)',
+      shareCredsTip: 'Encrypts remote Access Keys / App Passwords / Tokens with the group E2EE master key so other trusted devices can switch remotes without re-entering secrets.',
+      shareCredsExplainTitle: 'How it works & security notice',
+      shareCredsExplainBody: 'Credentials are only transmitted during live cloud sync inside an E2EE per-blob HKDF + AES-256-GCM remote_profiles shard (never written to offline bundles or SSH exports), strictly bound to exact public HTTPS destination bindings (blocking private/loopback SSRF). Notice: E2EE protects against storage providers, not compromised peer devices. Enable only when all devices in the group are your own trusted machines; if a device is lost, revoke cloud keys and rotate your sync passphrase.',
+      profileLocalTag: 'Local only',
+      profileSharedTag: 'Shared',
+      profilePendingDelTag: 'Deleted on peer',
+      migBannerTitle: 'A peer migrated this sync group to "{name}"',
+      migBannerFollowBtn: 'Verify & Follow',
+      migBannerFollowingBtn: 'Verifying…',
+      migBannerDismissBtn: 'Dismiss',
+      msgSharePrefsSaved: 'Remote profile sharing preferences updated.',
+      msgMigrationFollowed: 'Verified target group and switched to "{name}".',
+      msgMigrationDismissed: 'Migration notice dismissed.',
       needEnableHint: 'Enable and unlock cloud sync in Settings first',
       msgNeedRemoteFirst: 'No remote configured yet. Set up and save a remote below first.',
       msgSavedToPath: 'Saved to: {path}',
@@ -997,6 +1029,10 @@
         [/Recovery key does not match this sync group salt/i, '该恢复密钥与当前同步组盐值不匹配。'],
         [/Recovery key checksum verification failed/i, '恢复密钥校验失败，请检查是否漏字或拼写错误。'],
         [/Invalid recovery key|Recovery key is truncated|Recovery key payload truncated|Invalid character in recovery key|Unsupported recovery key/i, '恢复密钥格式无效（应以 AGYRK-1- 开头），请检查后重试。'],
+        [/Target remote sync group or HMAC verification failed/i, '目标远端的同步组或加密校验不匹配，已拒绝自动跟随迁移。'],
+        [/No pending migration notice to follow/i, '当前没有待处理的远端迁移提示。'],
+        [/Migration notice destination binding mismatch/i, '远端迁移通告的目标地址校验不一致，已拒绝切换。'],
+        [/Imported remote URL host .* is not publicly routable|Imported remote URL must use https/i, '远端配置包含非 HTTPS 或内网/本机地址，出于 SSRF 安全策略已拦截。'],
         [/Confirmation is required to reset the remote sync group/i, '请先勾选确认选项，再执行云端同步组重置。'],
         [/Pairing profile has expired/i, '该配对文件已超过 15 分钟有效期，请重新生成。'],
         [/Pairing code is required|Pairing code must contain at least 4 words/i, '请填写完整的 6 词配对码。'],
@@ -1697,7 +1733,9 @@
                           <span class="ds-dot ${isAct ? 'ok' : 'muted'}" aria-hidden="true">●</span>
                           <strong class="truncate">${esc(p.name)}</strong>
                           <span class="pill xs outline">${esc((p.store?.type || '').toUpperCase())}</span>
+                          <span class="pill xs outline">${esc(p.isLocalOnly ? L('profileLocalTag') : L('profileSharedTag'))}</span>
                           ${isAct ? `<span class="pill xs accent">${esc(L('activeTag'))}</span>` : ''}
+                          ${p.pendingRemoteDelete ? `<span class="pill xs outline" style="color:var(--amber, #d97706)">${esc(L('profilePendingDelTag'))}</span>` : ''}
                         </div>
                         <div class="sync-profile-ops">
                           <button type="button" class="btn-xs" data-sync-action="edit-profile" data-id="${esc(p.id)}" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('editBtn'))}</button>
@@ -2274,6 +2312,18 @@
                    </div>`
                 : ''
             }
+            ${
+              s?.pendingMigrationNotice
+                ? `<div class="sync-recovery-box" style="border-color:color-mix(in srgb, var(--amber, #d97706) 45%, var(--line));background:color-mix(in srgb, var(--amber, #d97706) 6%, var(--field))">
+                     <strong style="font-size:11px">${esc(L('migBannerTitle', { name: s.pendingMigrationNotice.toName || s.pendingMigrationNotice.toBinding }))}</strong>
+                     <div class="muted-note mono" style="font-size:10px;word-break:break-all">${esc(s.pendingMigrationNotice.toBinding)}</div>
+                     <div style="display:flex;gap:6px;flex-wrap:wrap">
+                       <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="follow-migration" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('follow-migration', L('migBannerFollowBtn'), L('migBannerFollowingBtn'))}</button>
+                       <button type="button" class="btn-xs" data-sync-action="dismiss-migration" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('migBannerDismissBtn'))}</button>
+                     </div>
+                   </div>`
+                : ''
+            }
             ${renderSectionMsg('top')}
             ${cfg.lastError && !st.sectionMsg.top ? `<div class="sync-msg err">${esc(localizeSyncError(cfg.lastError))}</div>` : ''}
 
@@ -2315,6 +2365,31 @@
                   </div>
                   ${Number(cfg.autoSyncMinutes || 0) > 0 && !cfg.enabled ? `<div class="muted-note" style="font-size:10.5px;margin-top:-4px;line-height:1.4">${esc(L('autoSyncPausedNote'))}</div>` : ''}
                   ${renderSectionMsg('auto-sync')}
+
+                  <div class="set-mod-row">
+                    <span class="sync-label-row">
+                      <span>${esc(L('shareProfilesLabel'))}</span>
+                      ${tipBadge(L('shareProfilesTip'))}
+                    </span>
+                    <label class="switch">
+                      <input type="checkbox" data-sync-input="shareRemoteProfiles" ${cfg.shareRemoteProfiles !== false ? 'checked' : ''} ${ro || isAnyBusy() ? 'disabled' : ''}>
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="set-mod-row">
+                    <span class="sync-label-row">
+                      <span>${esc(L('shareCredsLabel'))}</span>
+                      ${tipBadge(L('shareCredsTip'))}
+                    </span>
+                    <label class="switch">
+                      <input type="checkbox" data-sync-input="shareRemoteCredentials" ${cfg.shareRemoteCredentials ? 'checked' : ''} ${ro || isAnyBusy() || cfg.shareRemoteProfiles === false ? 'disabled' : ''}>
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="aq-provider-hint">
+                    <div class="aq-provider-hint-text"><strong style="color:var(--text)">${esc(L('shareCredsExplainTitle'))}</strong>：${esc(L('shareCredsExplainBody'))}</div>
+                  </div>
+                  ${renderSectionMsg('share-prefs')}
 
                   ${accItem('store', L('accStore'), L('accStoreTip'), activeProf?.name || (cfg.store?.type ? presetDefaultLabel(cfg.store.type, cfg.store.preset) : ''), renderStoreForm(ro))}
                   ${accItem('onboard', L('accOnboard'), L('accOnboardTip'), '', renderOnboardBody(ro))}
@@ -2840,6 +2915,26 @@
             }
             return;
           }
+          if (action === 'follow-migration') {
+            handled = true;
+            st.busyAction = 'follow-migration';
+            setSectionMsg('top', '');
+            renderSettings();
+            const res = await postJson('/api/sync/migration/follow', {
+              passphrase: st.draftPassphrase || '',
+            });
+            setSectionMsg('top', L('msgMigrationFollowed', { name: res.followedTo || '' }), 'ok');
+            await fetchSyncStatus({ silent: true });
+            await refreshAll();
+            return;
+          }
+          if (action === 'dismiss-migration') {
+            handled = true;
+            await postJson('/api/sync/migration/dismiss', {});
+            setSectionMsg('top', L('msgMigrationDismissed'), 'ok');
+            await fetchSyncStatus({ silent: true });
+            return;
+          }
           if (action === 'quick-sync-now') {
             handled = true;
             const fromModal = actEl.getAttribute('data-origin') === 'modal';
@@ -3206,6 +3301,24 @@
       document.addEventListener('change', async (ev) => {
         const el = ev.target;
         const inp = el.getAttribute?.('data-sync-input');
+        if (inp === 'shareRemoteProfiles' || inp === 'shareRemoteCredentials') {
+          if (isReadOnlyMode()) return;
+          const payload =
+            inp === 'shareRemoteProfiles'
+              ? { shareRemoteProfiles: Boolean(el.checked) }
+              : { shareRemoteCredentials: Boolean(el.checked) };
+          setSectionMsg('share-prefs', '');
+          try {
+            await postJson('/api/sync/config', payload);
+            setSectionMsg('share-prefs', L('msgSharePrefsSaved'), 'ok');
+            await fetchSyncStatus({ silent: true });
+          } catch (err) {
+            setSectionMsg('share-prefs', localizeSyncError(err), 'err');
+            await fetchSyncStatus({ silent: true });
+          }
+          if (state.settingsOpen) renderSettings();
+          return;
+        }
         if (inp === 'resetGroupConfirm') {
           st.resetGroupConfirm = Boolean(el.checked);
           renderSettings();

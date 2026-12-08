@@ -606,6 +606,53 @@ await test('7. Transport resilience: safeSyncFetch retry/idempotency, S3 SigV4 r
   }
 });
 
+await test('8. Active-remote migration notice: publish on old hub, show banner on peer (no auto-switch), followMigration verifies target HMAC & switches', async () => {
+  const hub1Dir = mkTmp('mig-hub1');
+  const hub2Dir = mkTmp('mig-hub2');
+  const dirA = mkTmp('mig-a');
+  const dirB = mkTmp('mig-b');
+  const hub1 = await startSyncHubServer({ dataDir: hub1Dir, host: '127.0.0.1', port: 0, token: 'hub1-token-1234567890' });
+  const hub2 = await startSyncHubServer({ dataDir: hub2Dir, host: '127.0.0.1', port: 0, token: 'hub2-token-1234567890' });
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+  try {
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA, allowPrivateImportForTest: true });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB, allowPrivateImportForTest: true });
+
+    const hub1Store = { type: 'http', preset: 'hub', url: hub1.url, prefix: 'agy-lens-sync' };
+    const hub2Store = { type: 'http', preset: 'hub', url: hub2.url, prefix: 'agy-lens-sync' };
+
+    await engA.configure({ enabled: true, store: hub1Store, storeAuth: { token: 'hub1-token-1234567890' }, passphrase: 'mig-notice-pass', rememberMasterKey: true, shareRemoteCredentials: true });
+    await engB.configure({ enabled: true, store: hub1Store, storeAuth: { token: 'hub1-token-1234567890' }, passphrase: 'mig-notice-pass', rememberMasterKey: true, shareRemoteCredentials: true });
+
+    const prof2 = await engA.saveProfile({ name: 'Hub 2', store: hub2Store, storeAuth: { token: 'hub2-token-1234567890' } });
+    await engA.push();
+    await engB.pull(); // B now also has Hub 2 saved with E2EE creds
+
+    // A migrates from Hub 1 -> Hub 2 (leaves signed migration_notice.enc on Hub 1!)
+    const migRes = await engA.activateProfile(prof2.profileId, { migrateFromCurrent: true, rememberMasterKey: true });
+    assert.equal(migRes.migrationNoticePublished, true, 'Migration from old remote must publish migration_notice.enc');
+
+    // B pulls Hub 1 -> sees pendingMigrationNotice, does NOT auto-switch!
+    await engB.pull();
+    const stB = engB.getStatus();
+    assert.equal(stB.config.store.url, hub1.url, 'Peer must NEVER auto-switch without explicit user action');
+    assert.ok(stB.pendingMigrationNotice && stB.pendingMigrationNotice.toName === 'Hub 2', 'Peer must surface pendingMigrationNotice');
+
+    // B explicitly follows migration -> verifies Hub 2 meta.json HMAC and switches cleanly!
+    const followRes = await engB.followMigration();
+    assert.equal(followRes.ok, true);
+    const stBAfter = engB.getStatus();
+    assert.equal(stBAfter.config.store.url, hub2.url, 'followMigration must switch peer to target remote');
+    assert.equal(stBAfter.pendingMigrationNotice, null, 'Notice must clear after following');
+  } finally {
+    dbA.close();
+    dbB.close();
+    await hub1.close();
+    await hub2.close();
+  }
+});
+
 for (const d of tempDirs) {
   try { rmSync(d, { recursive: true, force: true }); } catch {}
 }

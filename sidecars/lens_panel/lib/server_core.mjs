@@ -2270,6 +2270,30 @@ export function createLensRuntime({
 
     register(
       'POST',
+      '/api/sync/migration/follow',
+      guardWrite(async (data) => {
+        try {
+          return await syncEngine.followMigration(data || {});
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/sync/migration/dismiss',
+      guardWrite(() => {
+        try {
+          return syncEngine.dismissMigrationNotice();
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
       '/api/sync/now',
       guardWrite(async (data) => {
         try {

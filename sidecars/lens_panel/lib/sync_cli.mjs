@@ -33,7 +33,8 @@ Usage:
   agy-lens sync configure --type <fs|github|s3|webdav|http> [backend flags] [--name <label>] --passphrase-env <VAR>
   agy-lens sync enable [--passphrase-env <VAR>] [--remember-key] [--json]
   agy-lens sync disable [--json]
-  agy-lens sync set [--auto-sync-min <n>] [--default-scope local_only|all_devices] [--probe-role auto|primary|passive] [--json]
+  agy-lens sync set [--auto-sync-min <n>] [--default-scope local_only|all_devices] [--probe-role auto|primary|passive] [--share-profiles on|off] [--share-creds on|off] [--json]
+  agy-lens sync migration follow | dismiss [--passphrase-env <VAR>] [--json]
   agy-lens sync folder-init <dir> --passphrase-env <VAR> [--name <label>] [--prefix <p>] [--remember-key]
   agy-lens sync test [--profile <id|name>] [--data-dir <dir>]
   agy-lens sync push | pull | now [--dry-run] [--json] [--passphrase-env <VAR>]
@@ -309,17 +310,43 @@ export async function runSyncCli(argv, { pluginRoot }) {
     }
 
     if (sub === 'set') {
-      const st0 = engine.getStatus();
+      const parseOnOff = (v) => {
+        if (v === undefined) return undefined;
+        const s = String(v).trim().toLowerCase();
+        if (['1', 'true', 'on', 'yes'].includes(s)) return true;
+        if (['0', 'false', 'off', 'no'].includes(s)) return false;
+        throw new Error(`Invalid boolean flag value "${v}" (use on|off)`);
+      };
       const res = await engine.configure({
-        enabled: Boolean(st0.config.enabled),
         autoSyncMinutes: flags['auto-sync-min'] !== undefined ? Number(flags['auto-sync-min']) : undefined,
         defaultAnalyticsDeviceScope: flags['default-scope'] !== undefined ? String(flags['default-scope']) : undefined,
         probeRole: flags['probe-role'] !== undefined ? String(flags['probe-role']) : undefined,
+        shareRemoteProfiles: parseOnOff(flags['share-profiles']),
+        shareRemoteCredentials: parseOnOff(flags['share-creds']),
       });
       outResult(res, asJson, [
-        `Updated sync preferences: autoSync=${res.config.autoSyncMinutes}m scope=${res.config.defaultAnalyticsDeviceScope} probeRole=${res.config.probeRole}`,
+        `Updated sync preferences: autoSync=${res.config.autoSyncMinutes}m scope=${res.config.defaultAnalyticsDeviceScope} probeRole=${res.config.probeRole} shareProfiles=${res.config.shareRemoteProfiles} shareCreds=${res.config.shareRemoteCredentials}`,
       ]);
       return;
+    }
+
+    if (sub === 'migration') {
+      const action = pos[0] || '';
+      if (action === 'follow') {
+        const passphrase = readSecretFlag(flags, 'passphrase', 'passphrase-env');
+        const res = await engine.followMigration({
+          passphrase,
+          rememberMasterKey: flags['remember-key'] !== undefined ? Boolean(flags['remember-key']) : undefined,
+        });
+        outResult(res, asJson, [`Followed migration to "${res.followedTo}" cleanly.`]);
+        return;
+      }
+      if (action === 'dismiss') {
+        const res = engine.dismissMigrationNotice();
+        outResult(res, asJson, ['Dismissed pending migration notice.']);
+        return;
+      }
+      throw new Error('Usage: agy-lens sync migration follow | dismiss [--passphrase-env <VAR>] [--json]');
     }
 
     if (sub === 'status') {

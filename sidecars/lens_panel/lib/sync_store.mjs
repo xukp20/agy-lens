@@ -120,6 +120,166 @@ export function validateRemoteUrl(rawUrl, { allowLoopbackHttp = true } = {}) {
 }
 
 /**
+ * Detect loopback, RFC1918 private, link-local, cloud metadata (169.254.169.254),
+ * CGNAT, and IPv4-mapped IPv6 hosts so peer-imported remote configs can never cause SSRF.
+ */
+export function isPrivateOrMetadataHostname(hostname) {
+  const raw = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!raw) return true;
+  if (
+    raw === 'localhost' ||
+    raw.endsWith('.localhost') ||
+    raw.endsWith('.local') ||
+    raw.endsWith('.internal') ||
+    raw === '::1' ||
+    raw === '::' ||
+    raw === '0:0:0:0:0:0:0:1' ||
+    raw === '0:0:0:0:0:0:0:0'
+  ) {
+    return true;
+  }
+
+  function isPrivateIpv4Octets(a, b) {
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // link-local & cloud metadata 169.254.169.254
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    return false;
+  }
+
+  // Standard dotted IPv4
+  const ipv4 = raw.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const octs = ipv4.slice(1).map(Number);
+    if (octs.some((n) => n < 0 || n > 255)) return true;
+    return isPrivateIpv4Octets(octs[0], octs[1]);
+  }
+  // Numeric integer / hex / octal IPv4 encodings (e.g. 2130706433, 0x7f000001)
+  if (/^(0x[0-9a-f]+|\d+)$/i.test(raw)) {
+    return true;
+  }
+
+  // IPv6 checks (including IPv4-mapped ::ffff:a.b.c.d and Node's normalized ::ffff:7f00:1)
+  if (raw.includes(':')) {
+    if (/^(fc|fd|fe[89ab])/i.test(raw)) return true;
+    const mappedDot = raw.match(/^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (mappedDot) {
+      return isPrivateIpv4Octets(Number(mappedDot[1]), Number(mappedDot[2]));
+    }
+    const mappedHex = raw.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      return isPrivateIpv4Octets((hi >> 8) & 0xff, hi & 0xff);
+    }
+    if (raw.startsWith('::ffff:')) return true;
+  }
+  return false;
+}
+
+const IMPORTABLE_STORE_TYPES = new Set(['s3', 'webdav', 'http', 'github']);
+const SAFE_IMPORT_BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+const SAFE_IMPORT_GH_PART_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_IMPORT_GH_BRANCH_RE = /^[A-Za-z0-9._/-]{1,120}$/;
+
+/**
+ * Pure static validator for peer-imported cloud remote store configurations (ZERO network I/O).
+ * Rejects `fs`, non-HTTPS, URL userinfo, loopback/private/link-local/metadata IPs, and unknown fields.
+ */
+export function validateImportedRemoteStore(rawStore, { allowPrivateForTest = false } = {}) {
+  if (!rawStore || typeof rawStore !== 'object' || Array.isArray(rawStore)) {
+    throw new SyncStoreError('Invalid imported remote store configuration', { code: 'INVALID_IMPORT_STORE' });
+  }
+  const type = String(rawStore.type || '').trim().toLowerCase();
+  if (!IMPORTABLE_STORE_TYPES.has(type)) {
+    throw new SyncStoreError(`Store type "${type}" cannot be synced across devices`, { code: 'INVALID_IMPORT_STORE' });
+  }
+  const preset = String(rawStore.preset || type).trim().slice(0, 32);
+  const prefix = rawStore.prefix ? normalizePrefix(rawStore.prefix) : '';
+
+  function checkPublicHttpsUrl(rawUrl) {
+    const u = validateRemoteUrl(rawUrl, { allowLoopbackHttp: allowPrivateForTest });
+    if (!allowPrivateForTest && u.protocol !== 'https:') {
+      throw new SyncStoreError('Imported remote URL must use https://', { code: 'INSECURE_URL' });
+    }
+    if (!allowPrivateForTest && isPrivateOrMetadataHostname(u.hostname)) {
+      throw new SyncStoreError(`Imported remote URL host "${u.hostname}" is not publicly routable`, {
+        code: 'SSRF_BLOCKED',
+      });
+    }
+    return u;
+  }
+
+  if (type === 's3') {
+    const endpoint = String(rawStore.endpoint || '').trim();
+    checkPublicHttpsUrl(endpoint);
+    const bucket = String(rawStore.bucket || '').trim();
+    if (!bucket || !SAFE_IMPORT_BUCKET_RE.test(bucket)) {
+      throw new SyncStoreError('Invalid imported S3 bucket name', { code: 'INVALID_IMPORT_STORE' });
+    }
+    const region = String(rawStore.region || 'auto').trim().slice(0, 48) || 'auto';
+    return {
+      type: 's3',
+      preset,
+      endpoint,
+      bucket,
+      region,
+      prefix,
+      forcePathStyle: rawStore.forcePathStyle !== false,
+    };
+  }
+  if (type === 'webdav') {
+    const url = String(rawStore.url || '').trim();
+    checkPublicHttpsUrl(url);
+    return { type: 'webdav', preset, url, prefix };
+  }
+  if (type === 'http') {
+    const url = String(rawStore.url || '').trim();
+    checkPublicHttpsUrl(url);
+    return { type: 'http', preset, url, prefix };
+  }
+  if (type === 'github') {
+    const owner = String(rawStore.owner || '').trim();
+    const repo = String(rawStore.repo || '').trim();
+    const branch = String(rawStore.branch || 'agy-lens-sync').trim() || 'agy-lens-sync';
+    const authMode = String(rawStore.authMode || 'pat').trim().toLowerCase() === 'gh_cli' ? 'gh_cli' : 'pat';
+    if (!SAFE_IMPORT_GH_PART_RE.test(owner) || !SAFE_IMPORT_GH_PART_RE.test(repo)) {
+      throw new SyncStoreError('Invalid imported GitHub owner/repo', { code: 'INVALID_IMPORT_STORE' });
+    }
+    if (!SAFE_IMPORT_GH_BRANCH_RE.test(branch) || branch.includes('..')) {
+      throw new SyncStoreError('Invalid imported GitHub branch', { code: 'INVALID_IMPORT_STORE' });
+    }
+    const out = { type: 'github', preset: 'github', owner, repo, branch, prefix, authMode };
+    if (rawStore.apiBase) {
+      const apiBase = String(rawStore.apiBase).trim();
+      checkPublicHttpsUrl(apiBase);
+      out.apiBase = apiBase;
+    }
+    return out;
+  }
+  throw new SyncStoreError('Unsupported imported remote store', { code: 'INVALID_IMPORT_STORE' });
+}
+
+export function sanitizeImportedStoreAuth(store, rawAuth) {
+  if (!rawAuth || typeof rawAuth !== 'object' || Array.isArray(rawAuth)) return {};
+  const type = String(store?.type || '').trim().toLowerCase();
+  const allowMap = {
+    s3: ['accessKeyId', 'secretAccessKey', 'sessionToken'],
+    webdav: ['username', 'password', 'token'],
+    http: ['token'],
+    github: store?.authMode === 'gh_cli' ? [] : ['token'],
+  };
+  const allowed = allowMap[type] || [];
+  const clean = {};
+  for (const k of allowed) {
+    if (typeof rawAuth[k] === 'string' && rawAuth[k].trim()) {
+      clean[k] = rawAuth[k].trim();
+    }
+  }
+  return clean;
+}
+
+/**
  * Compute normalized destination binding key for storeAuth credentials.
  * Changing backend type, origin, bucket, repo, or root path produces a different key,
  * invalidating saved secrets so they can never be sent to an altered destination.
@@ -135,7 +295,8 @@ export function computeDestinationBinding(storeConfig) {
     let apiOrigin = 'https://api.github.com';
     if (cfg.apiBase) {
       try {
-        apiOrigin = new URL(String(cfg.apiBase).trim()).origin.toLowerCase();
+        const u = new URL(String(cfg.apiBase).trim());
+        apiOrigin = u.origin.toLowerCase();
       } catch {
         apiOrigin = String(cfg.apiBase).trim().toLowerCase();
       }
@@ -156,7 +317,8 @@ export function computeDestinationBinding(storeConfig) {
     let base = '';
     try {
       const u = new URL(String(cfg.url || '').trim());
-      base = `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, '')}`;
+      const normPath = decodeURIComponent(u.pathname).replace(/\/+$/, '');
+      base = `${u.origin.toLowerCase()}${encodeURI(normPath)}`;
     } catch {
       base = String(cfg.url || '').trim().toLowerCase();
     }
@@ -166,7 +328,8 @@ export function computeDestinationBinding(storeConfig) {
     let base = '';
     try {
       const u = new URL(String(cfg.url || '').trim());
-      base = `${u.origin.toLowerCase()}${u.pathname.replace(/\/+$/, '')}`;
+      const normPath = decodeURIComponent(u.pathname).replace(/\/+$/, '');
+      base = `${u.origin.toLowerCase()}${encodeURI(normPath)}`;
     } catch {
       base = String(cfg.url || '').trim().toLowerCase();
     }
