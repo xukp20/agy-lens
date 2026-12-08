@@ -577,6 +577,11 @@ button { cursor: pointer; }
 }
 .btn-xs:hover { background: var(--hover); }
 .btn-xs:disabled { opacity: 0.45; cursor: default; }
+.btn-xs.ok {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+  background: var(--ok-bg);
+}
 .btn-xs.danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
 .btn-xs.danger:hover { background: var(--bad-bg); }
 .btn-link {
@@ -2827,6 +2832,11 @@ button { cursor: pointer; }
   gap: 5px;
   flex: 0 0 auto;
   min-width: 0;
+}
+@media (max-width: 520px) {
+  .account-active-summary {
+    display: none;
+  }
 }
 .acc-filter-trigger {
   display: inline-flex;

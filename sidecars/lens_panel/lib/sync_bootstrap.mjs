@@ -35,14 +35,15 @@ import {
 import { createBlobStore } from './sync_store_factory.mjs';
 
 const SAFE_SSH_TARGET_RE = /^[A-Za-z0-9._@:\[\]-]{1,128}$/;
+const SAFE_REMOTE_DATA_DIR_RE = /^[A-Za-z0-9._/~:@ -]{1,256}$/;
 const MAX_SSH_STDOUT_BYTES = 16 * 1024 * 1024;
 const SSH_TIMEOUT_MS = 45_000;
 // Fixed non-interpolated remote export command covering Linux (~/.local/bin) & macOS (/opt/homebrew/bin) PATHs
 const FIXED_REMOTE_EXPORT_CMD =
   'PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH" agy-lens sync export --plaintext --stdout';
 
-export async function exportOfflineBundle(syncEngine, { plaintext = false, passphrase = '' } = {}) {
-  const gen = syncEngine.buildLocalGeneration({ portable: true });
+export async function exportOfflineBundle(syncEngine, { plaintext = false, passphrase = '', includePeers = true } = {}) {
+  const gen = syncEngine.buildLocalGeneration({ portable: true, includePeers: Boolean(includePeers) });
   if (plaintext) {
     return {
       format: 'agy-lens-bundle',
@@ -236,13 +237,20 @@ export async function joinWithPairingProfile(
 export async function runSshBootstrap(
   syncEngine,
   target,
-  { dryRun = false, acceptNewHostKey = false } = {}
+  { dryRun = false, acceptNewHostKey = false, remoteDataDir = '' } = {}
 ) {
   if (!dryRun && syncEngine.readOnly) throw new SyncReadOnlyError();
   const cleanTarget = String(target || '').trim();
   if (!cleanTarget || cleanTarget.startsWith('-') || !SAFE_SSH_TARGET_RE.test(cleanTarget)) {
     throw new SyncStoreError(`Invalid SSH target: "${cleanTarget}"`, { code: 'INVALID_SSH_TARGET' });
   }
+  const cleanRemoteDir = String(remoteDataDir || '').trim();
+  if (cleanRemoteDir && (!SAFE_REMOTE_DATA_DIR_RE.test(cleanRemoteDir) || cleanRemoteDir.includes('..'))) {
+    throw new SyncStoreError(`Invalid remote data directory: "${cleanRemoteDir}"`, { code: 'INVALID_CONFIG' });
+  }
+  const remoteCmd = cleanRemoteDir
+    ? `${FIXED_REMOTE_EXPORT_CMD} --data-dir '${cleanRemoteDir}'`
+    : FIXED_REMOTE_EXPORT_CMD;
 
   const hostKeyOpt = acceptNewHostKey ? 'StrictHostKeyChecking=accept-new' : 'StrictHostKeyChecking=yes';
   const args = [
@@ -254,7 +262,7 @@ export async function runSshBootstrap(
     'ConnectTimeout=15',
     '--',
     cleanTarget,
-    FIXED_REMOTE_EXPORT_CMD,
+    remoteCmd,
   ];
 
   const stdoutText = await new Promise((resolvePromise, rejectPromise) => {

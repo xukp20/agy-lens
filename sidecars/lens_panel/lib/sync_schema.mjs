@@ -127,7 +127,8 @@ export function ensureSyncSchema(db, { localMachineId = '', readOnly = false } =
       fork_detected INTEGER NOT NULL DEFAULT 0,
       fork_info_json TEXT NOT NULL DEFAULT '',
       quarantined_count INTEGER NOT NULL DEFAULT 0,
-      last_error TEXT NOT NULL DEFAULT ''
+      last_error TEXT NOT NULL DEFAULT '',
+      sync_group_id TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS remote_usage_rollups (
@@ -173,6 +174,12 @@ export function ensureSyncSchema(db, { localMachineId = '', readOnly = false } =
       PRIMARY KEY (source_machine_id, remote_account_id)
     );
   `);
+
+  // Safe additive column migration on sync_peers
+  const peerCols = db.prepare('PRAGMA table_info(sync_peers)').all();
+  if (peerCols.length > 0 && !peerCols.some((c) => c.name === 'sync_group_id')) {
+    db.exec("ALTER TABLE sync_peers ADD COLUMN sync_group_id TEXT NOT NULL DEFAULT ''");
+  }
 
   // Safe additive column migrations on accounts
   const accCols = db.prepare('PRAGMA table_info(accounts)').all();
@@ -421,7 +428,7 @@ export function queryRemoteRollupsForAnalytics(
   const params = [fromMs, toMs, ...activeSources];
   let machineClause = '';
   if (peerFilter) {
-    machineClause = 'AND r.machine_id = ?';
+    machineClause = 'AND r.machine_id = ? AND p.ignored = 0 AND p.fork_detected = 0';
     params.push(peerFilter);
   } else {
     machineClause = 'AND p.ignored = 0 AND p.fork_detected = 0';

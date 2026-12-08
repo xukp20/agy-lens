@@ -40,7 +40,7 @@ Usage:
   agy-lens sync rotate-key --passphrase-env <VAR>
   agy-lens sync export [--out <file> | --stdout] [--plaintext] [--passphrase-env <VAR>]
   agy-lens sync import <file> [--dry-run] [--force] [--passphrase-env <VAR>]
-  agy-lens sync bootstrap --from-ssh <target> [--dry-run] [--accept-new-host-key]
+  agy-lens sync bootstrap --from-ssh <target> [--remote-data-dir <dir>] [--dry-run] [--accept-new-host-key]
   agy-lens sync pairing-export --out <file> [--ttl-min 15]
   agy-lens sync join <file> --code <6-word-code> [--approve] [--remember-key]
   agy-lens sync-hub --dir <path> [--host 127.0.0.1] [--port 4329] --token-env <VAR>
@@ -378,7 +378,16 @@ export async function runSyncCli(argv, { pluginRoot }) {
                 : '';
       if (!mapped) throw new Error(`Unknown peer action "${action}"`);
       const res = await engine.managePeer(peerId, mapped);
-      outResult(res, asJson, [`Peer ${peerId}: ${mapped} completed.`]);
+      const resetIssues =
+        mapped === 'reset_from_remote' && Array.isArray(res?.results)
+          ? res.results.filter((r) => r && (r.error || r.forkDetected))
+          : [];
+      if (resetIssues.length > 0) process.exitCode = 1;
+      outResult(res, asJson, [
+        resetIssues.length > 0
+          ? `Peer ${peerId}: ${mapped} finished with ${resetIssues.length} error/fork issue(s).`
+          : `Peer ${peerId}: ${mapped} completed.`,
+      ]);
       return;
     }
 
@@ -443,12 +452,19 @@ export async function runSyncCli(argv, { pluginRoot }) {
           : sub === 'pull'
             ? await engine.pull(opts)
             : await engine.syncNow(opts);
+      const pullResults =
+        sub === 'pull' ? res.results || [] : sub === 'now' ? res.pull?.results || [] : [];
+      const forkedCount = pullResults.filter((r) => r?.forkDetected).length;
+      const errCount = pullResults.filter((r) => r?.error).length;
+      if (forkedCount > 0 || errCount > 0) process.exitCode = 1;
+      const issueSuffix =
+        forkedCount > 0 || errCount > 0 ? ` (${forkedCount} forked, ${errCount} errors)` : '';
       outResult(res, asJson, [
         sub === 'push'
           ? `Push ${opts.dryRun ? '(dry-run) ' : ''}OK: seq=${res.seq}, uploaded=${res.uploadedBlobs ?? res.blobsToUpload}/${res.totalBlobs ?? res.blobsTotal} blobs`
           : sub === 'pull'
-            ? `Pull ${opts.dryRun ? '(dry-run) ' : ''}OK: ${res.peersProcessed} peers checked`
-            : `Sync ${opts.dryRun ? '(dry-run) ' : ''}OK: pull=${res.pull?.peersProcessed ?? 0} peers, push seq=${res.push?.seq}`,
+            ? `Pull ${opts.dryRun ? '(dry-run) ' : ''}${issueSuffix ? 'WARN' : 'OK'}: ${res.peersProcessed} peers checked${issueSuffix}`
+            : `Sync ${opts.dryRun ? '(dry-run) ' : ''}${issueSuffix ? 'WARN' : 'OK'}: pull=${res.pull?.peersProcessed ?? 0} peers${issueSuffix}, push seq=${res.push?.seq}`,
       ]);
       return;
     }
@@ -497,10 +513,11 @@ export async function runSyncCli(argv, { pluginRoot }) {
 
     if (sub === 'bootstrap') {
       const target = flags['from-ssh'] || pos[0] || '';
-      if (!target) throw new Error('Usage: agy-lens sync bootstrap --from-ssh <target> [--dry-run]');
+      if (!target) throw new Error('Usage: agy-lens sync bootstrap --from-ssh <target> [--remote-data-dir <dir>] [--dry-run]');
       const res = await runSshBootstrap(engine, target, {
         dryRun: Boolean(flags['dry-run']),
         acceptNewHostKey: Boolean(flags['accept-new-host-key']),
+        remoteDataDir: flags['remote-data-dir'] || '',
       });
       outResult(res, asJson, [
         `SSH bootstrap ${flags['dry-run'] ? '(dry-run) ' : ''}from ${target} (${res.displayName || res.machineId}): +${res.accountsAdded || 0} accounts, +${res.anchorsAdded || 0} anchors, ${res.rollupsWritten || 0} rollups`,

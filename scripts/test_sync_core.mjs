@@ -32,6 +32,7 @@ import {
   verifyMetaHeaderMac,
 } from '../sidecars/lens_panel/lib/sync_crypto.mjs';
 import { createSyncEngine, buildLocalGeneration, applyPeerGeneration } from '../sidecars/lens_panel/lib/sync_engine.mjs';
+import { queryRemoteRollupsForAnalytics } from '../sidecars/lens_panel/lib/sync_schema.mjs';
 import {
   exportOfflineBundle,
   exportPairingProfile,
@@ -616,6 +617,88 @@ await test('8. Default Account Plan A: placeholder auto-renames on email bind & 
   } finally {
     dbA.close();
     dbB.close();
+  }
+});
+
+await test('9. Live 3-OS QA regressions: zero-fork migration, merge peer retirement, offline extraPeers, dryRun push, backup dedup & peer scope guards', async () => {
+  const dirA = mkTmp('qaRegA');
+  const dirB = mkTmp('qaRegB');
+  const dirC = mkTmp('qaRegC');
+  const rem1 = mkTmp('qaReg-rem1');
+  const rem2 = mkTmp('qaReg-rem2');
+  const now = Date.now();
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+  const { db: dbC } = openTelemetryCacheDb(dirC);
+
+  try {
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB });
+    const engC = createSyncEngine({ dataDir: dirC, cacheDb: dbC });
+
+    const accSrc = createAccount(dbA, { name: 'MergeSrc', externalEmail: 'src@qa.test' }, now - 4000_000).account;
+    const accDst = createAccount(dbA, { name: 'MergeDst', externalEmail: 'dst@qa.test' }, now - 3900_000).account;
+    addAccountSwitch(dbA, { accountId: accDst.id, source: 'all', effectiveFromMs: now - 3500_000 }, now - 3500_000);
+    insertTurn(dbA, { convId: '77777777-1111-2222-3333-444444444444', stepIdx: 1, ts: now - 600_000 });
+    insertTurn(dbB, { convId: '88888888-1111-2222-3333-444444444444', stepIdx: 1, ts: now - 500_000 });
+
+    // Sync A & B on Remote 1
+    await engA.configure({ enabled: true, store: { type: 'fs', rootPath: rem1 }, passphrase: 'qa-reg-pass-1', rememberMasterKey: true, profileName: 'R1' });
+    await engB.configure({ enabled: true, store: { type: 'fs', rootPath: rem1 }, passphrase: 'qa-reg-pass-1', rememberMasterKey: true, profileName: 'R1' });
+    await engA.push();
+    await engB.pull();
+    await engB.push();
+    await engA.pull();
+
+    // P1-3: Manual merge on A must retire source account row on B!
+    assert.ok(dbB.prepare('SELECT id FROM accounts WHERE id = ?').get(accSrc.id), 'B should initially have MergeSrc');
+    mergeAccount(dbA, { fromId: accSrc.id, toId: accDst.id, anchorAction: 'reassign' }, now - 100_000);
+    await engA.push();
+    await engB.pull();
+    assert.equal(dbB.prepare('SELECT id FROM accounts WHERE id = ?').get(accSrc.id), undefined, 'P1-3: Peer must retire merged source account');
+
+    // P1-1: Cross-remote migration from Remote 1 -> Remote 2 MUST NOT trigger false forks!
+    const prof2A = await engA.saveProfile({ name: 'R2', store: { type: 'fs', rootPath: rem2 } });
+    await engA.activateProfile(prof2A.profileId, { passphrase: 'qa-reg-pass-2', rememberMasterKey: true, migrateFromCurrent: true });
+    await engB.configure({ enabled: true, store: { type: 'fs', rootPath: rem2 }, passphrase: 'qa-reg-pass-2', rememberMasterKey: true, profileName: 'R2' });
+    const pullBAfterMig = await engB.pull();
+    assert.equal(pullBAfterMig.results.some((r) => r.forkDetected), false, 'P1-1: Migration to new remote must not trigger false fork on B');
+    await engB.push();
+    const pullAAfterMig = await engA.pull();
+    assert.equal(pullAAfterMig.results.some((r) => r.forkDetected), false, 'P1-1: Migration to new remote must not trigger false fork on A');
+
+    // P2-1: Read-only engine allows push({ dryRun: true })
+    const roEng = createSyncEngine({ dataDir: dirA, cacheDb: dbA, readOnly: true });
+    const dryPush = await roEng.push({ dryRun: true });
+    assert.equal(dryPush.dryRun, true, 'P2-1: push --dry-run must succeed in readOnly mode');
+
+    // P1-4: Offline export from A carries BOTH A's own rollup AND B's imported rollup into blank C!
+    const bundle = await exportOfflineBundle(engA, { plaintext: true });
+    assert.ok(Array.isArray(bundle.payload.extraPeers) && bundle.payload.extraPeers.length === 1, 'P1-4: Offline bundle should include extraPeers');
+    const imp1 = await importOfflineBundle(engC, bundle);
+    assert.equal(imp1.applied, true);
+    const rollupMachinesOnC = dbC.prepare('SELECT DISTINCT machine_id FROM remote_usage_rollups').all().map((r) => r.machine_id);
+    assert.equal(rollupMachinesOnC.length, 2, 'P1-4: Blank C must restore rollups for both A and B from single hub bundle');
+
+    // P2-2: Immediate repeat import of identical portable bundle must NOT create a 2nd backup
+    const backupsBefore = engC.getStatus().backupCount;
+    const imp2 = await importOfflineBundle(engC, bundle);
+    assert.equal(imp2.upToDate, true);
+    assert.equal(engC.getStatus().backupCount, backupsBefore, 'P2-2: upToDate repeat import must not create redundant backup');
+
+    // P2-3: Ignoring nonexistent peer must throw SyncNotFoundError
+    await assert.rejects(() => engC.managePeer('m_ffffffffffffffff', 'ignore'), /not found/i);
+
+    // P2-4: Direct peer:<id> analytics must respect ignored flag
+    const beforeIgn = queryRemoteRollupsForAnalytics(dbC, { deviceScope: `peer:${engA.identity.machineId}` });
+    assert.ok(beforeIgn.length > 0);
+    await engC.managePeer(engA.identity.machineId, 'ignore');
+    const afterIgn = queryRemoteRollupsForAnalytics(dbC, { deviceScope: `peer:${engA.identity.machineId}` });
+    assert.equal(afterIgn.length, 0, 'P2-4: Explicit peer:<id> analytics must exclude ignored peers');
+  } finally {
+    dbA.close();
+    dbB.close();
+    dbC.close();
   }
 });
 

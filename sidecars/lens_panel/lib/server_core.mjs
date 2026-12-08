@@ -2427,6 +2427,7 @@ export function createLensRuntime({
           return await runSshBootstrap(syncEngine, String(data?.target || ''), {
             dryRun: Boolean(data?.dryRun),
             acceptNewHostKey: Boolean(data?.acceptNewHostKey),
+            remoteDataDir: String(data?.remoteDataDir || ''),
           });
         } catch (err) {
           return jsonError(err?.status || 400, err.message);

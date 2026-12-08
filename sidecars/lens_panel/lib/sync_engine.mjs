@@ -35,6 +35,7 @@ import {
   normalizeAccountTier,
   normalizeExternalEmail,
   normalizeTierSource,
+  rebuildAccountIntervals,
   resolveActiveAccountAt,
   suggestAccountNameFromEmail,
 } from './accounts.mjs';
@@ -368,6 +369,17 @@ export function saveSyncConfig(dataDir, cfg) {
   writeJsonAtomic(join(dataDir, SYNC_CONFIG_FILE), cfg, true);
 }
 
+/**
+ * Reload latest sync_config.json from disk and apply an atomic patch so concurrent CLI/UI
+ * operations (e.g. saving a new profile while pull() is awaiting network I/O) are never clobbered.
+ */
+function patchSyncConfig(dataDir, mutator) {
+  const fresh = loadSyncConfig(dataDir);
+  mutator(fresh);
+  saveSyncConfig(dataDir, fresh);
+  return fresh;
+}
+
 export function loadSyncCredentials(dataDir) {
   const raw = readJsonSafe(join(dataDir, SYNC_CREDENTIALS_FILE));
   if (!raw || typeof raw !== 'object') {
@@ -636,7 +648,15 @@ function chunkItemsBySize(items, maxRawTargetBytes = CHUNK_TARGET_BYTES * 2) {
 export function buildLocalGeneration(
   db,
   identity,
-  { seq, appVersion = '', pricingVersion = 'v1', nowMs = Date.now(), prevManifestSha256 = '', portable = false } = {}
+  {
+    seq,
+    appVersion = '',
+    pricingVersion = 'v1',
+    nowMs = Date.now(),
+    prevManifestSha256 = '',
+    portable = false,
+    includePeers = false,
+  } = {}
 ) {
   ensureSyncSchema(db, { localMachineId: identity.machineId });
   // Single hour-aligned resolution cutoff separating 1-min fine buckets (>= fineCutoffMs) from 1-hr coarse buckets (< fineCutoffMs)
@@ -833,6 +853,80 @@ export function buildLocalGeneration(
       monthlyRollups[month] = [...mMap.values()].sort((a, b) => a.bucketMs - b.bucketMs);
     }
 
+    // For portable offline backups, optionally carry non-ignored, non-forked peer rollups so a
+    // single backup from a hub machine restores full multi-device usage history on a blank machine.
+    let extraPeers;
+    if (portable && includePeers) {
+      const peerRows = db
+        .prepare(
+          `SELECT machine_id, dataset_id, display_name, platform, arch, app_version,
+                  active_accounts_json, last_seq, last_generated_at, last_coverage_at
+           FROM sync_peers
+           WHERE ignored = 0 AND fork_detected = 0 AND machine_id != ?`
+        )
+        .all(identity.machineId);
+      const aliasResolver = loadSyncAliasResolver(db);
+      const collected = [];
+      for (const p of peerRows) {
+        const rRows = db
+          .prepare(
+            `SELECT account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx,
+                    turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out,
+                    first_turn_ms, last_turn_ms
+             FROM remote_usage_rollups
+             WHERE machine_id = ?
+             ORDER BY bucket_ms ASC`
+          )
+          .all(p.machine_id);
+        if (rRows.length === 0) continue;
+        let activeAcc = {};
+        try {
+          activeAcc = JSON.parse(p.active_accounts_json || '{}') || {};
+        } catch {
+          activeAcc = {};
+        }
+        collected.push({
+          machine: {
+            machineId: p.machine_id,
+            datasetId: p.dataset_id || '',
+            displayName: p.display_name || p.machine_id,
+            platform: p.platform || '',
+            arch: p.arch || '',
+            appVersion: p.app_version || '',
+            activeAccounts: activeAcc,
+            seq: Number(p.last_seq || 1),
+            generatedAt: Number(p.last_generated_at || nowMs),
+            coverageToMs: Number(p.last_coverage_at || 0),
+          },
+          rollups: rRows.map((r) => {
+            const resolvedLocal = aliasResolver.resolveAccountId(p.machine_id, r.account_id);
+            const expAcc =
+              localToExportAccId.get(resolvedLocal) ||
+              (resolvedLocal === DEFAULT_ACCOUNT_ID ? `default@${p.machine_id}` : resolvedLocal);
+            return {
+              accountId: expAcc,
+              bucketMs: Number(r.bucket_ms),
+              bucketSizeMs: Number(r.bucket_size_ms),
+              source: r.source,
+              canonicalModelId: r.canonical_model_id,
+              pool: r.pool,
+              longCtx: Number(r.long_ctx || 0),
+              turnsCount: Number(r.turns_count || 0),
+              uncachedIn: Number(r.uncached_in || 0),
+              cacheRead: Number(r.cache_read || 0),
+              cacheCreate: Number(r.cache_create || 0),
+              thinkingOut: Number(r.thinking_out || 0),
+              visibleOut: Number(r.visible_out || 0),
+              totalOut: Number(r.total_out || 0),
+              firstTurnMs: Number(r.first_turn_ms),
+              lastTurnMs: Number(r.last_turn_ms),
+            };
+          }),
+        });
+      }
+      if (collected.length > 0) extraPeers = collected;
+    }
+
     return {
       v: SYNC_CRYPTO_VERSION,
       machine: {
@@ -858,6 +952,7 @@ export function buildLocalGeneration(
       quotaGlobalResets,
       recentRollups,
       monthlyRollups,
+      ...(extraPeers ? { extraPeers } : {}),
     };
   });
 }
@@ -908,6 +1003,7 @@ export function applyPeerGeneration(
     dryRun = false,
     forceReset = false,
     allowPortableRefresh = false,
+    syncGroupId = '',
     nowMs = Date.now(),
     changedMonths = null, // null = full generation replacement (e.g. offline/SSH/first pull)
     rollupHashes = null,
@@ -939,6 +1035,9 @@ export function applyPeerGeneration(
       quotaGlobalResets: generation.quotaGlobalResets || [],
       recentRollups: generation.recentRollups || [],
       monthlyRollups: generation.monthlyRollups || {},
+      ...(Array.isArray(generation.extraPeers) && generation.extraPeers.length > 0
+        ? { extraPeers: generation.extraPeers }
+        : {}),
     })
   );
   const digest = manifestSha256 || (isPortableImport ? `portable:${contentDigest}` : contentDigest);
@@ -947,6 +1046,13 @@ export function applyPeerGeneration(
   const checkPeerCheckpoint = (insideWriteTx = false) => {
     const existingPeer = db.prepare('SELECT * FROM sync_peers WHERE machine_id = ?').get(peerId);
     if (!existingPeer || forceReset) return { ok: true, existingPeer };
+    // P1-1: If live cloud syncGroupId changed (cross-remote migration), old group's seq/digest
+    // must NOT trigger a false fork against the new sync group's seq=1 baseline.
+    const incomingGroup = String(syncGroupId || '').trim();
+    const prevGroup = String(existingPeer.sync_group_id || '').trim();
+    if (incomingGroup && prevGroup && prevGroup !== incomingGroup) {
+      return { ok: true, existingPeer: null };
+    }
     if (existingPeer.fork_detected) {
       // Require explicit fork resolution (forceReset) rather than silently clearing quarantine on newer seq
       return {
@@ -1386,6 +1492,72 @@ export function applyPeerGeneration(
       }
     }
 
+    // 2b. P1-3: Retire any non-default local account superseded by an account_merge redirect tombstone
+    if (!dryRun && redirectMap.size > 0) {
+      let retiredAny = false;
+      for (const srcId of redirectMap.keys()) {
+        if (!srcId || srcId === DEFAULT_ACCOUNT_ID) continue;
+        const srcRow = localById.get(srcId);
+        if (!srcRow) continue;
+        const resolvedDstId = resolveRedirect(srcId);
+        if (!resolvedDstId || resolvedDstId === srcId) continue;
+        const dstRow =
+          localById.get(resolvedDstId) ||
+          (srcRow.external_email ? localByEmail.get(normalizeExternalEmail(srcRow.external_email)) : null);
+        if (!dstRow || dstRow.id === srcId) continue;
+        const dstId = dstRow.id;
+        db.prepare('UPDATE quota_anchors SET account_id = ? WHERE account_id = ?').run(dstId, srcId);
+        db.prepare('UPDATE account_switches SET account_id = ? WHERE account_id = ?').run(dstId, srcId);
+        db.prepare('UPDATE conversation_account_overrides SET account_id = ? WHERE account_id = ?').run(dstId, srcId);
+        db.prepare('UPDATE sync_account_aliases SET local_account_id = ? WHERE local_account_id = ?').run(dstId, srcId);
+        const srcRollups = db.prepare('SELECT * FROM remote_usage_rollups WHERE account_id = ?').all(srcId);
+        for (const rr of srcRollups) {
+          db.prepare(
+            `INSERT INTO remote_usage_rollups
+             (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx,
+              turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, first_turn_ms, last_turn_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx) DO UPDATE SET
+               turns_count = turns_count + excluded.turns_count,
+               uncached_in = uncached_in + excluded.uncached_in,
+               cache_read = cache_read + excluded.cache_read,
+               cache_create = cache_create + excluded.cache_create,
+               thinking_out = thinking_out + excluded.thinking_out,
+               visible_out = visible_out + excluded.visible_out,
+               total_out = total_out + excluded.total_out,
+               first_turn_ms = MIN(first_turn_ms, excluded.first_turn_ms),
+               last_turn_ms = MAX(last_turn_ms, excluded.last_turn_ms)`
+          ).run(
+            rr.machine_id,
+            dstId,
+            rr.bucket_ms,
+            rr.bucket_size_ms,
+            rr.source,
+            rr.canonical_model_id,
+            rr.pool,
+            rr.long_ctx,
+            rr.turns_count,
+            rr.uncached_in,
+            rr.cache_read,
+            rr.cache_create,
+            rr.thinking_out,
+            rr.visible_out,
+            rr.total_out,
+            rr.first_turn_ms,
+            rr.last_turn_ms
+          );
+        }
+        db.prepare('DELETE FROM remote_usage_rollups WHERE account_id = ?').run(srcId);
+        db.prepare('DELETE FROM accounts WHERE id = ?').run(srcId);
+        localById.delete(srcId);
+        remoteToLocalAcc.set(srcId, dstId);
+        retiredAny = true;
+      }
+      if (retiredAny) {
+        rebuildAccountIntervals(db, { inTx: true });
+      }
+    }
+
     // 3. Reconcile quota anchors (union by anchor_uid, deterministic conflict handling)
     const selectAnchorByUid = db.prepare('SELECT * FROM quota_anchors WHERE anchor_uid = ?');
     const insertAnchor = db.prepare(
@@ -1554,16 +1726,107 @@ export function applyPeerGeneration(
       }
     }
 
+    // 5b. P1-4: For portable offline bundles, restore bundled extraPeers usage rollups when local
+    // DB does not already have a fresher live checkpoint for those peer machines.
+    if (isPortableImport && Array.isArray(generation.extraPeers)) {
+      for (const ep of generation.extraPeers) {
+        const em = ep?.machine;
+        if (!em || typeof em.machineId !== 'string' || !/^m_[a-f0-9]{16}$/.test(em.machineId)) continue;
+        if (em.machineId === localIdentity.machineId || em.machineId === peerId) continue;
+        const epRows = Array.isArray(ep.rollups) ? ep.rollups : [];
+        if (epRows.length === 0 || epRows.length > MAX_PEERS_ROLLUP_ROWS) continue;
+        const curEp = db.prepare('SELECT * FROM sync_peers WHERE machine_id = ?').get(em.machineId);
+        const curIsLiveCloud =
+          curEp && curEp.last_manifest_sha256 && !String(curEp.last_manifest_sha256).startsWith('portable:');
+        if (curIsLiveCloud) continue;
+        const epSeq = Math.max(1, Number(em.seq || 1));
+        if (curEp && Number(curEp.last_seq || 0) > epSeq) continue;
+
+        let validEpRows = 0;
+        if (!dryRun) {
+          db.prepare('DELETE FROM remote_usage_rollups WHERE machine_id = ?').run(em.machineId);
+        }
+        for (const r of epRows) {
+          if (!validateRollupRow(r)) continue;
+          const mappedAcc =
+            remoteToLocalAcc.get(r.accountId) ||
+            (localById.has(resolveRedirect(r.accountId)) ? resolveRedirect(r.accountId) : r.accountId);
+          validEpRows++;
+          diff.rollupsWritten++;
+          if (!dryRun) {
+            insertRollup.run(
+              em.machineId,
+              mappedAcc,
+              Number(r.bucketMs),
+              Number(r.bucketSizeMs),
+              r.source,
+              r.canonicalModelId,
+              r.pool,
+              Number(r.longCtx || 0) ? 1 : 0,
+              Number(r.turnsCount),
+              Number(r.uncachedIn),
+              Number(r.cacheRead),
+              Number(r.cacheCreate),
+              Number(r.thinkingOut),
+              Number(r.visibleOut),
+              Number(r.totalOut),
+              Number(r.firstTurnMs),
+              Number(r.lastTurnMs)
+            );
+          }
+        }
+        if (!dryRun && validEpRows > 0) {
+          const epDigest = `portable:${sha256Hex(JSON.stringify(epRows))}`;
+          db.prepare(
+            `INSERT INTO sync_peers
+             (machine_id, dataset_id, display_name, platform, arch, app_version, active_accounts_json,
+              last_seq, last_manifest_sha256, last_generated_at, last_contact_at, last_coverage_at,
+              rollup_hashes_json, ignored, fork_detected, fork_info_json, quarantined_count, last_error, sync_group_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', 0, 0, '', 0, '', '')
+             ON CONFLICT(machine_id) DO UPDATE SET
+               dataset_id = excluded.dataset_id,
+               display_name = excluded.display_name,
+               platform = excluded.platform,
+               arch = excluded.arch,
+               app_version = excluded.app_version,
+               active_accounts_json = excluded.active_accounts_json,
+               last_seq = excluded.last_seq,
+               last_manifest_sha256 = excluded.last_manifest_sha256,
+               last_generated_at = excluded.last_generated_at,
+               last_contact_at = excluded.last_contact_at,
+               last_coverage_at = excluded.last_coverage_at,
+               fork_detected = 0,
+               fork_info_json = '',
+               last_error = ''`
+          ).run(
+            em.machineId,
+            String(em.datasetId || ''),
+            sanitizeMachineName(em.displayName, em.machineId),
+            String(em.platform || ''),
+            String(em.arch || ''),
+            String(em.appVersion || ''),
+            JSON.stringify(em.activeAccounts || {}),
+            epSeq,
+            epDigest,
+            Number(em.generatedAt || nowMs),
+            nowMs,
+            Number(em.coverageToMs || 0)
+          );
+        }
+      }
+    }
+
     // 6. Advance sync_peers atomically in the exact same transaction
     if (!dryRun) {
       const prevHashes = existingPeer?.rollup_hashes_json || '{}';
       const nextHashes = rollupHashes ? JSON.stringify(rollupHashes) : prevHashes;
+      const effectiveGroupId = String(syncGroupId || existingPeer?.sync_group_id || '').trim();
       db.prepare(
         `INSERT INTO sync_peers
          (machine_id, dataset_id, display_name, platform, arch, app_version, active_accounts_json,
           last_seq, last_manifest_sha256, last_generated_at, last_contact_at, last_coverage_at,
-          rollup_hashes_json, ignored, fork_detected, fork_info_json, quarantined_count, last_error)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT ignored FROM sync_peers WHERE machine_id = ?), 0), 0, '', ?, '')
+          rollup_hashes_json, ignored, fork_detected, fork_info_json, quarantined_count, last_error, sync_group_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT ignored FROM sync_peers WHERE machine_id = ?), 0), 0, '', ?, '', ?)
          ON CONFLICT(machine_id) DO UPDATE SET
            dataset_id = excluded.dataset_id,
            display_name = excluded.display_name,
@@ -1580,7 +1843,8 @@ export function applyPeerGeneration(
            fork_detected = 0,
            fork_info_json = '',
            quarantined_count = excluded.quarantined_count,
-           last_error = ''`
+           last_error = '',
+           sync_group_id = excluded.sync_group_id`
       ).run(
         peerId,
         String(m.datasetId || ''),
@@ -1596,7 +1860,8 @@ export function applyPeerGeneration(
         Number(m.coverageToMs || 0),
         nextHashes,
         peerId,
-        diff.quarantinedCount
+        diff.quarantinedCount,
+        effectiveGroupId
       );
     }
   };
@@ -2059,6 +2324,22 @@ export function createSyncEngine({
         nextCfg.lastManifestEtag = '';
         nextCfg.uploadedBlobs = {};
         nextCfg.prevManifestBlobs = [];
+        // P1-1: Reset peer checkpoints from the previous sync group/destination so migrating
+        // to a fresh remote (where peers restart at seq=1) does NOT trigger false forks!
+        if (cacheDb) {
+          try {
+            cacheDb
+              .prepare(
+                `UPDATE sync_peers
+                 SET last_seq = 0, last_manifest_sha256 = '', rollup_hashes_json = '{}',
+                     fork_detected = 0, fork_info_json = '', last_error = '', sync_group_id = ?
+                 WHERE sync_group_id != ?`
+              )
+              .run(syncGroupId, syncGroupId);
+          } catch {
+            // ignore if sync_peers unavailable
+          }
+        }
       }
 
       const nextProfileAuthById = { ...(creds.profileAuthById || {}) };
@@ -2287,7 +2568,7 @@ export function createSyncEngine({
    * 4) Mark journal committed + safe grace-period GC of old blobs
    */
   async function push({ passphrase = '', dryRun = false } = {}) {
-    assertWritable();
+    if (!dryRun) assertWritable();
     return withMutex(async () => {
       const cfg = loadSyncConfig(dataDir);
       const creds = loadSyncCredentials(dataDir);
@@ -2303,14 +2584,14 @@ export function createSyncEngine({
       sessionMasterKey = masterKey;
 
       const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, creds));
-      const { meta } = await ensureGroupMeta(store, cfg, masterKey, { initIfMissing: true });
+      const { meta } = await ensureGroupMeta(store, cfg, masterKey, { initIfMissing: !dryRun });
       if (meta.syncGroupId !== cfg.syncGroupId || Number(meta.keyEpoch) !== Number(cfg.keyEpoch)) {
         throw new SyncConflictError(
           `Remote group/epoch (${meta.syncGroupId}@e${meta.keyEpoch}) differs from local (${cfg.syncGroupId}@e${cfg.keyEpoch}); re-join with updated passphrase`
         );
       }
 
-      const releaseLock = acquireInterprocessWriterLock(dataDir);
+      const releaseLock = dryRun ? () => {} : acquireInterprocessWriterLock(dataDir);
       try {
         // Reload config fresh under writer lock so concurrent updates are never clobbered
         const lockedCfg = loadSyncConfig(dataDir);
@@ -2512,29 +2793,37 @@ export function createSyncEngine({
         const activeBlobKeys = new Set(blobSpecs.map((b) => b.key));
         const keepKeys = new Set([...activeBlobKeys, ...(cfg.prevManifestBlobs || [])]);
 
-        cfg.prevManifestBlobs = [...activeBlobKeys];
-        cfg.localSeq = nextSeq;
-        cfg.lastManifestSha256 = manifestEnc.sha256;
-        cfg.lastManifestEtag = putRes?.etag || '';
-        cfg.lastPushAt = nowMs;
-        cfg.lastError = '';
-        saveSyncConfig(dataDir, cfg);
+        patchSyncConfig(dataDir, (fresh) => {
+          fresh.prevManifestBlobs = [...activeBlobKeys];
+          fresh.localSeq = nextSeq;
+          fresh.lastManifestSha256 = manifestEnc.sha256;
+          fresh.lastManifestEtag = putRes?.etag || '';
+          fresh.lastPushAt = nowMs;
+          fresh.lastError = '';
+          fresh.uploadedBlobs = { ...(fresh.uploadedBlobs || {}), ...(cfg.uploadedBlobs || {}) };
+        });
         writeJsonAtomic(journalPath, { pendingSeq: nextSeq, state: 'committed', at: nowMs }, true);
 
         // Step 5: Best-effort GC of unreferenced blobs older than grace period
         if (store.capabilities.supportsDelete) {
+          const deletedKeys = [];
           for (const [cacheKey, info] of Object.entries({ ...cfg.uploadedBlobs })) {
             const objKey = info?.key || cacheKey;
             if (!keepKeys.has(objKey) && nowMs - Number(info?.uploadedAt || 0) > BLOB_GC_GRACE_MS) {
               try {
                 await store.delete(objKey);
                 delete cfg.uploadedBlobs[cacheKey];
+                deletedKeys.push(cacheKey);
               } catch {
                 // ignore best-effort GC failure
               }
             }
           }
-          saveSyncConfig(dataDir, cfg);
+          if (deletedKeys.length > 0) {
+            patchSyncConfig(dataDir, (fresh) => {
+              for (const k of deletedKeys) delete fresh.uploadedBlobs[k];
+            });
+          }
         }
 
         return {
@@ -2654,8 +2943,15 @@ export function createSyncEngine({
             throw new SyncStoreError(`Manifest identity/group mismatch for ${peerId}`, { code: 'INVALID_MANIFEST' });
           }
 
-          // Quick check: if peer already at this exact seq + hash, skip downloading blobs!
-          const existingPeer = cacheDb.prepare('SELECT * FROM sync_peers WHERE machine_id = ?').get(peerId);
+          // Quick check: if peer already at this exact seq + hash in this same sync group, skip downloading blobs!
+          const rawExistingPeer = cacheDb.prepare('SELECT * FROM sync_peers WHERE machine_id = ?').get(peerId);
+          const peerGroupChanged = Boolean(
+            rawExistingPeer &&
+              cfg.syncGroupId &&
+              rawExistingPeer.sync_group_id &&
+              rawExistingPeer.sync_group_id !== cfg.syncGroupId
+          );
+          const existingPeer = peerGroupChanged ? null : rawExistingPeer;
           if (
             existingPeer &&
             forcePeerId !== peerId &&
@@ -2783,6 +3079,7 @@ export function createSyncEngine({
             manifestSha256,
             dryRun,
             forceReset: forcePeerId === peerId,
+            syncGroupId: cfg.syncGroupId,
             nowMs,
             changedMonths: forceFullMonths ? null : [...changedMonthsSet],
             rollupHashes: nextMonthHashes,
@@ -2805,9 +3102,11 @@ export function createSyncEngine({
       }
 
       if (!dryRun) {
-        cfg.lastPullAt = nowMs;
-        cfg.lastError = '';
-        saveSyncConfig(dataDir, cfg);
+        // P1-2: Reload latest config before updating lastPullAt so concurrent profile saves are never erased
+        patchSyncConfig(dataDir, (fresh) => {
+          fresh.lastPullAt = nowMs;
+          fresh.lastError = '';
+        });
         if (anyMutated && typeof onDataChanged === 'function') {
           onDataChanged();
         }
@@ -2843,10 +3142,13 @@ export function createSyncEngine({
       throw new SyncStoreError(`Invalid peer machineId format: "${pid}"`);
     }
     if (action === 'ignore' || action === 'unignore') {
-      cacheDb.prepare('UPDATE sync_peers SET ignored = ? WHERE machine_id = ?').run(
+      const info = cacheDb.prepare('UPDATE sync_peers SET ignored = ? WHERE machine_id = ?').run(
         action === 'ignore' ? 1 : 0,
         pid
       );
+      if (Number(info?.changes || 0) === 0) {
+        throw new SyncNotFoundError(`Peer not found: ${pid}`);
+      }
       if (typeof onDataChanged === 'function') onDataChanged();
       return { ok: true, machineId: pid, action };
     }
@@ -3073,6 +3375,15 @@ export function createSyncEngine({
     applyGeneration: (gen, opts = {}) => {
       if (!opts.dryRun) {
         assertWritable();
+        // P2-2: Pre-check checkpoint before taking a VACUUM INTO backup so idempotent upToDate
+        // repeats (e.g. repeated SSH bootstrap) do not create redundant backups.
+        const preview = applyPeerGeneration(cacheDb, identity, gen, { ...opts, dryRun: true });
+        if (preview.skipped) {
+          if (preview.upToDate) {
+            return applyPeerGeneration(cacheDb, identity, gen, opts);
+          }
+          return preview;
+        }
         createPreImportBackup(cacheDb, dataDir, opts.backupReason || 'import');
       }
       const res = applyPeerGeneration(cacheDb, identity, gen, opts);

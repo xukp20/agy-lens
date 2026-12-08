@@ -78,7 +78,9 @@
       msgSavedPicker: '已保存文件：{name}',
       openFolderBtn: '打开所在目录',
       copyPathBtn: '复制路径',
+      saveAsBtn: '另存为…',
       msgPathCopied: '文件路径已复制。',
+      msgSyncedWarn: '同步已执行（推送 seq={seq}），但有 {issues} 台对端存在分叉或拉取失败，请检查「设备管理」。',
       msgMasterEnabled: '已启用多设备云端同步。',
       msgMasterDisabled: '已暂停多设备云端同步（后台自动同步已停止）。',
       errNotConfigured: '多设备云端同步尚未配置或未启用，请先在「远端存储配置」中配置并开启同步。',
@@ -361,7 +363,9 @@
       msgSavedPicker: 'Saved file: {name}',
       openFolderBtn: 'Open Folder',
       copyPathBtn: 'Copy Path',
+      saveAsBtn: 'Save As…',
       msgPathCopied: 'File path copied.',
+      msgSyncedWarn: 'Sync ran (pushed seq={seq}), but {issues} peer(s) had fork/pull errors; check Devices.',
       msgMasterEnabled: 'Cloud sync enabled.',
       msgMasterDisabled: 'Cloud sync paused (background auto-sync stopped).',
       errNotConfigured: 'Multi-device cloud sync is not configured or enabled yet.',
@@ -998,6 +1002,7 @@
                <div class="sync-saved-ops">
                  <button type="button" class="btn-xs" data-sync-action="open-export-dir" data-file="${esc(saved.fileName || '')}">${esc(L('openFolderBtn'))}</button>
                  <button type="button" class="btn-xs" data-sync-action="copy-export-path" data-scope="${esc(scope)}">${esc(L('copyPathBtn'))}</button>
+                 <button type="button" class="btn-xs" data-sync-action="save-export-as" data-scope="${esc(scope)}">${esc(L('saveAsBtn'))}</button>
                </div>
              </div>`
           : '';
@@ -1077,15 +1082,15 @@
     async function setAutoSyncMinutes(minutes) {
       if (isReadOnlyMode()) return;
       try {
-        setSectionMsg('top', '');
+        setSectionMsg('auto-sync', '');
         await postJson('/api/sync/config', {
           enabled: Boolean(st.status?.config?.enabled),
           autoSyncMinutes: Number(minutes || 0),
         });
-        setSectionMsg('top', L('msgAutoSyncSaved'), 'ok');
+        setSectionMsg('auto-sync', L('msgAutoSyncSaved'), 'ok');
         await fetchSyncStatus({ silent: false });
       } catch (err) {
-        setSectionMsg('top', localizeSyncError(err), 'err');
+        setSectionMsg('auto-sync', localizeSyncError(err), 'err');
         if (state.settingsOpen) renderSettings();
       }
     }
@@ -1181,7 +1186,7 @@
         }),
         `<div class="ds-menu-divider"></div>`,
         `<button type="button" class="ds-menu-item" data-sync-action="open-devices-modal">
-           <span class="ds-menu-main">${esc(L('compareAllLink'))}</span>
+           <span class="ds-menu-main"><span class="ds-dot muted" aria-hidden="true">◫</span><span class="truncate">${esc(L('compareAllLink'))}</span></span>
          </button>`,
         `<button type="button" class="ds-menu-item" data-sync-action="quick-sync-now" ${ro || isAnyBusy() || !canCloudSync ? 'disabled' : ''} title="${esc(syncDisabledTitle)}">
            <span class="ds-menu-main">${btnContent('quick-sync-now', `↻ ${L('syncNow')}`, L('syncing'))}</span>
@@ -1238,6 +1243,10 @@
       dlg.classList.remove('hidden');
       const ro = isReadOnlyMode();
       const devices = st.devicesData?.devices || [];
+      const maxDeviceUsd = Math.max(
+        0.0001,
+        ...devices.map((x) => Number(x.kpi?.costUsd || 0))
+      );
       const cardsHtml = st.devicesLoading
         ? `<div class="muted-note" style="padding:16px;text-align:center">${esc(L('loadingText'))}</div>`
         : devices.length === 0
@@ -1248,8 +1257,11 @@
                 const age = d.isLocal ? L('localBadge') : d.lastContactAt ? fmtRelTime(d.lastContactAt) : L('never');
                 const k = d.kpi || {};
                 const totUsd = Number(k.costUsd || 0);
-                const gemPct = totUsd > 0 ? Math.round((Number(k.geminiUsd || 0) / totUsd) * 100) : 100;
-                const tpPct = Math.max(0, 100 - gemPct);
+                const relSharePct = totUsd > 0 ? Math.max(4, Math.round((totUsd / maxDeviceUsd) * 100)) : 0;
+                const gemPct = totUsd > 0 ? Math.round((Number(k.geminiUsd || 0) / totUsd) * 100) : 0;
+                const tpPct = totUsd > 0 ? Math.max(0, 100 - gemPct) : 0;
+                const gemBarPct = Number(((relSharePct * gemPct) / 100).toFixed(1));
+                const tpBarPct = Number(((relSharePct * tpPct) / 100).toFixed(1));
                 const expanded = st.expandedDeviceAccounts.has(d.machineId);
                 const actDesk = d.activeAccounts?.desktop ? getAccountDisplayName(d.activeAccounts.desktop) : '';
                 const actCli = d.activeAccounts?.cli ? getAccountDisplayName(d.activeAccounts.cli) : '';
@@ -1274,10 +1286,11 @@
                       <span>${esc(fmtTokens(k.totalTokens || 0))}</span>
                       <span>·</span>
                       <strong>${esc(fmtUsd(totUsd))}</strong>
+                      ${totUsd > 0 ? `<span class="muted-note" style="margin-left:auto;font-size:10px">Gemini ${gemPct}% · 3P ${tpPct}%</span>` : ''}
                     </div>
                     <div class="sync-pool-bar" title="Gemini ${gemPct}% / 3P ${tpPct}%">
-                      <span class="sync-pool-gem" style="width:${gemPct}%"></span>
-                      <span class="sync-pool-3p" style="width:${tpPct}%"></span>
+                      <span class="sync-pool-gem" style="width:${gemBarPct}%"></span>
+                      <span class="sync-pool-3p" style="width:${tpBarPct}%"></span>
                     </div>
                     ${expanded ? `<div class="sync-dev-act">${esc(actText)}</div>` : ''}
                     <div class="sync-dev-foot">
@@ -1666,7 +1679,7 @@
                   <svg class="icon chevron" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
                   <span>${esc(L('guideToggle'))}</span>
                 </button>
-                <button type="button" class="btn-xs sync-btn-inline" data-sync-action="copy-guide" title="${esc(L('guideCopyBtn'))}">
+                <button type="button" class="btn-xs sync-btn-inline ${st.guideCopied ? 'ok' : ''}" data-sync-action="copy-guide" title="${esc(L('guideCopyBtn'))}">
                   ${st.guideCopied ? SVG_CHECK : SVG_COPY}
                   <span>${esc(st.guideCopied ? L('guideCopiedBtn') : L('guideCopyBtn'))}</span>
                 </button>
@@ -1797,6 +1810,7 @@
                  </div>`
               : ''
           }
+          ${renderSectionMsg('pair-export')}
         </div>
         <div class="sync-sub-block">
           <div class="sync-label-row">
@@ -1834,7 +1848,7 @@
                  </div>`
               : ''
           }
-          ${renderSectionMsg('pair')}
+          ${renderSectionMsg('pair-join')}
         </div>
       `;
 
@@ -2187,6 +2201,7 @@
                     ${autoSyncControlHtml}
                   </div>
                   ${Number(cfg.autoSyncMinutes || 0) > 0 && !cfg.enabled ? `<div class="muted-note" style="font-size:10.5px;margin-top:-4px;line-height:1.4">${esc(L('autoSyncPausedNote'))}</div>` : ''}
+                  ${renderSectionMsg('auto-sync')}
 
                   ${accItem('store', L('accStore'), L('accStoreTip'), activeProf?.name || (cfg.store?.type ? cfg.store.type.toUpperCase() : ''), renderStoreForm(ro))}
                   ${accItem('onboard', L('accOnboard'), L('accOnboardTip'), '', renderOnboardBody(ro))}
@@ -2218,32 +2233,9 @@
     }
 
     async function saveExportFile(obj, filename, scope) {
-      const jsonText = JSON.stringify(obj, null, 2);
-      const extMatch = filename.match(/(\.[a-z0-9-]+)$/i);
-      const ext = extMatch ? extMatch[1].toLowerCase() : '.json';
-      if (typeof window.showSaveFilePicker === 'function') {
-        try {
-          const handle = await window.showSaveFilePicker({
-            suggestedName: filename,
-            types: [
-              {
-                description: 'AGY Lens Sync File',
-                accept: { 'application/json': [ext] },
-              },
-            ],
-          });
-          const writable = await handle.createWritable();
-          await writable.write(jsonText);
-          await writable.close();
-          delete st.lastSavedFile[scope];
-          return { mode: 'picker', fileName: handle.name || filename };
-        } catch (err) {
-          if (err && err.name === 'AbortError') {
-            return { cancelled: true };
-          }
-          // WebView or iframe blocked showSaveFilePicker -> fall through to local backend export save
-        }
-      }
+      // P1-6: Always save deterministically to <dataDir>/exports/ first so WebView environments
+      // (where showSaveFilePicker may auto-cancel or silently swallow <a download>) ALWAYS produce
+      // an exact file path + Open Folder / Copy Path / Save As buttons right below the trigger.
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       const stampedName = filename.replace(/(\.[a-z0-9-]+)$/i, `-${stamp}$1`);
       try {
@@ -2255,20 +2247,42 @@
           fileName: res.fileName,
           filePath: res.filePath,
           dirPath: res.dirPath,
+          obj,
         };
         return { mode: 'local', fileName: res.fileName, filePath: res.filePath, dirPath: res.dirPath };
       } catch {
-        const blob = new Blob([jsonText], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = stampedName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        return { mode: 'blob', fileName: stampedName };
+        return saveExportViaBrowser(obj, stampedName);
       }
+    }
+
+    async function saveExportViaBrowser(obj, filename) {
+      const jsonText = JSON.stringify(obj, null, 2);
+      const extMatch = filename.match(/(\.[a-z0-9-]+)$/i);
+      const ext = extMatch ? extMatch[1].toLowerCase() : '.json';
+      if (typeof window.showSaveFilePicker === 'function') {
+        try {
+          const handle = await window.showSaveFilePicker({
+            suggestedName: filename,
+            types: [{ description: 'AGY Lens Sync File', accept: { 'application/json': [ext] } }],
+          });
+          const writable = await handle.createWritable();
+          await writable.write(jsonText);
+          await writable.close();
+          return { mode: 'picker', fileName: handle.name || filename };
+        } catch (err) {
+          if (err && err.name === 'AbortError') return { cancelled: true };
+        }
+      }
+      const blob = new Blob([jsonText], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return { mode: 'blob', fileName: filename };
     }
 
     async function copyText(text) {
@@ -2298,7 +2312,8 @@
       ) {
         return 'store';
       }
-      if (['pairing-export', 'copy-pairing-code', 'pairing-preview', 'pairing-join'].includes(action)) return 'pair';
+      if (['pairing-export', 'download-pairing', 'copy-pairing-code'].includes(action)) return 'pair-export';
+      if (['pairing-preview', 'pairing-join'].includes(action)) return 'pair-join';
       if (['ssh-preview', 'ssh-run'].includes(action)) return 'ssh';
       if (['export-enc', 'export-plain'].includes(action)) return 'export';
       if (['import-dry', 'import-apply'].includes(action)) return 'import';
@@ -2681,6 +2696,22 @@
             }
             return;
           }
+          if (action === 'save-export-as') {
+            handled = true;
+            const sc = actEl.getAttribute('data-scope') || 'export';
+            const saved = st.lastSavedFile[sc];
+            if (saved?.obj) {
+              const out = await saveExportViaBrowser(saved.obj, saved.fileName || 'agy-lens-backup.json');
+              if (!out?.cancelled) {
+                setSectionMsg(
+                  sc,
+                  out.mode === 'picker' ? L('msgSavedPicker', { name: out.fileName }) : L('msgExported'),
+                  'ok'
+                );
+              }
+            }
+            return;
+          }
           if (action === 'quick-sync-now') {
             handled = true;
             const fromModal = actEl.getAttribute('data-origin') === 'modal';
@@ -2692,9 +2723,14 @@
             if (st.devicesModalOpen) renderDevicesModal();
             try {
               const res = await postJson('/api/sync/now', {});
-              const okText = L('msgSyncedOk', { seq: res.push?.seq || '-', peers: res.pull?.peersProcessed ?? 0 });
-              if (fromModal) st.devicesModalMsg = { text: okText, tone: 'ok' };
-              else setSectionMsg('top', okText, 'ok');
+              const issueCount = (res.pull?.results || []).filter((r) => r && (r.forkDetected || r.error)).length;
+              const okText =
+                issueCount > 0
+                  ? L('msgSyncedWarn', { seq: res.push?.seq || '-', issues: issueCount })
+                  : L('msgSyncedOk', { seq: res.push?.seq || '-', peers: res.pull?.peersProcessed ?? 0 });
+              const tone = issueCount > 0 ? 'err' : 'ok';
+              if (fromModal) st.devicesModalMsg = { text: okText, tone };
+              else setSectionMsg('top', okText, tone);
               await fetchSyncStatus({ silent: true });
               if (st.devicesModalOpen) await loadDevicesData();
               await refreshAll();
@@ -2734,18 +2770,19 @@
           if (action === 'pairing-export') {
             handled = true;
             st.busyAction = 'pairing-export';
-            setSectionMsg('pair', '');
+            setSectionMsg('pair-export', '');
+            delete st.lastSavedFile['pair-export'];
             renderSettings();
             st.pairingExport = await postJson('/api/sync/pairing/export', { ttlMinutes: 15 });
-            setSectionMsg('pair', L('msgPairGenerated'), 'ok');
+            setSectionMsg('pair-export', L('msgPairGenerated'), 'ok');
             return;
           }
           if (action === 'download-pairing' && st.pairingExport?.profile) {
             handled = true;
-            const saved = await saveExportFile(st.pairingExport.profile, 'agy-lens.agylens-profile', 'pair');
+            const saved = await saveExportFile(st.pairingExport.profile, 'agy-lens.agylens-profile', 'pair-export');
             if (!saved?.cancelled) {
               setSectionMsg(
-                'pair',
+                'pair-export',
                 saved.mode === 'picker'
                   ? L('msgSavedPicker', { name: saved.fileName })
                   : saved.mode === 'local'
@@ -2759,13 +2796,13 @@
           if (action === 'copy-pairing-code' && st.pairingExport?.pairingCode) {
             handled = true;
             await copyText(st.pairingExport.pairingCode).catch(() => {});
-            setSectionMsg('pair', L('msgPairCopied'), 'ok');
+            setSectionMsg('pair-export', L('msgPairCopied'), 'ok');
             return;
           }
           if (action === 'pairing-preview') {
             handled = true;
             st.busyAction = 'pairing-preview';
-            setSectionMsg('pair', '');
+            setSectionMsg('pair-join', '');
             renderSettings();
             const code = st.pairingWords.map((w) => w.trim()).filter(Boolean).join('-');
             st.pairingPreview = await postJson('/api/sync/pairing/preview', {
@@ -2777,7 +2814,7 @@
           if (action === 'pairing-join') {
             handled = true;
             st.busyAction = 'pairing-join';
-            setSectionMsg('pair', '');
+            setSectionMsg('pair-join', '');
             renderSettings();
             const code = st.pairingWords.map((w) => w.trim()).filter(Boolean).join('-');
             await postJson('/api/sync/pairing/join', {
@@ -2790,7 +2827,7 @@
             st.pairingFileObj = null;
             st.pairingFileName = '';
             st.pairingWords = ['', '', '', '', '', ''];
-            setSectionMsg('pair', L('msgPairJoined'), 'ok');
+            setSectionMsg('pair-join', L('msgPairJoined'), 'ok');
             await fetchSyncStatus({ silent: true });
             await refreshAll();
             return;
@@ -2997,7 +3034,7 @@
               st.pairingFileObj = parsed;
               st.pairingFileName = file.name;
               st.pairingPreview = null;
-              setSectionMsg('pair', '');
+              setSectionMsg('pair-join', '');
             } else if (fileKind === 'import') {
               st.importBundleObj = parsed;
               st.importFileName = file.name;
@@ -3006,7 +3043,7 @@
             }
             renderSettings();
           } catch {
-            setSectionMsg(fileKind === 'pairing' ? 'pair' : 'import', L('msgInvalidJson'), 'err');
+            setSectionMsg(fileKind === 'pairing' ? 'pair-join' : 'import', L('msgInvalidJson'), 'err');
             renderSettings();
           }
         }
