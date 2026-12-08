@@ -366,7 +366,7 @@ test('C4 Pending Queue & pauseAnchorWrite: singleton dedup, stronger replacement
   try {
     const { db } = openTelemetryCacheDb(dir);
     const pricing = loadPricingState(dir);
-    const base = Date.parse('2026-12-03T10:00:00Z');
+    const base = Date.now();
 
     const { account: accB } = createAccount(db, { name: 'B', externalEmail: 'b@example.com' }, base - 5 * DAY);
     addQuotaAnchor(db, { accountId: DEFAULT_ACCOUNT_ID, pool: 'gemini', windowType: '7d', remainingPct: 60, capturedAt: base - 2 * HOUR, resetAt: base + 4 * DAY }, base);
