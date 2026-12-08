@@ -109,6 +109,16 @@ import {
   patchUiStateAsync,
 } from './ui_state.mjs';
 import { createCompanionWebManager } from './companion_web.mjs';
+import { createSyncEngine } from './sync_engine.mjs';
+import {
+  exportOfflineBundle,
+  exportPairingProfile,
+  importOfflineBundle,
+  joinWithPairingProfile,
+  previewPairingProfile,
+  runSshBootstrap,
+} from './sync_bootstrap.mjs';
+import { normalizeDeviceScope } from './sync_schema.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(__dirname, '..', '..', '..');
@@ -122,6 +132,7 @@ export const WEB_MODULE_FILES = [
   'quota_ui.js',
   'analytics_ui.js',
   'mini_ui.js',
+  'sync_ui.js',
   'settings_ui.js',
 ];
 
@@ -809,6 +820,20 @@ export function createLensRuntime({
     return res;
   }
 
+  const syncEngine = createSyncEngine({
+    dataDir: resolvedDataDir,
+    cacheDb,
+    readOnly,
+    appVersion: runningVersion,
+    onDataChanged: () => {
+      bumpStateRev('accounts');
+      invalidateReadCache();
+    },
+  });
+  if (!readOnly) {
+    syncEngine.startScheduler();
+  }
+
   function invalidateReadCache() {
     mutationRev += 1;
     readCache.clear();
@@ -1452,10 +1477,11 @@ export function createLensRuntime({
       const modules = parseModulesSet(data?.modules);
       const accountId = normalizeAccountIdFilter(data?.account);
       const workspace = typeof data?.workspace === 'string' ? data.workspace : '';
+      const deviceScope = normalizeDeviceScope(data?.deviceScope, 'local_only');
       runIncrementalIndex(cacheDb, { sources });
       const idxRev = getDbIndexRevision(cacheDb);
       const modulesKey = modules ? `set:${[...modules].sort().join(',')}` : 'all';
-      const cacheKey = `analytics|${idxRev}|${range}|${fromParam || ''}|${toParam || ''}|${sources.join(',')}|${modulesKey}|${accountId}|${workspace}|${JSON.stringify(config.obsGapBreakpointsSec || [])}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
+      const cacheKey = `analytics|${idxRev}|${range}|${fromParam || ''}|${toParam || ''}|${sources.join(',')}|${modulesKey}|${accountId}|${workspace}|${deviceScope}|${JSON.stringify(config.obsGapBreakpointsSec || [])}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
       const res = getCachedRead(cacheKey, () =>
         getAnalytics(cacheDb, pricingState, {
           range,
@@ -1466,6 +1492,9 @@ export function createLensRuntime({
           workspace,
           gapBreakpointsSec: config.obsGapBreakpointsSec,
           accountId,
+          deviceScope,
+          localMachineId: syncEngine.identity.machineId,
+          localDatasetId: syncEngine.identity.datasetId,
         })
       );
       return res && typeof res === 'object' ? { ...res, dataRev: stateRevs.data } : res;
@@ -1578,7 +1607,9 @@ export function createLensRuntime({
       const calibMode = data?.quotaCalibMode || config.quotaCalibMode || 'auto';
       const forceSubset = data?.forceSubset || null;
       const forceLevel = data?.forceLevel || null;
-      const cacheKey = `quota|${idxRev}|${accountId}|${poolParam || ''}|${winParam || ''}|${anchorModelParam || ''}|${calibMode}|${forceSubset || ''}|${forceLevel || ''}|${JSON.stringify(config.quotaAnchorsByPool || {})}|${JSON.stringify(config.quota5hRatioByPool || {})}|${JSON.stringify(config.quotaManualFactors || {})}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
+      const deviceScopeParam =
+        data?.deviceScope === 'local_only' || data?.deviceScope === 'all_devices' ? data.deviceScope : null;
+      const cacheKey = `quota|${idxRev}|${accountId}|${deviceScopeParam || 'auto'}|${poolParam || ''}|${winParam || ''}|${anchorModelParam || ''}|${calibMode}|${forceSubset || ''}|${forceLevel || ''}|${JSON.stringify(config.quotaAnchorsByPool || {})}|${JSON.stringify(config.quota5hRatioByPool || {})}|${JSON.stringify(config.quotaManualFactors || {})}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
       const res = getCachedRead(cacheKey, () =>
         getQuotaStatus(cacheDb, pricingState, {
           pool: poolParam,
@@ -1592,6 +1623,9 @@ export function createLensRuntime({
           forceLevel,
           accountId,
           dataDir: resolvedDataDir,
+          deviceScope: deviceScopeParam,
+          localMachineId: syncEngine.identity.machineId,
+          localDatasetId: syncEngine.identity.datasetId,
         })
       );
       return res && typeof res === 'object' ? { ...res, dataRev: stateRevs.data } : res;
@@ -1630,6 +1664,23 @@ export function createLensRuntime({
         runIncrementalIndex(cacheDb, { sources });
         const pricingState = loadPricingState(resolvedDataDir);
         return autoQuotaMgr.getStatus(cacheDb, pricingState, config.autoQuota, { forceProbe: true });
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/auto-quota/install-cli',
+      guardWrite(async () => {
+        touchActivity();
+        const config = loadConfig();
+        const sources = enabledSourcesList(config, null);
+        runIncrementalIndex(cacheDb, { sources });
+        const pricingState = loadPricingState(resolvedDataDir);
+        const installResult = await autoQuotaMgr.installCli(config.autoQuota);
+        const autoQuota = await autoQuotaMgr.getStatus(cacheDb, pricingState, config.autoQuota, {
+          forceProbe: Boolean(installResult?.ok),
+        });
+        return { installResult, autoQuota };
       }, { domain: 'accounts' })
     );
 
@@ -2039,9 +2090,236 @@ export function createLensRuntime({
         }
       })
     );
+
+    // =========================================================================
+    // Multi-Device Sync Routes (/api/sync/*)
+    // =========================================================================
+    register('GET', '/api/sync/status', () => {
+      touchActivity();
+      return syncEngine.getStatus();
+    });
+
+    register('GET', '/api/sync/devices', (data) => {
+      touchActivity();
+      const config = loadConfig();
+      const range = data?.range || '7d';
+      const rangeObj = resolveTimeRange(range, data?.from || null, data?.to || null, Date.now());
+      const sources = enabledSourcesList(config, data?.sources);
+      const accountId = normalizeAccountIdFilter(data?.account);
+      runIncrementalIndex(cacheDb, { sources });
+      return {
+        range: rangeObj,
+        accountId,
+        ...syncEngine.getDevicesOverview({
+          fromMs: rangeObj.fromMs,
+          toMs: rangeObj.toMs,
+          sources,
+          accountId,
+        }),
+      };
+    });
+
+    register(
+      'POST',
+      '/api/sync/machine',
+      guardWrite((data) => {
+        try {
+          if (data?.action === 'reset_id') {
+            return { ok: true, identity: syncEngine.resetMachineId() };
+          }
+          return { ok: true, identity: syncEngine.renameMachine(data?.displayName) };
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config' })
+    );
+
+    register(
+      'POST',
+      '/api/sync/unlock',
+      guardWrite(async (data) => {
+        try {
+          return await syncEngine.unlock(String(data?.passphrase || ''));
+        } catch (err) {
+          return jsonError(err?.status || 401, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
+      '/api/sync/test',
+      guardWrite(async (data) => {
+        try {
+          const res = await syncEngine.testStoreConfig(data?.store, data?.storeAuth || null, {
+            useSavedAuth: data?.useSavedAuth !== false,
+          });
+          return res;
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
+      '/api/sync/config',
+      guardWrite(async (data) => {
+        try {
+          return await syncEngine.configure(data || {});
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config' })
+    );
+
+    register(
+      'POST',
+      '/api/sync/rotate-key',
+      guardWrite(async (data) => {
+        try {
+          return await syncEngine.rotateKey(String(data?.newPassphrase || ''));
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config' })
+    );
+
+    register(
+      'POST',
+      '/api/sync/now',
+      guardWrite(async (data) => {
+        try {
+          const mode = String(data?.mode || 'both');
+          const opts = {
+            passphrase: String(data?.passphrase || ''),
+            dryRun: Boolean(data?.dryRun),
+          };
+          if (mode === 'push') return await syncEngine.push(opts);
+          if (mode === 'pull') return await syncEngine.pull(opts);
+          return await syncEngine.syncNow(opts);
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/sync/peer',
+      guardWrite(async (data) => {
+        try {
+          return await syncEngine.managePeer(data?.machineId, data?.action);
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/sync/export',
+      guardWrite(async (data) => {
+        try {
+          const bundle = await exportOfflineBundle(syncEngine, {
+            plaintext: Boolean(data?.plaintext),
+            passphrase: String(data?.passphrase || ''),
+          });
+          return { ok: true, bundle };
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
+      '/api/sync/import',
+      guardWrite(async (data) => {
+        try {
+          return await importOfflineBundle(syncEngine, data?.bundle, {
+            passphrase: String(data?.passphrase || ''),
+            dryRun: Boolean(data?.dryRun),
+            forceReset: Boolean(data?.forceReset),
+          });
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/sync/pairing/export',
+      guardWrite(async (data) => {
+        try {
+          return await exportPairingProfile(syncEngine, resolvedDataDir, {
+            ttlMinutes: Number(data?.ttlMinutes || 15),
+            includeMasterKey: data?.includeMasterKey !== false,
+          });
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
+      '/api/sync/pairing/preview',
+      guardWrite(async (data) => {
+        try {
+          return await previewPairingProfile(data?.profile, String(data?.pairingCode || ''));
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
+      '/api/sync/pairing/join',
+      guardWrite(async (data) => {
+        try {
+          return await joinWithPairingProfile(
+            syncEngine,
+            resolvedDataDir,
+            data?.profile,
+            String(data?.pairingCode || ''),
+            {
+              passphrase: String(data?.passphrase || ''),
+              rememberMasterKey: Boolean(data?.rememberMasterKey),
+              autoSyncMinutes: Number(data?.autoSyncMinutes ?? 15),
+              approvedDestination: String(data?.approvedDestination || ''),
+            }
+          );
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/sync/bootstrap/ssh',
+      guardWrite(async (data) => {
+        try {
+          return await runSshBootstrap(syncEngine, String(data?.target || ''), {
+            dryRun: Boolean(data?.dryRun),
+            acceptNewHostKey: Boolean(data?.acceptNewHostKey),
+          });
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'accounts' })
+    );
   }
 
   function close() {
+    try {
+      syncEngine.stopScheduler();
+    } catch {
+      // ignore
+    }
     try {
       companionMgr.stopSync();
     } catch {
@@ -2079,6 +2357,7 @@ export function createLensRuntime({
     startCompanionIfEnabled: () => companionMgr.start(),
     stopCompanion: () => companionMgr.stop(),
     getCompanionStatus: () => companionMgr.getStatus(),
+    syncEngine,
     close,
   };
 }

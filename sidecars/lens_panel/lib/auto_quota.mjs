@@ -33,6 +33,7 @@ import {
   DEFAULT_ACCOUNT_ID,
   buildTurnAccountSql,
   findAccountByEmail,
+  getSwitchGeneration,
   hasAccountSchema,
   listAccountsState,
   mapPlanTierString,
@@ -43,6 +44,7 @@ import {
 import { calculateTurnCost, writeJsonAtomic } from './pricing.mjs';
 import { addQuotaAnchor, getQuotaStatus } from './quota.mjs';
 import { evaluateAccountSwitchDetection } from './switch_detector.mjs';
+import { hasSyncSchema, queryRemoteQuotaSpend } from './sync_schema.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -299,6 +301,7 @@ export function getInstallGuidance(platform = process.platform) {
       altCommand: 'curl -fsSL https://antigravity.google/cli/install.cmd -o install.cmd && install.cmd && del install.cmd',
       loginCommand: 'agy',
       docsUrl: 'https://antigravity.google/docs/getting-started?tab=cli',
+      oneClickSupported: true,
     };
   }
   return {
@@ -308,7 +311,318 @@ export function getInstallGuidance(platform = process.platform) {
     altCommand: '',
     loginCommand: 'agy',
     docsUrl: 'https://antigravity.google/docs/getting-started?tab=cli',
+    oneClickSupported: platform === 'linux' || platform === 'darwin',
   };
+}
+
+const OFFICIAL_CLI_INSTALL_URLS = Object.freeze({
+  win32: 'https://antigravity.google/cli/install.ps1',
+  linux: 'https://antigravity.google/cli/install.sh',
+  darwin: 'https://antigravity.google/cli/install.sh',
+});
+const MAX_INSTALL_SCRIPT_BYTES = 256 * 1024;
+const MAX_INSTALL_REDIRECTS = 3;
+let cliInstallInFlight = null;
+
+function isAllowedInstallerUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    return u.protocol === 'https:' && /(^|\.)antigravity\.google$/i.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+async function fetchInstallerScriptWithGuard(startUrl, fetchFn, maxBytes = MAX_INSTALL_SCRIPT_BYTES) {
+  let curUrl = startUrl;
+  for (let hop = 0; hop <= MAX_INSTALL_REDIRECTS; hop++) {
+    if (!isAllowedInstallerUrl(curUrl)) {
+      throw new Error(`Disallowed installer URL host: ${curUrl}`);
+    }
+    const resp = await fetchFn(curUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = typeof resp.headers?.get === 'function' ? resp.headers.get('location') : '';
+      if (!loc) throw new Error(`HTTP ${resp.status} redirect without Location header`);
+      const nextUrl = new URL(loc, curUrl).toString();
+      if (!isAllowedInstallerUrl(nextUrl)) {
+        throw new Error(`Unexpected redirect host for installer: ${new URL(nextUrl).hostname}`);
+      }
+      curUrl = nextUrl;
+      continue;
+    }
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} downloading official installer`);
+    }
+    const finalUrl = resp.url || curUrl;
+    if (!isAllowedInstallerUrl(finalUrl)) {
+      throw new Error(`Unexpected redirect host for installer: ${new URL(finalUrl).hostname}`);
+    }
+    const contentLen = Number(typeof resp.headers?.get === 'function' ? resp.headers.get('content-length') : 0);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      throw new Error(`Official installer script exceeded safety size cap (${contentLen} bytes)`);
+    }
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const buf = Buffer.from(value);
+          total += buf.length;
+          if (total > maxBytes) {
+            try {
+              await reader.cancel();
+            } catch {
+              // ignore
+            }
+            throw new Error(`Official installer script exceeded safety size cap (${total} bytes)`);
+          }
+          chunks.push(buf);
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+      return Buffer.concat(chunks).toString('utf8');
+    }
+    const text = await resp.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error('Official installer script exceeded safety size cap');
+    }
+    return text;
+  }
+  throw new Error('Too many redirects downloading official installer');
+}
+
+function tailInstallerOutput(stdout = '', stderr = '', maxChars = 600) {
+  const combined = `${String(stdout || '').trim()}\n${String(stderr || '').trim()}`.trim();
+  if (!combined) return '';
+  return combined.length > maxChars ? combined.slice(-maxChars) : combined;
+}
+
+/**
+ * Explicit user-initiated one-click installer for the official Antigravity CLI (`agy`).
+ *
+ * Security invariants:
+ * - Strictly runs only hardcoded official `https://antigravity.google/cli/install.{ps1,sh}` scripts
+ *   (never accepts caller-supplied URLs or commands).
+ * - Never blindly follows redirects (`--max-redirs 0` on curl; per-hop `antigravity.google` HTTPS validation on fetch).
+ * - Enforces 256 KiB download cap while receiving bytes (`--max-filesize` on curl; streaming reader abort on fetch).
+ * - Downloads into a private temporary directory, verifies non-empty script size & marker before execution,
+ *   uses `execFile` (`shell: false`, `windowsHide: true`), cleans up temp dir, and re-probes `agy --version`.
+ */
+export async function installAgyCli({
+  cliPath = '',
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  fileExistsFn = isExecutableFile,
+  execFileFn = execFileAsync,
+  fetchFn = globalThis.fetch,
+  timeoutMs = 180_000,
+} = {}) {
+  const scriptUrl = OFFICIAL_CLI_INSTALL_URLS[platform];
+  if (!scriptUrl) {
+    return {
+      ok: false,
+      installed: false,
+      code: 'unsupported_platform',
+      error: `One-click agy CLI installation is not supported on platform: ${platform}`,
+      cli: null,
+      outputTail: '',
+    };
+  }
+
+  if (cliInstallInFlight) return cliInstallInFlight;
+
+  const runPromise = (async () => {
+    // Short-circuit if already installed and healthy
+    const existing = await probeAgyCli({ cliPath, env, platform, homeDir, fileExistsFn, execFileFn });
+    if (existing.installed && existing.ok) {
+      return {
+        ok: true,
+        installed: true,
+        alreadyInstalled: true,
+        code: 'already_installed',
+        cli: existing,
+        outputTail: '',
+        error: '',
+      };
+    }
+
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), 'agy-cli-install-'));
+    try {
+      if (platform !== 'win32') {
+        try {
+          chmodSync(tempDir, 0o700);
+        } catch {
+          // ignore
+        }
+      }
+      const isWin = platform === 'win32';
+      const scriptFile = path.join(tempDir, isWin ? 'install.ps1' : 'install.sh');
+
+      // 1. Download official installer script:
+      //    - Primary curl path disables redirect following (`--max-redirs 0`, no `-L`) and caps size (`--max-filesize`)
+      //      so curl cannot follow redirects to untrusted hosts or exceed the byte cap.
+      //    - Fallback fetch path uses manual per-hop redirect host validation & streaming byte-cap abort.
+      let scriptText = '';
+      let downloadErr = '';
+      const curlBin = isWin ? 'curl.exe' : 'curl';
+      try {
+        await execFileFn(
+          curlBin,
+          [
+            '-fsS',
+            '--proto',
+            '=https',
+            '--tlsv1.2',
+            '--max-redirs',
+            '0',
+            '--max-filesize',
+            String(MAX_INSTALL_SCRIPT_BYTES),
+            '--max-time',
+            '30',
+            '-o',
+            scriptFile,
+            scriptUrl,
+          ],
+          {
+            cwd: tempDir,
+            env,
+            timeout: 35_000,
+            maxBuffer: 1024 * 1024,
+            windowsHide: true,
+            encoding: 'utf8',
+          }
+        );
+        if (existsSync(scriptFile)) {
+          const st = statSync(scriptFile);
+          if (st.size > MAX_INSTALL_SCRIPT_BYTES) {
+            throw new Error(`Official installer script exceeded safety size cap (${st.size} bytes)`);
+          }
+          scriptText = readFileSync(scriptFile, 'utf8');
+        }
+      } catch (err) {
+        downloadErr = String(err?.stderr || err?.message || err || '').trim();
+      }
+
+      if (!scriptText && typeof fetchFn === 'function') {
+        try {
+          scriptText = await fetchInstallerScriptWithGuard(scriptUrl, fetchFn, MAX_INSTALL_SCRIPT_BYTES);
+          writeFileSync(scriptFile, scriptText, { encoding: 'utf8', mode: 0o600 });
+        } catch (err) {
+          const msg = String(err?.message || err || '').trim();
+          downloadErr = downloadErr ? `${downloadErr}; fetch fallback: ${msg}` : msg;
+        }
+      }
+
+      if (!scriptText) {
+        return {
+          ok: false,
+          installed: false,
+          code: 'download_failed',
+          error: downloadErr || `Failed to download official installer from ${scriptUrl}`,
+          cli: existing,
+          outputTail: '',
+        };
+      }
+
+      // 2. Sanity-verify downloaded script looks like the official Antigravity CLI bootstrapper
+      const validMarker = /antigravity/i.test(scriptText) && (isWin || scriptText.startsWith('#!/'));
+      if (!validMarker) {
+        return {
+          ok: false,
+          installed: false,
+          code: 'invalid_installer',
+          error: 'Downloaded installer script failed basic sanity verification',
+          cli: existing,
+          outputTail: '',
+        };
+      }
+
+      // 3. Execute official installer non-interactively (no shell interpolation)
+      const runnerCmd = isWin ? 'powershell.exe' : 'bash';
+      const runnerArgs = isWin
+        ? ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptFile]
+        : [scriptFile];
+
+      let stdout = '';
+      let stderr = '';
+      try {
+        const res = await execFileFn(runnerCmd, runnerArgs, {
+          cwd: tempDir,
+          env,
+          timeout: timeoutMs,
+          maxBuffer: 4 * 1024 * 1024,
+          windowsHide: true,
+          encoding: 'utf8',
+        });
+        stdout = String(res?.stdout || '');
+        stderr = String(res?.stderr || '');
+      } catch (err) {
+        const outTail = tailInstallerOutput(err?.stdout, err?.stderr || err?.message);
+        const timedOut = Boolean(err?.killed || err?.code === 'ETIMEDOUT');
+        return {
+          ok: false,
+          installed: false,
+          code: timedOut ? 'install_timeout' : 'install_failed',
+          error: timedOut
+            ? 'Official agy CLI installer timed out'
+            : String(err?.stderr || err?.message || 'Official agy CLI installer failed').trim().slice(0, 320),
+          cli: existing,
+          outputTail: outTail,
+        };
+      }
+
+      // 4. Re-probe installed agy CLI (resolveAgyCliPath checks %LOCALAPPDATA%\agy\bin and ~/.local/bin)
+      const verified = await probeAgyCli({ cliPath, env, platform, homeDir, fileExistsFn, execFileFn });
+      const outputTail = tailInstallerOutput(stdout, stderr);
+      if (verified.installed && verified.ok) {
+        return {
+          ok: true,
+          installed: true,
+          alreadyInstalled: false,
+          code: 'installed',
+          cli: verified,
+          outputTail,
+          error: '',
+        };
+      }
+      return {
+        ok: false,
+        installed: Boolean(verified.installed),
+        code: 'install_verify_failed',
+        error: verified.error || 'Installer finished, but agy CLI binary could not be verified',
+        cli: verified,
+        outputTail,
+      };
+    } finally {
+      try {
+        rmSync(tempDir, { recursive: true, force: true });
+      } catch {
+        // ignore temp cleanup errors
+      }
+    }
+  })();
+
+  cliInstallInFlight = runPromise;
+  try {
+    return await runPromise;
+  } finally {
+    if (cliInstallInFlight === runPromise) {
+      cliInstallInFlight = null;
+    }
+  }
 }
 
 async function execCliBinary(binaryPath, args, { timeoutMs = 15000, env = process.env, platform = process.platform, execFileFn = execFileAsync } = {}) {
@@ -1451,11 +1765,22 @@ export function evaluateAutoQuotaGate(
     nowMs,
     accountId: target.accountId,
   });
+  let totalNewTurns = activity.newTurns;
+  let totalNewSpendUsd = activity.newSpendUsd;
+  if (hasSyncSchema(cacheDb)) {
+    const remoteAct = queryRemoteQuotaSpend(cacheDb, pricingState, {
+      accountId: target.accountId,
+      startExcl: sinceMs,
+      endIncl: nowMs,
+    });
+    totalNewTurns += remoteAct.turns;
+    totalNewSpendUsd = Math.round((totalNewSpendUsd + remoteAct.exactSpendUsd) * 10000) / 10000;
+  }
 
   let reason = earlyReason || 'eligible';
   if (!earlyReason) {
-    if (activity.newTurns < cfg.minTurns) reason = 'below_min_turns';
-    else if (activity.newSpendUsd < cfg.minSpendUsd) reason = 'below_min_spend';
+    if (totalNewTurns < cfg.minTurns) reason = 'below_min_turns';
+    else if (totalNewSpendUsd < cfg.minSpendUsd) reason = 'below_min_spend';
   }
 
   return {
@@ -1465,9 +1790,9 @@ export function evaluateAutoQuotaGate(
     sinceMs,
     cooldownRemainingMs,
     nextAllowedAt: cooldownRemainingMs > 0 ? nextAllowedAt : null,
-    newTurns: activity.newTurns,
+    newTurns: totalNewTurns,
     minTurns: cfg.minTurns,
-    newSpendUsd: activity.newSpendUsd,
+    newSpendUsd: totalNewSpendUsd,
     minSpendUsd: cfg.minSpendUsd,
     targetAccountId: target.accountId,
     targetMatchedBy: target.matchedBy,
@@ -2054,6 +2379,10 @@ export function createAutoQuotaManager({
         }
       }
 
+      // Capture pre-probe switch generation (Codex P0-4): if an account switch occurs while
+      // the async PTY/CLI probe is in flight, discard the observation rather than attributing
+      // Account A's quota to Account B.
+      const preProbeSwitchGen = hasAccountSchema(cacheDb) ? getSwitchGeneration(cacheDb) : null;
       persistState({ lastAttemptAt: attemptStartedAt, lastTrigger: trigger });
 
       const hasPtyRunner =
@@ -2170,6 +2499,26 @@ export function createAutoQuotaManager({
       let autoBoundIdentity = null;
 
       const postFetchNowMs = Date.now();
+      if (preProbeSwitchGen && !explicitManualAcc && hasAccountSchema(cacheDb)) {
+        const postProbeSwitchGen = getSwitchGeneration(cacheDb);
+        if (
+          postProbeSwitchGen.count !== preProbeSwitchGen.count ||
+          postProbeSwitchGen.maxId !== preProbeSwitchGen.maxId
+        ) {
+          return {
+            ok: true,
+            code: trigger === 'auto' ? 'near_switch' : 'probe_switch_race',
+            status: 'unchanged',
+            layer: parsed?.layer || 'statusline_pty',
+            accountId: '',
+            matchedBy: 'switch_race_discarded',
+            inserted: [],
+            skipped: [{ reason: 'probe_switch_race' }],
+            summary: [],
+            syncedAt: null,
+          };
+        }
+      }
       const accStateNow = hasAccountSchema(cacheDb) ? listAccountsState(cacheDb, postFetchNowMs) : null;
       const targetCliId =
         explicitManualAcc ||
@@ -2877,8 +3226,43 @@ export function createAutoQuotaManager({
     };
   }
 
+  async function installCli(autoCfg) {
+    if (readOnly) {
+      return {
+        ok: false,
+        installed: false,
+        code: 'read_only',
+        error: 'Auto-installing agy CLI is disabled in read-only mode',
+        cli: null,
+        outputTail: '',
+      };
+    }
+    const cfg = sanitizeAutoQuotaConfig(autoCfg);
+    const res = await installAgyCli({
+      cliPath: cfg.cliPath,
+      env,
+      platform,
+      homeDir,
+      fileExistsFn,
+      execFileFn,
+    });
+    // Refresh cached probe so subsequent getStatus() immediately reflects the new binary
+    lastProbeCache = res.cli || null;
+    lastProbeAt = Date.now();
+    if (res.ok && res.cli?.cliPath) {
+      persistState({
+        detectedCliPath: res.cli.cliPath,
+        detectedCliVersion: res.cli.version || '',
+        lastErrorCode: '',
+        lastError: '',
+      });
+    }
+    return res;
+  }
+
   return {
     probe,
+    installCli,
     getStatus,
     syncNow,
     detectAccountSwitch,

@@ -28,6 +28,7 @@ function createSettingsUi(ctx) {
     getEffectiveTwoColPrefs,
     renderAccountSwitchPopover,
     renderSwitchBanners,
+    renderSettingsSyncSection,
     fetchSwitchProposals,
     getRecentUnboundIdentity,
     getReqSpeedAggMode,
@@ -345,6 +346,8 @@ function createSettingsUi(ctx) {
       </section>
 
       ${renderSettingsAccountsSection()}
+
+      ${typeof renderSettingsSyncSection === 'function' ? renderSettingsSyncSection() : ''}
 
       ${renderSettingsAutoQuotaSection()}
 
@@ -990,6 +993,41 @@ function createSettingsUi(ctx) {
     }
   }
 
+  async function triggerAgyCliInstall() {
+    if (isReadOnlyMode() || state.autoQuota.installing) return;
+    const aq = state.autoQuota;
+    aq.installing = true;
+    aq.msg = '';
+    aq.msgTone = '';
+    if (state.settingsOpen) renderSettings();
+    renderGrid();
+    try {
+      const res = await postJson('/api/auto-quota/install-cli', {});
+      if (res.autoQuota) {
+        aq.data = res.autoQuota;
+        aq.lastFetchedAt = Date.now();
+      }
+      const ir = res.installResult || {};
+      if (ir.ok) {
+        const verStr = ir.cli?.version ? `v${ir.cli.version}` : '';
+        aq.msg = ir.alreadyInstalled
+          ? t('autoQuota.installAlreadyMsg', { ver: verStr }).trim()
+          : t('autoQuota.installOkNeedLogin', { ver: verStr }).trim();
+        aq.msgTone = 'ok';
+      } else {
+        aq.msg = t('autoQuota.installErrMsg', { err: ir.error || ir.code || t('common.readFailed') });
+        aq.msgTone = 'bad';
+      }
+    } catch (err) {
+      aq.msg = t('autoQuota.installErrMsg', { err: err.message || t('common.readFailed') });
+      aq.msgTone = 'bad';
+    } finally {
+      aq.installing = false;
+      if (state.settingsOpen) renderSettings();
+      if (isModuleActiveForView('quota-budget')) renderGrid();
+    }
+  }
+
   async function triggerAutoQuotaSync() {
     if (isReadOnlyMode() || state.autoQuota.syncing) return;
     const aq = state.autoQuota;
@@ -1311,12 +1349,17 @@ function createSettingsUi(ctx) {
         const installCmd = guide?.command || 'curl -fsSL https://antigravity.google/cli/install.sh | bash';
         const shellLbl = guide?.shellLabel || 'Terminal';
         const docsUrl = guide?.docsUrl || 'https://antigravity.google/docs/getting-started?tab=cli';
+        const canOneClick = guide?.oneClickSupported !== false;
         cliStatusHtml = `
           <div class="aq-install-box">
             <div class="aq-install-head">
               <span class="pill warn">${esc(t('autoQuota.cliMissing'))}</span>
-              <button type="button" class="btn-sm" data-action="probe-auto-quota" ${aq.probing || ro ? 'disabled' : ''}>${esc(aq.probing ? t('autoQuota.rechecking') : t('autoQuota.recheckBtn'))}</button>
+              <div style="display:flex;gap:6px;flex:none;flex-wrap:wrap">
+                ${canOneClick ? `<button type="button" class="btn-sm primary" data-action="install-agy-cli" ${aq.installing || aq.probing || ro ? 'disabled' : ''}>${esc(aq.installing ? t('autoQuota.installingBtn') : t('autoQuota.installBtn'))}</button>` : ''}
+                <button type="button" class="btn-sm" data-action="probe-auto-quota" ${aq.installing || aq.probing || ro ? 'disabled' : ''}>${esc(aq.probing ? t('autoQuota.rechecking') : t('autoQuota.recheckBtn'))}</button>
+              </div>
             </div>
+            ${aq.msg ? `<div class="muted-note" style="font-size:11px;color:${aq.msgTone === 'bad' ? 'var(--bad)' : aq.msgTone === 'warn' ? 'var(--warn)' : 'var(--ok)'}">${esc(aq.msg)}</div>` : ''}
             <div class="muted-note" style="font-size:11px;line-height:1.45">${esc(t('autoQuota.installStep1', { shell: shellLbl }))}</div>
             <div class="aq-cmd-row">
               <code class="aq-cmd-code">${esc(installCmd)}</code>
@@ -2137,6 +2180,7 @@ function createSettingsUi(ctx) {
     renderSettings,
     renderSettingsIfNotEditing,
     fetchAutoQuotaStatus,
+    triggerAgyCliInstall,
     triggerAutoQuotaSync,
     renderQuotaAutoBar,
     renderAll,

@@ -10,7 +10,15 @@
  * - Two-pass cycle segmentation clusters explicit resets first, then assigns anchors with
  *   conservative ambiguity-band handling (defaulting boundary anchors to the older cycle).
  */
+import { randomBytes } from 'node:crypto';
 import { calculateTurnCost } from './pricing.mjs';
+import {
+  buildSyncMeta,
+  hasSyncSchema,
+  listSyncPeers,
+  normalizeDeviceScope,
+  queryRemoteQuotaSpend,
+} from './sync_schema.mjs';
 import { calibrateQuotaCycle, evaluateCalibrationWeightedSpend } from './quota_calibrator.mjs';
 import {
   DEFAULT_ACCOUNT_ID,
@@ -224,6 +232,11 @@ export function addQuotaAnchor(cacheDb, payload, nowMs = Date.now()) {
   const qaCols = cacheDb.prepare('PRAGMA table_info(quota_anchors)').all();
   const hasAccCol = qaCols.some((c) => c.name === 'account_id');
   const hasSourceCol = qaCols.some((c) => c.name === 'anchor_source');
+  const hasAnchorUidCol = qaCols.some((c) => c.name === 'anchor_uid');
+  const hasOriginCol = qaCols.some((c) => c.name === 'origin_machine_id');
+  const hasProbeStartCol = qaCols.some((c) => c.name === 'probe_started_at');
+  const hasProbeEndCol = qaCols.some((c) => c.name === 'probe_finished_at');
+  const hasPoolScopeCol = qaCols.some((c) => c.name === 'pool_scope');
   let accountId = DEFAULT_ACCOUNT_ID;
 
   const requireActiveAccount = Boolean(payload?.requireActiveAccount);
@@ -261,6 +274,30 @@ export function addQuotaAnchor(cacheDb, payload, nowMs = Date.now()) {
   if (hasSourceCol) {
     cols.push('anchor_source');
     vals.push(anchorSource);
+  }
+  if (hasAnchorUidCol) {
+    cols.push('anchor_uid');
+    vals.push(
+      typeof payload?.anchorUid === 'string' && payload.anchorUid.trim()
+        ? payload.anchorUid.trim()
+        : `anc_${randomBytes(10).toString('hex')}`
+    );
+  }
+  if (hasOriginCol) {
+    cols.push('origin_machine_id');
+    vals.push(typeof payload?.originMachineId === 'string' ? payload.originMachineId.trim() : '');
+  }
+  if (hasProbeStartCol) {
+    cols.push('probe_started_at');
+    vals.push(payload?.probeStartedAt != null ? Math.round(Number(payload.probeStartedAt)) : null);
+  }
+  if (hasProbeEndCol) {
+    cols.push('probe_finished_at');
+    vals.push(payload?.probeFinishedAt != null ? Math.round(Number(payload.probeFinishedAt)) : null);
+  }
+  if (hasPoolScopeCol) {
+    cols.push('pool_scope');
+    vals.push(typeof payload?.poolScope === 'string' && payload.poolScope.trim() ? payload.poolScope.trim() : 'shared');
   }
   cols.push('note', 'created_at');
   vals.push(note, nowMs);
@@ -352,32 +389,93 @@ export function updateQuotaAnchor(cacheDb, payload) {
     nextAccountId = rawAcc;
   }
 
-  const info = hasAccCol
-    ? cacheDb
-        .prepare(
-          `UPDATE quota_anchors
-           SET account_id = ?, reset_at = ?, reset_source = ?, reset_precision_ms = ?, note = ?
-           WHERE id = ?`
-        )
-        .run(nextAccountId, nextResetAt, nextResetSource, nextResetPrecisionMs, nextNote, numId)
-    : cacheDb
-        .prepare(
-          `UPDATE quota_anchors
-           SET reset_at = ?, reset_source = ?, reset_precision_ms = ?, note = ?
-           WHERE id = ?`
-        )
-        .run(nextResetAt, nextResetSource, nextResetPrecisionMs, nextNote, numId);
+  const hasUidCol = qaCols.some((c) => c.name === 'anchor_uid');
+  const shouldRotateUid = hasUidCol && Boolean(existing.anchor_uid) && hasSyncSchema(cacheDb);
+  const nextAnchorUid = shouldRotateUid ? `anc_${randomBytes(10).toString('hex')}` : existing.anchor_uid || '';
 
-  return info.changes > 0;
+  const runUpdate = () => {
+    if (shouldRotateUid) {
+      // Tombstone previous anchor_uid & rotate to fresh UID so edits converge across synced peers (Codex P1)
+      cacheDb
+        .prepare(
+          `INSERT OR REPLACE INTO sync_tombstones (kind, entity_id, merged_into, deleted_at, origin_machine_id)
+           VALUES ('quota_anchor', ?, '', ?, ?)`
+        )
+        .run(existing.anchor_uid, Date.now(), existing.origin_machine_id || '');
+    }
+    const info = hasAccCol
+      ? hasUidCol
+        ? cacheDb
+            .prepare(
+              `UPDATE quota_anchors
+               SET account_id = ?, reset_at = ?, reset_source = ?, reset_precision_ms = ?, note = ?, anchor_uid = ?
+               WHERE id = ?`
+            )
+            .run(nextAccountId, nextResetAt, nextResetSource, nextResetPrecisionMs, nextNote, nextAnchorUid, numId)
+        : cacheDb
+            .prepare(
+              `UPDATE quota_anchors
+               SET account_id = ?, reset_at = ?, reset_source = ?, reset_precision_ms = ?, note = ?
+               WHERE id = ?`
+            )
+            .run(nextAccountId, nextResetAt, nextResetSource, nextResetPrecisionMs, nextNote, numId)
+      : cacheDb
+          .prepare(
+            `UPDATE quota_anchors
+             SET reset_at = ?, reset_source = ?, reset_precision_ms = ?, note = ?
+             WHERE id = ?`
+          )
+          .run(nextResetAt, nextResetSource, nextResetPrecisionMs, nextNote, numId);
+    return info.changes > 0;
+  };
+
+  if (cacheDb.isTransaction) return runUpdate();
+  cacheDb.exec('BEGIN IMMEDIATE');
+  try {
+    const ok = runUpdate();
+    cacheDb.exec('COMMIT');
+    return ok;
+  } catch (err) {
+    try { cacheDb.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
 }
 
-export function deleteQuotaAnchor(cacheDb, id) {
+export function deleteQuotaAnchor(cacheDb, id, { originMachineId = '' } = {}) {
   const numId = Number(id);
   if (!Number.isInteger(numId) || numId <= 0) {
     throw new Error('Invalid anchor id');
   }
-  const info = cacheDb.prepare('DELETE FROM quota_anchors WHERE id = ?').run(numId);
-  return info.changes > 0;
+  const runDel = () => {
+    if (hasSyncSchema(cacheDb)) {
+      const qaCols = cacheDb.prepare('PRAGMA table_info(quota_anchors)').all();
+      if (qaCols.some((c) => c.name === 'anchor_uid')) {
+        const existing = cacheDb
+          .prepare('SELECT anchor_uid, origin_machine_id FROM quota_anchors WHERE id = ?')
+          .get(numId);
+        if (existing?.anchor_uid) {
+          cacheDb
+            .prepare(
+              `INSERT OR REPLACE INTO sync_tombstones (kind, entity_id, merged_into, deleted_at, origin_machine_id)
+               VALUES ('quota_anchor', ?, '', ?, ?)`
+            )
+            .run(existing.anchor_uid, Date.now(), originMachineId || existing.origin_machine_id || '');
+        }
+      }
+    }
+    const info = cacheDb.prepare('DELETE FROM quota_anchors WHERE id = ?').run(numId);
+    return info.changes > 0;
+  };
+  if (cacheDb.isTransaction) return runDel();
+  cacheDb.exec('BEGIN IMMEDIATE');
+  try {
+    const ok = runDel();
+    cacheDb.exec('COMMIT');
+    return ok;
+  } catch (err) {
+    try { cacheDb.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
 }
 
 export function ensureGlobalResetsSchema(cacheDb) {
@@ -489,12 +587,29 @@ export function addQuotaGlobalReset(cacheDb, payload = {}, nowMs = Date.now()) {
   const note = typeof payload?.note === 'string' ? payload.note.trim().slice(0, 240) : '';
   const createdAt = Math.round(nowMs);
 
-  const info = cacheDb
-    .prepare(
-      `INSERT INTO quota_global_resets (reset_at, pools, windows, note, created_at)
-       VALUES (?, ?, ?, ?, ?)`
-    )
-    .run(resetAt, pools.join(','), windows.join(','), note, createdAt);
+  const qrCols = cacheDb.prepare('PRAGMA table_info(quota_global_resets)').all();
+  const hasUid = qrCols.some((c) => c.name === 'reset_uid');
+  const hasOrigin = qrCols.some((c) => c.name === 'origin_machine_id');
+  const resetUid =
+    typeof payload?.resetUid === 'string' && payload.resetUid.trim()
+      ? payload.resetUid.trim()
+      : `rst_${randomBytes(10).toString('hex')}`;
+  const originMachineId = typeof payload?.originMachineId === 'string' ? payload.originMachineId.trim() : '';
+
+  const info =
+    hasUid && hasOrigin
+      ? cacheDb
+          .prepare(
+            `INSERT INTO quota_global_resets (reset_at, pools, windows, note, created_at, origin_machine_id, reset_uid)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(resetAt, pools.join(','), windows.join(','), note, createdAt, originMachineId, resetUid)
+      : cacheDb
+          .prepare(
+            `INSERT INTO quota_global_resets (reset_at, pools, windows, note, created_at)
+             VALUES (?, ?, ?, ?, ?)`
+          )
+          .run(resetAt, pools.join(','), windows.join(','), note, createdAt);
 
   return {
     id: Number(info.lastInsertRowid),
@@ -503,18 +618,48 @@ export function addQuotaGlobalReset(cacheDb, payload = {}, nowMs = Date.now()) {
     windows,
     note,
     createdAt,
+    resetUid,
+    originMachineId,
   };
 }
 
-export function deleteQuotaGlobalReset(cacheDb, id) {
+export function deleteQuotaGlobalReset(cacheDb, id, { originMachineId = '' } = {}) {
   if (!cacheDb) throw new Error('Database is required');
   const numId = Number(id);
   if (!Number.isInteger(numId) || numId <= 0) {
     throw new Error('Invalid global reset id');
   }
   ensureGlobalResetsSchema(cacheDb);
-  const info = cacheDb.prepare('DELETE FROM quota_global_resets WHERE id = ?').run(numId);
-  return info.changes > 0;
+  const runDel = () => {
+    if (hasSyncSchema(cacheDb)) {
+      const qrCols = cacheDb.prepare('PRAGMA table_info(quota_global_resets)').all();
+      if (qrCols.some((c) => c.name === 'reset_uid')) {
+        const existing = cacheDb
+          .prepare('SELECT reset_uid, origin_machine_id FROM quota_global_resets WHERE id = ?')
+          .get(numId);
+        if (existing?.reset_uid) {
+          cacheDb
+            .prepare(
+              `INSERT OR REPLACE INTO sync_tombstones (kind, entity_id, merged_into, deleted_at, origin_machine_id)
+               VALUES ('quota_reset', ?, '', ?, ?)`
+            )
+            .run(existing.reset_uid, Date.now(), originMachineId || existing.origin_machine_id || '');
+        }
+      }
+    }
+    const info = cacheDb.prepare('DELETE FROM quota_global_resets WHERE id = ?').run(numId);
+    return info.changes > 0;
+  };
+  if (cacheDb.isTransaction) return runDel();
+  cacheDb.exec('BEGIN IMMEDIATE');
+  try {
+    const ok = runDel();
+    cacheDb.exec('COMMIT');
+    return ok;
+  } catch (err) {
+    try { cacheDb.exec('ROLLBACK'); } catch {}
+    throw err;
+  }
 }
 
 function getReboundThreshold(a0, a1) {
@@ -1160,12 +1305,21 @@ function formatAnchor(row, effectiveResetAt = null) {
     resetSource,
     resetPrecisionMs: row.reset_precision_ms != null ? Number(row.reset_precision_ms) : null,
     anchorSource: normalizeAnchorSource(row.anchor_source),
+    originMachineId: row.origin_machine_id || '',
+    anchorUid: row.anchor_uid || '',
+    poolScope: row.pool_scope || 'shared',
     note: row.note || '',
     createdAt: row.created_at,
   };
 }
 
-function createScopedQuotaQueryFns(cacheDb, pricingState, accountId, sharedCtx = null) {
+function createScopedQuotaQueryFns(
+  cacheDb,
+  pricingState,
+  accountId,
+  sharedCtx = null,
+  { includeRemoteRollups = false } = {}
+) {
   if (!cacheDb) return null;
   const accCtx = sharedCtx?.accCtx || loadAccountQueryContext(cacheDb);
   const accFilter = normalizeAccountIdFilter(accountId);
@@ -1193,7 +1347,14 @@ function createScopedQuotaQueryFns(cacheDb, pricingState, accountId, sharedCtx =
         hasLegacyArgon,
         modelSpendMap,
       });
-      return res.spendUsd;
+      if (!includeRemoteRollups) return res.spendUsd;
+      const remote = queryRemoteQuotaSpend(cacheDb, pricingState, {
+        pool,
+        accountId: accFilter,
+        startExcl: startExclusiveMs,
+        endIncl: endInclusiveMs,
+      });
+      return res.spendUsd + remote.exactSpendUsd;
     },
     firstTurnAfter(pool, startExclusiveMs, endInclusiveMs) {
       if (endInclusiveMs <= startExclusiveMs) return null;
@@ -3268,6 +3429,9 @@ export function getQuotaStatus(
     accountId = 'all',
     dataDir = null,
     estimationSettings = null,
+    deviceScope = null,
+    localMachineId = '',
+    localDatasetId = '',
   } = {},
   nowMs = Date.now()
 ) {
@@ -3275,6 +3439,28 @@ export function getQuotaStatus(
     const filterPool = pool ? normalizePool(pool) : null;
     const filterWin = windowType ? normalizeWindowType(windowType) : null;
     const accFilter = normalizeAccountIdFilter(accountId);
+    const hasSync = hasSyncSchema(cacheDb);
+    const allSyncPeers = hasSync ? listSyncPeers(cacheDb, { nowMs, includeIgnored: true }) : [];
+    const activePeers = allSyncPeers.filter((p) => !p.ignored && !p.forkDetected);
+    const excludedOriginPeers = new Set(
+      allSyncPeers.filter((p) => p.ignored || p.forkDetected).map((p) => p.machineId)
+    );
+    const peerNameById = new Map(allSyncPeers.map((p) => [p.machineId, p.displayName]));
+    const resolvedQuotaScope =
+      deviceScope === 'local_only'
+        ? 'local_only'
+        : activePeers.length > 0
+          ? 'all_devices'
+          : 'local_only';
+    const includeRemoteRollups = resolvedQuotaScope === 'all_devices' && activePeers.length > 0;
+    const syncMeta = hasSync
+      ? buildSyncMeta(cacheDb, {
+          localMachineId,
+          localDatasetId,
+          quotaDeviceScope: resolvedQuotaScope,
+          nowMs,
+        })
+      : null;
     const baseEstSettings = dataDir
       ? loadQuotaEstimationSettings(dataDir)
       : { ...DEFAULT_QUOTA_ESTIMATION_SETTINGS, mode: 'legacy' };
@@ -3326,7 +3512,15 @@ export function getQuotaStatus(
     if (clauses.length > 0) sql += ' WHERE ' + clauses.join(' AND ');
     sql += ' ORDER BY captured_at ASC, id ASC';
 
-    const rows = cacheDb.prepare(sql).all(...params);
+    const rawRows = cacheDb.prepare(sql).all(...params);
+    // Filter out anchors from ignored/forked peers, and exclude remote-origin anchors when explicitly requesting local_only
+    const rows = rawRows.filter((r) => {
+      const orig = String(r.origin_machine_id || '');
+      if (!orig || orig === localMachineId) return true;
+      if (excludedOriginPeers.has(orig)) return false;
+      if (deviceScope === 'local_only') return false;
+      return true;
+    });
     const grouped = new Map();
     for (const r of rows) {
       const key = `${r.pool}|${r.window_type}`;
@@ -3343,7 +3537,8 @@ export function getQuotaStatus(
       cacheDb,
       pricingState,
       turnAccFilter,
-      sharedQueryCtx
+      sharedQueryCtx,
+      { includeRemoteRollups }
     );
     const isSingleAccountScope = !accState?.multiAccountActive || (targetAccountId != null && targetAccountId !== 'all');
     const targetAccMeta = isSingleAccountScope ? findAccountMeta(targetAccountId) : null;
@@ -3611,11 +3806,80 @@ export function getQuotaStatus(
     }
   }
 
+  function enrichSyncProvenance(res, targetAccId) {
+    if (!res) return res;
+    if (Array.isArray(res.anchors)) {
+      for (const a of res.anchors) {
+        if (a.originMachineId && a.originMachineId !== localMachineId) {
+          a.originDisplayName = peerNameById.get(a.originMachineId) || a.originMachineId;
+          a.isRemoteOrigin = true;
+        } else {
+          a.isRemoteOrigin = false;
+        }
+      }
+    }
+    if (Array.isArray(res.summaries)) {
+      for (const s of res.summaries) {
+        if (s.latestAnchor) {
+          if (s.latestAnchor.originMachineId && s.latestAnchor.originMachineId !== localMachineId) {
+            s.latestAnchor.originDisplayName =
+              peerNameById.get(s.latestAnchor.originMachineId) || s.latestAnchor.originMachineId;
+            s.latestAnchor.isRemoteOrigin = true;
+          } else {
+            s.latestAnchor.isRemoteOrigin = false;
+          }
+        }
+        if (includeRemoteRollups) {
+          const cycleStart = s.cycleWindowStart ?? s.latestAnchor?.capturedAt ?? 0;
+          const tailStart = s.latestAnchor?.capturedAt ?? cycleStart;
+          const remoteCycle =
+            cycleStart > 0
+              ? queryRemoteQuotaSpend(cacheDb, pricingState, {
+                  pool: s.pool,
+                  accountId: targetAccId,
+                  startExcl: cycleStart,
+                  endIncl: nowMs,
+                })
+              : { exactSpendUsd: 0, ambiguousSpendUsd: 0, ambiguousRowCount: 0, unpricedTurns: 0 };
+          const remoteTail =
+            tailStart > 0
+              ? queryRemoteQuotaSpend(cacheDb, pricingState, {
+                  pool: s.pool,
+                  accountId: targetAccId,
+                  startExcl: tailStart,
+                  endIncl: nowMs,
+                })
+              : { exactSpendUsd: 0, ambiguousSpendUsd: 0, ambiguousRowCount: 0, unpricedTurns: 0 };
+          const hasStaleOrFork = Boolean(
+            (syncMeta?.stalePeers?.length || 0) > 0 || (syncMeta?.forkedPeers?.length || 0) > 0
+          );
+          const calibrationComplete =
+            !hasStaleOrFork &&
+            remoteCycle.ambiguousRowCount === 0 &&
+            remoteTail.ambiguousRowCount === 0 &&
+            remoteCycle.unpricedTurns === 0;
+          s.syncSpendSplit = {
+            quotaDeviceScope: resolvedQuotaScope,
+            localCycleSpendUsd: Math.max(0, Math.round((Number(s.cycleSpendUsd || 0) - remoteCycle.exactSpendUsd) * 10000) / 10000),
+            remoteCycleSpendUsd: Math.round(remoteCycle.exactSpendUsd * 10000) / 10000,
+            remoteTailSpendUsd: Math.round(remoteTail.exactSpendUsd * 10000) / 10000,
+            ambiguousSpendUsd: Math.round(Math.max(remoteCycle.ambiguousSpendUsd, remoteTail.ambiguousSpendUsd) * 10000) / 10000,
+            ambiguousRowCount: remoteCycle.ambiguousRowCount + remoteTail.ambiguousRowCount,
+            unpricedRemoteTurns: remoteCycle.unpricedTurns,
+            calibrationComplete,
+          };
+        }
+      }
+    }
+    return res;
+  }
+
   // Single-account mode (or legacy DB without account schema): 100% backward compatible
   if (!withAccounts || !accState?.multiAccountActive) {
     const singleId = accFilter !== 'all' ? accFilter : DEFAULT_ACCOUNT_ID;
     const res = computeSingleAccount(singleId, { filterTurnsByAccount: false });
     applyHierarchicalToAccountResult(findAccountMeta(singleId), res, []);
+    enrichSyncProvenance(res, 'all');
     const filtered = filterResultByRequestedWindow(res);
     return {
       accountId: singleId,
@@ -3626,6 +3890,7 @@ export function getQuotaStatus(
       globalResets,
       byAccount: null,
       estimationSettings: resolvedEstimationSettings,
+      syncMeta,
     };
   }
 
@@ -3650,6 +3915,7 @@ export function getQuotaStatus(
       }
       applyHierarchicalToAccountResult(targetAcc, res, peerList);
     }
+    enrichSyncProvenance(res, accFilter);
     const filtered = filterResultByRequestedWindow(res);
     return {
       accountId: accFilter,
@@ -3660,6 +3926,7 @@ export function getQuotaStatus(
       globalResets,
       byAccount: null,
       estimationSettings: resolvedEstimationSettings,
+      syncMeta,
     };
   }
 
@@ -3695,6 +3962,7 @@ export function getQuotaStatus(
   }
 
   const byAccount = rawByAccount.map((entry) => {
+    enrichSyncProvenance(entry.res, entry.account.id);
     const filtered = filterResultByRequestedWindow(entry.res);
     return {
       account: entry.account,
@@ -3721,6 +3989,7 @@ export function getQuotaStatus(
     globalResets,
     byAccount,
     estimationSettings: resolvedEstimationSettings,
+    syncMeta,
   };
   });
 }

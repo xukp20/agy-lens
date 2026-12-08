@@ -639,6 +639,46 @@ export function findAccountByEmail(db, rawEmail) {
   return row ? formatAccountRow(row) : null;
 }
 
+export function getSwitchGeneration(db) {
+  if (!db || !hasAccountSchema(db)) return { count: 0, maxId: 0 };
+  try {
+    const row = db.prepare('SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id FROM account_switches').get();
+    return { count: Number(row?.cnt || 0), maxId: Number(row?.max_id || 0) };
+  } catch {
+    return { count: 0, maxId: 0 };
+  }
+}
+
+function stampAccountFieldVersions(existingJson, patchFields, { nowMs, authorMachineId = '' }) {
+  let prev = {};
+  try {
+    prev = JSON.parse(existingJson || '{}') || {};
+  } catch {
+    prev = {};
+  }
+  const next = { ...prev };
+  for (const [k, val] of Object.entries(patchFields)) {
+    const prevSeq = Number(prev[k]?.versionSeq || 0);
+    if (k === 'tier') {
+      next.tier = {
+        value: val.value,
+        source: val.source,
+        versionTs: nowMs,
+        versionSeq: prevSeq + 1,
+        authorMachineId,
+      };
+    } else {
+      next[k] = {
+        value: val,
+        versionTs: nowMs,
+        versionSeq: prevSeq + 1,
+        authorMachineId,
+      };
+    }
+  }
+  return JSON.stringify(next);
+}
+
 export function findAccountByIdOrName(db, rawQuery) {
   if (!hasAccountSchema(db)) return null;
   const q = String(rawQuery || '').trim();
@@ -697,10 +737,47 @@ export function createAccount(db, payload = {}, nowMs = Date.now()) {
     if (renameDefaultTo) {
       db.prepare('UPDATE accounts SET name = ? WHERE id = ?').run(renameDefaultTo, DEFAULT_ACCOUNT_ID);
     }
-    db.prepare(
-      `INSERT INTO accounts (id, name, color, note, external_email, tier, tier_source, tier_changed_at, sort_order, created_at, archived_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
-    ).run(id, name, color, note, externalEmail, tier, tierSource, tierChangedAt, existingCount, nowMs);
+    const accCols = db.prepare('PRAGMA table_info(accounts)').all();
+    const hasSyncCols = accCols.some((c) => c.name === 'field_versions_json');
+    const originMachineId = String(payload.originMachineId || '');
+    if (hasSyncCols) {
+      const fvJson = stampAccountFieldVersions(
+        '{}',
+        {
+          name,
+          color,
+          note,
+          external_email: externalEmail,
+          sort_order: existingCount,
+          archived_at: null,
+          tier: { value: tier, source: tierSource },
+        },
+        { nowMs, authorMachineId: originMachineId }
+      );
+      db.prepare(
+        `INSERT INTO accounts (id, name, color, note, external_email, tier, tier_source, tier_changed_at, sort_order, created_at, archived_at, updated_at, field_versions_json, origin_machine_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
+      ).run(
+        id,
+        name,
+        color,
+        note,
+        externalEmail,
+        tier,
+        tierSource,
+        tierChangedAt,
+        existingCount,
+        nowMs,
+        nowMs,
+        fvJson,
+        originMachineId
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO accounts (id, name, color, note, external_email, tier, tier_source, tier_changed_at, sort_order, created_at, archived_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+      ).run(id, name, color, note, externalEmail, tier, tierSource, tierChangedAt, existingCount, nowMs);
+    }
     db.exec('COMMIT');
   } catch (err) {
     try {
@@ -788,11 +865,57 @@ export function updateAccount(db, payload = {}, nowMs = Date.now()) {
       }
     }
 
-    db.prepare(
-      `UPDATE accounts
-       SET name = ?, color = ?, note = ?, external_email = ?, tier = ?, tier_source = ?, tier_changed_at = ?, archived_at = ?
-       WHERE id = ?`
-    ).run(nextName, nextColor, nextNote, nextEmail, nextTier, nextTierSource, nextTierChangedAt, nextArchivedAt, id);
+    const accCols = db.prepare('PRAGMA table_info(accounts)').all();
+    const hasSyncCols = accCols.some((c) => c.name === 'field_versions_json');
+    if (hasSyncCols) {
+      const patchFv = {};
+      if (payload.name !== undefined && nextName !== existing.name) patchFv.name = nextName;
+      if (payload.color !== undefined && nextColor !== existing.color) patchFv.color = nextColor;
+      if (payload.note !== undefined && nextNote !== existing.note) patchFv.note = nextNote;
+      if (hasEmailPatch && nextEmail !== normalizeExternalEmail(existing.external_email)) {
+        patchFv.external_email = nextEmail;
+      }
+      if (payload.archived !== undefined && nextArchivedAt !== existing.archived_at) {
+        patchFv.archived_at = nextArchivedAt;
+      }
+      if (
+        payload.tier !== undefined ||
+        payload.tierSource !== undefined ||
+        payload.tier_source !== undefined
+      ) {
+        patchFv.tier = { value: nextTier, source: nextTierSource };
+      }
+      const nextFvJson =
+        Object.keys(patchFv).length > 0
+          ? stampAccountFieldVersions(existing.field_versions_json, patchFv, {
+              nowMs,
+              authorMachineId: String(payload.originMachineId || existing.origin_machine_id || ''),
+            })
+          : existing.field_versions_json || '{}';
+      db.prepare(
+        `UPDATE accounts
+         SET name = ?, color = ?, note = ?, external_email = ?, tier = ?, tier_source = ?, tier_changed_at = ?, archived_at = ?, updated_at = ?, field_versions_json = ?
+         WHERE id = ?`
+      ).run(
+        nextName,
+        nextColor,
+        nextNote,
+        nextEmail,
+        nextTier,
+        nextTierSource,
+        nextTierChangedAt,
+        nextArchivedAt,
+        nowMs,
+        nextFvJson,
+        id
+      );
+    } else {
+      db.prepare(
+        `UPDATE accounts
+         SET name = ?, color = ?, note = ?, external_email = ?, tier = ?, tier_source = ?, tier_changed_at = ?, archived_at = ?
+         WHERE id = ?`
+      ).run(nextName, nextColor, nextNote, nextEmail, nextTier, nextTierSource, nextTierChangedAt, nextArchivedAt, id);
+    }
     db.exec('COMMIT');
   } catch (err) {
     try {
@@ -831,10 +954,31 @@ export function mergeAccount(db, { fromId, toId, anchorAction = 'reassign' } = {
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    const hasTombTable = Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_tombstones'").get()
+    );
     if (action === 'delete') {
+      if (hasTombTable) {
+        const delAnchors = db
+          .prepare("SELECT anchor_uid, origin_machine_id FROM quota_anchors WHERE account_id = ? AND anchor_uid != ''")
+          .all(srcId);
+        const insTomb = db.prepare(
+          `INSERT OR REPLACE INTO sync_tombstones (kind, entity_id, merged_into, deleted_at, origin_machine_id)
+           VALUES ('quota_anchor', ?, '', ?, ?)`
+        );
+        for (const row of delAnchors) {
+          insTomb.run(row.anchor_uid, nowMs, row.origin_machine_id || '');
+        }
+      }
       db.prepare('DELETE FROM quota_anchors WHERE account_id = ?').run(srcId);
     } else {
       db.prepare('UPDATE quota_anchors SET account_id = ? WHERE account_id = ?').run(dstId, srcId);
+    }
+    if (hasTombTable) {
+      db.prepare(
+        `INSERT OR REPLACE INTO sync_tombstones (kind, entity_id, merged_into, deleted_at, origin_machine_id)
+         VALUES ('account_merge', ?, ?, ?, '')`
+      ).run(srcId, dstId, nowMs);
     }
     // Rewrite switches & overrides to target account so [T_k, T_{k+1}) intervals never slip to prior account.
     db.prepare('UPDATE account_switches SET account_id = ? WHERE account_id = ?').run(dstId, srcId);

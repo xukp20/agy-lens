@@ -459,6 +459,7 @@
       lastFetchedAt: 0,
       loading: false,
       probing: false,
+      installing: false,
       syncing: false,
       disclosureOpen: true,
       advancedOpen: false,
@@ -470,6 +471,8 @@
 
     configLoaded: false,
     userChangedRange: false,
+    deviceScope: 'local_only',
+    userChangedDeviceScope: false,
     rangeKey: '7d',
     customFrom: '',
     customTo: '',
@@ -2221,7 +2224,7 @@
       if (analyticsMods.length > 0) {
         const srcs = encodeURIComponent(getActiveSourcesList().join(','));
         const mods = encodeURIComponent(analyticsMods.join(','));
-        let qs = `range=${encodeURIComponent(state.rangeKey)}&sources=${srcs}&modules=${mods}&account=${accParam}`;
+        let qs = `range=${encodeURIComponent(state.rangeKey)}&sources=${srcs}&modules=${mods}&account=${accParam}&deviceScope=${encodeURIComponent(state.deviceScope || 'local_only')}`;
         if (state.rangeKey === 'custom' && state.customFrom && state.customTo) {
           qs += `&from=${encodeURIComponent(state.customFrom)}&to=${encodeURIComponent(state.customTo)}`;
         }
@@ -4753,6 +4756,21 @@
     renderRequestSpeed,
   } = analyticsUiRef;
 
+  const syncUiRef =
+    typeof window.__AGY_LENS_MODULES__?.createSyncUi === 'function'
+      ? window.__AGY_LENS_MODULES__.createSyncUi({
+          state,
+          getLang,
+          getJson,
+          postJson,
+          isReadOnlyMode,
+          renderSettings: () => renderSettings(),
+          renderGrid: () => renderGrid(),
+          refreshAll: () => refreshAll(),
+          fmt,
+        })
+      : null;
+
   settingsUiRef = createSettingsUi({
     state,
     dom,
@@ -4782,6 +4800,7 @@
     copyTextWithFallback,
     renderAccountSwitchPopover: () => renderAccountSwitchPopover(),
     renderSwitchBanners: () => renderSwitchBanners(),
+    renderSettingsSyncSection: () => (syncUiRef ? syncUiRef.renderSettingsSyncSection() : ''),
     fetchSwitchProposals: (opts) => fetchSwitchProposals(opts),
     getRecentUnboundIdentity: () => getRecentUnboundIdentity(),
     getReqSpeedAggMode: () => getReqSpeedAggMode(),
@@ -4792,6 +4811,7 @@
     renderSettings,
     renderSettingsIfNotEditing,
     fetchAutoQuotaStatus,
+    triggerAgyCliInstall,
     triggerAutoQuotaSync,
     renderQuotaAutoBar,
     renderAll,
@@ -4844,15 +4864,40 @@
       'quota-budget': renderQuotaBudget
     };
 
+    const LOCAL_ONLY_MODULES = new Set([
+      'live-context',
+      'cache-diagnostics',
+      'cache-observatory',
+      'request-speed',
+    ]);
+    const hasSyncPeers = Boolean(syncUiRef && syncUiRef.getActivePeers().length > 0);
+    const nonLocalScope = (state.deviceScope || 'local_only') !== 'local_only';
+
     const renderCard = (id) => {
       const expanded = isCardExpandedForView(id);
       const res = renderers[id](expanded);
+      let extraScopePill = '';
+      if (hasSyncPeers && id === 'quota-budget') {
+        const syncWarn = syncUiRef?.getPriorityWarning?.()?.primary;
+        const anyIncomplete = (state.quotaData?.summaries || []).some(
+          (s) => s.syncSpendSplit && s.syncSpendSplit.calibrationComplete === false
+        );
+        extraScopePill = `<span class="pill xs accent" title="${esc(syncUiRef.L('quotaGlobalTag'))}">${esc(syncUiRef.L('quotaGlobalTag'))}</span>`;
+        if (syncWarn) {
+          extraScopePill += `<span class="pill xs ${syncWarn.tone === 'error' ? 'err' : 'warn'}" title="${esc(syncWarn.text)}">${syncWarn.icon}</span>`;
+        } else if (anyIncomplete) {
+          extraScopePill += `<span class="pill xs warn" title="${esc(syncUiRef.L('calibIncomplete'))}">~</span>`;
+        }
+      } else if (hasSyncPeers && nonLocalScope && LOCAL_ONLY_MODULES.has(id)) {
+        extraScopePill = `<span class="pill xs outline">${esc(syncUiRef.L('localOnlyTag'))}</span>`;
+      }
       return `
         <section class="card ${expanded ? 'expanded' : ''}" data-module="${esc(id)}">
           <div class="card-head" data-action="toggle-card" data-module="${esc(id)}" role="button" tabindex="0" aria-expanded="${expanded}">
             <div class="card-head-left">
               <h2 class="card-title">${esc(t(`modules.${id}.title`))}</h2>
               ${helpTip(t(`modules.${id}.headHelp`))}
+              ${extraScopePill}
               ${res.badges || ''}
             </div>
             <div class="card-head-right">
@@ -4912,6 +4957,7 @@
     renderSettings();
     dom.settingsDrawer.focus({ preventScroll: true });
     fetchUpdateStatus();
+    if (syncUiRef) void syncUiRef.fetchSyncStatus({ silent: false });
     void fetchCompanionStatus({ syncDrafts: !state.popout.open });
     if (!state.autoQuota.providersData && !state.autoQuota.providersLoading) {
       fetchAutoQuotaProviders();
@@ -8023,6 +8069,12 @@
       return;
     }
 
+    if (action === 'install-agy-cli') {
+      e.stopPropagation();
+      await triggerAgyCliInstall();
+      return;
+    }
+
     if (action === 'sync-auto-quota-now') {
       e.stopPropagation();
       await triggerAutoQuotaSync();
@@ -10046,6 +10098,7 @@
     dom.app.classList.remove('hidden');
     state.booted = true;
     state.viewportWidth = measureEffectiveViewportWidth() || state.viewportWidth || 0;
+    if (syncUiRef) void syncUiRef.fetchSyncStatus({ silent: true });
     renderAll();
     if (state.query.openSettings) openSettings();
     resetRefreshTimer();

@@ -2045,6 +2045,7 @@ function createQuotaUi(ctx) {
                   <strong class="mono">${esc(mode === 'used' ? t('quota.used') : t('quota.remaining'))} ${fmtPctDirect(shown, step)}</strong>
                   <span class="muted-note mono" style="font-size:10px" title="${esc(t('quota.precision', { step }))}">±${step}%</span>
                   ${a.anchorSource && a.anchorSource !== 'manual' ? `<span class="anchor-src-tag" title="${esc(t('autoQuota.badgeAutoTitle'))}">${esc(t('autoQuota.badgeAuto'))}</span>` : ''}
+                  ${a.isRemoteOrigin && a.originDisplayName ? `<span class="anchor-src-tag" title="Synced from ${esc(a.originDisplayName)}">via ${esc(a.originDisplayName)}</span>` : ''}
                   <span class="muted-note mono anchor-times">${esc(timeParts.join(' · '))}</span>
                 </div>
                 ${a.note ? `<div class="muted-note truncate" style="font-size:10.5px">${esc(a.note)}</div>` : ''}

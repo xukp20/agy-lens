@@ -1,0 +1,2674 @@
+/**
+ * AGY Lens Multi-Device Sync Engine (`lib/sync_engine.mjs`).
+ *
+ * Implements the full v2 protocol:
+ * - Immutable content-addressed shards (`blobs/<sha256>.enc`, <= 512 KiB chunks) + atomic manifest commit
+ *   (`manifest.enc` on conditional stores, immutable `gens/gen-<seq>-<hash8>.enc` on cloud folders).
+ * - Interprocess writer lock (`sync_writer.lock`) + durable publication journal (`sync_pub_journal.json`)
+ *   + in-process async mutex + equal-seq fork detection & quarantine.
+ * - Order- and receiver-clock-independent CRDT reconciliation (immutable per-field versions,
+ *   deterministic competing redirect resolution, durable tombstones, anchor conflict protection).
+ * - Unified generation format shared across live sync, SSH bootstrap, and offline bundles.
+ * - Consistent `withReadSnapshot` reads, `VACUUM INTO` backups with private ACLs (excluding credentials),
+ *   destination-bound `storeAuth`, explicit `rememberMasterKey` opt-in, and service-layer `readOnly`.
+ */
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
+import {
+  DEFAULT_ACCOUNT_ID,
+  ACCOUNT_COLORS,
+  normalizeAccountColor,
+  normalizeAccountTier,
+  normalizeExternalEmail,
+  normalizeTierSource,
+  resolveActiveAccountAt,
+} from './accounts.mjs';
+import { writeJsonAtomic, loadPricingState, calculateTurnCost } from './pricing.mjs';
+import { withReadSnapshot, loadAccountQueryContext, queryRawTurnsInRange } from './turn_query.mjs';
+import {
+  CHUNK_TARGET_BYTES,
+  DEFAULT_KDF_PARAMS,
+  SYNC_CRYPTO_VERSION,
+  computeKeyCheckHmac,
+  computeMetaHeaderMac,
+  decryptBlob,
+  deriveMasterKey,
+  encryptBlob,
+  enforcePrivatePermissions,
+  generateSaltB64,
+  redactSecrets,
+  sha256Hex,
+  validateKdfParams,
+  verifyKeyCheckHmac,
+  verifyMetaHeaderMac,
+} from './sync_crypto.mjs';
+import {
+  COARSE_BUCKET_MS,
+  COARSE_RETENTION_MS,
+  FINE_BUCKET_MS,
+  FINE_RETENTION_MS,
+  buildSyncMeta,
+  computeDeterministicAnchorUid,
+  computeDeterministicResetUid,
+  ensureSyncSchema,
+  evaluateRemoteRollupRow,
+  listSyncPeers,
+  loadSyncAliasResolver,
+  normalizeDeviceScope,
+} from './sync_schema.mjs';
+import {
+  SyncAuthError,
+  SyncConflictError,
+  SyncForkError,
+  SyncNotFoundError,
+  SyncReadOnlyError,
+  SyncStoreError,
+  computeDestinationBinding,
+  normalizePrefix,
+} from './sync_store.mjs';
+import { createBlobStore } from './sync_store_factory.mjs';
+
+export const SYNC_IDENTITY_FILE = 'sync_identity.json';
+export const SYNC_CONFIG_FILE = 'sync_config.json';
+export const SYNC_CREDENTIALS_FILE = 'sync_credentials.json';
+export const SYNC_PUB_JOURNAL_FILE = 'sync_pub_journal.json';
+export const SYNC_WRITER_LOCK_FILE = 'sync_writer.lock';
+export const SYNC_BACKUPS_DIR = 'sync_backups';
+
+const MAX_PEERS_ROLLUP_ROWS = 250_000;
+const FUTURE_SKEW_POLICY_MS = 10 * 60_000;
+const MAX_BACKUPS_COUNT = 10;
+const MAX_BACKUPS_BYTES = 256 * 1024 * 1024;
+const BLOB_GC_GRACE_MS = 24 * 3_600_000;
+const WRITER_LOCK_STALE_MS = 5 * 60_000;
+const LONG_CTX_THRESHOLD_DEFAULT = 200_000;
+
+export function canonicalEmailAccountId(email) {
+  const norm = normalizeExternalEmail(email);
+  if (!norm) return null;
+  return 'acc_e_' + createHash('sha256').update(norm, 'utf-8').digest('hex').slice(0, 12);
+}
+
+export function sanitizeMachineName(raw, fallback = '') {
+  const s = String(raw || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 48);
+  return s || fallback || 'agy-host';
+}
+
+function readJsonSafe(filePath) {
+  try {
+    if (!existsSync(filePath)) return null;
+    return JSON.parse(readFileSync(filePath, 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Load or atomically initialize per-machine identity (`sync_identity.json`).
+ */
+export function loadOrCreateIdentity(dataDir, { readOnly = false } = {}) {
+  const filePath = join(dataDir, SYNC_IDENTITY_FILE);
+  const existing = readJsonSafe(filePath);
+  if (existing && typeof existing.machineId === 'string' && existing.machineId.startsWith('m_')) {
+    return {
+      schemaVersion: 2,
+      machineId: existing.machineId,
+      datasetId: existing.datasetId || `ds_${sha256Hex(existing.machineId).slice(0, 16)}`,
+      displayName: sanitizeMachineName(existing.displayName, hostname()),
+      platform: existing.platform || process.platform,
+      arch: existing.arch || process.arch,
+      createdAt: Number(existing.createdAt || Date.now()),
+    };
+  }
+  const identity = {
+    schemaVersion: 2,
+    machineId: `m_${randomBytes(8).toString('hex')}`,
+    datasetId: `ds_${randomBytes(8).toString('hex')}`,
+    displayName: sanitizeMachineName(hostname(), 'agy-host'),
+    platform: process.platform,
+    arch: process.arch,
+    createdAt: Date.now(),
+  };
+  if (!readOnly && dataDir) {
+    mkdirSync(dataDir, { recursive: true });
+    try {
+      const fd = openSync(filePath, 'wx', 0o600);
+      writeSync(fd, JSON.stringify(identity, null, 2) + '\n');
+      closeSync(fd);
+      enforcePrivatePermissions(filePath);
+    } catch (err) {
+      if (err?.code === 'EEXIST') {
+        const raced = readJsonSafe(filePath);
+        if (raced?.machineId) return raced;
+      }
+    }
+  }
+  return identity;
+}
+
+export function defaultSyncConfig() {
+  return {
+    schemaVersion: 2,
+    enabled: false,
+    syncGroupId: '',
+    keyEpoch: 1,
+    kdfParams: { ...DEFAULT_KDF_PARAMS },
+    kdfSaltB64: '',
+    store: null,
+    autoSyncMinutes: 0,
+    defaultAnalyticsDeviceScope: 'local_only',
+    probeRole: 'auto', // 'auto' | 'primary' | 'passive'
+    rememberMasterKey: false,
+    localSeq: 0,
+    lastManifestSha256: '',
+    lastManifestEtag: '',
+    uploadedBlobs: {}, // sha256 -> { key, uploadedAt }
+    prevManifestBlobs: [], // keep 1 generation grace for GC
+    lastPushAt: 0,
+    lastPullAt: 0,
+    lastError: '',
+  };
+}
+
+export function loadSyncConfig(dataDir) {
+  const raw = readJsonSafe(join(dataDir, SYNC_CONFIG_FILE));
+  if (!raw || typeof raw !== 'object') return defaultSyncConfig();
+  return {
+    ...defaultSyncConfig(),
+    ...raw,
+    kdfParams: raw.kdfParams || { ...DEFAULT_KDF_PARAMS },
+    uploadedBlobs: raw.uploadedBlobs && typeof raw.uploadedBlobs === 'object' ? raw.uploadedBlobs : {},
+    prevManifestBlobs: Array.isArray(raw.prevManifestBlobs) ? raw.prevManifestBlobs : [],
+    defaultAnalyticsDeviceScope: normalizeDeviceScope(raw.defaultAnalyticsDeviceScope, 'local_only'),
+  };
+}
+
+export function saveSyncConfig(dataDir, cfg) {
+  mkdirSync(dataDir, { recursive: true });
+  writeJsonAtomic(join(dataDir, SYNC_CONFIG_FILE), cfg, true);
+}
+
+export function loadSyncCredentials(dataDir) {
+  const raw = readJsonSafe(join(dataDir, SYNC_CREDENTIALS_FILE));
+  if (!raw || typeof raw !== 'object') {
+    return {
+      schemaVersion: 2,
+      destinationBinding: '',
+      keyCheckHmacB64: '',
+      masterKeyB64: '',
+      storeAuth: {},
+    };
+  }
+  return {
+    schemaVersion: 2,
+    destinationBinding: String(raw.destinationBinding || ''),
+    keyCheckHmacB64: String(raw.keyCheckHmacB64 || ''),
+    masterKeyB64: String(raw.masterKeyB64 || ''),
+    storeAuth: raw.storeAuth && typeof raw.storeAuth === 'object' ? raw.storeAuth : {},
+  };
+}
+
+export function saveSyncCredentials(dataDir, creds) {
+  mkdirSync(dataDir, { recursive: true });
+  const filePath = join(dataDir, SYNC_CREDENTIALS_FILE);
+  writeJsonAtomic(filePath, creds, true);
+  enforcePrivatePermissions(filePath);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/**
+ * Interprocess exclusive writer lock (`sync_writer.lock`) with owner-token release guard
+ * and dead-PID-only stale eviction (never evicts a live PID!).
+ */
+function acquireInterprocessWriterLock(dataDir) {
+  mkdirSync(dataDir, { recursive: true });
+  const lockPath = join(dataDir, SYNC_WRITER_LOCK_FILE);
+  const ownerToken = randomBytes(12).toString('hex');
+  const payload = JSON.stringify({ pid: process.pid, token: ownerToken, at: Date.now() });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      writeSync(fd, payload);
+      closeSync(fd);
+      return () => {
+        try {
+          const cur = readJsonSafe(lockPath);
+          if (cur && cur.token === ownerToken) {
+            unlinkSync(lockPath);
+          }
+        } catch {
+          // ignore
+        }
+      };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      const existing = readJsonSafe(lockPath);
+      const alive = existing?.pid ? isPidAlive(Number(existing.pid)) : false;
+      const ageMs = existing?.at ? Date.now() - Number(existing.at) : 0;
+      // Only evict when PID is genuinely dead (or malformed lock older than stale threshold)
+      if (!alive && (existing?.pid || ageMs > WRITER_LOCK_STALE_MS)) {
+        try {
+          unlinkSync(lockPath);
+          continue;
+        } catch {
+          // fall through
+        }
+      }
+      throw new SyncConflictError('Another AGY Lens process is currently publishing a sync generation; retry shortly');
+    }
+  }
+  throw new SyncConflictError('Could not acquire sync writer lock');
+}
+
+function getDirTotalBytes(dirPath) {
+  let total = 0;
+  try {
+    for (const ent of readdirSync(dirPath, { withFileTypes: true })) {
+      const full = join(dirPath, ent.name);
+      if (ent.isDirectory()) total += getDirTotalBytes(full);
+      else if (ent.isFile()) total += statSync(full).size;
+    }
+  } catch {
+    // ignore
+  }
+  return total;
+}
+
+/**
+ * Create a consistent pre-import SQLite backup via `VACUUM INTO` (never raw WAL file-copy).
+ * Excludes `sync_credentials.json`, enforces private ACLs, and preserves at least the last known-good backup.
+ */
+export function createPreImportBackup(db, dataDir, reason = 'sync') {
+  if (!db || !dataDir) return null;
+  const backupsRoot = join(dataDir, SYNC_BACKUPS_DIR);
+  mkdirSync(backupsRoot, { recursive: true });
+  enforcePrivatePermissions(backupsRoot, { isDir: true });
+
+  const ts = new Date().toISOString().replace(/[:.]/g, '-');
+  const folderName = `${ts}_${String(reason).replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const backupDir = join(backupsRoot, folderName);
+  mkdirSync(backupDir, { recursive: true });
+  enforcePrivatePermissions(backupDir, { isDir: true });
+
+  const targetDbPath = join(backupDir, 'telemetry_cache.db');
+  // Escape single quotes for SQLite string literal in VACUUM INTO
+  const escaped = targetDbPath.replace(/'/g, "''");
+  db.exec(`VACUUM INTO '${escaped}'`);
+  enforcePrivatePermissions(targetDbPath);
+
+  // Also back up non-secret sync_config.json & sync_identity.json (NEVER sync_credentials.json)
+  for (const name of [SYNC_IDENTITY_FILE, SYNC_CONFIG_FILE]) {
+    const src = join(dataDir, name);
+    if (existsSync(src)) {
+      const content = readFileSync(src, 'utf-8');
+      writeJsonAtomic(join(backupDir, name), JSON.parse(content), true);
+    }
+  }
+
+  // Enforce retention policy (<= 10 backups & <= 256 MiB) while ALWAYS preserving the newest backup
+  try {
+    const entries = readdirSync(backupsRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => ({ name: e.name, full: join(backupsRoot, e.name) }))
+      .sort((a, b) => b.name.localeCompare(a.name)); // newest first
+
+    let totalBytes = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const sz = getDirTotalBytes(entries[i].full);
+      const keep = i === 0 || (i < MAX_BACKUPS_COUNT && totalBytes + sz <= MAX_BACKUPS_BYTES);
+      if (keep) {
+        totalBytes += sz;
+      } else {
+        rmSync(entries[i].full, { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+
+  return backupDir;
+}
+
+/**
+ * Compare two immutable field version tuples: (versionTs, versionSeq, authorMachineId).
+ * Strictly order-independent and receiver-clock-independent!
+ */
+function compareFieldVersion(a, b) {
+  const tsA = Number(a?.versionTs || 0);
+  const tsB = Number(b?.versionTs || 0);
+  if (tsA !== tsB) return tsA > tsB ? 1 : -1;
+  const seqA = Number(a?.versionSeq || 0);
+  const seqB = Number(b?.versionSeq || 0);
+  if (seqA !== seqB) return seqA > seqB ? 1 : -1;
+  const authA = String(a?.authorMachineId || '');
+  const authB = String(b?.authorMachineId || '');
+  if (authA === authB) return 0;
+  return authA > authB ? 1 : -1;
+}
+
+function parseFieldVersions(jsonStr, row, fallbackAuthor) {
+  let parsed = {};
+  try {
+    parsed = JSON.parse(jsonStr || '{}') || {};
+  } catch {
+    parsed = {};
+  }
+  const baseTs = Number(row.updated_at || row.created_at || 0);
+  const author = row.origin_machine_id || fallbackAuthor || '';
+  const fields = ['name', 'color', 'note', 'external_email', 'sort_order', 'archived_at'];
+  const out = {};
+  for (const f of fields) {
+    if (parsed[f] && typeof parsed[f] === 'object') {
+      out[f] = {
+        value: parsed[f].value !== undefined ? parsed[f].value : row[f],
+        versionTs: Number(parsed[f].versionTs || baseTs),
+        versionSeq: Number(parsed[f].versionSeq || 1),
+        authorMachineId: String(parsed[f].authorMachineId || author),
+      };
+    } else {
+      out[f] = {
+        value: row[f],
+        versionTs: baseTs,
+        versionSeq: 1,
+        authorMachineId: author,
+      };
+    }
+  }
+  if (parsed.tier && typeof parsed.tier === 'object') {
+    out.tier = {
+      value: normalizeAccountTier(parsed.tier.value ?? row.tier),
+      source: normalizeTierSource(parsed.tier.source ?? row.tier_source),
+      versionTs: Number(parsed.tier.versionTs || row.tier_changed_at || baseTs),
+      versionSeq: Number(parsed.tier.versionSeq || 1),
+      authorMachineId: String(parsed.tier.authorMachineId || author),
+    };
+  } else {
+    out.tier = {
+      value: normalizeAccountTier(row.tier),
+      source: normalizeTierSource(row.tier_source),
+      versionTs: Number(row.tier_changed_at || baseTs),
+      versionSeq: 1,
+      authorMachineId: author,
+    };
+  }
+  return out;
+}
+
+/**
+ * Deterministic tier merge supporting both manual precedence AND explicit override-clear.
+ */
+function pickWinningTierVersion(localTier, remoteTier) {
+  // If one has a strictly newer timestamp (e.g. user explicitly cleared a manual override back to auto),
+  // newer explicit mutation wins; if timestamps tie or auto tries to overwrite manual at equal/older ts, manual wins.
+  const cmpTs = Number(remoteTier.versionTs || 0) - Number(localTier.versionTs || 0);
+  if (cmpTs !== 0) {
+    // Only let auto_plan_tier beat manual if remote explicitly bumped versionSeq/versionTs AFTER manual
+    if (remoteTier.source === 'auto_plan_tier' && localTier.source === 'manual' && remoteTier.value === 'unknown') {
+      return cmpTs > 0 ? remoteTier : localTier;
+    }
+    return cmpTs > 0 ? remoteTier : localTier;
+  }
+  const rank = (t) => (t.source === 'manual' && t.value !== 'unknown' ? 2 : t.value !== 'unknown' ? 1 : 0);
+  if (rank(remoteTier) !== rank(localTier)) {
+    return rank(remoteTier) > rank(localTier) ? remoteTier : localTier;
+  }
+  return compareFieldVersion(remoteTier, localTier) > 0 ? remoteTier : localTier;
+}
+
+/**
+ * Split an array of records into chunks whose serialized gzipped+encrypted size stays <= CHUNK_TARGET_BYTES.
+ */
+function chunkItemsBySize(items, maxRawTargetBytes = CHUNK_TARGET_BYTES * 2) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const chunks = [];
+  let cur = [];
+  let estBytes = 2;
+  for (const item of items) {
+    const s = Buffer.byteLength(JSON.stringify(item), 'utf-8') + 1;
+    if (cur.length > 0 && estBytes + s > maxRawTargetBytes) {
+      chunks.push(cur);
+      cur = [item];
+      estBytes = 2 + s;
+    } else {
+      cur.push(item);
+      estBytes += s;
+    }
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks;
+}
+
+/**
+ * Build a complete, privacy-safe unified generation payload from local SQLite
+ * inside a single consistent `withReadSnapshot` (no network I/O).
+ */
+export function buildLocalGeneration(
+  db,
+  identity,
+  { seq, appVersion = '', pricingVersion = 'v1', nowMs = Date.now(), prevManifestSha256 = '', portable = false } = {}
+) {
+  ensureSyncSchema(db, { localMachineId: identity.machineId });
+  // Single hour-aligned resolution cutoff separating 1-min fine buckets (>= fineCutoffMs) from 1-hr coarse buckets (< fineCutoffMs)
+  const fineCutoffMs = Math.floor((nowMs - FINE_RETENTION_MS) / COARSE_BUCKET_MS) * COARSE_BUCKET_MS;
+  const coarseMinMs = nowMs - COARSE_RETENTION_MS;
+
+  return withReadSnapshot(db, () => {
+    const accRows = db.prepare('SELECT * FROM accounts ORDER BY sort_order ASC, created_at ASC').all();
+    const localToExportAccId = new Map();
+    const exportedAccounts = [];
+
+    for (const row of accRows) {
+      const email = normalizeExternalEmail(row.external_email);
+      if (row.id === DEFAULT_ACCOUNT_ID && !email) {
+        // Codex P0-6: unbound default stays machine-scoped so anonymous defaults never collide
+        localToExportAccId.set(DEFAULT_ACCOUNT_ID, `default@${identity.machineId}`);
+        continue;
+      }
+      const exportId = row.id === DEFAULT_ACCOUNT_ID && email ? canonicalEmailAccountId(email) : row.id;
+      localToExportAccId.set(row.id, exportId);
+      const versions = parseFieldVersions(row.field_versions_json, row, identity.machineId);
+      exportedAccounts.push({
+        id: exportId,
+        name: row.name,
+        color: row.color,
+        note: row.note || '',
+        externalEmail: email,
+        tier: normalizeAccountTier(row.tier),
+        tierSource: normalizeTierSource(row.tier_source),
+        tierChangedAt: row.tier_changed_at ?? null,
+        sortOrder: Number(row.sort_order || 0),
+        createdAt: Number(row.created_at || nowMs),
+        updatedAt: Number(row.updated_at || row.created_at || nowMs),
+        archivedAt: row.archived_at ?? null,
+        originMachineId: row.origin_machine_id || identity.machineId,
+        fieldVersions: versions,
+      });
+    }
+
+    const tombstones = db
+      .prepare('SELECT kind, entity_id, merged_into, deleted_at, origin_machine_id FROM sync_tombstones')
+      .all()
+      .map((t) => ({
+        kind: t.kind,
+        entityId: t.entity_id,
+        mergedInto: t.merged_into || '',
+        deletedAt: Number(t.deleted_at || 0),
+        originMachineId: t.origin_machine_id || identity.machineId,
+      }));
+    const tombstonedAnchorUids = new Set(
+      tombstones.filter((t) => t.kind === 'quota_anchor').map((t) => t.entityId)
+    );
+    const tombstonedResetUids = new Set(
+      tombstones.filter((t) => t.kind === 'quota_reset').map((t) => t.entityId)
+    );
+
+    const anchorRows = db.prepare('SELECT * FROM quota_anchors ORDER BY captured_at ASC, id ASC').all();
+    const quotaAnchors = [];
+    for (const a of anchorRows) {
+      const localAcc = a.account_id || DEFAULT_ACCOUNT_ID;
+      const exportAcc = localToExportAccId.get(localAcc);
+      // Do not export unbound default anchors into shared quota pool
+      if (!exportAcc || exportAcc.startsWith('default@')) continue;
+      const uid = a.anchor_uid || computeDeterministicAnchorUid(a, a.origin_machine_id || identity.machineId);
+      if (tombstonedAnchorUids.has(uid)) continue;
+      quotaAnchors.push({
+        anchorUid: uid,
+        accountId: exportAcc,
+        pool: a.pool,
+        windowType: a.window_type,
+        remainingPct: Number(a.remaining_pct),
+        precisionStep: Number(a.precision_step || 1),
+        capturedAt: Number(a.captured_at),
+        resetAt: a.reset_at ?? null,
+        resetSource: a.reset_source || '',
+        resetPrecisionMs: a.reset_precision_ms ?? null,
+        anchorSource: a.anchor_source || 'manual',
+        note: a.note || '',
+        createdAt: Number(a.created_at || a.captured_at),
+        originMachineId: a.origin_machine_id || identity.machineId,
+        probeStartedAt: a.probe_started_at ?? null,
+        probeFinishedAt: a.probe_finished_at ?? null,
+        poolScope: a.pool_scope || 'shared',
+      });
+    }
+
+    const resetRows = db.prepare('SELECT * FROM quota_global_resets ORDER BY reset_at ASC, id ASC').all();
+    const quotaGlobalResets = [];
+    for (const r of resetRows) {
+      const uid = r.reset_uid || computeDeterministicResetUid(r, r.origin_machine_id || identity.machineId);
+      if (tombstonedResetUids.has(uid)) continue;
+      quotaGlobalResets.push({
+        resetUid: uid,
+        resetAt: Number(r.reset_at),
+        pools: r.pools || 'gemini',
+        windows: r.windows || '7d,5h',
+        note: r.note || '',
+        createdAt: Number(r.created_at || r.reset_at),
+        originMachineId: r.origin_machine_id || identity.machineId,
+      });
+    }
+
+    // Active accounts snapshot (strictly read-only fleet visibility; never mutates peer timelines)
+    const activeDesktop = resolveActiveAccountAt(db, { source: 'desktop', atMs: nowMs }).accountId;
+    const activeCli = resolveActiveAccountAt(db, { source: 'cli', atMs: nowMs }).accountId;
+    const activeAccounts = {
+      desktop: localToExportAccId.get(activeDesktop) || activeDesktop,
+      cli: localToExportAccId.get(activeCli) || activeCli,
+    };
+
+    // Build OWN rollups only (never re-export remote_usage_rollups!)
+    const accCtx = loadAccountQueryContext(db);
+    const rawTurns = queryRawTurnsInRange(db, {
+      allowedSources: ['desktop', 'cli'],
+      startExcl: coarseMinMs - 1,
+      endIncl: nowMs,
+      accountId: 'all',
+      accCtx,
+      includeNullCompleted: false,
+      enrichAccount: true,
+    });
+
+    const recentMap = new Map();
+    const monthsMap = new Map(); // yyyy-mm -> Map(bucketKey -> row)
+    let minTurnMs = Infinity;
+    let maxTurnMs = 0;
+
+    for (const t of rawTurns) {
+      const ts = Number(t.completed_at_ms || 0);
+      if (!Number.isFinite(ts) || ts <= 0) continue;
+      if (ts < minTurnMs) minTurnMs = ts;
+      if (ts > maxTurnMs) maxTurnMs = ts;
+
+      const localAcc = t.resolved_acc || DEFAULT_ACCOUNT_ID;
+      const exportAcc = localToExportAccId.get(localAcc) || (localAcc === DEFAULT_ACCOUNT_ID ? `default@${identity.machineId}` : localAcc);
+      const isFine = ts >= fineCutoffMs;
+      const bucketSize = isFine ? FINE_BUCKET_MS : COARSE_BUCKET_MS;
+      const bucketMs = Math.floor(ts / bucketSize) * bucketSize;
+      const src = t.source === 'cli' ? 'cli' : 'desktop';
+      const modelId = String(t.canonical_model_id || 'unknown');
+      const pool = String(t.pool || 'gemini');
+      const totalPrompt = Number(t.uncached_in || 0) + Number(t.cache_read || 0) + Number(t.cache_create || 0);
+      const longCtx = totalPrompt > LONG_CTX_THRESHOLD_DEFAULT ? 1 : 0;
+
+      const key = `${exportAcc}|${bucketMs}|${bucketSize}|${src}|${modelId}|${pool}|${longCtx}`;
+      let targetMap;
+      if (isFine) {
+        targetMap = recentMap;
+      } else {
+        const month = new Date(bucketMs).toISOString().slice(0, 7);
+        targetMap = monthsMap.get(month);
+        if (!targetMap) {
+          targetMap = new Map();
+          monthsMap.set(month, targetMap);
+        }
+      }
+
+      let agg = targetMap.get(key);
+      if (!agg) {
+        agg = {
+          accountId: exportAcc,
+          bucketMs,
+          bucketSizeMs: bucketSize,
+          source: src,
+          canonicalModelId: modelId,
+          pool,
+          longCtx,
+          turnsCount: 0,
+          uncachedIn: 0,
+          cacheRead: 0,
+          cacheCreate: 0,
+          thinkingOut: 0,
+          visibleOut: 0,
+          totalOut: 0,
+          firstTurnMs: ts,
+          lastTurnMs: ts,
+        };
+        targetMap.set(key, agg);
+      }
+      agg.turnsCount += 1;
+      agg.uncachedIn += Math.max(0, Math.round(Number(t.uncached_in || 0)));
+      agg.cacheRead += Math.max(0, Math.round(Number(t.cache_read || 0)));
+      agg.cacheCreate += Math.max(0, Math.round(Number(t.cache_create || 0)));
+      agg.thinkingOut += Math.max(0, Math.round(Number(t.thinking_out || 0)));
+      agg.visibleOut += Math.max(0, Math.round(Number(t.visible_out || 0)));
+      agg.totalOut += Math.max(0, Math.round(Number(t.total_out || 0)));
+      if (ts < agg.firstTurnMs) agg.firstTurnMs = ts;
+      if (ts > agg.lastTurnMs) agg.lastTurnMs = ts;
+    }
+
+    const recentRollups = [...recentMap.values()].sort((a, b) => a.bucketMs - b.bucketMs);
+    const monthlyRollups = {};
+    for (const [month, mMap] of [...monthsMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      monthlyRollups[month] = [...mMap.values()].sort((a, b) => a.bucketMs - b.bucketMs);
+    }
+
+    return {
+      v: SYNC_CRYPTO_VERSION,
+      machine: {
+        machineId: identity.machineId,
+        datasetId: identity.datasetId,
+        displayName: identity.displayName,
+        platform: identity.platform,
+        arch: identity.arch,
+        appVersion,
+        activeAccounts,
+        seq,
+        prevManifestSha256,
+        generatedAt: nowMs,
+        fineCutoffMs,
+        coverageFromMs: Number.isFinite(minTurnMs) ? minTurnMs : 0,
+        coverageToMs: maxTurnMs,
+        pricingVersion,
+        ...(portable ? { portable: true } : {}),
+      },
+      accounts: exportedAccounts,
+      tombstones,
+      quotaAnchors,
+      quotaGlobalResets,
+      recentRollups,
+      monthlyRollups,
+    };
+  });
+}
+
+function validateRollupRow(r) {
+  if (!r || typeof r !== 'object') return false;
+  const bucketSize = Number(r.bucketSizeMs);
+  if (bucketSize !== FINE_BUCKET_MS && bucketSize !== COARSE_BUCKET_MS) return false;
+  const bucketMs = Number(r.bucketMs);
+  if (!Number.isSafeInteger(bucketMs) || bucketMs < 0 || bucketMs % bucketSize !== 0) return false;
+  const firstMs = Number(r.firstTurnMs);
+  const lastMs = Number(r.lastTurnMs);
+  if (!Number.isSafeInteger(firstMs) || !Number.isSafeInteger(lastMs) || firstMs > lastMs) return false;
+  const nums = [
+    r.turnsCount,
+    r.uncachedIn,
+    r.cacheRead,
+    r.cacheCreate,
+    r.thinkingOut,
+    r.visibleOut,
+    r.totalOut,
+  ];
+  for (const n of nums) {
+    if (!Number.isSafeInteger(Number(n)) || Number(n) < 0) return false;
+  }
+  if (r.source !== 'cli' && r.source !== 'desktop') return false;
+  if (typeof r.accountId !== 'string' || !r.accountId) return false;
+  if (typeof r.canonicalModelId !== 'string' || !r.canonicalModelId) return false;
+  return true;
+}
+
+/**
+ * Apply a verified remote generation (from live pull, SSH bootstrap, or offline bundle)
+ * atomically into local SQLite inside `BEGIN IMMEDIATE` (or preview cleanly when `dryRun: true`).
+ *
+ * Guarantees:
+ * - Anti-rollback (`seq < peer.last_seq` rejected unless `forceReset`).
+ * - Equal-seq fork quarantine (`seq === peer.last_seq && digest !== peer.last_manifest_sha256`).
+ * - Order- and clock-independent CRDT merge (quarantines future timestamps > now + 10m without mutating).
+ * - Atomic rollup replacement across single `fineCutoffMs` boundary.
+ */
+export function applyPeerGeneration(
+  db,
+  localIdentity,
+  generation,
+  {
+    manifestSha256 = '',
+    dryRun = false,
+    forceReset = false,
+    allowPortableRefresh = false,
+    nowMs = Date.now(),
+    changedMonths = null, // null = full generation replacement (e.g. offline/SSH/first pull)
+    rollupHashes = null,
+  } = {}
+) {
+  ensureSyncSchema(db, { localMachineId: localIdentity.machineId });
+  const m = generation?.machine;
+  if (!m || typeof m.machineId !== 'string' || !m.machineId.startsWith('m_')) {
+    throw new SyncStoreError('Invalid generation metadata: missing machineId', { code: 'INVALID_GENERATION' });
+  }
+  const peerId = m.machineId;
+  if (peerId === localIdentity.machineId && !forceReset) {
+    return { skipped: true, reason: 'self', machineId: peerId };
+  }
+
+  const seq = Number(m.seq || 0);
+  if (!Number.isSafeInteger(seq) || seq < 0) {
+    throw new SyncStoreError(`Invalid generation seq: ${m.seq}`, { code: 'INVALID_GENERATION' });
+  }
+  // Portable mode is strictly caller-derived (offline/SSH import paths only — never trusted from live cloud payloads)
+  const isPortableImport = Boolean(allowPortableRefresh && !manifestSha256);
+  const { generatedAt: _volGenAt, ...stableMachine } = m;
+  const contentDigest = sha256Hex(
+    JSON.stringify({
+      machine: stableMachine,
+      accounts: generation.accounts || [],
+      tombstones: generation.tombstones || [],
+      quotaAnchors: generation.quotaAnchors || [],
+      quotaGlobalResets: generation.quotaGlobalResets || [],
+      recentRollups: generation.recentRollups || [],
+      monthlyRollups: generation.monthlyRollups || {},
+    })
+  );
+  const digest = manifestSha256 || (isPortableImport ? `portable:${contentDigest}` : contentDigest);
+
+  // Helper to check peer sequence/digest/fork state (invoked BOTH pre-check and re-checked inside BEGIN IMMEDIATE)
+  const checkPeerCheckpoint = (insideWriteTx = false) => {
+    const existingPeer = db.prepare('SELECT * FROM sync_peers WHERE machine_id = ?').get(peerId);
+    if (!existingPeer || forceReset) return { ok: true, existingPeer };
+    if (existingPeer.fork_detected) {
+      // Require explicit fork resolution (forceReset) rather than silently clearing quarantine on newer seq
+      return {
+        ok: false,
+        result: {
+          skipped: true,
+          forkDetected: true,
+          machineId: peerId,
+          reason: 'Peer is quarantined due to fork; run explicit reset_from_remote to recover',
+        },
+      };
+    }
+    const prevSeq = Number(existingPeer.last_seq || 0);
+    const prevDigest = String(existingPeer.last_manifest_sha256 || '');
+    const prevWasPortable = prevDigest.startsWith('portable:');
+    const prevGenAt = Number(existingPeer.last_generated_at || 0);
+    const incomingGenAt = Number(m.generatedAt);
+    const hasValidGenAt =
+      Number.isFinite(incomingGenAt) && incomingGenAt > 0 && incomingGenAt <= nowMs + FUTURE_SKEW_POLICY_MS;
+
+    if (seq < prevSeq) {
+      return {
+        ok: false,
+        result: {
+          skipped: true,
+          rollbackRejected: true,
+          machineId: peerId,
+          reason: `Rejected rollback generation seq=${seq} < last_seq=${prevSeq}`,
+        },
+      };
+    }
+    if (seq === prevSeq && prevDigest === digest) {
+      if (!dryRun && insideWriteTx) {
+        // Atomically advance timestamp high-water mark on accepted identical refreshes
+        const nextGenAt = hasValidGenAt && incomingGenAt > prevGenAt ? incomingGenAt : prevGenAt;
+        db.prepare(
+          "UPDATE sync_peers SET last_contact_at = ?, last_generated_at = ?, last_error = '' WHERE machine_id = ?"
+        ).run(nowMs, nextGenAt, peerId);
+      }
+      return { ok: false, result: { skipped: true, upToDate: true, machineId: peerId, seq } };
+    }
+    if (seq === prevSeq && prevDigest && digest !== prevDigest) {
+      if (isPortableImport) {
+        // Live cloud manifest checkpoint is authoritative: a portable snapshot at the same seq cannot overwrite it
+        if (!prevWasPortable) {
+          return {
+            ok: false,
+            result: {
+              skipped: true,
+              rollbackRejected: true,
+              machineId: peerId,
+              reason: `Cannot overwrite authoritative cloud manifest at seq=${seq} with portable snapshot`,
+            },
+          };
+        }
+        // Require a finite, positive, strictly newer timestamp for same-seq portable content updates
+        if (!hasValidGenAt || incomingGenAt <= prevGenAt) {
+          return {
+            ok: false,
+            result: {
+              skipped: true,
+              rollbackRejected: true,
+              machineId: peerId,
+              reason: `Rejected stale or invalid portable snapshot at seq=${seq} (generatedAt=${m.generatedAt}, last=${prevGenAt})`,
+            },
+          };
+        }
+        return { ok: true, existingPeer };
+      }
+      // Live cloud commit supersedes an earlier portable snapshot at the same seq cleanly
+      if (prevWasPortable && manifestSha256) {
+        return { ok: true, existingPeer };
+      }
+      const forkInfo = {
+        seq,
+        expectedSha256: prevDigest,
+        conflictingSha256: digest,
+        detectedAt: nowMs,
+      };
+      if (!dryRun && insideWriteTx) {
+        db.prepare(
+          `UPDATE sync_peers
+           SET fork_detected = 1, fork_info_json = ?, last_contact_at = ?, last_error = ?
+           WHERE machine_id = ?`
+        ).run(
+          JSON.stringify(forkInfo),
+          nowMs,
+          `Fork detected at seq=${seq} (conflicting generation hash)`,
+          peerId
+        );
+      }
+      return {
+        ok: false,
+        result: {
+          skipped: true,
+          forkDetected: true,
+          machineId: peerId,
+          forkInfo,
+        },
+      };
+    }
+    return { ok: true, existingPeer };
+  };
+
+  if (dryRun) {
+    const preCheck = checkPeerCheckpoint(false);
+    if (!preCheck.ok) return preCheck.result;
+  }
+  let existingPeer = db.prepare('SELECT * FROM sync_peers WHERE machine_id = ?').get(peerId);
+
+  // Validate rollup rows before opening write transaction
+  const recentRows = Array.isArray(generation.recentRollups) ? generation.recentRollups : [];
+  const monthlyObj = generation.monthlyRollups && typeof generation.monthlyRollups === 'object' ? generation.monthlyRollups : {};
+  let totalRollupRows = recentRows.length;
+  for (const r of recentRows) {
+    if (!validateRollupRow(r)) {
+      throw new SyncStoreError(`Invalid recent rollup row from peer ${peerId}`, { code: 'INVALID_ROLLUP' });
+    }
+  }
+  for (const [month, arr] of Object.entries(monthlyObj)) {
+    if (!/^\d{4}-\d{2}$/.test(month) || !Array.isArray(arr)) {
+      throw new SyncStoreError(`Invalid monthly rollup shard key "${month}"`, { code: 'INVALID_ROLLUP' });
+    }
+    totalRollupRows += arr.length;
+    if (totalRollupRows > MAX_PEERS_ROLLUP_ROWS) {
+      throw new SyncStoreError(`Peer ${peerId} rollup row count exceeds limit (${MAX_PEERS_ROLLUP_ROWS})`, {
+        code: 'ROLLUP_CAP_EXCEEDED',
+      });
+    }
+    for (const r of arr) {
+      if (!validateRollupRow(r)) {
+        throw new SyncStoreError(`Invalid monthly rollup row (${month}) from peer ${peerId}`, {
+          code: 'INVALID_ROLLUP',
+        });
+      }
+    }
+  }
+
+  const diff = {
+    machineId: peerId,
+    displayName: sanitizeMachineName(m.displayName, peerId),
+    seq,
+    accountsAdded: 0,
+    accountsUpdated: 0,
+    anchorsAdded: 0,
+    anchorsDeleted: 0,
+    resetsAdded: 0,
+    resetsDeleted: 0,
+    tombstonesApplied: 0,
+    rollupsWritten: 0,
+    quarantinedCount: 0,
+    clockSkewWarning: Math.abs(Number(m.generatedAt || nowMs) - nowMs) > 5 * 60_000,
+  };
+
+  const applyWork = () => {
+    // 1. Apply tombstones first (deterministic competing redirect resolution!)
+    const incomingTombstones = Array.isArray(generation.tombstones) ? generation.tombstones : [];
+    const existingTombstones = new Map();
+    for (const row of db.prepare('SELECT * FROM sync_tombstones').all()) {
+      existingTombstones.set(`${row.kind}|${row.entity_id}`, row);
+    }
+
+    const upsertTomb = db.prepare(
+      `INSERT INTO sync_tombstones (kind, entity_id, merged_into, deleted_at, origin_machine_id)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(kind, entity_id) DO UPDATE SET
+         merged_into = excluded.merged_into,
+         deleted_at = excluded.deleted_at,
+         origin_machine_id = excluded.origin_machine_id`
+    );
+
+    for (const t of incomingTombstones) {
+      if (!t || !t.kind || !t.entityId) continue;
+      const delAt = Number(t.deletedAt || 0);
+      if (delAt > nowMs + FUTURE_SKEW_POLICY_MS) {
+        diff.quarantinedCount++;
+        continue;
+      }
+      const key = `${t.kind}|${t.entityId}`;
+      const prev = existingTombstones.get(key);
+      let shouldWrite = !prev;
+      if (prev) {
+        // Deterministic competing redirect winner: higher (deleted_at, origin_machine_id, merged_into)
+        const cmpTime = delAt - Number(prev.deleted_at || 0);
+        const cmpOrigin = String(t.originMachineId || '').localeCompare(String(prev.origin_machine_id || ''));
+        const cmpTarget = String(t.mergedInto || '').localeCompare(String(prev.merged_into || ''));
+        if (cmpTime > 0 || (cmpTime === 0 && (cmpOrigin > 0 || (cmpOrigin === 0 && cmpTarget < 0)))) {
+          shouldWrite = true;
+        }
+      }
+      if (shouldWrite) {
+        diff.tombstonesApplied++;
+        if (!dryRun) {
+          upsertTomb.run(t.kind, t.entityId, t.mergedInto || '', delAt, t.originMachineId || peerId);
+        }
+        existingTombstones.set(key, {
+          kind: t.kind,
+          entity_id: t.entityId,
+          merged_into: t.mergedInto || '',
+          deleted_at: delAt,
+          origin_machine_id: t.originMachineId || peerId,
+        });
+      }
+
+      if (t.kind === 'quota_anchor') {
+        const hit = db.prepare('SELECT id FROM quota_anchors WHERE anchor_uid = ?').get(t.entityId);
+        if (hit) {
+          diff.anchorsDeleted++;
+          if (!dryRun) db.prepare('DELETE FROM quota_anchors WHERE id = ?').run(hit.id);
+        }
+      } else if (t.kind === 'quota_reset') {
+        const hit = db.prepare('SELECT id FROM quota_global_resets WHERE reset_uid = ?').get(t.entityId);
+        if (hit) {
+          diff.resetsDeleted++;
+          if (!dryRun) db.prepare('DELETE FROM quota_global_resets WHERE id = ?').run(hit.id);
+        }
+      }
+    }
+
+    // Build redirect resolver with cycle + depth-8 guard
+    const redirectMap = new Map();
+    for (const t of existingTombstones.values()) {
+      if (t.kind === 'account_merge' && t.merged_into) {
+        redirectMap.set(t.entity_id, t.merged_into);
+      }
+    }
+    const resolveRedirect = (id) => {
+      let cur = id;
+      const seen = new Set([cur]);
+      for (let i = 0; i < 8; i++) {
+        const next = redirectMap.get(cur);
+        if (!next || seen.has(next)) break;
+        seen.add(next);
+        cur = next;
+      }
+      return cur;
+    };
+
+    // 2. Reconcile accounts (order- and clock-independent immutable per-field versions)
+    const localAccs = db.prepare('SELECT * FROM accounts').all();
+    const localById = new Map(localAccs.map((a) => [a.id, a]));
+    const localByEmail = new Map();
+    for (const a of localAccs) {
+      const em = normalizeExternalEmail(a.external_email);
+      if (em) localByEmail.set(em, a);
+    }
+
+    const remoteToLocalAcc = new Map();
+    const upsertAlias = db.prepare(
+      `INSERT INTO sync_account_aliases (source_machine_id, remote_account_id, local_account_id, reason, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(source_machine_id, remote_account_id) DO UPDATE SET
+         local_account_id = excluded.local_account_id,
+         reason = excluded.reason,
+         updated_at = excluded.updated_at`
+    );
+
+    for (const ra of Array.isArray(generation.accounts) ? generation.accounts : []) {
+      if (!ra || !ra.id || ra.id === DEFAULT_ACCOUNT_ID) continue;
+      const canonicalRemoteId = resolveRedirect(ra.id);
+      if (existingTombstones.has(`account_delete|${canonicalRemoteId}`)) continue;
+
+      const remoteEmail = normalizeExternalEmail(ra.externalEmail);
+      // Match priority: (a) resolved redirect target, (b) exact email, (c) exact ID
+      let targetLocal =
+        localById.get(canonicalRemoteId) ||
+        (remoteEmail ? localByEmail.get(remoteEmail) : null) ||
+        localById.get(ra.id) ||
+        null;
+
+      const incomingFv = ra.fieldVersions || {};
+      // Policy guard: drop any individual field version with future timestamp > now + 10m
+      const cleanFv = {};
+      for (const [fname, fv] of Object.entries(incomingFv)) {
+        if (Number(fv?.versionTs || 0) > nowMs + FUTURE_SKEW_POLICY_MS) {
+          diff.quarantinedCount++;
+          continue;
+        }
+        cleanFv[fname] = fv;
+      }
+
+      if (!targetLocal) {
+        diff.accountsAdded++;
+        const newId = canonicalRemoteId;
+        const createdAt = Math.min(Number(ra.createdAt || nowMs), nowMs);
+        const color = normalizeAccountColor(ra.color, localById.size);
+        const fvMap = parseFieldVersions(
+          JSON.stringify(cleanFv),
+          {
+            name: ra.name || newId,
+            color,
+            note: ra.note || '',
+            external_email: remoteEmail,
+            sort_order: Number(ra.sortOrder || localById.size),
+            archived_at: ra.archivedAt ?? null,
+            tier: normalizeAccountTier(ra.tier),
+            tier_source: normalizeTierSource(ra.tierSource),
+            tier_changed_at: ra.tierChangedAt ?? null,
+            created_at: createdAt,
+            updated_at: Number(ra.updatedAt || createdAt),
+            origin_machine_id: ra.originMachineId || peerId,
+          },
+          peerId
+        );
+        if (!dryRun) {
+          db.prepare(
+            `INSERT OR IGNORE INTO accounts
+             (id, name, color, note, external_email, tier, tier_source, tier_changed_at, sort_order, created_at, archived_at, updated_at, field_versions_json, origin_machine_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            newId,
+            String(fvMap.name.value || ra.name || newId),
+            normalizeAccountColor(fvMap.color.value || color, localById.size),
+            String(fvMap.note.value || ''),
+            normalizeExternalEmail(fvMap.external_email.value || remoteEmail),
+            fvMap.tier.value,
+            fvMap.tier.source,
+            fvMap.tier.versionTs || null,
+            Number(fvMap.sort_order.value || localById.size),
+            createdAt,
+            fvMap.archived_at.value ?? null,
+            Math.max(createdAt, Number(ra.updatedAt || createdAt)),
+            JSON.stringify(fvMap),
+            ra.originMachineId || peerId
+          );
+          const inserted = db.prepare('SELECT * FROM accounts WHERE id = ?').get(newId);
+          if (inserted) {
+            localById.set(newId, inserted);
+            if (inserted.external_email) localByEmail.set(normalizeExternalEmail(inserted.external_email), inserted);
+          }
+        }
+        remoteToLocalAcc.set(ra.id, newId);
+        if (ra.id !== newId && !dryRun) {
+          upsertAlias.run(peerId, ra.id, newId, 'redirect', nowMs);
+        }
+      } else {
+        // Merge field by field (100% commutative!)
+        const localFv = parseFieldVersions(targetLocal.field_versions_json, targetLocal, localIdentity.machineId);
+        const mergedFv = { ...localFv };
+        let changed = false;
+
+        for (const fname of ['name', 'color', 'note', 'external_email', 'sort_order', 'archived_at']) {
+          const rfv = cleanFv[fname];
+          if (!rfv) continue;
+          if (compareFieldVersion(rfv, localFv[fname]) > 0) {
+            mergedFv[fname] = rfv;
+            // Always persist winning version metadata even when values are equal (commutativity!)
+            changed = true;
+          }
+        }
+        if (cleanFv.tier) {
+          const winnerTier = pickWinningTierVersion(localFv.tier, cleanFv.tier);
+          if (
+            winnerTier.value !== localFv.tier.value ||
+            winnerTier.source !== localFv.tier.source ||
+            winnerTier.versionTs !== localFv.tier.versionTs
+          ) {
+            mergedFv.tier = winnerTier;
+            changed = true;
+          }
+        }
+
+        if (changed) {
+          diff.accountsUpdated++;
+          if (!dryRun) {
+            const nextEmail = normalizeExternalEmail(mergedFv.external_email.value);
+            db.prepare(
+              `UPDATE accounts
+               SET name = ?, color = ?, note = ?, external_email = ?, tier = ?, tier_source = ?,
+                   tier_changed_at = ?, sort_order = ?, archived_at = ?, updated_at = ?, field_versions_json = ?
+               WHERE id = ?`
+            ).run(
+              String(mergedFv.name.value || targetLocal.name),
+              normalizeAccountColor(mergedFv.color.value, 0),
+              String(mergedFv.note.value ?? ''),
+              nextEmail,
+              mergedFv.tier.value,
+              mergedFv.tier.source,
+              mergedFv.tier.versionTs || null,
+              Number(mergedFv.sort_order.value ?? targetLocal.sort_order),
+              mergedFv.archived_at.value ?? null,
+              Math.max(Number(targetLocal.updated_at || 0), Number(ra.updatedAt || 0)),
+              JSON.stringify(mergedFv),
+              targetLocal.id
+            );
+          }
+        }
+        remoteToLocalAcc.set(ra.id, targetLocal.id);
+        if (ra.id !== targetLocal.id && !dryRun) {
+          upsertAlias.run(
+            peerId,
+            ra.id,
+            targetLocal.id,
+            remoteEmail && normalizeExternalEmail(targetLocal.external_email) === remoteEmail ? 'email' : 'redirect',
+            nowMs
+          );
+        }
+      }
+    }
+
+    // 3. Reconcile quota anchors (union by anchor_uid, deterministic conflict handling)
+    const selectAnchorByUid = db.prepare('SELECT * FROM quota_anchors WHERE anchor_uid = ?');
+    const insertAnchor = db.prepare(
+      `INSERT INTO quota_anchors
+       (account_id, pool, window_type, remaining_pct, precision_step, captured_at, reset_at,
+        reset_source, reset_precision_ms, anchor_source, note, created_at,
+        origin_machine_id, anchor_uid, probe_started_at, probe_finished_at, pool_scope)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const anc of Array.isArray(generation.quotaAnchors) ? generation.quotaAnchors : []) {
+      if (!anc || !anc.anchorUid || existingTombstones.has(`quota_anchor|${anc.anchorUid}`)) continue;
+      if (Number(anc.capturedAt || 0) > nowMs + FUTURE_SKEW_POLICY_MS) {
+        diff.quarantinedCount++;
+        continue;
+      }
+      const mappedAcc =
+        remoteToLocalAcc.get(anc.accountId) || resolveRedirect(anc.accountId);
+      const existing = selectAnchorByUid.get(anc.anchorUid);
+      if (!existing) {
+        diff.anchorsAdded++;
+        if (!dryRun) {
+          insertAnchor.run(
+            mappedAcc,
+            anc.pool,
+            anc.windowType,
+            Number(anc.remainingPct),
+            Number(anc.precisionStep || 1),
+            Number(anc.capturedAt),
+            anc.resetAt ?? null,
+            anc.resetSource || '',
+            anc.resetPrecisionMs ?? null,
+            anc.anchorSource || 'sync',
+            anc.note || '',
+            Number(anc.createdAt || anc.capturedAt),
+            anc.originMachineId || peerId,
+            anc.anchorUid,
+            anc.probeStartedAt ?? null,
+            anc.probeFinishedAt ?? null,
+            anc.poolScope || 'shared'
+          );
+        }
+      } else {
+        // Codex P0-5: anchor_uid content conflict protection (never blindly overwrite)
+        const payloadDiffers =
+          Math.abs(Number(existing.remaining_pct) - Number(anc.remainingPct)) > 0.001 ||
+          String(existing.pool) !== String(anc.pool) ||
+          Number(existing.reset_at || 0) !== Number(anc.resetAt || 0);
+        if (payloadDiffers) {
+          diff.quarantinedCount++;
+        }
+      }
+    }
+
+    // 4. Reconcile quota global resets
+    const selectResetByUid = db.prepare('SELECT * FROM quota_global_resets WHERE reset_uid = ?');
+    const insertReset = db.prepare(
+      `INSERT INTO quota_global_resets (reset_at, pools, windows, note, created_at, origin_machine_id, reset_uid)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const rst of Array.isArray(generation.quotaGlobalResets) ? generation.quotaGlobalResets : []) {
+      if (!rst || !rst.resetUid || existingTombstones.has(`quota_reset|${rst.resetUid}`)) continue;
+      if (Number(rst.resetAt || 0) > nowMs + 30 * 86_400_000) {
+        diff.quarantinedCount++;
+        continue;
+      }
+      if (!selectResetByUid.get(rst.resetUid)) {
+        diff.resetsAdded++;
+        if (!dryRun) {
+          insertReset.run(
+            Number(rst.resetAt),
+            rst.pools || 'gemini',
+            rst.windows || '7d,5h',
+            rst.note || '',
+            Number(rst.createdAt || rst.resetAt),
+            rst.originMachineId || peerId,
+            rst.resetUid
+          );
+        }
+      }
+    }
+
+    // 5. Atomically replace peer's rollups respecting single `fineCutoffMs` boundary
+    const fineCutoffMs = Number(m.fineCutoffMs || 0);
+    const coarseMinMs = nowMs - COARSE_RETENTION_MS;
+    const insertRollup = db.prepare(
+      `INSERT OR REPLACE INTO remote_usage_rollups
+       (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx,
+        turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out,
+        first_turn_ms, last_turn_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    const writeRows = (rows) => {
+      for (const r of rows) {
+        diff.rollupsWritten++;
+        if (!dryRun) {
+          insertRollup.run(
+            peerId,
+            r.accountId,
+            Number(r.bucketMs),
+            Number(r.bucketSizeMs),
+            r.source,
+            r.canonicalModelId,
+            r.pool,
+            r.longCtx ? 1 : 0,
+            Number(r.turnsCount),
+            Number(r.uncachedIn),
+            Number(r.cacheRead),
+            Number(r.cacheCreate),
+            Number(r.thinkingOut),
+            Number(r.visibleOut),
+            Number(r.totalOut),
+            Number(r.firstTurnMs),
+            Number(r.lastTurnMs)
+          );
+        }
+      }
+    };
+
+    if (!dryRun) {
+      // Replace all fine (1-min) rows for this peer
+      db.prepare('DELETE FROM remote_usage_rollups WHERE machine_id = ? AND bucket_size_ms = ?').run(
+        peerId,
+        FINE_BUCKET_MS
+      );
+      // Remove any coarse rows that overlap >= fineCutoffMs (preventing rollover double-count!)
+      if (fineCutoffMs > 0) {
+        db.prepare(
+          'DELETE FROM remote_usage_rollups WHERE machine_id = ? AND bucket_size_ms = ? AND bucket_ms >= ?'
+        ).run(peerId, COARSE_BUCKET_MS, fineCutoffMs);
+      }
+      // Prune expired coarse rows > 400d
+      db.prepare('DELETE FROM remote_usage_rollups WHERE machine_id = ? AND bucket_ms < ?').run(
+        peerId,
+        coarseMinMs
+      );
+    }
+    writeRows(recentRows);
+
+    if (changedMonths === null) {
+      // Full replacement of coarse rows
+      if (!dryRun) {
+        db.prepare('DELETE FROM remote_usage_rollups WHERE machine_id = ? AND bucket_size_ms = ?').run(
+          peerId,
+          COARSE_BUCKET_MS
+        );
+      }
+      for (const arr of Object.values(monthlyObj)) {
+        writeRows(arr);
+      }
+    } else {
+      // Replace only updated months and delete retired months
+      for (const month of changedMonths) {
+        const startMs = Date.parse(`${month}-01T00:00:00.000Z`);
+        const d = new Date(startMs);
+        const nextMonthMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+        if (!dryRun && Number.isFinite(startMs) && Number.isFinite(nextMonthMs)) {
+          db.prepare(
+            'DELETE FROM remote_usage_rollups WHERE machine_id = ? AND bucket_size_ms = ? AND bucket_ms >= ? AND bucket_ms < ?'
+          ).run(peerId, COARSE_BUCKET_MS, startMs, nextMonthMs);
+        }
+        if (Array.isArray(monthlyObj[month])) {
+          writeRows(monthlyObj[month]);
+        }
+      }
+    }
+
+    // 6. Advance sync_peers atomically in the exact same transaction
+    if (!dryRun) {
+      const prevHashes = existingPeer?.rollup_hashes_json || '{}';
+      const nextHashes = rollupHashes ? JSON.stringify(rollupHashes) : prevHashes;
+      db.prepare(
+        `INSERT INTO sync_peers
+         (machine_id, dataset_id, display_name, platform, arch, app_version, active_accounts_json,
+          last_seq, last_manifest_sha256, last_generated_at, last_contact_at, last_coverage_at,
+          rollup_hashes_json, ignored, fork_detected, fork_info_json, quarantined_count, last_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT ignored FROM sync_peers WHERE machine_id = ?), 0), 0, '', ?, '')
+         ON CONFLICT(machine_id) DO UPDATE SET
+           dataset_id = excluded.dataset_id,
+           display_name = excluded.display_name,
+           platform = excluded.platform,
+           arch = excluded.arch,
+           app_version = excluded.app_version,
+           active_accounts_json = excluded.active_accounts_json,
+           last_seq = excluded.last_seq,
+           last_manifest_sha256 = excluded.last_manifest_sha256,
+           last_generated_at = excluded.last_generated_at,
+           last_contact_at = excluded.last_contact_at,
+           last_coverage_at = excluded.last_coverage_at,
+           rollup_hashes_json = excluded.rollup_hashes_json,
+           fork_detected = 0,
+           fork_info_json = '',
+           quarantined_count = excluded.quarantined_count,
+           last_error = ''`
+      ).run(
+        peerId,
+        String(m.datasetId || ''),
+        sanitizeMachineName(m.displayName, peerId),
+        String(m.platform || ''),
+        String(m.arch || ''),
+        String(m.appVersion || ''),
+        JSON.stringify(m.activeAccounts || {}),
+        seq,
+        digest,
+        Number(m.generatedAt || nowMs),
+        nowMs,
+        Number(m.coverageToMs || 0),
+        nextHashes,
+        peerId,
+        diff.quarantinedCount
+      );
+    }
+  };
+
+  if (dryRun) {
+    withReadSnapshot(db, applyWork);
+    return { dryRun: true, ...diff };
+  }
+
+  let txAbortedResult = null;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    // Re-check checkpoint inside BEGIN IMMEDIATE to prevent concurrent import races (Codex P1)
+    const txCheck = checkPeerCheckpoint(true);
+    if (!txCheck.ok) {
+      txAbortedResult = txCheck.result;
+    } else {
+      existingPeer = txCheck.existingPeer;
+      applyWork();
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  if (txAbortedResult) return txAbortedResult;
+  return { applied: true, ...diff };
+}
+
+/**
+ * Create the stateful SyncEngine service attached to a runtime (`dataDir`, `cacheDb`, `readOnly`).
+ */
+export function createSyncEngine({
+  dataDir,
+  cacheDb,
+  readOnly = false,
+  appVersion = '',
+  onDataChanged = null,
+} = {}) {
+  let identity = loadOrCreateIdentity(dataDir, { readOnly });
+  if (!readOnly && cacheDb) {
+    ensureSyncSchema(cacheDb, { localMachineId: identity.machineId });
+  }
+
+  // In-memory unlocked master key (Buffer) — survives session without forcing disk storage
+  let sessionMasterKey = null;
+  let opChain = Promise.resolve();
+  let schedulerTimer = null;
+  let consecutiveBgErrors = 0;
+
+  function withMutex(fn) {
+    const p = opChain.then(fn, fn);
+    opChain = p.catch(() => {});
+    return p;
+  }
+
+  function assertWritable() {
+    if (readOnly) {
+      throw new SyncReadOnlyError();
+    }
+  }
+
+  function getEffectiveMasterKey(cfg, creds) {
+    if (sessionMasterKey && verifyKeyCheckHmac(sessionMasterKey, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
+      return sessionMasterKey;
+    }
+    if (cfg.rememberMasterKey && creds.masterKeyB64 && cfg.kdfSaltB64) {
+      try {
+        const buf = Buffer.from(creds.masterKeyB64, 'base64');
+        if (buf.length === 32 && verifyKeyCheckHmac(buf, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
+          sessionMasterKey = buf;
+          return buf;
+        }
+      } catch {
+        // ignore invalid stored key
+      }
+    }
+    return null;
+  }
+
+  function getBoundStoreAuth(cfg, creds) {
+    if (!cfg?.store) return {};
+    const expectedBinding = computeDestinationBinding(cfg.store);
+    if (creds.destinationBinding && creds.destinationBinding !== expectedBinding) {
+      return {}; // Destination changed -> saved credentials are NOT forwarded!
+    }
+    return creds.storeAuth || {};
+  }
+
+  async function ensureGroupMeta(store, cfg, masterKey, { initIfMissing = true } = {}) {
+    try {
+      const existing = await store.get('meta.json');
+      const meta = JSON.parse(existing.data.toString('utf-8'));
+      if (!meta || Number(meta.v) !== SYNC_CRYPTO_VERSION || !meta.syncGroupId || !meta.saltB64) {
+        throw new SyncStoreError('Unsupported or corrupted remote meta.json', { code: 'INVALID_META' });
+      }
+      validateKdfParams(meta.kdfParams);
+      if (masterKey && !verifyMetaHeaderMac(masterKey, meta)) {
+        throw new SyncAuthError('Sync passphrase does not match this remote sync group (meta.json HMAC mismatch)');
+      }
+      return { meta, created: false };
+    } catch (err) {
+      if (!(err instanceof SyncNotFoundError)) throw err;
+      if (!initIfMissing) {
+        throw new SyncNotFoundError('Remote store has not been initialized yet (missing meta.json)');
+      }
+      const syncGroupId = cfg.syncGroupId || `grp_${randomBytes(8).toString('hex')}`;
+      const saltB64 = cfg.kdfSaltB64 || generateSaltB64(16);
+      const kdfParams = validateKdfParams(cfg.kdfParams || DEFAULT_KDF_PARAMS);
+      const meta = {
+        v: SYNC_CRYPTO_VERSION,
+        syncGroupId,
+        keyEpoch: Number(cfg.keyEpoch || 1),
+        kdf: 'scrypt',
+        kdfParams,
+        saltB64,
+        createdAt: Date.now(),
+      };
+      meta.headerMacB64 = computeMetaHeaderMac(masterKey, meta);
+      const buf = Buffer.from(JSON.stringify(meta, null, 2), 'utf-8');
+      await store.put('meta.json', buf, { ifNoneMatch: '*' });
+      return { meta, created: true };
+    }
+  }
+
+  function getStatus() {
+    const cfg = loadSyncConfig(dataDir);
+    const creds = loadSyncCredentials(dataDir);
+    const boundAuth = getBoundStoreAuth(cfg, creds);
+    const hasCredentials = Object.keys(boundAuth).length > 0;
+    const masterKey = getEffectiveMasterKey(cfg, creds);
+    const unlocked = Boolean(masterKey);
+    const peers = listSyncPeers(cacheDb, { includeIgnored: true });
+    const syncMeta = buildSyncMeta(cacheDb, {
+      localMachineId: identity.machineId,
+      localDatasetId: identity.datasetId,
+      analyticsDeviceScope: cfg.defaultAnalyticsDeviceScope,
+      quotaDeviceScope: peers.some((p) => !p.ignored) ? 'all_devices' : 'local_only',
+    });
+
+    let backupCount = 0;
+    try {
+      const bDir = join(dataDir, SYNC_BACKUPS_DIR);
+      if (existsSync(bDir)) {
+        backupCount = readdirSync(bDir, { withFileTypes: true }).filter((d) => d.isDirectory()).length;
+      }
+    } catch {
+      // ignore
+    }
+
+    return {
+      readOnly,
+      identity,
+      config: {
+        enabled: Boolean(cfg.enabled),
+        syncGroupId: cfg.syncGroupId,
+        keyEpoch: cfg.keyEpoch,
+        store: cfg.store,
+        autoSyncMinutes: Number(cfg.autoSyncMinutes || 0),
+        defaultAnalyticsDeviceScope: cfg.defaultAnalyticsDeviceScope,
+        probeRole: cfg.probeRole || 'auto',
+        rememberMasterKey: Boolean(cfg.rememberMasterKey),
+        localSeq: Number(cfg.localSeq || 0),
+        lastPushAt: Number(cfg.lastPushAt || 0),
+        lastPullAt: Number(cfg.lastPullAt || 0),
+        lastError: cfg.lastError || '',
+      },
+      hasCredentials,
+      hasPassphrase: Boolean(creds.keyCheckHmacB64),
+      unlocked,
+      needsUnlock: Boolean(cfg.enabled && creds.keyCheckHmacB64 && !unlocked),
+      backupCount,
+      backupsDir: join(dataDir, SYNC_BACKUPS_DIR),
+      peers,
+      syncMeta,
+    };
+  }
+
+  function renameMachine(newName) {
+    assertWritable();
+    const cleaned = sanitizeMachineName(newName);
+    identity = { ...identity, displayName: cleaned };
+    writeJsonAtomic(join(dataDir, SYNC_IDENTITY_FILE), identity, true);
+    enforcePrivatePermissions(join(dataDir, SYNC_IDENTITY_FILE));
+    return identity;
+  }
+
+  function resetMachineId() {
+    assertWritable();
+    identity = {
+      ...identity,
+      machineId: `m_${randomBytes(8).toString('hex')}`,
+      datasetId: `ds_${randomBytes(8).toString('hex')}`,
+      createdAt: Date.now(),
+    };
+    writeJsonAtomic(join(dataDir, SYNC_IDENTITY_FILE), identity, true);
+    enforcePrivatePermissions(join(dataDir, SYNC_IDENTITY_FILE));
+    const cfg = loadSyncConfig(dataDir);
+    cfg.localSeq = 0;
+    cfg.lastManifestSha256 = '';
+    cfg.lastManifestEtag = '';
+    cfg.uploadedBlobs = {};
+    cfg.prevManifestBlobs = [];
+    saveSyncConfig(dataDir, cfg);
+    return identity;
+  }
+
+  async function unlock(passphrase) {
+    const cfg = loadSyncConfig(dataDir);
+    const creds = loadSyncCredentials(dataDir);
+    if (!cfg.kdfSaltB64 || !creds.keyCheckHmacB64) {
+      throw new SyncAuthError('Sync is not configured with a passphrase yet');
+    }
+    const mk = await deriveMasterKey(passphrase, cfg.kdfSaltB64, cfg.kdfParams);
+    if (!verifyKeyCheckHmac(mk, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
+      throw new SyncAuthError('Incorrect sync passphrase');
+    }
+    sessionMasterKey = mk;
+    return { ok: true, unlocked: true };
+  }
+
+  async function testStoreConfig(storeConfig, storeAuth = null, { useSavedAuth = true } = {}) {
+    const cfg = loadSyncConfig(dataDir);
+    const creds = loadSyncCredentials(dataDir);
+    let effectiveAuth = storeAuth && Object.keys(storeAuth).length > 0 ? storeAuth : {};
+    if (Object.keys(effectiveAuth).length === 0 && useSavedAuth) {
+      const targetBinding = computeDestinationBinding(storeConfig);
+      if (creds.destinationBinding === targetBinding) {
+        effectiveAuth = creds.storeAuth || {};
+      }
+    }
+    const store = createBlobStore(storeConfig, effectiveAuth);
+    return store.testConnection();
+  }
+
+  /**
+   * Configure & verify sync backend + E2EE passphrase.
+   * Implements Codex P0-7: verifies backend connection & remote meta.json auth BEFORE committing config/creds!
+   */
+  async function configure({
+    enabled = true,
+    store: storeConfig,
+    storeAuth = null,
+    passphrase = '',
+    autoSyncMinutes = undefined,
+    defaultAnalyticsDeviceScope = undefined,
+    probeRole = undefined,
+    rememberMasterKey = undefined,
+  } = {}) {
+    assertWritable();
+    return withMutex(async () => {
+      const cfg = loadSyncConfig(dataDir);
+      const creds = loadSyncCredentials(dataDir);
+
+      // Handle pure disable or non-backend preference updates cleanly
+      if (enabled === false && !storeConfig) {
+        cfg.enabled = false;
+        if (autoSyncMinutes !== undefined) cfg.autoSyncMinutes = Math.max(0, Number(autoSyncMinutes) || 0);
+        if (defaultAnalyticsDeviceScope !== undefined) {
+          cfg.defaultAnalyticsDeviceScope = normalizeDeviceScope(defaultAnalyticsDeviceScope, 'local_only');
+        }
+        if (probeRole !== undefined && ['auto', 'primary', 'passive'].includes(probeRole)) {
+          cfg.probeRole = probeRole;
+        }
+        saveSyncConfig(dataDir, cfg);
+        rescheduleBackground();
+        return getStatus();
+      }
+
+      const nextStore = storeConfig || cfg.store;
+      if (!nextStore || !nextStore.type) {
+        throw new SyncStoreError('Storage backend configuration is required', { code: 'INVALID_CONFIG' });
+      }
+      if (nextStore.prefix) nextStore.prefix = normalizePrefix(nextStore.prefix);
+
+      const nextBinding = computeDestinationBinding(nextStore);
+      const bindingChanged = Boolean(creds.destinationBinding && creds.destinationBinding !== nextBinding);
+
+      // Destination-bound credentials: never silently reuse old auth on a changed destination!
+      let nextAuth;
+      if (storeAuth && Object.keys(storeAuth).length > 0) {
+        nextAuth = { ...storeAuth };
+      } else if (!bindingChanged) {
+        nextAuth = { ...(creds.storeAuth || {}) };
+      } else {
+        nextAuth = {};
+      }
+
+      // Instantiate and verify connection BEFORE saving anything
+      const store = createBlobStore(nextStore, nextAuth);
+      const conn = await store.testConnection();
+
+      // Check whether remote already has meta.json
+      let remoteMeta = null;
+      if (conn.hasMeta) {
+        const rawMeta = await store.get('meta.json');
+        remoteMeta = JSON.parse(rawMeta.data.toString('utf-8'));
+        validateKdfParams(remoteMeta.kdfParams);
+      }
+
+      const nextRemember =
+        rememberMasterKey !== undefined ? Boolean(rememberMasterKey) : Boolean(cfg.rememberMasterKey);
+
+      let masterKey = null;
+      let syncGroupId = cfg.syncGroupId;
+      let keyEpoch = Number(cfg.keyEpoch || 1);
+      let kdfParams = validateKdfParams(cfg.kdfParams || DEFAULT_KDF_PARAMS);
+      let kdfSaltB64 = cfg.kdfSaltB64;
+
+      if (remoteMeta) {
+        syncGroupId = remoteMeta.syncGroupId;
+        keyEpoch = Number(remoteMeta.keyEpoch || 1);
+        kdfParams = validateKdfParams(remoteMeta.kdfParams);
+        kdfSaltB64 = remoteMeta.saltB64;
+        if (passphrase) {
+          masterKey = await deriveMasterKey(passphrase, kdfSaltB64, kdfParams);
+        } else {
+          masterKey = getEffectiveMasterKey({ ...cfg, kdfSaltB64, kdfParams }, creds);
+        }
+        if (!masterKey) {
+          throw new SyncAuthError('Passphrase is required to join existing sync group');
+        }
+        if (!verifyMetaHeaderMac(masterKey, remoteMeta)) {
+          throw new SyncAuthError('Incorrect sync passphrase for existing remote sync group');
+        }
+      } else {
+        // Cold initialization of a brand-new sync group
+        if (passphrase) {
+          if (String(passphrase).length < 8) {
+            throw new SyncAuthError('E2EE sync passphrase must be at least 8 characters');
+          }
+          syncGroupId = `grp_${randomBytes(8).toString('hex')}`;
+          keyEpoch = 1;
+          kdfParams = { ...DEFAULT_KDF_PARAMS };
+          kdfSaltB64 = generateSaltB64(16);
+          masterKey = await deriveMasterKey(passphrase, kdfSaltB64, kdfParams);
+        } else {
+          masterKey = getEffectiveMasterKey(cfg, creds);
+          if (!masterKey || !kdfSaltB64) {
+            throw new SyncAuthError('E2EE sync passphrase is required when setting up sync');
+          }
+          if (!syncGroupId) syncGroupId = `grp_${randomBytes(8).toString('hex')}`;
+        }
+        // Conditional create of meta.json so two cold machines cannot overwrite each other
+        await ensureGroupMeta(
+          store,
+          { ...cfg, syncGroupId, keyEpoch, kdfParams, kdfSaltB64 },
+          masterKey,
+          { initIfMissing: true }
+        );
+      }
+
+      sessionMasterKey = masterKey;
+      const keyCheckHmacB64 = computeKeyCheckHmac(masterKey, kdfSaltB64);
+
+      const nextCfg = {
+        ...cfg,
+        enabled: Boolean(enabled),
+        syncGroupId,
+        keyEpoch,
+        kdfParams,
+        kdfSaltB64,
+        store: nextStore,
+        autoSyncMinutes:
+          autoSyncMinutes !== undefined ? Math.max(0, Number(autoSyncMinutes) || 0) : cfg.autoSyncMinutes,
+        defaultAnalyticsDeviceScope:
+          defaultAnalyticsDeviceScope !== undefined
+            ? normalizeDeviceScope(defaultAnalyticsDeviceScope, 'local_only')
+            : cfg.defaultAnalyticsDeviceScope,
+        probeRole:
+          probeRole !== undefined && ['auto', 'primary', 'passive'].includes(probeRole)
+            ? probeRole
+            : cfg.probeRole,
+        rememberMasterKey: nextRemember,
+        lastError: '',
+      };
+      if (bindingChanged || cfg.syncGroupId !== syncGroupId) {
+        nextCfg.localSeq = 0;
+        nextCfg.lastManifestSha256 = '';
+        nextCfg.lastManifestEtag = '';
+        nextCfg.uploadedBlobs = {};
+        nextCfg.prevManifestBlobs = [];
+      }
+
+      const nextCreds = {
+        schemaVersion: 2,
+        destinationBinding: nextBinding,
+        keyCheckHmacB64,
+        masterKeyB64: nextRemember ? masterKey.toString('base64') : '',
+        storeAuth: nextAuth,
+      };
+
+      saveSyncCredentials(dataDir, nextCreds);
+      saveSyncConfig(dataDir, nextCfg);
+      rescheduleBackground();
+      return { ...getStatus(), connection: conn };
+    });
+  }
+
+  /**
+   * Rotate group passphrase / keyEpoch (explicit revocation step 2 after revoking storage creds).
+   */
+  async function rotateKey(newPassphrase) {
+    assertWritable();
+    if (!newPassphrase || String(newPassphrase).length < 8) {
+      throw new SyncAuthError('New passphrase must be at least 8 characters');
+    }
+    return withMutex(async () => {
+      const cfg = loadSyncConfig(dataDir);
+      const creds = loadSyncCredentials(dataDir);
+      if (!cfg.store) throw new SyncStoreError('Sync store is not configured');
+      const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, creds));
+      const nextEpoch = Number(cfg.keyEpoch || 1) + 1;
+      const nextSalt = generateSaltB64(16);
+      const nextKdf = { ...DEFAULT_KDF_PARAMS };
+      const nextMasterKey = await deriveMasterKey(newPassphrase, nextSalt, nextKdf);
+
+      const meta = {
+        v: SYNC_CRYPTO_VERSION,
+        syncGroupId: cfg.syncGroupId || `grp_${randomBytes(8).toString('hex')}`,
+        keyEpoch: nextEpoch,
+        kdf: 'scrypt',
+        kdfParams: nextKdf,
+        saltB64: nextSalt,
+        createdAt: Date.now(),
+      };
+      meta.headerMacB64 = computeMetaHeaderMac(nextMasterKey, meta);
+      await store.put('meta.json', Buffer.from(JSON.stringify(meta, null, 2), 'utf-8'));
+
+      sessionMasterKey = nextMasterKey;
+      cfg.keyEpoch = nextEpoch;
+      cfg.kdfSaltB64 = nextSalt;
+      cfg.kdfParams = nextKdf;
+      cfg.uploadedBlobs = {};
+      cfg.prevManifestBlobs = [];
+      cfg.lastManifestEtag = '';
+      saveSyncConfig(dataDir, cfg);
+
+      creds.keyCheckHmacB64 = computeKeyCheckHmac(nextMasterKey, nextSalt);
+      creds.masterKeyB64 = cfg.rememberMasterKey ? nextMasterKey.toString('base64') : '';
+      saveSyncCredentials(dataDir, creds);
+      return { ok: true, keyEpoch: nextEpoch, syncGroupId: meta.syncGroupId };
+    });
+  }
+
+  /**
+   * Push local generation atomically:
+   * 1) Writer lock + read snapshot
+   * 2) Chunk <= 512 KiB -> encrypt -> upload immutable blobs/<sha256>.enc
+   * 3) Journal pending seq -> commit manifest.enc (or immutable gens/gen-<seq>-<hash8>.enc on fs)
+   * 4) Mark journal committed + safe grace-period GC of old blobs
+   */
+  async function push({ passphrase = '', dryRun = false } = {}) {
+    assertWritable();
+    return withMutex(async () => {
+      const cfg = loadSyncConfig(dataDir);
+      const creds = loadSyncCredentials(dataDir);
+      if (!cfg.enabled || !cfg.store) {
+        throw new SyncStoreError('Multi-device sync is not configured or enabled', { code: 'NOT_CONFIGURED' });
+      }
+      const masterKey = passphrase
+        ? await deriveMasterKey(passphrase, cfg.kdfSaltB64, cfg.kdfParams)
+        : getEffectiveMasterKey(cfg, creds);
+      if (!masterKey || !verifyKeyCheckHmac(masterKey, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
+        throw new SyncAuthError('Sync key is locked; unlock with your E2EE passphrase first');
+      }
+      sessionMasterKey = masterKey;
+
+      const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, creds));
+      const { meta } = await ensureGroupMeta(store, cfg, masterKey, { initIfMissing: true });
+      if (meta.syncGroupId !== cfg.syncGroupId || Number(meta.keyEpoch) !== Number(cfg.keyEpoch)) {
+        throw new SyncConflictError(
+          `Remote group/epoch (${meta.syncGroupId}@e${meta.keyEpoch}) differs from local (${cfg.syncGroupId}@e${cfg.keyEpoch}); re-join with updated passphrase`
+        );
+      }
+
+      const releaseLock = acquireInterprocessWriterLock(dataDir);
+      try {
+        // Reload config fresh under writer lock so concurrent updates are never clobbered
+        const lockedCfg = loadSyncConfig(dataDir);
+        Object.assign(cfg, lockedCfg);
+        const nowMs = Date.now();
+        // Recover from any crashed prior commit in sync_pub_journal.json
+        const journalPath = join(dataDir, SYNC_PUB_JOURNAL_FILE);
+        const journal = readJsonSafe(journalPath);
+        if (journal && journal.state === 'committing' && Number(journal.pendingSeq) > Number(cfg.localSeq || 0)) {
+          // Check whether remote actually committed pendingSeq
+          if (!store.capabilities.useImmutableGens) {
+            try {
+              const headObj = await store.get(`machines/${identity.machineId}/manifest.enc`);
+              const headManifest = decryptBlob(headObj.data, masterKey, cfg.kdfSaltB64, {
+                syncGroupId: cfg.syncGroupId,
+                keyEpoch: cfg.keyEpoch,
+                machineId: identity.machineId,
+                kind: 'manifest',
+                objectKey: `machines/${identity.machineId}/manifest.enc`,
+              });
+              if (Number(headManifest.seq) >= Number(journal.pendingSeq)) {
+                cfg.localSeq = Number(headManifest.seq);
+                cfg.lastManifestSha256 = sha256Hex(headObj.data);
+                cfg.lastManifestEtag = headObj.etag || '';
+                saveSyncConfig(dataDir, cfg);
+              }
+            } catch {
+              // ignore if not found
+            }
+          }
+        }
+
+        const nextSeq = Number(cfg.localSeq || 0) + 1;
+        const pricingState = loadPricingState(dataDir);
+        const pricingVersion = String(pricingState?.remote?.fetchedAt || pricingState?.defaults?.version || 'bundled');
+        const generation = buildLocalGeneration(cacheDb, identity, {
+          seq: nextSeq,
+          appVersion,
+          pricingVersion,
+          nowMs,
+          prevManifestSha256: cfg.lastManifestSha256 || '',
+        });
+
+        // Build content-addressed chunked blobs (each <= 512 KiB)
+        const blobSpecs = [];
+        const addChunkedSection = (kind, items, extraMeta = {}) => {
+          const chunks = chunkItemsBySize(items);
+          for (let i = 0; i < chunks.length; i++) {
+            const payload = { kind, chunkIndex: i, chunkTotal: chunks.length, ...extraMeta, items: chunks[i] };
+            const plaintextHash = sha256Hex(JSON.stringify(payload));
+            const cacheKey = `${cfg.keyEpoch}:${plaintextHash}`;
+            const cached = cfg.uploadedBlobs[cacheKey];
+            if (cached && cached.key && cached.sha256 && cached.bytes) {
+              blobSpecs.push({
+                kind,
+                cacheKey,
+                key: cached.key,
+                sha256: cached.sha256,
+                bytes: cached.bytes,
+                wire: null,
+                month: extraMeta.month || null,
+                chunkIndex: i,
+                chunkTotal: chunks.length,
+              });
+              continue;
+            }
+            // Ciphertext-addressed shard key (never exposes plaintext hash or overwrites an existing shard!)
+            const shardUid = randomBytes(16).toString('hex');
+            const blobKey = `machines/${identity.machineId}/blobs/${shardUid}.enc`;
+            const enc = encryptBlob(payload, masterKey, cfg.kdfSaltB64, {
+              syncGroupId: cfg.syncGroupId,
+              keyEpoch: cfg.keyEpoch,
+              machineId: identity.machineId,
+              kind,
+              objectKey: blobKey,
+            });
+            blobSpecs.push({
+              kind,
+              cacheKey,
+              key: blobKey,
+              sha256: enc.sha256,
+              bytes: enc.bytes,
+              wire: enc.wire,
+              month: extraMeta.month || null,
+              chunkIndex: i,
+              chunkTotal: chunks.length,
+            });
+          }
+        };
+
+        addChunkedSection('catalog', generation.accounts);
+        addChunkedSection('tombstones', generation.tombstones);
+        addChunkedSection('anchors', generation.quotaAnchors);
+        addChunkedSection('resets', generation.quotaGlobalResets);
+        addChunkedSection('recent_rollups', generation.recentRollups);
+        for (const [month, rows] of Object.entries(generation.monthlyRollups)) {
+          addChunkedSection('month_rollups', rows, { month });
+        }
+
+        const manifestPayload = {
+          v: SYNC_CRYPTO_VERSION,
+          syncGroupId: cfg.syncGroupId,
+          keyEpoch: cfg.keyEpoch,
+          machineId: identity.machineId,
+          datasetId: identity.datasetId,
+          seq: nextSeq,
+          prevManifestSha256: cfg.lastManifestSha256 || '',
+          generatedAt: nowMs,
+          fineCutoffMs: generation.machine.fineCutoffMs,
+          machine: generation.machine,
+          blobs: blobSpecs.map((b) => ({
+            kind: b.kind,
+            key: b.key,
+            sha256: b.sha256,
+            bytes: b.bytes,
+            month: b.month,
+            chunkIndex: b.chunkIndex,
+            chunkTotal: b.chunkTotal,
+          })),
+        };
+
+        if (dryRun) {
+          return {
+            dryRun: true,
+            seq: nextSeq,
+            blobsTotal: blobSpecs.length,
+            blobsToUpload: blobSpecs.filter((b) => !cfg.uploadedBlobs[b.key]).length,
+            accountsCount: generation.accounts.length,
+            anchorsCount: generation.quotaAnchors.length,
+            recentRollupsCount: generation.recentRollups.length,
+            monthsCount: Object.keys(generation.monthlyRollups).length,
+          };
+        }
+
+        // Step 1: Upload all new immutable content-addressed blobs FIRST
+        let uploadedCount = 0;
+        let uploadedBytes = 0;
+        for (const b of blobSpecs) {
+          if (!b.wire) continue;
+          await store.put(b.key, b.wire, store.capabilities.conditionalCreate ? { ifNoneMatch: '*' } : {});
+          cfg.uploadedBlobs[b.cacheKey] = { key: b.key, sha256: b.sha256, bytes: b.bytes, uploadedAt: nowMs };
+          uploadedCount++;
+          uploadedBytes += b.bytes;
+        }
+
+        // Step 2: Encrypt manifest and record durable publication intent BEFORE committing head
+        let manifestKey;
+        let manifestEnc;
+        if (store.capabilities.useImmutableGens) {
+          const seqPad = String(nextSeq).padStart(10, '0');
+          const contentSig = sha256Hex(JSON.stringify(manifestPayload)).slice(0, 8);
+          manifestKey = `machines/${identity.machineId}/gens/gen-${seqPad}-${contentSig}.enc`;
+          manifestEnc = encryptBlob(manifestPayload, masterKey, cfg.kdfSaltB64, {
+            syncGroupId: cfg.syncGroupId,
+            keyEpoch: cfg.keyEpoch,
+            machineId: identity.machineId,
+            kind: 'manifest',
+            objectKey: manifestKey,
+          });
+        } else {
+          manifestKey = `machines/${identity.machineId}/manifest.enc`;
+          manifestEnc = encryptBlob(manifestPayload, masterKey, cfg.kdfSaltB64, {
+            syncGroupId: cfg.syncGroupId,
+            keyEpoch: cfg.keyEpoch,
+            machineId: identity.machineId,
+            kind: 'manifest',
+            objectKey: manifestKey,
+          });
+        }
+
+        writeJsonAtomic(
+          journalPath,
+          { pendingSeq: nextSeq, manifestKey, manifestSha256: manifestEnc.sha256, state: 'committing', at: nowMs },
+          true
+        );
+
+        // Step 3: Commit manifest atomically (conditional head update when supported)
+        const putOpts = {};
+        if (store.capabilities.useImmutableGens) {
+          putOpts.ifNoneMatch = '*';
+        } else if (store.capabilities.conditionalUpdate && cfg.lastManifestEtag) {
+          putOpts.ifMatch = cfg.lastManifestEtag;
+        } else if (store.capabilities.conditionalCreate && nextSeq === 1) {
+          putOpts.ifNoneMatch = '*';
+        }
+        let putRes;
+        try {
+          putRes = await store.put(manifestKey, manifestEnc.wire, putOpts);
+        } catch (err) {
+          if (err instanceof SyncConflictError) {
+            throw new SyncForkError(
+              `Remote manifest for ${identity.machineId} changed unexpectedly (another cloned/restored writer may share this machineId). Run "agy-lens sync machine reset-id" if this is a restored copy.`
+            );
+          }
+          throw err;
+        }
+
+        // Step 4: Advance durable local state & mark journal committed
+        const activeBlobKeys = new Set(blobSpecs.map((b) => b.key));
+        const keepKeys = new Set([...activeBlobKeys, ...(cfg.prevManifestBlobs || [])]);
+
+        cfg.prevManifestBlobs = [...activeBlobKeys];
+        cfg.localSeq = nextSeq;
+        cfg.lastManifestSha256 = manifestEnc.sha256;
+        cfg.lastManifestEtag = putRes?.etag || '';
+        cfg.lastPushAt = nowMs;
+        cfg.lastError = '';
+        saveSyncConfig(dataDir, cfg);
+        writeJsonAtomic(journalPath, { pendingSeq: nextSeq, state: 'committed', at: nowMs }, true);
+
+        // Step 5: Best-effort GC of unreferenced blobs older than grace period
+        if (store.capabilities.supportsDelete) {
+          for (const [cacheKey, info] of Object.entries({ ...cfg.uploadedBlobs })) {
+            const objKey = info?.key || cacheKey;
+            if (!keepKeys.has(objKey) && nowMs - Number(info?.uploadedAt || 0) > BLOB_GC_GRACE_MS) {
+              try {
+                await store.delete(objKey);
+                delete cfg.uploadedBlobs[cacheKey];
+              } catch {
+                // ignore best-effort GC failure
+              }
+            }
+          }
+          saveSyncConfig(dataDir, cfg);
+        }
+
+        return {
+          ok: true,
+          seq: nextSeq,
+          manifestKey,
+          manifestSha256: manifestEnc.sha256,
+          uploadedBlobs: uploadedCount,
+          uploadedBytes: uploadedBytes + manifestEnc.bytes,
+          totalBlobs: blobSpecs.length,
+        };
+      } finally {
+        releaseLock();
+      }
+    });
+  }
+
+  /**
+   * Pull all peer generations atomically.
+   * Verifies 100% of referenced blobs BEFORE applying each peer inside `BEGIN IMMEDIATE`.
+   */
+  async function pull({ passphrase = '', dryRun = false, forcePeerId = null } = {}) {
+    if (!dryRun) assertWritable();
+    return withMutex(async () => {
+      const cfg = loadSyncConfig(dataDir);
+      const creds = loadSyncCredentials(dataDir);
+      if (!cfg.enabled || !cfg.store) {
+        throw new SyncStoreError('Multi-device sync is not configured or enabled', { code: 'NOT_CONFIGURED' });
+      }
+      const masterKey = passphrase
+        ? await deriveMasterKey(passphrase, cfg.kdfSaltB64, cfg.kdfParams)
+        : getEffectiveMasterKey(cfg, creds);
+      if (!masterKey || !verifyKeyCheckHmac(masterKey, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
+        throw new SyncAuthError('Sync key is locked; unlock with your E2EE passphrase first');
+      }
+      sessionMasterKey = masterKey;
+
+      const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, creds));
+      const { meta } = await ensureGroupMeta(store, cfg, masterKey, { initIfMissing: false });
+      if (meta.syncGroupId !== cfg.syncGroupId || Number(meta.keyEpoch) !== Number(cfg.keyEpoch)) {
+        throw new SyncConflictError(
+          `Remote group/epoch (${meta.syncGroupId}@e${meta.keyEpoch}) changed; please re-enter updated passphrase`
+        );
+      }
+
+      const listed = await store.list('machines');
+      const peerEntries = new Map(); // peerId -> { manifestKey?, gens: [{ key, seq, hash8 }] }
+      const genRe = /^machines\/(m_[a-f0-9]+)\/gens\/gen-(\d+)-([a-f0-9]+)\.enc$/;
+      const manRe = /^machines\/(m_[a-f0-9]+)\/manifest\.enc$/;
+
+      for (const item of listed.items) {
+        const gm = item.key.match(genRe);
+        if (gm) {
+          const [, pid, seqStr, hash8] = gm;
+          if (pid === identity.machineId) continue;
+          const entry = peerEntries.get(pid) || { manifestKey: null, gens: [] };
+          entry.gens.push({ key: item.key, seq: Number(seqStr), hash8 });
+          peerEntries.set(pid, entry);
+          continue;
+        }
+        const mm = item.key.match(manRe);
+        if (mm) {
+          const [, pid] = mm;
+          if (pid === identity.machineId) continue;
+          const entry = peerEntries.get(pid) || { manifestKey: null, gens: [] };
+          entry.manifestKey = item.key;
+          peerEntries.set(pid, entry);
+        }
+      }
+
+      const results = [];
+      let anyMutated = false;
+      let backupCreated = false;
+      const nowMs = Date.now();
+
+      for (const [peerId, info] of peerEntries.entries()) {
+        if (forcePeerId && peerId !== forcePeerId) continue;
+        try {
+          // Resolve head manifest key (and detect immutable-gen fork on fs!)
+          let headKey = info.manifestKey;
+          if (info.gens.length > 0) {
+            info.gens.sort((a, b) => b.seq - a.seq || a.key.localeCompare(b.key));
+            const topSeq = info.gens[0].seq;
+            const tied = info.gens.filter((g) => g.seq === topSeq);
+            if (tied.length > 1 && forcePeerId !== peerId) {
+              // Two immutable generation files with same seq and different hashes = FORK!
+              const forkInfo = {
+                seq: topSeq,
+                files: tied.map((t) => t.key),
+                detectedAt: nowMs,
+              };
+              if (!dryRun) {
+                dbMarkPeerFork(cacheDb, peerId, forkInfo, nowMs);
+              }
+              results.push({ machineId: peerId, skipped: true, forkDetected: true, forkInfo });
+              continue;
+            }
+            headKey = tied[0].key;
+          }
+          if (!headKey) continue;
+
+          const headObj = await store.get(headKey);
+          const manifestSha256 = sha256Hex(headObj.data);
+          const manifest = decryptBlob(headObj.data, masterKey, cfg.kdfSaltB64, {
+            syncGroupId: cfg.syncGroupId,
+            keyEpoch: cfg.keyEpoch,
+            machineId: peerId,
+            kind: 'manifest',
+            objectKey: headKey,
+          });
+
+          if (
+            manifest.syncGroupId !== cfg.syncGroupId ||
+            Number(manifest.keyEpoch) !== Number(cfg.keyEpoch) ||
+            manifest.machineId !== peerId
+          ) {
+            throw new SyncStoreError(`Manifest identity/group mismatch for ${peerId}`, { code: 'INVALID_MANIFEST' });
+          }
+
+          // Quick check: if peer already at this exact seq + hash, skip downloading blobs!
+          const existingPeer = cacheDb.prepare('SELECT * FROM sync_peers WHERE machine_id = ?').get(peerId);
+          if (
+            existingPeer &&
+            forcePeerId !== peerId &&
+            Number(existingPeer.last_seq) === Number(manifest.seq) &&
+            String(existingPeer.last_manifest_sha256) === manifestSha256 &&
+            !existingPeer.fork_detected
+          ) {
+            if (!dryRun) {
+              cacheDb
+                .prepare("UPDATE sync_peers SET last_contact_at = ?, last_error = '' WHERE machine_id = ?")
+                .run(nowMs, peerId);
+            }
+            results.push({ machineId: peerId, upToDate: true, seq: Number(manifest.seq) });
+            continue;
+          }
+
+          // Check equal-seq fork BEFORE downloading blobs (allow upgrading an earlier portable checkpoint cleanly)
+          if (
+            existingPeer &&
+            forcePeerId !== peerId &&
+            Number(existingPeer.last_seq) === Number(manifest.seq) &&
+            existingPeer.last_manifest_sha256 &&
+            !String(existingPeer.last_manifest_sha256).startsWith('portable:') &&
+            existingPeer.last_manifest_sha256 !== manifestSha256
+          ) {
+            const forkInfo = {
+              seq: Number(manifest.seq),
+              expectedSha256: existingPeer.last_manifest_sha256,
+              conflictingSha256: manifestSha256,
+              detectedAt: nowMs,
+            };
+            if (!dryRun) dbMarkPeerFork(cacheDb, peerId, forkInfo, nowMs);
+            results.push({ machineId: peerId, skipped: true, forkDetected: true, forkInfo });
+            continue;
+          }
+
+          if (existingPeer && forcePeerId !== peerId && Number(manifest.seq) < Number(existingPeer.last_seq)) {
+            results.push({
+              machineId: peerId,
+              skipped: true,
+              rollbackRejected: true,
+              reason: `Rejected rollback seq=${manifest.seq} < ${existingPeer.last_seq}`,
+            });
+            continue;
+          }
+
+          // Determine which monthly shards actually changed vs cached hashes
+          let cachedMonthHashes = {};
+          try {
+            cachedMonthHashes = JSON.parse(existingPeer?.rollup_hashes_json || '{}') || {};
+          } catch {
+            cachedMonthHashes = {};
+          }
+          const manifestBlobs = Array.isArray(manifest.blobs) ? manifest.blobs : [];
+          const nextMonthHashes = {};
+          for (const b of manifestBlobs) {
+            if (b.kind === 'month_rollups' && b.month) {
+              nextMonthHashes[b.month] = (nextMonthHashes[b.month] || '') + b.sha256;
+            }
+          }
+          const changedMonthsSet = new Set();
+          const forceFullMonths = !existingPeer || forcePeerId === peerId;
+          for (const [m, h] of Object.entries(nextMonthHashes)) {
+            if (forceFullMonths || cachedMonthHashes[m] !== h) changedMonthsSet.add(m);
+          }
+          for (const oldM of Object.keys(cachedMonthHashes)) {
+            if (!nextMonthHashes[oldM]) changedMonthsSet.add(oldM); // retired month -> delete rows!
+          }
+
+          // Fetch & verify ALL required blobs BEFORE touching SQLite (Codex P0-1 atomic generation!)
+          const sections = {
+            catalog: [],
+            tombstones: [],
+            anchors: [],
+            resets: [],
+            recent_rollups: [],
+            months: {},
+          };
+
+          for (const b of manifestBlobs) {
+            if (b.kind === 'month_rollups' && b.month && !changedMonthsSet.has(b.month)) {
+              continue; // unchanged historical month -> skip network GET!
+            }
+            const obj = await store.get(b.key);
+            const actualHash = sha256Hex(obj.data);
+            if (actualHash !== b.sha256) {
+              throw new SyncStoreError(
+                `Blob hash mismatch for ${b.key} (expected ${b.sha256.slice(0, 12)}, got ${actualHash.slice(0, 12)})`,
+                { code: 'BLOB_HASH_MISMATCH' }
+              );
+            }
+            const dec = decryptBlob(obj.data, masterKey, cfg.kdfSaltB64, {
+              syncGroupId: cfg.syncGroupId,
+              keyEpoch: cfg.keyEpoch,
+              machineId: peerId,
+              kind: b.kind,
+              objectKey: b.key,
+            });
+            const arr = Array.isArray(dec?.items) ? dec.items : [];
+            if (b.kind === 'month_rollups' && b.month) {
+              sections.months[b.month] = (sections.months[b.month] || []).concat(arr);
+            } else if (sections[b.kind]) {
+              sections[b.kind] = sections[b.kind].concat(arr);
+            }
+          }
+
+          // Create pre-import VACUUM INTO backup once per pull batch before first mutation
+          if (!dryRun && !backupCreated) {
+            createPreImportBackup(cacheDb, dataDir, 'pull');
+            backupCreated = true;
+          }
+
+          const generation = {
+            v: manifest.v,
+            machine: manifest.machine,
+            accounts: sections.catalog,
+            tombstones: sections.tombstones,
+            quotaAnchors: sections.anchors,
+            quotaGlobalResets: sections.resets,
+            recentRollups: sections.recent_rollups,
+            monthlyRollups: sections.months,
+          };
+
+          const applied = applyPeerGeneration(cacheDb, identity, generation, {
+            manifestSha256,
+            dryRun,
+            forceReset: forcePeerId === peerId,
+            nowMs,
+            changedMonths: forceFullMonths ? null : [...changedMonthsSet],
+            rollupHashes: nextMonthHashes,
+          });
+          if (applied.applied) anyMutated = true;
+          results.push(applied);
+        } catch (err) {
+          const msg = redactSecrets(err?.message || err);
+          if (!dryRun) {
+            cacheDb
+              .prepare(
+                `INSERT INTO sync_peers (machine_id, display_name, last_contact_at, last_error)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(machine_id) DO UPDATE SET last_error = excluded.last_error`
+              )
+              .run(peerId, peerId, nowMs, msg);
+          }
+          results.push({ machineId: peerId, error: msg });
+        }
+      }
+
+      if (!dryRun) {
+        cfg.lastPullAt = nowMs;
+        cfg.lastError = '';
+        saveSyncConfig(dataDir, cfg);
+        if (anyMutated && typeof onDataChanged === 'function') {
+          onDataChanged();
+        }
+      }
+
+      return {
+        ok: true,
+        dryRun,
+        peersProcessed: results.length,
+        warnings: listed.warnings || [],
+        results,
+      };
+    });
+  }
+
+  async function syncNow({ passphrase = '', dryRun = false } = {}) {
+    if (!dryRun) assertWritable();
+    const pullRes = await pull({ passphrase, dryRun }).catch((err) => {
+      // If store has no meta.json yet on cold first sync, push will initialize it
+      if (err instanceof SyncNotFoundError) {
+        return { ok: true, peersProcessed: 0, results: [], coldInit: true };
+      }
+      throw err;
+    });
+    const pushRes = await push({ passphrase, dryRun });
+    return { ok: true, dryRun, pull: pullRes, push: pushRes };
+  }
+
+  async function managePeer(machineId, action) {
+    assertWritable();
+    const pid = String(machineId || '').trim();
+    if (!/^m_[a-f0-9]{16}$/.test(pid)) {
+      throw new SyncStoreError(`Invalid peer machineId format: "${pid}"`);
+    }
+    if (action === 'ignore' || action === 'unignore') {
+      cacheDb.prepare('UPDATE sync_peers SET ignored = ? WHERE machine_id = ?').run(
+        action === 'ignore' ? 1 : 0,
+        pid
+      );
+      if (typeof onDataChanged === 'function') onDataChanged();
+      return { ok: true, machineId: pid, action };
+    }
+    if (action === 'reset_from_remote') {
+      // Fork recovery: force-pull remote head cleanly for this peer
+      return pull({ forcePeerId: pid });
+    }
+    if (action === 'remove_local' || action === 'remove_remote') {
+      if (action === 'remove_remote') {
+        const cfg = loadSyncConfig(dataDir);
+        const creds = loadSyncCredentials(dataDir);
+        if (cfg.store) {
+          const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, creds));
+          const expectedPrefix = `machines/${pid}/`;
+          const listed = await store.list(`machines/${pid}`);
+          for (const it of listed.items) {
+            // Strict prefix verification before deleting any remote object (Codex P1)
+            if (typeof it.key === 'string' && it.key.startsWith(expectedPrefix)) {
+              await store.delete(it.key);
+            }
+          }
+        }
+      }
+      cacheDb.exec('BEGIN IMMEDIATE');
+      try {
+        cacheDb.prepare('DELETE FROM remote_usage_rollups WHERE machine_id = ?').run(pid);
+        cacheDb.prepare('DELETE FROM sync_account_aliases WHERE source_machine_id = ?').run(pid);
+        cacheDb.prepare('DELETE FROM sync_peers WHERE machine_id = ?').run(pid);
+        cacheDb.exec('COMMIT');
+      } catch (err) {
+        try {
+          cacheDb.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+      if (typeof onDataChanged === 'function') onDataChanged();
+      return { ok: true, machineId: pid, action };
+    }
+    throw new SyncStoreError(`Unknown peer action: ${action}`);
+  }
+
+  /**
+   * Per-machine aggregated usage overview for the Devices Overview Modal (`GET /api/sync/devices`).
+   */
+  function getDevicesOverview({ fromMs, toMs, sources = ['desktop', 'cli'], accountId = 'all', nowMs = Date.now() } = {}) {
+    const pricingState = loadPricingState(dataDir);
+    const activeSources = [...new Set(sources.filter((s) => s === 'desktop' || s === 'cli'))];
+    const peers = listSyncPeers(cacheDb, { nowMs, includeIgnored: true });
+    const resolver = loadSyncAliasResolver(cacheDb);
+
+    // Compute local machine KPIs
+    const accCtx = loadAccountQueryContext(cacheDb);
+    const localTurns = queryRawTurnsInRange(cacheDb, {
+      allowedSources: activeSources,
+      startExcl: fromMs - 1,
+      endIncl: toMs,
+      accountId,
+      accCtx,
+      includeNullCompleted: false,
+    });
+    const localKpi = { turns: 0, totalTokens: 0, costUsd: 0, geminiUsd: 0, thirdPartyUsd: 0 };
+    for (const t of localTurns) {
+      const evaluated = calculateTurnCost(t, pricingState);
+      localKpi.turns += 1;
+      localKpi.totalTokens +=
+        Number(t.uncached_in || 0) + Number(t.cache_read || 0) + Number(t.cache_create || 0) + Number(t.total_out || 0);
+      const usd = Number(evaluated?.costUsd || 0);
+      localKpi.costUsd += usd;
+      if ((evaluated?.pool || t.pool) === '3p') localKpi.thirdPartyUsd += usd;
+      else localKpi.geminiUsd += usd;
+    }
+
+    const activeDesktop = resolveActiveAccountAt(cacheDb, { source: 'desktop', atMs: nowMs }).accountId;
+    const activeCli = resolveActiveAccountAt(cacheDb, { source: 'cli', atMs: nowMs }).accountId;
+
+    const devices = [
+      {
+        machineId: identity.machineId,
+        displayName: identity.displayName,
+        platform: identity.platform,
+        arch: identity.arch,
+        isLocal: true,
+        ignored: false,
+        forkDetected: false,
+        stale: false,
+        stalenessMs: 0,
+        lastContactAt: nowMs,
+        lastCoverageAt: nowMs,
+        activeAccounts: { desktop: activeDesktop, cli: activeCli },
+        kpi: {
+          turns: localKpi.turns,
+          totalTokens: localKpi.totalTokens,
+          costUsd: Math.round(localKpi.costUsd * 10000) / 10000,
+          geminiUsd: Math.round(localKpi.geminiUsd * 10000) / 10000,
+          thirdPartyUsd: Math.round(localKpi.thirdPartyUsd * 10000) / 10000,
+        },
+      },
+    ];
+
+    const srcPh = activeSources.map(() => '?').join(', ');
+    for (const p of peers) {
+      const rows =
+        activeSources.length > 0
+          ? cacheDb
+              .prepare(
+                `SELECT * FROM remote_usage_rollups
+                 WHERE machine_id = ? AND last_turn_ms >= ? AND first_turn_ms <= ? AND source IN (${srcPh})`
+              )
+              .all(p.machineId, fromMs, toMs, ...activeSources)
+          : [];
+      const kpi = { turns: 0, totalTokens: 0, costUsd: 0, geminiUsd: 0, thirdPartyUsd: 0 };
+      for (const r of rows) {
+        if (accountId !== 'all' && resolver.resolveAccountId(p.machineId, r.account_id) !== accountId) continue;
+        const evaluated = evaluateRemoteRollupRow(r, pricingState);
+        kpi.turns += Number(r.turns_count || 0);
+        kpi.totalTokens +=
+          Number(r.uncached_in || 0) +
+          Number(r.cache_read || 0) +
+          Number(r.cache_create || 0) +
+          Number(r.total_out || 0);
+        const usd = Number(evaluated?.costUsd || 0);
+        kpi.costUsd += usd;
+        if ((evaluated?.pool || r.pool) === '3p') kpi.thirdPartyUsd += usd;
+        else kpi.geminiUsd += usd;
+      }
+      devices.push({
+        machineId: p.machineId,
+        displayName: p.displayName,
+        platform: p.platform,
+        arch: p.arch,
+        isLocal: false,
+        ignored: p.ignored,
+        forkDetected: p.forkDetected,
+        forkInfo: p.forkInfo,
+        stale: p.stale,
+        stalenessMs: p.stalenessMs,
+        lastContactAt: p.lastContactAt,
+        lastCoverageAt: p.lastCoverageAt,
+        lastError: p.lastError,
+        activeAccounts: p.activeAccounts,
+        kpi: {
+          turns: kpi.turns,
+          totalTokens: kpi.totalTokens,
+          costUsd: Math.round(kpi.costUsd * 10000) / 10000,
+          geminiUsd: Math.round(kpi.geminiUsd * 10000) / 10000,
+          thirdPartyUsd: Math.round(kpi.thirdPartyUsd * 10000) / 10000,
+        },
+      });
+    }
+
+    return { devices, localMachineId: identity.machineId };
+  }
+
+  function rescheduleBackground() {
+    if (schedulerTimer) {
+      clearTimeout(schedulerTimer);
+      schedulerTimer = null;
+    }
+    if (readOnly) return;
+    const cfg = loadSyncConfig(dataDir);
+    const mins = Number(cfg.autoSyncMinutes || 0);
+    if (!cfg.enabled || !cfg.store || mins <= 0) return;
+
+    const baseMs = Math.max(1, mins) * 60_000;
+    const backoffFactor = Math.min(8, Math.pow(2, consecutiveBgErrors));
+    const jitterMs = Math.floor(Math.random() * 15_000);
+    const delayMs = baseMs * backoffFactor + jitterMs;
+
+    schedulerTimer = setTimeout(async () => {
+      schedulerTimer = null;
+      try {
+        const curCfg = loadSyncConfig(dataDir);
+        const curCreds = loadSyncCredentials(dataDir);
+        if (curCfg.enabled && getEffectiveMasterKey(curCfg, curCreds)) {
+          await syncNow();
+          consecutiveBgErrors = 0;
+        }
+      } catch (err) {
+        consecutiveBgErrors = Math.min(4, consecutiveBgErrors + 1);
+        try {
+          const curCfg = loadSyncConfig(dataDir);
+          curCfg.lastError = redactSecrets(err?.message || err);
+          saveSyncConfig(dataDir, curCfg);
+        } catch {
+          // ignore
+        }
+      } finally {
+        rescheduleBackground();
+      }
+    }, delayMs);
+    if (typeof schedulerTimer.unref === 'function') schedulerTimer.unref();
+  }
+
+  return {
+    get identity() {
+      return identity;
+    },
+    get readOnly() {
+      return readOnly;
+    },
+    getStatus,
+    renameMachine,
+    resetMachineId,
+    unlock,
+    testStoreConfig,
+    configure,
+    rotateKey,
+    push,
+    pull,
+    syncNow,
+    managePeer,
+    getDevicesOverview,
+    buildLocalGeneration: (opts = {}) =>
+      buildLocalGeneration(cacheDb, identity, {
+        seq: Number(loadSyncConfig(dataDir).localSeq || 0) + 1,
+        appVersion,
+        ...opts,
+      }),
+    applyGeneration: (gen, opts = {}) => {
+      if (!opts.dryRun) {
+        assertWritable();
+        createPreImportBackup(cacheDb, dataDir, opts.backupReason || 'import');
+      }
+      const res = applyPeerGeneration(cacheDb, identity, gen, opts);
+      if (!opts.dryRun && res.applied && typeof onDataChanged === 'function') {
+        onDataChanged();
+      }
+      return res;
+    },
+    startScheduler: rescheduleBackground,
+    stopScheduler() {
+      if (schedulerTimer) {
+        clearTimeout(schedulerTimer);
+        schedulerTimer = null;
+      }
+    },
+    getUnlockedMasterKey: () => {
+      const cfg = loadSyncConfig(dataDir);
+      const creds = loadSyncCredentials(dataDir);
+      return getEffectiveMasterKey(cfg, creds);
+    },
+    setSessionMasterKey: (buf) => {
+      sessionMasterKey = buf;
+    },
+  };
+}
+
+function dbMarkPeerFork(db, peerId, forkInfo, nowMs) {
+  db.prepare(
+    `INSERT INTO sync_peers (machine_id, display_name, last_contact_at, fork_detected, fork_info_json, last_error)
+     VALUES (?, ?, ?, 1, ?, ?)
+     ON CONFLICT(machine_id) DO UPDATE SET
+       last_contact_at = excluded.last_contact_at,
+       fork_detected = 1,
+       fork_info_json = excluded.fork_info_json,
+       last_error = excluded.last_error`
+  ).run(
+    peerId,
+    peerId,
+    nowMs,
+    JSON.stringify(forkInfo),
+    `Fork detected at seq=${forkInfo.seq}; review and reset peer from remote head if expected`
+  );
+}

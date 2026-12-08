@@ -13,6 +13,7 @@ import {
   sanitizeAutoQuotaConfig,
   resolveAgyCliPath,
   getInstallGuidance,
+  installAgyCli,
   fetchAgyUsageRaw,
   parseAgyUsageOutput,
   isIdleFullBucket,
@@ -1816,5 +1817,184 @@ test('pauseAnchorWrite (pending_switch / idle_uncertain) and no_quota_buckets en
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     rmSync(dirIdle, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     rmSync(dirNoBuckets, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('installAgyCli supports one-click Windows & POSIX install, sanity checks, already-installed short-circuit, and read-only guard', async () => {
+  // 1. Windows one-click install via fetch fallback + powershell.exe -File + post-install probe
+  let winInstalled = false;
+  const winBin = 'C:\\Users\\alice\\AppData\\Local\\agy\\bin\\agy.exe';
+  const winCalls = [];
+  const winRes = await installAgyCli({
+    platform: 'win32',
+    homeDir: 'C:\\Users\\alice',
+    env: { PATH: 'C:\\Windows\\System32', LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' },
+    fileExistsFn: (p) => winInstalled && p === winBin,
+    fetchFn: async (url) => ({
+      ok: true,
+      status: 200,
+      url,
+      text: async () => '# Antigravity CLI Windows installer\nWrite-Host "Installed agy.exe"\n',
+    }),
+    execFileFn: async (cmd, args) => {
+      winCalls.push({ cmd, args });
+      if (cmd === 'curl.exe') throw new Error('curl simulated unavailable');
+      if (cmd === 'powershell.exe') {
+        assert.ok(args.includes('-File'), 'Windows installer must run via -File without shell interpolation');
+        winInstalled = true;
+        return { stdout: 'Installed agy.exe', stderr: '' };
+      }
+      if (cmd === winBin && args[0] === '--version') {
+        return { stdout: 'agy 1.5.26', stderr: '' };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    },
+  });
+  assert.equal(winRes.ok, true);
+  assert.equal(winRes.code, 'installed');
+  assert.equal(winRes.cli?.version, '1.5.26');
+  assert.ok(winCalls.some((c) => c.cmd === 'powershell.exe'));
+
+  // 2. Already-installed short-circuit
+  const alreadyRes = await installAgyCli({
+    platform: 'win32',
+    homeDir: 'C:\\Users\\alice',
+    env: { PATH: 'C:\\Windows\\System32', LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' },
+    fileExistsFn: (p) => p === winBin,
+    execFileFn: async (cmd, args) => {
+      if (cmd === winBin && args[0] === '--version') return { stdout: 'agy 1.5.26', stderr: '' };
+      throw new Error(`Should not run installer when already installed: ${cmd}`);
+    },
+  });
+  assert.equal(alreadyRes.ok, true);
+  assert.equal(alreadyRes.alreadyInstalled, true);
+  assert.equal(alreadyRes.code, 'already_installed');
+
+  // 3. POSIX one-click install via curl (--max-redirs 0, --max-filesize, NO -L) + bash
+  let linuxInstalled = false;
+  const linuxBin = '/home/bob/.local/bin/agy';
+  const linuxRes = await installAgyCli({
+    platform: 'linux',
+    homeDir: '/home/bob',
+    env: { PATH: '/usr/bin:/bin' },
+    fileExistsFn: (p) => linuxInstalled && p === linuxBin,
+    execFileFn: async (cmd, args) => {
+      if (cmd === 'curl') {
+        assert.ok(!args.includes('-L') && !args.includes('-fsSL'), 'Primary curl path must NOT blindly follow redirects');
+        assert.ok(args.includes('--max-redirs') && args[args.indexOf('--max-redirs') + 1] === '0');
+        assert.ok(args.includes('--max-filesize'));
+        const outIdx = args.indexOf('-o');
+        assert.ok(outIdx > 0);
+        writeFileSync(args[outIdx + 1], '#!/bin/bash\n# Antigravity CLI installer\necho ok\n', 'utf8');
+        return { stdout: '', stderr: '' };
+      }
+      if (cmd === 'bash') {
+        linuxInstalled = true;
+        return { stdout: 'Installed agy', stderr: '' };
+      }
+      if (cmd === linuxBin && args[0] === '--version') {
+        return { stdout: 'agy 1.5.26', stderr: '' };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    },
+  });
+  assert.equal(linuxRes.ok, true);
+  assert.equal(linuxRes.code, 'installed');
+  assert.equal(linuxRes.cli?.version, '1.5.26');
+
+  // 4. Rejects intermediate redirect to untrusted host on fetch path (and aborts streaming oversized body)
+  const badRedirect = await installAgyCli({
+    platform: 'linux',
+    homeDir: '/home/bob',
+    env: { PATH: '/usr/bin' },
+    fileExistsFn: () => false,
+    execFileFn: async () => { throw new Error('curl blocked 302'); },
+    fetchFn: async () => ({
+      ok: false,
+      status: 302,
+      headers: { get: (k) => (k.toLowerCase() === 'location' ? 'https://evil.example.com/install.sh' : '') },
+    }),
+  });
+  assert.equal(badRedirect.ok, false);
+  assert.equal(badRedirect.code, 'download_failed');
+
+  let readerCancelled = false;
+  const oversized = await installAgyCli({
+    platform: 'linux',
+    homeDir: '/home/bob',
+    env: { PATH: '/usr/bin' },
+    fileExistsFn: () => false,
+    execFileFn: async () => { throw new Error('curl failed'); },
+    fetchFn: async (url) => ({
+      ok: true,
+      status: 200,
+      url,
+      headers: { get: () => '' },
+      body: {
+        getReader: () => {
+          let n = 0;
+          return {
+            async read() {
+              n++;
+              return n <= 10 ? { done: false, value: new Uint8Array(64 * 1024) } : { done: true };
+            },
+            async cancel() { readerCancelled = true; },
+            releaseLock() {},
+          };
+        },
+      },
+    }),
+  });
+  assert.equal(oversized.ok, false);
+  assert.equal(oversized.code, 'download_failed');
+  assert.equal(readerCancelled, true, 'Oversized installer stream must cancel immediately while receiving bytes');
+
+  // 5. HTTP POST /api/auto-quota/install-cli enforces readOnly & runs full install -> re-probe -> status refresh
+  const rtDir = makeTempDataDir();
+  try {
+    let cliInstalled = false;
+    let installCalls = 0;
+    const mockBin = '/home/bob/.local/bin/agy';
+    const mockExec = async (cmd, args) => {
+      if (cmd === 'curl') {
+        installCalls++;
+        const outIdx = args.indexOf('-o');
+        writeFileSync(args[outIdx + 1], '#!/bin/bash\n# Antigravity CLI\necho ok\n', 'utf8');
+        return { stdout: '', stderr: '' };
+      }
+      if (cmd === 'bash') {
+        cliInstalled = true;
+        return { stdout: 'Installed', stderr: '' };
+      }
+      if (cmd === mockBin && args[0] === '--version') return { stdout: 'agy 1.5.26', stderr: '' };
+      throw new Error(`Unexpected: ${cmd}`);
+    };
+
+    const roRt = createLensRuntime({
+      dataDir: rtDir,
+      readOnly: true,
+      autoQuotaOptions: { platform: 'linux', homeDir: '/home/bob', env: { PATH: '/usr/bin' }, fileExistsFn: () => false, execFileFn: mockExec },
+    });
+    const roRoutes = new Map();
+    roRt.registerRoutes((m, p, h) => roRoutes.set(`${m} ${p}`, h));
+    const blockedInstall = await roRoutes.get('POST /api/auto-quota/install-cli')({});
+    assert.equal(blockedInstall.status, 403);
+    assert.equal(installCalls, 0, 'Read-only POST /api/auto-quota/install-cli must reject before spawning subprocess');
+    roRt.close();
+
+    const rwRt = createLensRuntime({
+      dataDir: rtDir,
+      readOnly: false,
+      autoQuotaOptions: { platform: 'linux', homeDir: '/home/bob', env: { PATH: '/usr/bin' }, fileExistsFn: (p) => cliInstalled && p === mockBin, execFileFn: mockExec },
+    });
+    const rwRoutes = new Map();
+    rwRt.registerRoutes((m, p, h) => rwRoutes.set(`${m} ${p}`, h));
+    const postRes = await rwRoutes.get('POST /api/auto-quota/install-cli')({});
+    assert.equal(postRes.installResult.ok, true);
+    assert.equal(postRes.autoQuota.cli.installed, true);
+    assert.equal(postRes.autoQuota.cli.version, '1.5.26');
+    rwRt.close();
+  } finally {
+    rmSync(rtDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

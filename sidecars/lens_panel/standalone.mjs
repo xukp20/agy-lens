@@ -528,8 +528,9 @@ export async function startStandaloneServer(userOpts = {}) {
         return sendJson(res, 403, { error: 'Read-only mode: write operations are disabled' });
       }
 
-      // 5. CSRF / Origin protection on state-changing requests.
-      if (method !== 'GET' && method !== 'HEAD' && !authorizedByBearer) {
+      // 5. CSRF / Origin protection on state-changing requests AND sensitive /api/sync/* reads (Codex P0-8).
+      const isSyncRoute = routePath.startsWith('/api/sync/');
+      if ((isSyncRoute || (method !== 'GET' && method !== 'HEAD')) && !authorizedByBearer) {
         const origin = req.headers.origin;
         if (origin !== undefined) {
           if (origin === 'null') {
@@ -580,7 +581,11 @@ export async function startStandaloneServer(userOpts = {}) {
         data[k] = v;
       }
       if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
-        const rawBody = await readBodyLimited(req, MAX_BODY_BYTES);
+        const bodyLimit =
+          routePath === '/api/sync/import' || routePath.startsWith('/api/sync/pairing/')
+            ? 8 * 1024 * 1024
+            : MAX_BODY_BYTES;
+        const rawBody = await readBodyLimited(req, bodyLimit);
         if (rawBody.trim()) {
           let parsed;
           try {

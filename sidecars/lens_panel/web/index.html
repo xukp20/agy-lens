@@ -100,6 +100,7 @@
           <button type="button" class="range-pill" data-range="all">全部</button>
           <button type="button" class="range-pill" data-range="custom">自定义</button>
         </div>
+        <button id="btn-device-scope" type="button" class="source-pill ds-scope-pill hidden" aria-haspopup="listbox" aria-expanded="false" title="设备筛选"></button>
         <button id="sources-badge" type="button" class="source-pill" title="点击配置数据源"></button>
       </div>
 
@@ -153,6 +154,11 @@
   <div id="account-switch-popover" class="account-switch-popover hidden" role="dialog" aria-label="Account switch"></div>
   <!-- Multi-Account Filter Dropdown Menu -->
   <div id="account-filter-menu" class="acc-filter-menu hidden" role="listbox" aria-label="Account filter"></div>
+  <!-- Multi-Device Scope Dropdown Menu -->
+  <div id="device-scope-menu" class="ds-scope-menu hidden" role="listbox" aria-label="Device scope"></div>
+  <!-- Devices Overview Modal -->
+  <div id="devices-backdrop" class="modal-backdrop hidden" aria-hidden="true"></div>
+  <div id="devices-modal" class="modal-dialog sync-devices-modal hidden" role="dialog" aria-modal="true" aria-labelledby="devices-modal-title" tabindex="-1"></div>
   <!-- Switch Proposal Confirmation Modal -->
   <div id="switch-proposal-backdrop" class="modal-backdrop hidden" aria-hidden="true"></div>
   <div id="switch-proposal-modal" class="modal-dialog hidden" role="dialog" aria-modal="true" aria-labelledby="switch-proposal-modal-title" tabindex="-1"></div>
@@ -167,6 +173,7 @@
   <script src="./modules/quota_ui.js"></script>
   <script src="./modules/analytics_ui.js"></script>
   <script src="./modules/mini_ui.js"></script>
+  <script src="./modules/sync_ui.js"></script>
   <script src="./modules/settings_ui.js"></script>
   <script src="./app.js"></script>
 </body>

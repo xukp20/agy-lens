@@ -1,0 +1,635 @@
+/**
+ * Sync SQLite schema migrations & remote rollup query helpers.
+ *
+ * Invariants:
+ * - Never mutates local `turns`, `indexed_files`, `account_switches`, or `account_intervals`.
+ * - Remote telemetry lives in isolated tables (`sync_peers`, `remote_usage_rollups`,
+ *   `sync_tombstones`, `sync_account_aliases`) that survive `rebuildIndex()`.
+ * - Uses one strict endpoint convention `(startExcl, endIncl]` across local and remote quota queries,
+ *   separating strictly contained buckets from boundary-straddling buckets so exact quota math
+ *   never charges pre-anchor spend against a fresh balance.
+ */
+import { createHash } from 'node:crypto';
+import { DEFAULT_ACCOUNT_ID, normalizeAccountIdFilter } from './accounts.mjs';
+import { evaluatePricingBucketRow, listLongContextThresholds, resolveRate } from './pricing.mjs';
+
+/**
+ * Evaluate API-equivalent USD & cache savings for a `remote_usage_rollups` row
+ * using `pricing.mjs`'s canonical `evaluatePricingBucketRow()` schema.
+ */
+export function evaluateRemoteRollupRow(r, pricingState) {
+  const cid = r.canonical_model_id || 'unknown';
+  const dayBucket = Math.floor(Number(r.bucket_ms || 0) / 86_400_000);
+  const ui = Math.max(0, Number(r.uncached_in || 0));
+  const cr = Math.max(0, Number(r.cache_read || 0));
+  const cc = Math.max(0, Number(r.cache_create || 0));
+  const tho = Math.max(0, Number(r.thinking_out || 0));
+  const totOut = Math.max(0, Number(r.total_out || 0));
+  const visOut = Math.max(0, Number(r.visible_out || 0));
+  const ntho = Math.max(0, visOut, totOut - tho);
+
+  const thresholdsByModel = listLongContextThresholds(pricingState);
+  const lcBand = r.long_ctx && thresholdsByModel.has(cid) ? 1 : 0;
+  const ev = evaluatePricingBucketRow(
+    { cid, day_bucket: dayBucket, lc_band: lcBand, ui, cr, cc, tho, ntho },
+    pricingState,
+    thresholdsByModel
+  );
+  let cacheSavedUsd = 0;
+  if (!ev.unpriced && cr > 0) {
+    const tsMs = dayBucket === 0 ? 1 : dayBucket * 86_400_000;
+    const rate = resolveRate(cid, tsMs, pricingState);
+    if (rate) {
+      const inR = lcBand > 0 && rate.input_above_per_1m != null ? rate.input_above_per_1m : rate.input_per_1m;
+      const crR =
+        lcBand > 0 && rate.cache_read_above_per_1m != null
+          ? rate.cache_read_above_per_1m
+          : rate.cache_read_per_1m ?? inR;
+      cacheSavedUsd = Math.max(0, (cr * (inR - crR)) / 1e6);
+    }
+  }
+  return { ...ev, cacheSavedUsd };
+}
+import { getCachedStmt } from './turn_query.mjs';
+
+export const FINE_BUCKET_MS = 60_000; // 1-minute buckets for recent <= 8d
+export const COARSE_BUCKET_MS = 3_600_000; // 1-hour buckets for > 8d..400d
+export const FINE_RETENTION_MS = 8 * 86_400_000;
+export const COARSE_RETENTION_MS = 400 * 86_400_000;
+export const PEER_STALE_THRESHOLD_MS = 2 * 3_600_000;
+
+const _hasSyncSchemaCache = new WeakMap();
+
+export function hasSyncSchema(db) {
+  if (!db) return false;
+  if (_hasSyncSchemaCache.get(db) === true) return true;
+  try {
+    const row = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'remote_usage_rollups'")
+      .get();
+    const ok = Boolean(row);
+    if (ok) _hasSyncSchemaCache.set(db, true);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function computeDeterministicAnchorUid(row, originMachineId = '') {
+  const raw = [
+    'anchor:v1',
+    originMachineId || '',
+    row.account_id || DEFAULT_ACCOUNT_ID,
+    row.pool || '',
+    row.window_type || '',
+    Number(row.captured_at || 0),
+    Number(row.remaining_pct || 0).toFixed(4),
+    row.reset_at ?? '',
+    row.anchor_source || '',
+  ].join('|');
+  return 'anc_' + createHash('sha256').update(raw, 'utf-8').digest('hex').slice(0, 20);
+}
+
+export function computeDeterministicResetUid(row, originMachineId = '') {
+  const raw = [
+    'reset:v1',
+    originMachineId || '',
+    Number(row.reset_at || 0),
+    row.pools || '',
+    row.windows || '',
+  ].join('|');
+  return 'rst_' + createHash('sha256').update(raw, 'utf-8').digest('hex').slice(0, 20);
+}
+
+/**
+ * Idempotently ensure all sync columns and isolated sync tables exist.
+ * Safe to invoke on every `openTelemetryCacheDb()` and read-only ephemeral memory DBs.
+ */
+export function ensureSyncSchema(db, { localMachineId = '', readOnly = false } = {}) {
+  if (!db || readOnly) return;
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sync_peers (
+      machine_id TEXT PRIMARY KEY,
+      dataset_id TEXT NOT NULL DEFAULT '',
+      display_name TEXT NOT NULL DEFAULT '',
+      platform TEXT NOT NULL DEFAULT '',
+      arch TEXT NOT NULL DEFAULT '',
+      app_version TEXT NOT NULL DEFAULT '',
+      active_accounts_json TEXT NOT NULL DEFAULT '{}',
+      last_seq INTEGER NOT NULL DEFAULT 0,
+      last_manifest_sha256 TEXT NOT NULL DEFAULT '',
+      last_generated_at INTEGER NOT NULL DEFAULT 0,
+      last_contact_at INTEGER NOT NULL DEFAULT 0,
+      last_coverage_at INTEGER NOT NULL DEFAULT 0,
+      rollup_hashes_json TEXT NOT NULL DEFAULT '{}',
+      ignored INTEGER NOT NULL DEFAULT 0,
+      fork_detected INTEGER NOT NULL DEFAULT 0,
+      fork_info_json TEXT NOT NULL DEFAULT '',
+      quarantined_count INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS remote_usage_rollups (
+      machine_id TEXT NOT NULL,
+      account_id TEXT NOT NULL,
+      bucket_ms INTEGER NOT NULL,
+      bucket_size_ms INTEGER NOT NULL,
+      source TEXT NOT NULL,
+      canonical_model_id TEXT NOT NULL,
+      pool TEXT NOT NULL,
+      long_ctx INTEGER NOT NULL DEFAULT 0,
+      turns_count INTEGER NOT NULL,
+      uncached_in INTEGER NOT NULL,
+      cache_read INTEGER NOT NULL,
+      cache_create INTEGER NOT NULL,
+      thinking_out INTEGER NOT NULL,
+      visible_out INTEGER NOT NULL,
+      total_out INTEGER NOT NULL,
+      first_turn_ms INTEGER NOT NULL,
+      last_turn_ms INTEGER NOT NULL,
+      PRIMARY KEY (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx)
+    );
+    CREATE INDEX IF NOT EXISTS idx_remote_rollups_acc_time
+      ON remote_usage_rollups(account_id, bucket_ms, last_turn_ms);
+    CREATE INDEX IF NOT EXISTS idx_remote_rollups_machine_size
+      ON remote_usage_rollups(machine_id, bucket_size_ms, bucket_ms);
+
+    CREATE TABLE IF NOT EXISTS sync_tombstones (
+      kind TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      merged_into TEXT NOT NULL DEFAULT '',
+      deleted_at INTEGER NOT NULL,
+      origin_machine_id TEXT NOT NULL DEFAULT '',
+      PRIMARY KEY (kind, entity_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS sync_account_aliases (
+      source_machine_id TEXT NOT NULL,
+      remote_account_id TEXT NOT NULL,
+      local_account_id TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (source_machine_id, remote_account_id)
+    );
+  `);
+
+  // Safe additive column migrations on accounts
+  const accCols = db.prepare('PRAGMA table_info(accounts)').all();
+  if (accCols.length > 0) {
+    if (!accCols.some((c) => c.name === 'updated_at')) {
+      db.exec('ALTER TABLE accounts ADD COLUMN updated_at INTEGER');
+    }
+    if (!accCols.some((c) => c.name === 'field_versions_json')) {
+      db.exec("ALTER TABLE accounts ADD COLUMN field_versions_json TEXT NOT NULL DEFAULT '{}'");
+    }
+    if (!accCols.some((c) => c.name === 'origin_machine_id')) {
+      db.exec("ALTER TABLE accounts ADD COLUMN origin_machine_id TEXT NOT NULL DEFAULT ''");
+    }
+  }
+
+  // Safe additive column migrations on quota_anchors
+  const qaCols = db.prepare('PRAGMA table_info(quota_anchors)').all();
+  if (qaCols.length > 0) {
+    if (!qaCols.some((c) => c.name === 'origin_machine_id')) {
+      db.exec("ALTER TABLE quota_anchors ADD COLUMN origin_machine_id TEXT NOT NULL DEFAULT ''");
+    }
+    if (!qaCols.some((c) => c.name === 'anchor_uid')) {
+      db.exec("ALTER TABLE quota_anchors ADD COLUMN anchor_uid TEXT NOT NULL DEFAULT ''");
+    }
+    if (!qaCols.some((c) => c.name === 'probe_started_at')) {
+      db.exec('ALTER TABLE quota_anchors ADD COLUMN probe_started_at INTEGER');
+    }
+    if (!qaCols.some((c) => c.name === 'probe_finished_at')) {
+      db.exec('ALTER TABLE quota_anchors ADD COLUMN probe_finished_at INTEGER');
+    }
+    if (!qaCols.some((c) => c.name === 'pool_scope')) {
+      db.exec("ALTER TABLE quota_anchors ADD COLUMN pool_scope TEXT NOT NULL DEFAULT 'shared'");
+    }
+    // Backfill empty anchor_uid deterministically & disambiguate duplicate legacy rows BEFORE creating unique index
+    const missingAnchors = db
+      .prepare(
+        "SELECT id, account_id, pool, window_type, remaining_pct, captured_at, reset_at, anchor_source, origin_machine_id FROM quota_anchors WHERE anchor_uid = '' OR anchor_uid IS NULL ORDER BY id ASC"
+      )
+      .all();
+    if (missingAnchors.length > 0) {
+      const seenUids = new Set(
+        db
+          .prepare("SELECT anchor_uid FROM quota_anchors WHERE anchor_uid != '' AND anchor_uid IS NOT NULL")
+          .all()
+          .map((r) => r.anchor_uid)
+      );
+      const upd = db.prepare(
+        "UPDATE quota_anchors SET anchor_uid = ?, origin_machine_id = CASE WHEN origin_machine_id = '' THEN ? ELSE origin_machine_id END WHERE id = ?"
+      );
+      for (const row of missingAnchors) {
+        const origin = row.origin_machine_id || localMachineId || '';
+        let uid = computeDeterministicAnchorUid(row, origin);
+        if (seenUids.has(uid)) uid = `${uid}_${row.id}`;
+        seenUids.add(uid);
+        upd.run(uid, origin, row.id);
+      }
+    }
+    db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_quota_anchors_uid ON quota_anchors(anchor_uid) WHERE anchor_uid != ''"
+    );
+  }
+
+  // Safe additive column migrations on quota_global_resets
+  const qrCols = db.prepare('PRAGMA table_info(quota_global_resets)').all();
+  if (qrCols.length > 0) {
+    if (!qrCols.some((c) => c.name === 'origin_machine_id')) {
+      db.exec("ALTER TABLE quota_global_resets ADD COLUMN origin_machine_id TEXT NOT NULL DEFAULT ''");
+    }
+    if (!qrCols.some((c) => c.name === 'reset_uid')) {
+      db.exec("ALTER TABLE quota_global_resets ADD COLUMN reset_uid TEXT NOT NULL DEFAULT ''");
+    }
+    const missingResets = db
+      .prepare(
+        "SELECT id, reset_at, pools, windows, origin_machine_id FROM quota_global_resets WHERE reset_uid = '' OR reset_uid IS NULL ORDER BY id ASC"
+      )
+      .all();
+    if (missingResets.length > 0) {
+      const seenUids = new Set(
+        db
+          .prepare("SELECT reset_uid FROM quota_global_resets WHERE reset_uid != '' AND reset_uid IS NOT NULL")
+          .all()
+          .map((r) => r.reset_uid)
+      );
+      const upd = db.prepare(
+        "UPDATE quota_global_resets SET reset_uid = ?, origin_machine_id = CASE WHEN origin_machine_id = '' THEN ? ELSE origin_machine_id END WHERE id = ?"
+      );
+      for (const row of missingResets) {
+        const origin = row.origin_machine_id || localMachineId || '';
+        let uid = computeDeterministicResetUid(row, origin);
+        if (seenUids.has(uid)) uid = `${uid}_${row.id}`;
+        seenUids.add(uid);
+        upd.run(uid, origin, row.id);
+      }
+    }
+    db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_quota_global_resets_uid ON quota_global_resets(reset_uid) WHERE reset_uid != ''"
+    );
+  }
+
+  _hasSyncSchemaCache.set(db, true);
+}
+
+export function normalizeDeviceScope(raw, fallback = 'local_only') {
+  const s = String(raw || '').trim();
+  if (!s) return fallback;
+  if (s === 'local_only' || s === 'all_devices') return s;
+  if (s.startsWith('peer:') && s.length > 5 && /^peer:[a-zA-Z0-9_-]{3,48}$/.test(s)) {
+    return s;
+  }
+  return fallback;
+}
+
+export function parsePeerFromScope(deviceScope) {
+  if (typeof deviceScope === 'string' && deviceScope.startsWith('peer:')) {
+    return deviceScope.slice(5);
+  }
+  return null;
+}
+
+export function listSyncPeers(db, { nowMs = Date.now(), includeIgnored = true } = {}) {
+  if (!db || !hasSyncSchema(db)) return [];
+  const sql = includeIgnored
+    ? 'SELECT * FROM sync_peers ORDER BY ignored ASC, last_contact_at DESC, machine_id ASC'
+    : 'SELECT * FROM sync_peers WHERE ignored = 0 ORDER BY last_contact_at DESC, machine_id ASC';
+  const rows = db.prepare(sql).all();
+  return rows.map((r) => {
+    let activeAccounts = {};
+    try {
+      activeAccounts = JSON.parse(r.active_accounts_json || '{}') || {};
+    } catch {
+      activeAccounts = {};
+    }
+    let forkInfo = null;
+    if (r.fork_info_json) {
+      try {
+        forkInfo = JSON.parse(r.fork_info_json);
+      } catch {
+        forkInfo = { raw: r.fork_info_json };
+      }
+    }
+    const lastContactAt = Number(r.last_contact_at || 0);
+    const lastGeneratedAt = Number(r.last_generated_at || 0);
+    // Measure freshness from the peer's actual publication time (last_generated_at) so polling an offline peer's stale head doesn't falsely look fresh!
+    const freshnessRef = lastGeneratedAt > 0 ? lastGeneratedAt : lastContactAt;
+    const stalenessMs = freshnessRef > 0 ? Math.max(0, nowMs - freshnessRef) : null;
+    const stale = !r.ignored && (stalenessMs == null || stalenessMs > PEER_STALE_THRESHOLD_MS);
+    return {
+      machineId: r.machine_id,
+      datasetId: r.dataset_id || '',
+      displayName: r.display_name || r.machine_id,
+      platform: r.platform || '',
+      arch: r.arch || '',
+      appVersion: r.app_version || '',
+      activeAccounts,
+      lastSeq: Number(r.last_seq || 0),
+      lastManifestSha256: r.last_manifest_sha256 || '',
+      lastGeneratedAt: Number(r.last_generated_at || 0),
+      lastContactAt,
+      lastCoverageAt: Number(r.last_coverage_at || 0),
+      ignored: Boolean(r.ignored),
+      forkDetected: Boolean(r.fork_detected),
+      forkInfo,
+      quarantinedCount: Number(r.quarantined_count || 0),
+      lastError: r.last_error || '',
+      stalenessMs,
+      stale,
+    };
+  });
+}
+
+/**
+ * Load query-time alias map: (source_machine_id + '|' + remote_account_id) -> local_account_id,
+ * plus merged account redirect chains from sync_tombstones.
+ */
+export function loadSyncAliasResolver(db) {
+  const aliasMap = new Map();
+  const redirectMap = new Map();
+  if (!db || !hasSyncSchema(db)) {
+    return {
+      resolveAccountId(_machineId, accountId) {
+        return accountId;
+      },
+      matchingRemoteAccountIds(localAccountId) {
+        return [localAccountId];
+      },
+    };
+  }
+
+  for (const row of getCachedStmt(
+    db,
+    'SELECT source_machine_id, remote_account_id, local_account_id FROM sync_account_aliases'
+  ).all()) {
+    aliasMap.set(`${row.source_machine_id}|${row.remote_account_id}`, row.local_account_id);
+  }
+  for (const row of getCachedStmt(
+    db,
+    "SELECT entity_id, merged_into FROM sync_tombstones WHERE kind = 'account_merge' AND merged_into != ''"
+  ).all()) {
+    redirectMap.set(row.entity_id, row.merged_into);
+  }
+
+  function followRedirects(id) {
+    let cur = id;
+    const seen = new Set();
+    for (let depth = 0; depth < 8; depth++) {
+      const next = redirectMap.get(cur);
+      if (!next || seen.has(next)) break;
+      seen.add(cur);
+      cur = next;
+    }
+    return cur;
+  }
+
+  function resolveAccountId(machineId, remoteAccountId) {
+    const direct = aliasMap.get(`${machineId}|${remoteAccountId}`) || remoteAccountId;
+    return followRedirects(direct);
+  }
+
+  return { resolveAccountId, aliasMap, redirectMap };
+}
+
+/**
+ * Query remote rollup rows for analytics (`all_devices` or `peer:<machineId>`).
+ * Uses exact time overlap `[fromMs, toMs]` on `last_turn_ms >= fromMs AND first_turn_ms <= toMs`
+ * for analytics range dashboards (while quota math uses strict `(startExcl, endIncl]` below).
+ */
+export function queryRemoteRollupsForAnalytics(
+  db,
+  {
+    fromMs = 0,
+    toMs = Number.MAX_SAFE_INTEGER,
+    sources = ['desktop', 'cli'],
+    accountId = 'all',
+    deviceScope = 'local_only',
+  } = {}
+) {
+  if (!db || !hasSyncSchema(db) || deviceScope === 'local_only') return [];
+  const activeSources = [...new Set((sources || []).filter((s) => s === 'desktop' || s === 'cli'))];
+  if (activeSources.length === 0) return [];
+
+  const peerFilter = parsePeerFromScope(deviceScope);
+  const accFilter = normalizeAccountIdFilter(accountId);
+  const resolver = loadSyncAliasResolver(db);
+
+  const srcPlaceholders = activeSources.map(() => '?').join(', ');
+  const params = [fromMs, toMs, ...activeSources];
+  let machineClause = '';
+  if (peerFilter) {
+    machineClause = 'AND r.machine_id = ?';
+    params.push(peerFilter);
+  } else {
+    machineClause = 'AND p.ignored = 0 AND p.fork_detected = 0';
+  }
+
+  const sql = `
+    SELECT r.machine_id, r.account_id, r.bucket_ms, r.bucket_size_ms, r.source,
+           r.canonical_model_id, r.pool, r.long_ctx, r.turns_count,
+           r.uncached_in, r.cache_read, r.cache_create,
+           r.thinking_out, r.visible_out, r.total_out,
+           r.first_turn_ms, r.last_turn_ms
+    FROM remote_usage_rollups r
+    JOIN sync_peers p ON p.machine_id = r.machine_id
+    WHERE r.last_turn_ms >= ? AND r.first_turn_ms <= ?
+      AND r.source IN (${srcPlaceholders})
+      ${machineClause}
+  `;
+  const rows = db.prepare(sql).all(...params);
+  if (accFilter === 'all') return rows;
+  return rows.filter((r) => resolver.resolveAccountId(r.machine_id, r.account_id) === accFilter);
+}
+
+/**
+ * Exact contained vs boundary-straddling spend query over remote rollups for quota window `(startExcl, endIncl]`.
+ *
+ * Guarantees (Codex P0-3):
+ * - Single endpoint convention `(startExcl, endIncl]` matching local turns queries.
+ * - Strictly contained: `first_turn_ms > startExcl AND last_turn_ms <= endIncl` -> exactSpend.
+ * - Boundary-straddling: bucket touches startExcl or endIncl -> excluded from exactSpend,
+ *   tracked in `ambiguousSpendUsd` & `ambiguousRowCount` so calibration regression excludes it!
+ * - Unpriced models are counted in `unpricedTurns` so calibration marks spend incomplete.
+ */
+export function queryRemoteQuotaSpend(
+  db,
+  pricingState,
+  {
+    pool = null,
+    accountId = 'all',
+    startExcl = 0,
+    endIncl = Number.MAX_SAFE_INTEGER,
+    sources = ['desktop', 'cli'],
+    peerMachineId = null,
+  } = {}
+) {
+  const empty = {
+    exactSpendUsd: 0,
+    minSpendUsd: 0,
+    maxSpendUsd: 0,
+    ambiguousSpendUsd: 0,
+    ambiguousRowCount: 0,
+    turns: 0,
+    unpricedTurns: 0,
+    contributingPeers: [],
+  };
+  if (!db || !hasSyncSchema(db) || endIncl <= startExcl) return empty;
+  const activeSources = [...new Set((sources || []).filter((s) => s === 'desktop' || s === 'cli'))];
+  if (activeSources.length === 0) return empty;
+
+  const accFilter = normalizeAccountIdFilter(accountId);
+  const resolver = loadSyncAliasResolver(db);
+  const srcPh = activeSources.map(() => '?').join(', ');
+  const params = [startExcl, endIncl, ...activeSources];
+  let poolClause = '';
+  if (pool) {
+    poolClause = 'AND r.pool = ?';
+    params.push(pool);
+  }
+  let peerClause = 'AND p.ignored = 0 AND p.fork_detected = 0';
+  if (peerMachineId) {
+    peerClause = 'AND r.machine_id = ?';
+    params.push(peerMachineId);
+  }
+
+  // Fetch all buckets that could possibly intersect (startExcl, endIncl]
+  const rows = db
+    .prepare(
+      `SELECT r.machine_id, r.account_id, r.bucket_ms, r.bucket_size_ms, r.source,
+              r.canonical_model_id, r.pool, r.long_ctx, r.turns_count,
+              r.uncached_in, r.cache_read, r.cache_create,
+              r.thinking_out, r.visible_out, r.total_out,
+              r.first_turn_ms, r.last_turn_ms
+       FROM remote_usage_rollups r
+       JOIN sync_peers p ON p.machine_id = r.machine_id
+       WHERE r.last_turn_ms > ? AND r.first_turn_ms <= ?
+         AND r.source IN (${srcPh})
+         ${poolClause}
+         ${peerClause}`
+    )
+    .all(...params);
+
+  let exactSpendUsd = 0;
+  let ambiguousSpendUsd = 0;
+  let ambiguousRowCount = 0;
+  let turns = 0;
+  let unpricedTurns = 0;
+  const peersSet = new Set();
+
+  for (const r of rows) {
+    if (accFilter !== 'all' && resolver.resolveAccountId(r.machine_id, r.account_id) !== accFilter) {
+      continue;
+    }
+    const evaluated = evaluateRemoteRollupRow(r, pricingState);
+    const costUsd = Number(evaluated?.costUsd || 0);
+    const rowTurns = Number(r.turns_count || 0);
+    const unpriced = Boolean(evaluated?.unpriced);
+
+    const strictlyContained = r.first_turn_ms > startExcl && r.last_turn_ms <= endIncl;
+    peersSet.add(r.machine_id);
+    if (strictlyContained) {
+      exactSpendUsd += costUsd;
+      turns += rowTurns;
+      if (unpriced) unpricedTurns += rowTurns;
+    } else {
+      ambiguousSpendUsd += costUsd;
+      ambiguousRowCount += 1;
+      if (unpriced) unpricedTurns += rowTurns;
+    }
+  }
+
+  return {
+    exactSpendUsd,
+    minSpendUsd: exactSpendUsd,
+    maxSpendUsd: exactSpendUsd + ambiguousSpendUsd,
+    ambiguousSpendUsd,
+    ambiguousRowCount,
+    turns,
+    unpricedTurns,
+    contributingPeers: [...peersSet],
+  };
+}
+
+/**
+ * Build sync health metadata for quota & analytics payloads.
+ */
+export function buildSyncMeta(
+  db,
+  {
+    localMachineId = '',
+    localDatasetId = '',
+    analyticsDeviceScope = 'local_only',
+    quotaDeviceScope = 'local_only',
+    remoteExcludedByWorkspace = false,
+    nowMs = Date.now(),
+  } = {}
+) {
+  const peers = listSyncPeers(db, { nowMs, includeIgnored: true });
+  const activePeers = peers.filter((p) => !p.ignored);
+  const ignoredPeers = peers.filter((p) => p.ignored);
+  const stalePeers = activePeers.filter((p) => p.stale && !p.forkDetected);
+  const forkedPeers = activePeers.filter((p) => p.forkDetected);
+
+  // Detect duplicate datasets (e.g. user cloned DB directory to another machine)
+  const datasetOwners = new Map();
+  if (localDatasetId) datasetOwners.set(localDatasetId, [localMachineId || 'local']);
+  for (const p of activePeers) {
+    if (!p.datasetId) continue;
+    const arr = datasetOwners.get(p.datasetId) || [];
+    arr.push(p.machineId);
+    datasetOwners.set(p.datasetId, arr);
+  }
+  const duplicateDatasets = [];
+  for (const [datasetId, owners] of datasetOwners.entries()) {
+    if (owners.length > 1) {
+      duplicateDatasets.push({ datasetId, machineIds: owners });
+    }
+  }
+
+  let maxPeerStalenessMs = 0;
+  for (const p of activePeers) {
+    if (p.stalenessMs != null && p.stalenessMs > maxPeerStalenessMs) {
+      maxPeerStalenessMs = p.stalenessMs;
+    }
+  }
+
+  return {
+    localMachineId,
+    analyticsDeviceScope,
+    quotaDeviceScope,
+    remoteExcludedByWorkspace,
+    peerCount: peers.length,
+    activePeerCount: activePeers.length,
+    ignoredPeerCount: ignoredPeers.length,
+    maxPeerStalenessMs,
+    stalePeers: stalePeers.map((p) => ({
+      machineId: p.machineId,
+      displayName: p.displayName,
+      lastContactAt: p.lastContactAt,
+      stalenessMs: p.stalenessMs,
+    })),
+    forkedPeers: forkedPeers.map((p) => ({
+      machineId: p.machineId,
+      displayName: p.displayName,
+      forkInfo: p.forkInfo,
+    })),
+    duplicateDatasets,
+    peers: peers.map((p) => ({
+      machineId: p.machineId,
+      displayName: p.displayName,
+      platform: p.platform,
+      arch: p.arch,
+      activeAccounts: p.activeAccounts,
+      lastContactAt: p.lastContactAt,
+      lastCoverageAt: p.lastCoverageAt,
+      stalenessMs: p.stalenessMs,
+      stale: p.stale,
+      ignored: p.ignored,
+      forkDetected: p.forkDetected,
+      lastError: p.lastError,
+    })),
+  };
+}

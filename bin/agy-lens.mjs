@@ -29,6 +29,7 @@ import {
   previewSwitchImpact,
 } from '../sidecars/lens_panel/lib/accounts.mjs';
 import { getRunningVersion } from '../sidecars/lens_panel/lib/updater.mjs';
+import { runSyncCli, runSyncHubCli } from '../sidecars/lens_panel/lib/sync_cli.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..');
@@ -40,6 +41,8 @@ Usage:
   agy-lens [serve] [options]          Start standalone local web UI (SSH / reverse-proxy ready)
   agy-lens status [options]           Print Today/7d API-eq. cost & 7d quota summary in terminal
   agy-lens switch <account> [options] Log a manual account switch (e.g. --scope cli --at -30m)
+  agy-lens sync <subcmd> [options]    Multi-device E2EE sync (fs, github, s3/r2, webdav, http, ssh, offline)
+  agy-lens sync-hub [options]         Run built-in zero-dep self-hosted sync blob server
   agy-lens --version                  Print version
   agy-lens --help                     Show this help
 
@@ -385,6 +388,14 @@ async function main() {
   }
   if (first === 'switch') {
     await runSwitch(args.slice(1));
+    return;
+  }
+  if (first === 'sync') {
+    await runSyncCli(args.slice(1), { pluginRoot: PLUGIN_ROOT });
+    return;
+  }
+  if (first === 'sync-hub') {
+    await runSyncHubCli(args.slice(1));
     return;
   }
   const serveArgs = first === 'serve' ? args.slice(1) : args;

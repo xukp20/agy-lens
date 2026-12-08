@@ -14,6 +14,15 @@ import {
   parseTrajectoryMetaBlob,
 } from './protobuf.mjs';
 import { calculateTurnCost, inferPool, normalizeModelId } from './pricing.mjs';
+import {
+  buildSyncMeta,
+  ensureSyncSchema,
+  evaluateRemoteRollupRow,
+  hasSyncSchema,
+  normalizeDeviceScope,
+  parsePeerFromScope,
+  queryRemoteRollupsForAnalytics,
+} from './sync_schema.mjs';
 import { computeCacheObservatory } from './cache_observatory.mjs';
 import {
   computeRequestSpeedSummary,
@@ -231,6 +240,7 @@ export function openTelemetryCacheDb(
       CREATE INDEX idx_quota_global_resets_time ON quota_global_resets(reset_at ASC, id ASC);
     `);
     ensureAccountSchema(db);
+  ensureSyncSchema(db);
     readOnlyTelemetryDbs.add(db);
     ephemeralMemoryTelemetryDbs.add(db);
     return { db, dbPath, readOnly: true, ephemeralMemory: true };
@@ -434,6 +444,7 @@ export function openTelemetryCacheDb(
   }
 
   ensureAccountSchema(db);
+  ensureSyncSchema(db);
 
   // Purely additive composite index for pool-scoped range scans, sparse-pool rollover LIMIT 1 seeks,
   // and instant legacy pool='argon' checks. Wrapped in try/catch so multi-process write-lock contention
@@ -1897,11 +1908,19 @@ export function getAnalytics(
     workspace = '',
     gapBreakpointsSec = null,
     accountId = 'all',
+    deviceScope = 'local_only',
+    localMachineId = '',
+    localDatasetId = '',
   } = {}
 ) {
   const nowMs = Date.now();
   const activeSources = [...new Set(sources.filter((s) => s === 'desktop' || s === 'cli'))];
   const accFilter = normalizeAccountIdFilter(accountId);
+  const normDeviceScope = normalizeDeviceScope(deviceScope, 'local_only');
+  const peerScopeId = parsePeerFromScope(normDeviceScope);
+  const isRemoteOnly = Boolean(peerScopeId);
+  const includeRemote = normDeviceScope !== 'local_only' && !workspace && hasSyncSchema(cacheDb);
+  const remoteExcludedByWorkspace = Boolean(normDeviceScope !== 'local_only' && workspace);
   const indexStats = runIncrementalIndex(cacheDb, { sources: activeSources });
   const rangeObj = resolveTimeRange(range, from, to, nowMs);
 
@@ -1913,13 +1932,23 @@ export function getAnalytics(
   const wantReqSpeed = wantAll || modules.has('request-speed');
 
   const turns =
-    wantIo || wantModel || wantReqSpeed
+    !isRemoteOnly && (wantIo || wantModel || wantReqSpeed)
       ? queryTurnsWithWorkspace(cacheDb, {
           sources: activeSources,
           fromMs: rangeObj.fromMs,
           toMs: rangeObj.toMs,
           workspace,
           accountId: accFilter,
+        })
+      : [];
+  const remoteRows =
+    includeRemote && (wantIo || wantModel)
+      ? queryRemoteRollupsForAnalytics(cacheDb, {
+          fromMs: rangeObj.fromMs,
+          toMs: rangeObj.toMs,
+          sources: activeSources,
+          accountId: accFilter,
+          deviceScope: normDeviceScope,
         })
       : [];
 
@@ -2053,6 +2082,57 @@ export function getAnalytics(
     }
   }
 
+  let totalTurnCount = turns.length;
+  for (const r of remoteRows) {
+    const evaluated = evaluateRemoteRollupRow(r, pricingState);
+    const rTurns = Number(r.turns_count || 0);
+    totalTurnCount += rTurns;
+    uncachedIn += Number(r.uncached_in || 0);
+    cacheRead += Number(r.cache_read || 0);
+    cacheCreate += Number(r.cache_create || 0);
+    thinkingOut += Number(r.thinking_out || 0);
+    visibleOut += Number(r.visible_out || 0);
+    totalOut += Number(r.total_out || 0);
+    totalCostUsd += Number(evaluated?.costUsd || 0);
+    cacheSavedUsd += Number(evaluated?.cacheSavedUsd || 0);
+    if (evaluated?.unpriced) unpricedTurns += rTurns;
+    if (r.long_ctx) longContextTurns += rTurns;
+    if (r.first_turn_ms > 0 && r.first_turn_ms < minTs) minTs = r.first_turn_ms;
+    if (r.last_turn_ms > maxTs) maxTs = r.last_turn_ms;
+
+    if (wantModel) {
+      const mKey = r.canonical_model_id || 'unknown';
+      let m = modelMap.get(mKey);
+      if (!m) {
+        m = {
+          canonicalId: mKey,
+          displayName: mKey,
+          pool: evaluated?.pool || r.pool || 'gemini',
+          turns: 0,
+          uncachedIn: 0,
+          cacheRead: 0,
+          cacheCreate: 0,
+          totalOut: 0,
+          thinkingOut: 0,
+          longContextTurns: 0,
+          costUsd: 0,
+          cacheSavedUsd: 0,
+          pricingSource: evaluated?.pricingSource || 'default',
+        };
+        modelMap.set(mKey, m);
+      }
+      m.turns += rTurns;
+      m.uncachedIn += Number(r.uncached_in || 0);
+      m.cacheRead += Number(r.cache_read || 0);
+      m.cacheCreate += Number(r.cache_create || 0);
+      m.totalOut += Number(r.total_out || 0);
+      m.thinkingOut += Number(r.thinking_out || 0);
+      if (r.long_ctx) m.longContextTurns += rTurns;
+      m.costUsd += Number(evaluated?.costUsd || 0);
+      m.cacheSavedUsd += Number(evaluated?.cacheSavedUsd || 0);
+    }
+  }
+
   const totalTokens = uncachedIn + cacheRead + cacheCreate + totalOut;
   let spanHours;
   if (rangeObj.key === 'all') {
@@ -2070,7 +2150,7 @@ export function getAnalytics(
         visibleOut,
         totalOut,
         totalTokens,
-        turns: turns.length,
+        turns: totalTurnCount,
         burnTokensPerHr: totalTokens / spanHours,
         burnUsdPerHr: totalCostUsd / spanHours,
         avgTtftMs: ttftCnt > 0 ? Math.round(ttftSum / ttftCnt) : 0,
@@ -2099,7 +2179,7 @@ export function getAnalytics(
           longContextTurns: m.longContextTurns,
           costUsd: m.costUsd,
           cacheSavedUsd: m.cacheSavedUsd,
-          share: totalCostUsd > 0 ? m.costUsd / totalCostUsd : turns.length > 0 ? m.turns / turns.length : 0,
+          share: totalCostUsd > 0 ? m.costUsd / totalCostUsd : totalTurnCount > 0 ? m.turns / totalTurnCount : 0,
           pricingSource: m.pricingSource,
         };
       })
@@ -2166,14 +2246,14 @@ export function getAnalytics(
 
   let calendarTrends = null;
   if (wantCal) {
-    const calCacheKey = buildCalendarCacheKey(cacheDb, pricingState, {
+    const calCacheKey = `${buildCalendarCacheKey(cacheDb, pricingState, {
       sources: activeSources,
       workspace,
       accountId: accFilter,
       nowMs,
-    });
+    })}|${normDeviceScope}`;
     const dbCalCache = getCalendarCacheForDb(cacheDb);
-    const cachedCal = dbCalCache.get(calCacheKey);
+    const cachedCal = normDeviceScope === 'local_only' ? dbCalCache.get(calCacheKey) : null;
     if (cachedCal) {
       calendarTrends = cachedCal;
     } else {
@@ -2181,7 +2261,7 @@ export function getAnalytics(
       const hourDayMatrix = Array.from({ length: 7 }, () => Array(24).fill(0));
       const CAL_BUCKET_MS = 900_000; // 15-min UTC bucket (exact for all standard/fractional-hour TZ)
 
-      if (activeSources.length > 0 && nowMs > 0) {
+      if (!isRemoteOnly && activeSources.length > 0 && nowMs > 0) {
         withReadSnapshot(cacheDb, () => {
           let allowedConvPairs = null;
           if (workspace) {
@@ -2287,6 +2367,40 @@ export function getAnalytics(
         });
       }
 
+      if (includeRemote && activeSources.length > 0 && nowMs > 0) {
+        const remoteCalRows = queryRemoteRollupsForAnalytics(cacheDb, {
+          fromMs: 1,
+          toMs: Math.floor(nowMs),
+          sources: activeSources,
+          accountId: accFilter,
+          deviceScope: normDeviceScope,
+        });
+        for (const r of remoteCalRows) {
+          const evaluated = evaluateRemoteRollupRow(r, pricingState);
+          const refTs = Number(r.bucket_ms || r.first_turn_ms || 0);
+          if (refTs <= 0) continue;
+          const dk = localDateKey(refTs);
+          let d = dayMap.get(dk);
+          if (!d) {
+            d = { date: dk, turns: 0, totalTokens: 0, costUsd: 0, cacheRead: 0, uncachedIn: 0, cacheCreate: 0 };
+            dayMap.set(dk, d);
+          }
+          const costUsd = Number(evaluated?.costUsd || 0);
+          d.turns += Number(r.turns_count || 0);
+          d.totalTokens +=
+            Number(r.uncached_in || 0) +
+            Number(r.cache_read || 0) +
+            Number(r.cache_create || 0) +
+            Number(r.total_out || 0);
+          d.costUsd += costUsd;
+          d.cacheRead += Number(r.cache_read || 0);
+          d.uncachedIn += Number(r.uncached_in || 0);
+          d.cacheCreate += Number(r.cache_create || 0);
+          const dt = new Date(refTs);
+          hourDayMatrix[dt.getDay()][dt.getHours()] += costUsd;
+        }
+      }
+
       const days = [...dayMap.values()]
         .map((d) => {
           const denom = d.cacheRead + d.uncachedIn + d.cacheCreate;
@@ -2352,17 +2466,28 @@ export function getAnalytics(
     : null;
 
   const requestSpeed = wantReqSpeed ? computeRequestSpeedSummary(turns, pricingState) : null;
+  const syncMeta = hasSyncSchema(cacheDb)
+    ? buildSyncMeta(cacheDb, {
+        localMachineId,
+        localDatasetId,
+        analyticsDeviceScope: normDeviceScope,
+        remoteExcludedByWorkspace,
+        nowMs,
+      })
+    : null;
 
   return {
     range: rangeObj,
     sources: activeSources,
     accountId: accFilter,
+    deviceScope: normDeviceScope,
     indexStats,
     ioFlow,
     modelCost,
     calendarTrends,
     cacheObservatory,
     requestSpeed,
+    syncMeta,
   };
 }
 

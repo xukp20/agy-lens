@@ -1,0 +1,478 @@
+#!/usr/bin/env node
+/**
+ * Comprehensive unit + conformance test suite for AGY Lens Multi-Device Sync Core.
+ * Exercises all Codex P0/P1/P2 invariants and two-machine semantics.
+ */
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, existsSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openTelemetryCacheDb, getAnalytics } from '../sidecars/lens_panel/lib/indexer.mjs';
+import { loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
+import {
+  createAccount,
+  addAccountSwitch,
+  listAccountsState,
+  mergeAccount,
+} from '../sidecars/lens_panel/lib/accounts.mjs';
+import { addQuotaAnchor, deleteQuotaAnchor, getQuotaStatus } from '../sidecars/lens_panel/lib/quota.mjs';
+import {
+  DEFAULT_KDF_PARAMS,
+  computeMetaHeaderMac,
+  decryptBlob,
+  deriveMasterKey,
+  encryptBlob,
+  generatePairingCode,
+  generateSaltB64,
+  openPairingProfile,
+  redactSecrets,
+  sealPairingProfile,
+  validateKdfParams,
+  verifyMetaHeaderMac,
+} from '../sidecars/lens_panel/lib/sync_crypto.mjs';
+import { createSyncEngine, buildLocalGeneration, applyPeerGeneration } from '../sidecars/lens_panel/lib/sync_engine.mjs';
+import {
+  exportOfflineBundle,
+  exportPairingProfile,
+  importOfflineBundle,
+  joinWithPairingProfile,
+  previewPairingProfile,
+} from '../sidecars/lens_panel/lib/sync_bootstrap.mjs';
+import { queryRemoteQuotaSpend, FINE_BUCKET_MS, COARSE_BUCKET_MS } from '../sidecars/lens_panel/lib/sync_schema.mjs';
+import { SyncReadOnlyError, computeDestinationBinding } from '../sidecars/lens_panel/lib/sync_store.mjs';
+
+let passed = 0;
+let failed = 0;
+const tempDirs = [];
+
+function mkTmp(prefix) {
+  const d = mkdtempSync(join(tmpdir(), `agy-sync-${prefix}-`));
+  tempDirs.push(d);
+  return d;
+}
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  PASS  ${name}`);
+  } catch (err) {
+    failed++;
+    console.error(`  FAIL  ${name}\n        ${err?.stack || err}`);
+  }
+}
+
+function insertTurn(db, { convId, stepIdx, source = 'cli', ts, model = 'claude-sonnet-5-5', pool = '3p', uncachedIn = 1000, cacheRead = 500, totalOut = 400 }) {
+  db.prepare(
+    `INSERT INTO turns
+     (conversation_id, step_idx, source, created_at_ms, completed_at_ms, canonical_model_id, raw_model_id, display_name, pool, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 100, ?, ?)`
+  ).run(convId, stepIdx, source, ts - 500, ts, model, model, model, pool, uncachedIn, cacheRead, totalOut - 100, totalOut);
+}
+
+console.log('\n=== AGY Lens Multi-Device Sync Core & Conformance Tests ===');
+
+await test('1. Crypto KDF envelope bounds, per-blob AEAD/AAD tamper rejection & secret redaction', async () => {
+  assert.throws(() => validateKdfParams({ N: 1048576, r: 8, p: 1, dkLen: 32 }), /Invalid scrypt N/);
+  assert.throws(() => validateKdfParams({ N: 16384, r: 8, p: 1, dkLen: 32 }), /Invalid scrypt N/);
+  assert.deepEqual(validateKdfParams({ N: 65536, r: 8, p: 1, dkLen: 32 }), { N: 65536, r: 8, p: 1, dkLen: 32 });
+
+  const salt = generateSaltB64();
+  const mk = await deriveMasterKey('correct-horse-battery', salt, DEFAULT_KDF_PARAMS);
+  assert.equal(mk.length, 32);
+
+  const meta = {
+    v: 2,
+    syncGroupId: 'grp_test1',
+    keyEpoch: 1,
+    kdf: 'scrypt',
+    kdfParams: DEFAULT_KDF_PARAMS,
+    saltB64: salt,
+    createdAt: Date.now(),
+  };
+  meta.headerMacB64 = computeMetaHeaderMac(mk, meta);
+  assert.equal(verifyMetaHeaderMac(mk, meta), true);
+  assert.equal(verifyMetaHeaderMac(mk, { ...meta, keyEpoch: 2 }), false);
+
+  const aad = { syncGroupId: 'grp_test1', keyEpoch: 1, machineId: 'm_1111', kind: 'catalog', objectKey: 'machines/m_1111/blobs/x.enc' };
+  const enc = encryptBlob({ hello: 'world' }, mk, salt, aad);
+  const dec = decryptBlob(enc.wire, mk, salt, aad);
+  assert.deepEqual(dec, { hello: 'world' });
+  // Wrong AAD objectKey must fail
+  assert.throws(() => decryptBlob(enc.wire, mk, salt, { ...aad, objectKey: 'machines/m_1111/blobs/y.enc' }), /authentication failed/i);
+
+  // Pairing profile expiry & fresh salt
+  const code = generatePairingCode();
+  assert.equal(code.split('-').length, 6);
+  const sealed = await sealPairingProfile({ store: { type: 'fs' } }, code, { ttlMinutes: 10, nowMs: 1_000_000 });
+  const opened = await openPairingProfile(sealed, code, { nowMs: 1_000_000 + 60_000 });
+  assert.equal(opened.store.type, 'fs');
+  await assert.rejects(() => openPairingProfile(sealed, code, { nowMs: 1_000_000 + 11 * 60_000 }), /expired/i);
+
+  // Redact secrets
+  const redacted = redactSecrets('err https://user:secretpass@dav.example.com Authorization: Bearer tok123456 ghp_1234567890abcdef1234567890', ['mySuperSecret']);
+  assert.ok(!redacted.includes('secretpass'));
+  assert.ok(!redacted.includes('tok123456'));
+  assert.ok(!redacted.includes('ghp_123456'));
+});
+
+await test('2. Two-machine sync over fs: independent active accounts, global quota inheritance, deviceScope & privacy', async () => {
+  const dirA = mkTmp('mA');
+  const dirB = mkTmp('mB');
+  const sharedDir = mkTmp('shared-fs');
+  const now = Date.now();
+
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+  const pricingA = loadPricingState(dirA);
+
+  try {
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA, appVersion: '1.16.0' });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB, appVersion: '1.16.0' });
+    engA.renameMachine('Win-Desktop');
+    engB.renameMachine('k8s-gpu');
+
+    // Machine A creates Work & Personal accounts and switches locally to Personal
+    const workA = createAccount(dbA, { name: 'Work', externalEmail: 'work@example.com', tier: 'ultra_5x' }, now - 3600_000).account;
+    const persA = createAccount(dbA, { name: 'Personal', externalEmail: 'pers@example.com', tier: 'pro' }, now - 3500_000).account;
+    addAccountSwitch(dbA, { accountId: persA.id, source: 'all', effectiveFromMs: now - 3000_000 }, now - 3000_000);
+    // Machine A has turns on Personal
+    insertTurn(dbA, { convId: '11111111-1111-1111-1111-111111111111', stepIdx: 1, ts: now - 600_000, pool: '3p', uncachedIn: 50000, totalOut: 10000 });
+
+    // Configure & push from Machine A
+    await engA.configure({
+      enabled: true,
+      store: { type: 'fs', rootPath: sharedDir, prefix: 'agy-lens' },
+      passphrase: 'strong-sync-passphrase',
+      rememberMasterKey: true,
+    });
+    const pushA = await engA.push();
+    assert.equal(pushA.seq, 1);
+
+    // Machine B joins same folder & pulls
+    await engB.configure({
+      enabled: true,
+      store: { type: 'fs', rootPath: sharedDir, prefix: 'agy-lens' },
+      passphrase: 'strong-sync-passphrase',
+      rememberMasterKey: true,
+    });
+    const pullB = await engB.pull();
+    assert.equal(pullB.peersProcessed, 1);
+
+    // Verify B received Work & Personal accounts, while B's own local switch timeline is untouched
+    const accsB = listAccountsState(dbB, now);
+    assert.ok(accsB.accounts.some((a) => a.externalEmail === 'work@example.com'));
+    assert.ok(accsB.accounts.some((a) => a.externalEmail === 'pers@example.com'));
+    assert.equal(accsB.switches.length, 0); // local switches NEVER overwritten!
+
+    // Machine B switches locally to Work (different active account than A!) and captures a quota anchor + turn on Work
+    const workOnB = accsB.accounts.find((a) => a.externalEmail === 'work@example.com');
+    addAccountSwitch(dbB, { accountId: workOnB.id, source: 'cli', effectiveFromMs: now - 1800_000 }, now - 1800_000);
+    addQuotaAnchor(
+      dbB,
+      {
+        accountId: workOnB.id,
+        pool: '3p',
+        windowType: '7d',
+        remainingPct: 72,
+        precisionStep: 1,
+        capturedAt: now - 500_000,
+        resetAt: now + 5 * 86_400_000,
+        originMachineId: engB.identity.machineId,
+      },
+      now - 500_000
+    );
+    insertTurn(dbB, { convId: '22222222-2222-2222-2222-222222222222', stepIdx: 1, ts: now - 180_000, pool: '3p', uncachedIn: 80000, totalOut: 20000 });
+    await engB.push();
+
+    // Machine A pulls B: A is still active on Personal locally, yet seamlessly inherits Work's 72% anchor from k8s-gpu!
+    const pullA = await engA.pull();
+    assert.equal(pullA.peersProcessed, 1);
+    assert.equal(listAccountsState(dbA, now).activeBySource.cli, persA.id); // A's active account unchanged!
+
+    const quotaWorkOnA = getQuotaStatus(dbA, pricingA, {
+      accountId: workA.id,
+      dataDir: dirA,
+      localMachineId: engA.identity.machineId,
+    }, now);
+    const sum3p = quotaWorkOnA.summaries.find((s) => s.pool === '3p' && s.windowType === '7d');
+    assert.ok(sum3p?.latestAnchor, 'Machine A must inherit Work anchor from k8s-gpu');
+    assert.equal(sum3p.latestAnchor.remainingPct, 72);
+    assert.equal(sum3p.latestAnchor.isRemoteOrigin, true);
+    assert.equal(sum3p.latestAnchor.originDisplayName, 'k8s-gpu');
+    assert.ok(sum3p.syncSpendSplit.remoteCycleSpendUsd > 0, 'Remote cycle spend from k8s-gpu must be included');
+
+    // Verify analytics deviceScope: local_only vs all_devices vs peer:<B>
+    const anaLocal = getAnalytics(dbA, pricingA, { range: '7d', deviceScope: 'local_only', localMachineId: engA.identity.machineId });
+    const anaAll = getAnalytics(dbA, pricingA, { range: '7d', deviceScope: 'all_devices', localMachineId: engA.identity.machineId });
+    const anaPeerB = getAnalytics(dbA, pricingA, { range: '7d', deviceScope: `peer:${engB.identity.machineId}`, localMachineId: engA.identity.machineId });
+    assert.ok(anaLocal.ioFlow.turns >= 1);
+    assert.equal(anaAll.ioFlow.turns, anaLocal.ioFlow.turns + 1, 'all_devices must equal local + peer B turn');
+    assert.equal(anaPeerB.ioFlow.turns, 1, 'peer:<B> must contain only peer B rollups');
+    assert.equal(anaPeerB.modelCost.topSessions.length, 0); // raw sessions NEVER synced!
+
+    // Verify VACUUM INTO backup exists and NEVER contains sync_credentials.json
+    const backupDirs = readdirSync(join(dirA, 'sync_backups'));
+    assert.ok(backupDirs.length >= 1);
+    assert.equal(existsSync(join(dirA, 'sync_backups', backupDirs[0], 'sync_credentials.json')), false);
+  } finally {
+    dbA.close();
+    dbB.close();
+  }
+});
+
+await test('3. Codex P0-3: Exact contained vs boundary-straddling quota math excludes pre-anchor spend', async () => {
+  const dir = mkTmp('p03');
+  const { db } = openTelemetryCacheDb(dir);
+  const pricing = loadPricingState(dir);
+  try {
+    const baseMin = Math.floor((Date.now() - 600_000) / FINE_BUCKET_MS) * FINE_BUCKET_MS;
+    const anchorAt = baseMin + 30_000; // mid-minute!
+
+    db.prepare(`INSERT INTO sync_peers (machine_id, display_name, last_contact_at) VALUES ('m_peer1', 'Peer1', ?)`).run(Date.now());
+    // Bucket 1: straddles anchorAt (first_turn_ms at +10s BEFORE anchor, last_turn_ms at +45s AFTER anchor)
+    db.prepare(
+      `INSERT INTO remote_usage_rollups VALUES ('m_peer1', 'acc_x', ?, ?, 'cli', 'claude-sonnet-5-5', '3p', 0, 2, 100000, 0, 0, 0, 10000, 10000, ?, ?)`
+    ).run(baseMin, FINE_BUCKET_MS, baseMin + 10_000, baseMin + 45_000);
+    // Bucket 2: strictly contained AFTER anchorAt
+    db.prepare(
+      `INSERT INTO remote_usage_rollups VALUES ('m_peer1', 'acc_x', ?, ?, 'cli', 'claude-sonnet-5-5', '3p', 0, 1, 20000, 0, 0, 0, 2000, 2000, ?, ?)`
+    ).run(baseMin + FINE_BUCKET_MS, FINE_BUCKET_MS, baseMin + FINE_BUCKET_MS + 5_000, baseMin + FINE_BUCKET_MS + 10_000);
+
+    const res = queryRemoteQuotaSpend(db, pricing, {
+      pool: '3p',
+      accountId: 'acc_x',
+      startExcl: anchorAt,
+      endIncl: baseMin + 2 * FINE_BUCKET_MS,
+    });
+    assert.equal(res.ambiguousRowCount, 1, 'Straddling bucket must be classified as ambiguous');
+    assert.ok(res.ambiguousSpendUsd > res.exactSpendUsd, 'Straddling bucket cost must NOT contaminate exactSpendUsd');
+    assert.equal(res.turns, 1, 'Only strictly contained bucket counts toward exact turns');
+  } finally {
+    db.close();
+  }
+});
+
+await test('4. Codex Conformance: crash between blob & manifest, equal-seq fork & recovery, rollover, old bundle anti-rollback', async () => {
+  const dirA = mkTmp('confA');
+  const dirB = mkTmp('confB');
+  const sharedDir = mkTmp('conf-store');
+  const now = Date.now();
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+
+  try {
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB });
+
+    const acc = createAccount(dbA, { name: 'Team', externalEmail: 'team@example.com' }, now - 5000_000).account;
+    addAccountSwitch(dbA, { accountId: acc.id, source: 'all', effectiveFromMs: now - 4000_000 }, now - 4000_000);
+    insertTurn(dbA, { convId: '33333333-3333-3333-3333-333333333333', stepIdx: 1, ts: now - 1000_000 });
+
+    await engA.configure({ enabled: true, store: { type: 'fs', rootPath: sharedDir }, passphrase: 'pw-conformance', rememberMasterKey: true });
+    await engB.configure({ enabled: true, store: { type: 'fs', rootPath: sharedDir }, passphrase: 'pw-conformance', rememberMasterKey: true });
+
+    // Push seq=1 and pull on B
+    await engA.push();
+    const p1 = await engB.pull();
+    assert.equal(p1.results[0].seq, 1);
+
+    // Export offline bundle at seq=1 for anti-rollback test later
+    const oldBundle = await exportOfflineBundle(engA, { plaintext: true });
+    oldBundle.payload.machine.seq = 1;
+
+    // Push seq=2 on A
+    insertTurn(dbA, { convId: '33333333-3333-3333-3333-333333333333', stepIdx: 2, ts: now - 500_000 });
+    await engA.push();
+    const p2 = await engB.pull();
+    assert.equal(p2.results[0].seq, 2);
+
+    // Conformance Case 5: Replaying old offline bundle (seq=1 < last_seq=2) MUST be rejected!
+    const replayRes = await importOfflineBundle(engB, oldBundle);
+    assert.equal(replayRes.rollbackRejected, true);
+
+    // Conformance Case 1: Crash between uploading a corrupt/missing blob and manifest -> B preserves seq=2!
+    const gensDir = join(sharedDir, 'machines', engA.identity.machineId, 'gens');
+    const blobsDir = join(sharedDir, 'machines', engA.identity.machineId, 'blobs');
+    const blobsBeforeSeq3 = new Set(readdirSync(blobsDir));
+    insertTurn(dbA, { convId: '33333333-3333-3333-3333-333333333333', stepIdx: 3, ts: now - 200_000 });
+    await engA.push(); // seq=3
+    // Delete a newly uploaded blob referenced by seq=3 to simulate incomplete/crashed upload
+    const newBlobsSeq3 = readdirSync(blobsDir).filter((f) => !blobsBeforeSeq3.has(f));
+    assert.ok(newBlobsSeq3.length >= 1, 'seq=3 should upload at least one new blob');
+    rmSync(join(blobsDir, newBlobsSeq3[0]));
+    const p3Fail = await engB.pull();
+    assert.ok(p3Fail.results[0].error, 'Pull with missing referenced blob must fail atomically');
+    const peerAfterFail = dbB.prepare('SELECT last_seq FROM sync_peers WHERE machine_id = ?').get(engA.identity.machineId);
+    assert.equal(peerAfterFail.last_seq, 2, 'Previous valid generation seq=2 must remain intact');
+
+    // Conformance Case 2: Equal-seq fork on immutable gens/ -> quarantined, then recovered via reset_from_remote
+    // Create a second conflicting gen file at seq=3
+    const genFiles = readdirSync(gensDir).filter((f) => f.startsWith('gen-0000000003-'));
+    assert.equal(genFiles.length, 1);
+    writeFileSync(join(gensDir, 'gen-0000000003-deadbeef.enc'), Buffer.from('conflicting-fork'));
+    const forkPull = await engB.pull();
+    assert.equal(forkPull.results[0].forkDetected, true);
+    const peerForked = dbB.prepare('SELECT fork_detected FROM sync_peers WHERE machine_id = ?').get(engA.identity.machineId);
+    assert.equal(peerForked.fork_detected, 1);
+
+    // Clean up fake fork, add a 4th turn so seq=4 uploads a fresh rollup blob, then recover peer via reset_from_remote!
+    rmSync(join(gensDir, 'gen-0000000003-deadbeef.enc'));
+    insertTurn(dbA, { convId: '33333333-3333-3333-3333-333333333333', stepIdx: 4, ts: now - 100_000 });
+    await engA.push();
+    const rec = await engB.managePeer(engA.identity.machineId, 'reset_from_remote');
+    assert.equal(rec.ok, true);
+    const peerRecovered = dbB.prepare('SELECT last_seq, fork_detected FROM sync_peers WHERE machine_id = ?').get(engA.identity.machineId);
+    assert.equal(peerRecovered.fork_detected, 0);
+    assert.equal(peerRecovered.last_seq, 4);
+  } finally {
+    dbA.close();
+    dbB.close();
+  }
+});
+
+await test('5. Codex P0-5/P0-7/P0-8: CRDT tombstones, pairing 2-step approval, key rotation & service-layer readOnly', async () => {
+  const dirA = mkTmp('secA');
+  const dirB = mkTmp('secB');
+  const sharedDir = mkTmp('sec-store');
+  const now = Date.now();
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+
+  try {
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB });
+
+    const acc = createAccount(dbA, { name: 'Alpha', externalEmail: 'alpha@example.com' }, now - 3000_000).account;
+    const ancId = addQuotaAnchor(dbA, {
+      accountId: acc.id,
+      pool: 'gemini',
+      windowType: '7d',
+      remainingPct: 80,
+      capturedAt: now - 1000_000,
+      originMachineId: engA.identity.machineId,
+    }, now - 1000_000);
+
+    await engA.configure({ enabled: true, store: { type: 'fs', rootPath: sharedDir }, passphrase: 'init-pass-123', rememberMasterKey: true });
+    await engA.push();
+
+    // Pairing 2-step preview & approve-and-join on Machine B
+    const exported = await exportPairingProfile(engA, dirA, { ttlMinutes: 15 });
+    const preview = await previewPairingProfile(exported.profile, exported.pairingCode);
+    assert.equal(preview.storeType, 'fs');
+    const joined = await joinWithPairingProfile(engB, dirB, exported.profile, exported.pairingCode, {
+      rememberMasterKey: true,
+      approvedDestination: preview.destination,
+    });
+    assert.equal(joined.ok, true);
+    assert.equal(dbB.prepare('SELECT COUNT(*) AS c FROM quota_anchors').get().c, 1);
+
+    // Tombstone deletion on A propagates to B
+    deleteQuotaAnchor(dbA, ancId, { originMachineId: engA.identity.machineId });
+    await engA.push();
+    await engB.pull();
+    assert.equal(dbB.prepare('SELECT COUNT(*) AS c FROM quota_anchors').get().c, 0, 'Deleted anchor must be tombstoned on peer');
+
+    // Key rotation bumps keyEpoch and rejects stale epoch push/pull
+    const rot = await engA.rotateKey('rotated-pass-456');
+    assert.equal(rot.keyEpoch, 2);
+    await assert.rejects(() => engB.pull(), /changed|mismatch/i);
+
+    // Service-layer readOnly enforcement blocks ALL mutations
+    const roEng = createSyncEngine({ dataDir: dirA, cacheDb: dbA, readOnly: true });
+    assert.throws(() => roEng.renameMachine('Blocked'), SyncReadOnlyError);
+    await assert.rejects(() => roEng.push(), SyncReadOnlyError);
+    await assert.rejects(() => roEng.pull(), SyncReadOnlyError);
+
+    // Destination binding changes when endpoint/bucket changes
+    const b1 = computeDestinationBinding({ type: 's3', endpoint: 'https://a.r2.cloudflarestorage.com', bucket: 'b1' });
+    const b2 = computeDestinationBinding({ type: 's3', endpoint: 'https://evil.example.com', bucket: 'b1' });
+    assert.notEqual(b1, b2);
+  } finally {
+    dbA.close();
+    dbB.close();
+  }
+});
+
+await test('6. Portable exports (SSH/offline): idempotent repeat pulls, strict monotonic timestamp, cloud-vs-portable authority, and live fork protection', async () => {
+  const dirA = mkTmp('portA');
+  const dirB = mkTmp('portB');
+  const sharedDir = mkTmp('port-store');
+  const now = Date.now();
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+  try {
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB });
+
+    const acc = createAccount(dbA, { name: 'PortableWork', externalEmail: 'port@example.com' }, now - 3000_000).account;
+    addAccountSwitch(dbA, { accountId: acc.id, source: 'all', effectiveFromMs: now - 2500_000 }, now - 2500_000);
+    insertTurn(dbA, { convId: '44444444-4444-4444-4444-444444444444', stepIdx: 1, ts: now - 1000_000 });
+
+    // 1st portable export (localSeq=0 -> seq=1, portable=true)
+    const exp1 = await exportOfflineBundle(engA, { plaintext: true });
+    assert.equal(exp1.payload.machine.portable, true);
+    exp1.payload.machine.generatedAt = now - 30_000;
+    const apply1 = await importOfflineBundle(engB, exp1);
+    assert.equal(apply1.applied, true);
+
+    // 2nd portable export with identical DB state at a later generatedAt -> MUST be upToDate AND advance high-water mark!
+    const exp2 = await exportOfflineBundle(engA, { plaintext: true });
+    exp2.payload.machine.generatedAt = now - 20_000;
+    const apply2 = await importOfflineBundle(engB, exp2);
+    assert.equal(apply2.upToDate, true, 'Identical portable re-export must be upToDate, not fork');
+    assert.ok(!apply2.forkDetected);
+    const peerAfterIdem = dbB.prepare('SELECT last_generated_at FROM sync_peers WHERE machine_id = ?').get(engA.identity.machineId);
+    assert.equal(peerAfterIdem.last_generated_at, now - 20_000, 'Identical portable refresh must advance last_generated_at');
+
+    // Changed portable export with EQUAL or MISSING/ZERO timestamp MUST be rejected as rollback!
+    insertTurn(dbA, { convId: '44444444-4444-4444-4444-444444444444', stepIdx: 2, ts: now - 500_000 });
+    const exp3BadEq = await exportOfflineBundle(engA, { plaintext: true });
+    exp3BadEq.payload.machine.generatedAt = now - 20_000; // equal -> rejected!
+    assert.equal((await importOfflineBundle(engB, exp3BadEq)).rollbackRejected, true);
+    const exp3BadZero = structuredClone(exp3BadEq);
+    exp3BadZero.payload.machine.generatedAt = 0; // zero -> rejected!
+    assert.equal((await importOfflineBundle(engB, exp3BadZero)).rollbackRejected, true);
+
+    // Changed portable export with STRICTLY newer timestamp -> cleanly updates!
+    const exp3Ok = structuredClone(exp3BadEq);
+    exp3Ok.payload.machine.generatedAt = now - 10_000;
+    assert.equal((await importOfflineBundle(engB, exp3Ok)).applied, true);
+
+    // Replaying older exp1 -> rejected as rollback!
+    assert.equal((await importOfflineBundle(engB, exp1)).rollbackRejected, true);
+
+    // Live cloud push at seq=1 supersedes portable seq=1 cleanly, and subsequent portable at seq=1 CANNOT overwrite cloud!
+    await engA.configure({ enabled: true, store: { type: 'fs', rootPath: sharedDir }, passphrase: 'pw-port-cloud', rememberMasterKey: true });
+    await engB.configure({ enabled: true, store: { type: 'fs', rootPath: sharedDir }, passphrase: 'pw-port-cloud', rememberMasterKey: true });
+    await engA.push(); // cloud seq=1
+    const cloudPull = await engB.pull();
+    assert.equal(cloudPull.results[0].applied, true);
+
+    // Now a portable import claiming seq=1 cannot clobber the authoritative cloud manifest at seq=1!
+    const expCloudConflict = structuredClone(exp3Ok);
+    expCloudConflict.payload.machine.generatedAt = now - 1_000;
+    assert.equal((await importOfflineBundle(engB, expCloudConflict)).rollbackRejected, true);
+
+    // And a forged live (non-portable entry point) payload with m.portable=true at same seq MUST still trigger fork quarantine!
+    const forged = structuredClone(exp3Ok.payload);
+    forged.machine.portable = true;
+    const forkRes = applyPeerGeneration(dbB, engB.identity, forged, { manifestSha256: 'forged-hash-at-seq1', allowPortableRefresh: false });
+    assert.equal(forkRes.forkDetected, true, 'Live cloud ingestion must never honor payload m.portable to bypass fork detection');
+  } finally {
+    dbA.close();
+    dbB.close();
+  }
+});
+
+// Cleanup
+for (const d of tempDirs) {
+  try {
+    rmSync(d, { recursive: true, force: true });
+  } catch {
+    // ignore Windows SQLite handle release timing
+  }
+}
+
+console.log(`\nResult: ${passed} passed, ${failed} failed\n`);
+if (failed > 0) process.exit(1);
