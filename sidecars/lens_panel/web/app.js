@@ -3397,7 +3397,15 @@
   function renderAccountBar() {
     if (!dom.accountBar) return;
     const multi = isMultiAccountActive();
-    dom.accountBar.classList.toggle('hidden', !multi);
+    const hasPeers = Boolean(syncUiRef && syncUiRef.getActivePeers().length > 0);
+    const showSources = hasAnyAnalyticsModule();
+    const showBar = multi || hasPeers || showSources;
+    dom.accountBar.classList.toggle('hidden', !showBar);
+    dom.accountBar.classList.toggle('is-compact-only', !multi);
+    const leftWrap = dom.accountBar.querySelector('.account-bar-left');
+    if (leftWrap) leftWrap.classList.toggle('hidden', !multi);
+    if (dom.btnAccountSwitch) dom.btnAccountSwitch.classList.toggle('hidden', !multi);
+    if (dom.sourcesBadge) dom.sourcesBadge.classList.toggle('hidden', !showSources);
     if (!multi) {
       if (state.accSwitchOpen) {
         state.accSwitchOpen = false;

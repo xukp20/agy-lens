@@ -77,7 +77,7 @@
         </div>
       </div>
 
-      <!-- Multi-Account Filter & Quick Switch Bar (hidden in single-account mode) -->
+      <!-- Multi-Account Filter, Device/Source Scope & Quick Switch Bar -->
       <div id="account-bar" class="account-bar hidden">
         <div class="account-bar-left">
           <button id="btn-account-filter" type="button" class="acc-filter-trigger" aria-haspopup="listbox" aria-expanded="false" title="按账号筛选">
@@ -87,7 +87,11 @@
           </button>
           <span id="account-active-summary" class="account-active-summary truncate"></span>
         </div>
-        <button id="btn-account-switch" type="button" class="source-pill acc-switch-btn" aria-haspopup="dialog" aria-expanded="false">切号</button>
+        <div class="account-bar-right">
+          <button id="btn-device-scope" type="button" class="source-pill ds-scope-pill hidden" aria-haspopup="listbox" aria-expanded="false" title="设备筛选"></button>
+          <button id="sources-badge" type="button" class="source-pill" title="点击配置数据源"></button>
+          <button id="btn-account-switch" type="button" class="source-pill acc-switch-btn" aria-haspopup="dialog" aria-expanded="false">切号</button>
+        </div>
       </div>
 
       <!-- Quick Range Bar (visible when any analytics module is active) -->
@@ -100,8 +104,6 @@
           <button type="button" class="range-pill" data-range="all">全部</button>
           <button type="button" class="range-pill" data-range="custom">自定义</button>
         </div>
-        <button id="btn-device-scope" type="button" class="source-pill ds-scope-pill hidden" aria-haspopup="listbox" aria-expanded="false" title="设备筛选"></button>
-        <button id="sources-badge" type="button" class="source-pill" title="点击配置数据源"></button>
       </div>
 
       <div id="custom-range-row" class="custom-range-row hidden">

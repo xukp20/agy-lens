@@ -3,9 +3,10 @@
  * Powers both the Antigravity Desktop Sidecar (`main.mjs`) and the Headless
  * Standalone Web Server (`standalone.mjs`).
  */
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   getAnalytics,
@@ -2337,6 +2338,69 @@ export function createLensRuntime({
           return jsonError(err?.status || 400, err.message);
         }
       }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/sync/exports/save',
+      guardWrite((data) => {
+        try {
+          const rawName = String(data?.filename || '').trim();
+          const safeName = basename(rawName).replace(/[^A-Za-z0-9._-]/g, '_');
+          if (!safeName || !/\.(agylens|agylens-profile|json)$/i.test(safeName)) {
+            return jsonError(400, 'Invalid export filename');
+          }
+          const payload = data?.content;
+          if (!payload || typeof payload !== 'object') {
+            return jsonError(400, 'Export content must be a JSON object');
+          }
+          const exportsDir = join(resolvedDataDir, 'exports');
+          mkdirSync(exportsDir, { recursive: true });
+          const targetPath = resolve(exportsDir, safeName);
+          if (!targetPath.startsWith(resolve(exportsDir))) {
+            return jsonError(400, 'Invalid export path');
+          }
+          writeJsonAtomic(targetPath, payload, true);
+          return { ok: true, fileName: safeName, filePath: targetPath, dirPath: exportsDir };
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
+      '/api/sync/exports/open',
+      (data) => {
+        try {
+          const exportsDir = resolve(join(resolvedDataDir, 'exports'));
+          mkdirSync(exportsDir, { recursive: true });
+          const rawName = String(data?.fileName || '').trim();
+          const safeName = rawName ? basename(rawName).replace(/[^A-Za-z0-9._-]/g, '_') : '';
+          let targetFile = '';
+          if (safeName) {
+            const candidate = resolve(exportsDir, safeName);
+            if (candidate.startsWith(exportsDir) && existsSync(candidate)) {
+              targetFile = candidate;
+            }
+          }
+          if (process.platform === 'win32') {
+            const args = targetFile ? [`/select,${targetFile}`] : [exportsDir];
+            const child = spawn('explorer.exe', args, { detached: true, stdio: 'ignore', windowsHide: true });
+            child.unref();
+          } else if (process.platform === 'darwin') {
+            const args = targetFile ? ['-R', targetFile] : [exportsDir];
+            const child = spawn('open', args, { detached: true, stdio: 'ignore' });
+            child.unref();
+          } else {
+            const child = spawn('xdg-open', [exportsDir], { detached: true, stdio: 'ignore' });
+            child.unref();
+          }
+          return { ok: true, dirPath: exportsDir, filePath: targetFile || exportsDir };
+        } catch (err) {
+          return jsonError(400, err.message);
+        }
+      }
     );
 
     register(

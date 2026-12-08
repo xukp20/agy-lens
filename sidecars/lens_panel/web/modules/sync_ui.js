@@ -64,9 +64,29 @@
       presetTip: '一键预填常见服务商的默认端点、区域与路径格式，并生成对应的分步配置教程。',
       typeFs: '同步文件夹',
       typeGithub: 'GitHub',
+      typeGithubRec: 'GitHub · 推荐',
       typeS3: 'S3 / R2',
       typeWebdav: 'WebDAV',
       typeHttp: 'HTTP Hub',
+      masterToggleTip: '开启或暂停多设备云端同步。关闭后将停止后台自动同步，但会保留所有已保存的远端配置。',
+      autoSyncPausedNote: '当前云端同步未启用，定时同步暂不运行；开启上方同步开关后自动生效。',
+      needEnableHint: '请先在设置中启用并解锁云端同步',
+      msgNeedRemoteFirst: '尚未配置远端存储，请先在下方填写并启用一个远端。',
+      msgSavedToPath: '已保存至：{path}',
+      msgSavedPicker: '已保存文件：{name}',
+      openFolderBtn: '打开所在目录',
+      copyPathBtn: '复制路径',
+      msgPathCopied: '文件路径已复制。',
+      msgMasterEnabled: '已启用多设备云端同步。',
+      msgMasterDisabled: '已暂停多设备云端同步（后台自动同步已停止）。',
+      errNotConfigured: '多设备云端同步尚未配置或未启用，请先在「远端存储配置」中配置并开启同步。',
+      errExportPassMin: '导出加密包（.agylens）需要填写至少 8 位加密口令。',
+      errPassMin: '端到端加密口令至少需要 8 位字符。',
+      errPassRequired: '请输入端到端加密口令（至少 8 位）。',
+      errPassWrong: '同步口令不正确，请核对后重试。',
+      errStoreRequired: '请先填写完整的远端存储配置。',
+      errDeleteActive: '无法删除当前正在启用的远端，请先关闭同步或切换到其他远端。',
+      errReadOnly: '当前为只读模式，无法执行同步写入操作。',
       presetGdrive: 'Google Drive',
       presetOnedrive: 'OneDrive',
       presetIcloud: 'iCloud',
@@ -315,9 +335,29 @@
       presetTip: 'Pre-fills standard endpoint, region, and path defaults for popular providers with a step-by-step quick guide.',
       typeFs: 'Sync Folder',
       typeGithub: 'GitHub',
+      typeGithubRec: 'GitHub ★',
       typeS3: 'S3 / R2',
       typeWebdav: 'WebDAV',
       typeHttp: 'HTTP Hub',
+      masterToggleTip: 'Enable or pause multi-device cloud sync. Turning off stops background auto-sync while keeping all saved remote profiles.',
+      autoSyncPausedNote: 'Cloud sync is currently off, so background auto-sync is paused until sync is enabled above.',
+      needEnableHint: 'Enable and unlock cloud sync in Settings first',
+      msgNeedRemoteFirst: 'No remote configured yet. Set up and save a remote below first.',
+      msgSavedToPath: 'Saved to: {path}',
+      msgSavedPicker: 'Saved file: {name}',
+      openFolderBtn: 'Open Folder',
+      copyPathBtn: 'Copy Path',
+      msgPathCopied: 'File path copied.',
+      msgMasterEnabled: 'Cloud sync enabled.',
+      msgMasterDisabled: 'Cloud sync paused (background auto-sync stopped).',
+      errNotConfigured: 'Multi-device cloud sync is not configured or enabled yet.',
+      errExportPassMin: 'Passphrase (min 8 chars) is required for encrypted .agylens export.',
+      errPassMin: 'E2EE passphrase must be at least 8 characters.',
+      errPassRequired: 'E2EE passphrase is required (min 8 chars).',
+      errPassWrong: 'Incorrect sync passphrase. Please try again.',
+      errStoreRequired: 'Storage backend configuration is required.',
+      errDeleteActive: 'Cannot delete the currently active remote; disable sync or switch first.',
+      errReadOnly: 'Sync mutations are disabled in read-only mode.',
       presetGdrive: 'Google Drive',
       presetOnedrive: 'OneDrive',
       presetIcloud: 'iCloud',
@@ -762,8 +802,8 @@
       // Drafts
       editingProfileId: '',
       draftProfileName: '',
-      draftType: 'webdav',
-      draftPreset: 'jianguoyun',
+      draftType: 'github',
+      draftPreset: 'github',
       draftFields: {},
       draftPassphrase: '',
       draftRememberKey: true,
@@ -784,6 +824,8 @@
       importPreview: null,
       exportPassphrase: '',
       rotatePassphrase: '',
+      lastSavedFile: {}, // { export?: { fileName, filePath }, pair?: { fileName, filePath } }
+      devicesModalMsg: null, // { text, tone }
       fallbackNotice: '',
     };
 
@@ -798,6 +840,20 @@
       return s;
     }
 
+    function localizeSyncError(err) {
+      const raw = String(err?.message || err || '').trim();
+      const stripped = raw.replace(/^\/api\/sync\/[a-z0-9/_-]+:\s*/i, '').trim() || raw;
+      if (/not configured or enabled/i.test(stripped)) return L('errNotConfigured');
+      if (/encrypted \.agylens export/i.test(stripped)) return L('errExportPassMin');
+      if (/at least 8 characters/i.test(stripped)) return L('errPassMin');
+      if (/Incorrect sync passphrase|HMAC mismatch/i.test(stripped)) return L('errPassWrong');
+      if (/passphrase is required/i.test(stripped)) return L('errPassRequired');
+      if (/Storage backend configuration is required/i.test(stripped)) return L('errStoreRequired');
+      if (/Cannot delete the currently active remote/i.test(stripped)) return L('errDeleteActive');
+      if (/read-only mode/i.test(stripped)) return L('errReadOnly');
+      return stripped;
+    }
+
     function setSectionMsg(scope, text, tone = 'ok') {
       if (!text) {
         delete st.sectionMsg[scope];
@@ -808,8 +864,20 @@
 
     function renderSectionMsg(scope) {
       const m = st.sectionMsg[scope];
-      if (!m || !m.text) return '';
-      return `<div class="sync-msg ${esc(m.tone || 'ok')}">${esc(m.text)}</div>`;
+      const saved = st.lastSavedFile[scope];
+      const msgHtml =
+        m && m.text ? `<div class="sync-msg ${esc(m.tone || 'ok')}">${esc(m.text)}</div>` : '';
+      const savedHtml =
+        saved && saved.filePath
+          ? `<div class="sync-saved-bar">
+               <span class="mono truncate" title="${esc(saved.filePath)}">${esc(saved.filePath)}</span>
+               <div class="sync-saved-ops">
+                 <button type="button" class="btn-xs" data-sync-action="open-export-dir" data-file="${esc(saved.fileName || '')}">${esc(L('openFolderBtn'))}</button>
+                 <button type="button" class="btn-xs" data-sync-action="copy-export-path" data-scope="${esc(scope)}">${esc(L('copyPathBtn'))}</button>
+               </div>
+             </div>`
+          : '';
+      return `${msgHtml}${savedHtml}`;
     }
 
     function tipBadge(tipText, { inlineSpan = false } = {}) {
@@ -850,7 +918,7 @@
           st.draftProfileName = activeProf.name || '';
         }
       } else if (!store && Object.keys(st.draftFields).length === 0) {
-        applyPreset('webdav', 'jianguoyun');
+        applyPreset('github', 'github');
       }
     }
 
@@ -893,7 +961,7 @@
         setSectionMsg('top', L('msgAutoSyncSaved'), 'ok');
         await fetchSyncStatus({ silent: false });
       } catch (err) {
-        setSectionMsg('top', err?.message || String(err), 'err');
+        setSectionMsg('top', localizeSyncError(err), 'err');
         if (state.settingsOpen) renderSettings();
       }
     }
@@ -938,6 +1006,8 @@
         return;
       }
       btn.classList.remove('hidden');
+      const accBar = document.getElementById('account-bar');
+      if (accBar) accBar.classList.remove('hidden');
       const scope = state.deviceScope || 'local_only';
       let label = L('scopeLocal');
       let icon = '🖥';
@@ -962,6 +1032,8 @@
         return;
       }
       const ro = isReadOnlyMode();
+      const canCloudSync = Boolean(st.status?.config?.enabled) && !st.status?.needsUnlock;
+      const syncDisabledTitle = ro ? L('readOnlyHint') : !canCloudSync ? L('needEnableHint') : '';
       const localName = st.status?.identity?.displayName || L('scopeLocal');
       const rows = [
         `<button type="button" class="ds-menu-item ${scope === 'local_only' ? 'active' : ''}" data-sync-scope="local_only">
@@ -987,7 +1059,7 @@
         `<button type="button" class="ds-menu-item" data-sync-action="open-devices-modal">
            <span class="ds-menu-main">${esc(L('compareAllLink'))}</span>
          </button>`,
-        `<button type="button" class="ds-menu-item" data-sync-action="quick-sync-now" ${ro || isAnyBusy() ? 'disabled' : ''} title="${ro ? esc(L('readOnlyHint')) : ''}">
+        `<button type="button" class="ds-menu-item" data-sync-action="quick-sync-now" ${ro || isAnyBusy() || !canCloudSync ? 'disabled' : ''} title="${esc(syncDisabledTitle)}">
            <span class="ds-menu-main">${btnContent('quick-sync-now', `↻ ${L('syncNow')}`, L('syncing'))}</span>
          </button>`,
       ];
@@ -1099,15 +1171,18 @@
               })
               .join('');
 
+      const canCloudSync = Boolean(st.status?.config?.enabled) && !st.status?.needsUnlock;
+      const syncDisabledTitle = ro ? L('readOnlyHint') : !canCloudSync ? L('needEnableHint') : '';
       dlg.innerHTML = `
         <div class="sync-modal-head">
           <div class="sync-modal-title-row">
             <h3 id="devices-modal-title">${esc(L('devicesModalTitle'))} (${devices.length})</h3>
             <div style="display:flex;gap:6px;align-items:center">
-              <button type="button" class="btn-xs sync-btn-inline" data-sync-action="quick-sync-now" ${ro || isAnyBusy() ? 'disabled' : ''} title="${ro ? esc(L('readOnlyHint')) : ''}">${btnContent('quick-sync-now', `↻ ${L('syncNow')}`, L('syncing'))}</button>
+              <button type="button" class="btn-xs sync-btn-inline" data-sync-action="quick-sync-now" data-origin="modal" ${ro || isAnyBusy() || !canCloudSync ? 'disabled' : ''} title="${esc(syncDisabledTitle)}">${btnContent('quick-sync-now', `↻ ${L('syncNow')}`, L('syncing'))}</button>
               <button type="button" class="icon-btn" data-sync-action="close-devices-modal" aria-label="Close">×</button>
             </div>
           </div>
+          ${st.devicesModalMsg ? `<div class="sync-msg ${esc(st.devicesModalMsg.tone || 'ok')}">${esc(st.devicesModalMsg.text)}</div>` : ''}
           <div class="seg sync-modal-range">
             ${['today', '7d', '30d']
               .map(
@@ -1460,10 +1535,10 @@
             </label>
             <div class="sync-type-pills">
               ${[
+                ['github', L('typeGithubRec')],
                 ['webdav', L('typeWebdav')],
                 ['s3', L('typeS3')],
                 ['fs', L('typeFs')],
-                ['github', L('typeGithub')],
                 ['http', L('typeHttp')],
               ]
                 .map(
@@ -1879,8 +1954,12 @@
                 </div>
               </div>
               <div class="sync-status-btns">
-                <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="quick-sync-now" ${ro || isAnyBusy() || !cfg.enabled || s?.needsUnlock ? 'disabled' : ''} title="${ro ? esc(L('readOnlyHint')) : ''}">${btnContent('quick-sync-now', L('syncNow'), L('syncing'))}</button>
+                <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="quick-sync-now" ${ro || isAnyBusy() || !cfg.enabled || s?.needsUnlock ? 'disabled' : ''} title="${ro ? esc(L('readOnlyHint')) : !cfg.enabled || s?.needsUnlock ? esc(L('needEnableHint')) : ''}">${btnContent('quick-sync-now', L('syncNow'), L('syncing'))}</button>
                 <button type="button" class="btn-xs" data-sync-action="open-devices-modal">${esc(L('viewDevices'))}</button>
+                <label class="switch sync-master-switch" data-tip="${esc(L('masterToggleTip'))}">
+                  <input type="checkbox" data-sync-input="masterEnabled" ${cfg.enabled ? 'checked' : ''} ${ro || isAnyBusy() ? 'disabled' : ''}>
+                  <span class="switch-track"></span>
+                </label>
               </div>
             </div>
 
@@ -1939,6 +2018,7 @@
                     </span>
                     ${autoSyncControlHtml}
                   </div>
+                  ${Number(cfg.autoSyncMinutes || 0) > 0 && !cfg.enabled ? `<div class="muted-note" style="font-size:10.5px;margin-top:-4px;line-height:1.4">${esc(L('autoSyncPausedNote'))}</div>` : ''}
 
                   ${accItem('store', L('accStore'), L('accStoreTip'), activeProf?.name || (cfg.store?.type ? cfg.store.type.toUpperCase() : ''), renderStoreForm(ro))}
                   ${accItem('onboard', L('accOnboard'), L('accOnboardTip'), '', renderOnboardBody(ro))}
@@ -1963,16 +2043,58 @@
       return auth;
     }
 
-    function downloadJsonFile(obj, filename) {
-      const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    async function saveExportFile(obj, filename, scope) {
+      const jsonText = JSON.stringify(obj, null, 2);
+      const extMatch = filename.match(/(\.[a-z0-9-]+)$/i);
+      const ext = extMatch ? extMatch[1].toLowerCase() : '.json';
+      if (typeof window.showSaveFilePicker === 'function') {
+        try {
+          const handle = await window.showSaveFilePicker({
+            suggestedName: filename,
+            types: [
+              {
+                description: 'AGY Lens Sync File',
+                accept: { 'application/json': [ext] },
+              },
+            ],
+          });
+          const writable = await handle.createWritable();
+          await writable.write(jsonText);
+          await writable.close();
+          delete st.lastSavedFile[scope];
+          return { mode: 'picker', fileName: handle.name || filename };
+        } catch (err) {
+          if (err && err.name === 'AbortError') {
+            return { cancelled: true };
+          }
+          // WebView or iframe blocked showSaveFilePicker -> fall through to local backend export save
+        }
+      }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const stampedName = filename.replace(/(\.[a-z0-9-]+)$/i, `-${stamp}$1`);
+      try {
+        const res = await postJson('/api/sync/exports/save', {
+          filename: stampedName,
+          content: obj,
+        });
+        st.lastSavedFile[scope] = {
+          fileName: res.fileName,
+          filePath: res.filePath,
+          dirPath: res.dirPath,
+        };
+        return { mode: 'local', fileName: res.fileName, filePath: res.filePath, dirPath: res.dirPath };
+      } catch {
+        const blob = new Blob([jsonText], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = stampedName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return { mode: 'blob', fileName: stampedName };
+      }
     }
 
     async function copyText(text) {
@@ -2136,7 +2258,7 @@
             handled = true;
             st.editingProfileId = '';
             st.draftFields = {};
-            applyPreset('webdav', 'jianguoyun');
+            applyPreset('github', 'github');
             setSectionMsg('store', '');
             return;
           }
@@ -2341,22 +2463,44 @@
             await fetchSyncStatus({ silent: true });
             return;
           }
+          if (action === 'open-export-dir') {
+            handled = true;
+            const fname = actEl.getAttribute('data-file') || '';
+            await postJson('/api/sync/exports/open', { fileName: fname });
+            return;
+          }
+          if (action === 'copy-export-path') {
+            handled = true;
+            const sc = actEl.getAttribute('data-scope') || 'export';
+            const saved = st.lastSavedFile[sc];
+            if (saved?.filePath) {
+              await copyText(saved.filePath).catch(() => {});
+              setSectionMsg(sc, L('msgPathCopied'), 'ok');
+            }
+            return;
+          }
           if (action === 'quick-sync-now') {
             handled = true;
+            const fromModal = actEl.getAttribute('data-origin') === 'modal';
             st.busyAction = 'quick-sync-now';
-            setSectionMsg('top', '');
+            if (fromModal) st.devicesModalMsg = null;
+            else setSectionMsg('top', '');
             renderDeviceScopePill();
             if (state.settingsOpen) renderSettings();
             if (st.devicesModalOpen) renderDevicesModal();
-            const res = await postJson('/api/sync/now', {});
-            setSectionMsg(
-              'top',
-              L('msgSyncedOk', { seq: res.push?.seq || '-', peers: res.pull?.peersProcessed ?? 0 }),
-              'ok'
-            );
-            await fetchSyncStatus({ silent: true });
-            if (st.devicesModalOpen) await loadDevicesData();
-            await refreshAll();
+            try {
+              const res = await postJson('/api/sync/now', {});
+              const okText = L('msgSyncedOk', { seq: res.push?.seq || '-', peers: res.pull?.peersProcessed ?? 0 });
+              if (fromModal) st.devicesModalMsg = { text: okText, tone: 'ok' };
+              else setSectionMsg('top', okText, 'ok');
+              await fetchSyncStatus({ silent: true });
+              if (st.devicesModalOpen) await loadDevicesData();
+              await refreshAll();
+            } catch (syncErr) {
+              const locMsg = localizeSyncError(syncErr);
+              if (fromModal) st.devicesModalMsg = { text: locMsg, tone: 'err' };
+              else setSectionMsg('top', locMsg, 'err');
+            }
             return;
           }
           if (action === 'peer-op') {
@@ -2396,7 +2540,18 @@
           }
           if (action === 'download-pairing' && st.pairingExport?.profile) {
             handled = true;
-            downloadJsonFile(st.pairingExport.profile, 'agy-lens.agylens-profile');
+            const saved = await saveExportFile(st.pairingExport.profile, 'agy-lens.agylens-profile', 'pair');
+            if (!saved?.cancelled) {
+              setSectionMsg(
+                'pair',
+                saved.mode === 'picker'
+                  ? L('msgSavedPicker', { name: saved.fileName })
+                  : saved.mode === 'local'
+                    ? L('msgSavedToPath', { path: saved.filePath })
+                    : L('msgExported'),
+                'ok'
+              );
+            }
             return;
           }
           if (action === 'copy-pairing-code' && st.pairingExport?.pairingCode) {
@@ -2460,14 +2615,29 @@
             handled = true;
             st.busyAction = action;
             setSectionMsg('export', '');
+            delete st.lastSavedFile.export;
             renderSettings();
             const plain = action === 'export-plain';
             const res = await postJson('/api/sync/export', {
               plaintext: plain,
               passphrase: st.exportPassphrase,
             });
-            downloadJsonFile(res.bundle, plain ? 'agy-lens-backup.json' : 'agy-lens-backup.agylens');
-            setSectionMsg('export', L('msgExported'), 'ok');
+            const saved = await saveExportFile(
+              res.bundle,
+              plain ? 'agy-lens-backup.json' : 'agy-lens-backup.agylens',
+              'export'
+            );
+            if (!saved?.cancelled) {
+              setSectionMsg(
+                'export',
+                saved.mode === 'picker'
+                  ? L('msgSavedPicker', { name: saved.fileName })
+                  : saved.mode === 'local'
+                    ? L('msgSavedToPath', { path: saved.filePath })
+                    : L('msgExported'),
+                'ok'
+              );
+            }
             return;
           }
           if (action === 'import-dry' || action === 'import-apply') {
@@ -2490,12 +2660,12 @@
           }
         } catch (err) {
           handled = true;
-          const rawMsg = err?.message || String(err);
+          const locMsg = localizeSyncError(err);
           const extraHint =
-            (action === 'activate-profile' || action === 'migrate-profile') && /passphrase/i.test(rawMsg)
+            (action === 'activate-profile' || action === 'migrate-profile') && /passphrase|口令/i.test(locMsg)
               ? ` ${L('msgNeedPassForActivate')}`
               : '';
-          setSectionMsg(msgScope, `${rawMsg}${extraHint}`, 'err');
+          setSectionMsg(msgScope, `${locMsg}${extraHint}`, 'err');
         } finally {
           if (handled) {
             st.busyAction = '';
@@ -2547,6 +2717,61 @@
       document.addEventListener('change', async (ev) => {
         const el = ev.target;
         const inp = el.getAttribute?.('data-sync-input');
+        if (inp === 'masterEnabled') {
+          if (isReadOnlyMode()) {
+            el.checked = Boolean(st.status?.config?.enabled);
+            return;
+          }
+          const wantOn = Boolean(el.checked);
+          st.busyAction = 'master-toggle';
+          setSectionMsg('top', '');
+          if (state.settingsOpen) renderSettings();
+          try {
+            if (!wantOn) {
+              await postJson('/api/sync/config', { enabled: false });
+              setSectionMsg('top', L('msgMasterDisabled'), 'ok');
+            } else {
+              const cfg = st.status?.config || {};
+              const profiles = st.status?.profiles || [];
+              const targetProf =
+                profiles.find((p) => p.id === cfg.activeProfileId) ||
+                profiles.find((p) => p.id === st.editingProfileId) ||
+                profiles[0] ||
+                null;
+              if (!targetProf && !cfg.store) {
+                st.sectionCollapsed = false;
+                st.openAccordion = 'store';
+                setSectionMsg('store', L('msgNeedRemoteFirst'), 'err');
+              } else if (targetProf) {
+                await postJson('/api/sync/profiles/activate', {
+                  id: targetProf.id,
+                  passphrase: st.draftPassphrase,
+                  rememberMasterKey: st.draftRememberKey,
+                  migrateFromCurrent: false,
+                });
+                setSectionMsg('top', L('msgMasterEnabled'), 'ok');
+              } else {
+                await postJson('/api/sync/config', {
+                  enabled: true,
+                  store: cfg.store,
+                  passphrase: st.draftPassphrase,
+                  rememberMasterKey: st.draftRememberKey,
+                });
+                setSectionMsg('top', L('msgMasterEnabled'), 'ok');
+              }
+            }
+            await fetchSyncStatus({ silent: true });
+          } catch (err) {
+            st.sectionCollapsed = false;
+            st.openAccordion = 'store';
+            setSectionMsg('store', localizeSyncError(err), 'err');
+          } finally {
+            st.busyAction = '';
+            renderDeviceScopePill();
+            if (state.settingsOpen) renderSettings();
+          }
+          return;
+        }
         if (inp === 'rememberKey') {
           st.draftRememberKey = Boolean(el.checked);
           return;
