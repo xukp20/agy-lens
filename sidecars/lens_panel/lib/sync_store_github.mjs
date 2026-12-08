@@ -9,6 +9,9 @@
  *   with automatic single retry on branch-head 409/422 contention when no explicit precondition was violated.
  * - Primary & secondary rate-limit (`403`/`429` + `Retry-After` / `X-RateLimit-Remaining`) classification.
  */
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   MAX_STORE_BLOB_BYTES,
   SyncAuthError,
@@ -29,6 +32,131 @@ const GITHUB_API_BASE = 'https://api.github.com';
 const SAFE_REPO_PART_RE = /^[A-Za-z0-9._-]+$/;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]{1,120}$/;
 
+let _ghProbeCache = { at: 0, value: null };
+
+export function findGhBinary() {
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          'C:\\Program Files\\GitHub CLI\\gh.exe',
+          process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs', 'GitHub CLI', 'gh.exe') : '',
+          process.env.USERPROFILE ? join(process.env.USERPROFILE, 'scoop', 'shims', 'gh.exe') : '',
+        ]
+      : ['/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh'];
+  for (const c of candidates) {
+    if (c && existsSync(c)) return c;
+  }
+  try {
+    const cmd = process.platform === 'win32' ? 'where.exe' : 'which';
+    const out = execFileSync(cmd, ['gh'], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const first = out.split(/\r?\n/)[0]?.trim();
+    if (first && existsSync(first)) return first;
+  } catch {
+    // not in PATH
+  }
+  return '';
+}
+
+export function probeGhCliStatus({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && _ghProbeCache.value && now - _ghProbeCache.at < 60_000) {
+    return _ghProbeCache.value;
+  }
+  const ghBin = findGhBinary();
+  if (!ghBin) {
+    const res = { available: false, loggedIn: false, owner: '' };
+    _ghProbeCache = { at: now, value: res };
+    return res;
+  }
+  try {
+    const out = execFileSync(ghBin, ['auth', 'status'], {
+      encoding: 'utf-8',
+      timeout: 4000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const m = String(out || '').match(/Logged in to [^\s]+ account ([A-Za-z0-9-]+)/i);
+    const res = { available: true, loggedIn: true, owner: m ? m[1] : '' };
+    _ghProbeCache = { at: now, value: res };
+    return res;
+  } catch (err) {
+    const combined = `${err?.stdout || ''}\n${err?.stderr || ''}`;
+    const logged = /Logged in to [^\s]+ account ([A-Za-z0-9-]+)/i.exec(combined);
+    const res = logged
+      ? { available: true, loggedIn: true, owner: logged[1] }
+      : { available: true, loggedIn: false, owner: '' };
+    _ghProbeCache = { at: now, value: res };
+    return res;
+  }
+}
+
+export function resolveGhCliToken() {
+  const ghBin = findGhBinary();
+  if (!ghBin) {
+    throw new SyncAuthError('GitHub CLI (gh) is not installed on this machine');
+  }
+  try {
+    const tok = execFileSync(ghBin, ['auth', 'token'], {
+      encoding: 'utf-8',
+      timeout: 8000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (!tok) {
+      throw new SyncAuthError('GitHub CLI (gh) is not logged in; run "gh auth login" first');
+    }
+    return tok;
+  } catch (err) {
+    if (err instanceof SyncAuthError) throw err;
+    throw new SyncAuthError('GitHub CLI (gh) is not logged in; run "gh auth login" first');
+  }
+}
+
+export function createGitHubPrivateRepo({ owner = '', repo = '', description = 'AGY Lens E2EE encrypted multi-device sync store' } = {}) {
+  const cleanOwner = String(owner || '').trim();
+  const cleanRepo = String(repo || '').trim();
+  if (!cleanOwner || !SAFE_REPO_PART_RE.test(cleanOwner) || !cleanRepo || !SAFE_REPO_PART_RE.test(cleanRepo)) {
+    throw new SyncStoreError('Valid GitHub owner and repo are required', { code: 'INVALID_CONFIG' });
+  }
+  const ghBin = findGhBinary();
+  if (!ghBin) {
+    throw new SyncAuthError('GitHub CLI (gh) is not installed on this machine');
+  }
+  const fullName = `${cleanOwner}/${cleanRepo}`;
+  try {
+    execFileSync(ghBin, ['repo', 'view', fullName, '--json', 'nameWithOwner,isPrivate'], {
+      encoding: 'utf-8',
+      timeout: 12_000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { ok: true, fullName, alreadyExists: true };
+  } catch {
+    // Does not exist yet -> create private repo
+  }
+  try {
+    execFileSync(
+      ghBin,
+      ['repo', 'create', fullName, '--private', '--description', description],
+      {
+        encoding: 'utf-8',
+        timeout: 20_000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+    return { ok: true, fullName, alreadyExists: false };
+  } catch (err) {
+    const stderr = String(err?.stderr || err?.message || '').trim().slice(0, 240);
+    throw new SyncStoreError(`Failed to create GitHub private repo ${fullName}: ${stderr}`);
+  }
+}
+
 function encodeGitHubPath(path) {
   return path
     .split('/')
@@ -41,7 +169,8 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
   const repo = String(storeConfig.repo || '').trim();
   const branch = String(storeConfig.branch || 'agy-lens-sync').trim() || 'agy-lens-sync';
   const prefix = normalizePrefix(storeConfig.prefix || '');
-  const token = String(storeAuth.token || '').trim();
+  const authMode = String(storeConfig.authMode || 'pat').trim().toLowerCase() === 'gh_cli' ? 'gh_cli' : 'pat';
+  const staticToken = String(storeAuth.token || '').trim();
   const apiUrl = validateRemoteUrl(String(storeConfig.apiBase || GITHUB_API_BASE).trim(), {
     allowLoopbackHttp: true,
   });
@@ -53,8 +182,19 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
   if (!SAFE_BRANCH_RE.test(branch) || branch.includes('..')) {
     throw new SyncStoreError('Invalid GitHub branch name', { code: 'INVALID_CONFIG' });
   }
-  if (!token) {
+  if (authMode === 'pat' && !staticToken) {
     throw new SyncAuthError('GitHub Personal Access Token (PAT) is required');
+  }
+
+  let cachedGhToken = '';
+  let cachedGhTokenAt = 0;
+  function getToken() {
+    if (authMode === 'pat') return staticToken;
+    const now = Date.now();
+    if (cachedGhToken && now - cachedGhTokenAt < 5 * 60_000) return cachedGhToken;
+    cachedGhToken = resolveGhCliToken();
+    cachedGhTokenAt = now;
+    return cachedGhToken;
   }
 
   const capabilities = Object.freeze({
@@ -88,7 +228,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
 
   function baseHeaders(accept = 'application/vnd.github+json') {
     return {
-      Authorization: `Bearer ${token}`,
+      Authorization: `Bearer ${getToken()}`,
       Accept: accept,
       'X-GitHub-Api-Version': '2022-11-28',
       'User-Agent': 'agy-lens-sync/2',
@@ -97,9 +237,10 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
 
   async function classifyError(res, context) {
     let bodyText = '';
+    const activeTok = authMode === 'pat' ? staticToken : cachedGhToken;
     try {
       const buf = await readResponseBufferBounded(res, 64 * 1024);
-      bodyText = redactSecrets(buf.toString('utf-8'), [token]);
+      bodyText = redactSecrets(buf.toString('utf-8'), activeTok ? [activeTok] : []);
     } catch {
       // ignore
     }
@@ -134,7 +275,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
   async function ensureBranchReady() {
     // Check if target branch exists
     const refUrl = `${apiBase}/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`;
-    const refRes = await safeSyncFetch(refUrl, { headers: baseHeaders(), extraSecrets: [token] });
+    const refRes = await safeSyncFetch(refUrl, { headers: baseHeaders(), extraSecrets: [getToken()] });
     if (refRes.status === 200) return true;
     if (refRes.status !== 404 && refRes.status !== 409) {
       await classifyError(refRes, 'check branch');
@@ -142,14 +283,14 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
 
     // Check repo metadata to see default_branch
     const repoUrl = `${apiBase}/repos/${owner}/${repo}`;
-    const repoRes = await safeSyncFetch(repoUrl, { headers: baseHeaders(), extraSecrets: [token] });
+    const repoRes = await safeSyncFetch(repoUrl, { headers: baseHeaders(), extraSecrets: [getToken()] });
     if (repoRes.status !== 200) await classifyError(repoRes, 'read repo');
     const repoJson = JSON.parse((await readResponseBufferBounded(repoRes, 256 * 1024)).toString('utf-8'));
     const defaultBranch = repoJson.default_branch || 'main';
 
     // Try branching off defaultBranch if it has commits
     const defRefUrl = `${apiBase}/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(defaultBranch)}`;
-    const defRes = await safeSyncFetch(defRefUrl, { headers: baseHeaders(), extraSecrets: [token] });
+    const defRes = await safeSyncFetch(defRefUrl, { headers: baseHeaders(), extraSecrets: [getToken()] });
     if (defRes.status === 200) {
       const defJson = JSON.parse((await readResponseBufferBounded(defRes, 256 * 1024)).toString('utf-8'));
       const baseSha = defJson?.object?.sha;
@@ -158,7 +299,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
           method: 'POST',
           headers: { ...baseHeaders(), 'Content-Type': 'application/json' },
           body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: baseSha }),
-          extraSecrets: [token],
+          extraSecrets: [getToken()],
         });
         if (createRefRes.status === 201 || createRefRes.status === 422) return true;
         await classifyError(createRefRes, 'create sync branch');
@@ -171,7 +312,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
 
   async function getFileMeta(path) {
     const url = `${apiBase}/repos/${owner}/${repo}/contents/${encodeGitHubPath(path)}?ref=${encodeURIComponent(branch)}`;
-    const res = await safeSyncFetch(url, { headers: baseHeaders(), extraSecrets: [token] });
+    const res = await safeSyncFetch(url, { headers: baseHeaders(), extraSecrets: [getToken()] });
     if (res.status === 404) return null;
     if (res.status !== 200) await classifyError(res, `stat ${path}`);
     // Contents API JSON includes base64 content for blobs up to 1 MiB (~1.4 MiB JSON); allow 2 MiB cap
@@ -192,7 +333,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
       const subPrefix = keyPrefix ? normalizePrefix(keyPrefix) : '';
       const filterFullPrefix = prefix && subPrefix ? `${prefix}/${subPrefix}` : prefix || subPrefix;
       const treeUrl = `${apiBase}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`;
-      const res = await safeSyncFetch(treeUrl, { headers: baseHeaders(), extraSecrets: [token] });
+      const res = await safeSyncFetch(treeUrl, { headers: baseHeaders(), extraSecrets: [getToken()] });
       if (res.status === 404 || res.status === 409) {
         return { items: [], warnings: [], truncated: false };
       }
@@ -226,7 +367,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
       const url = `${apiBase}/repos/${owner}/${repo}/contents/${encodeGitHubPath(path)}?ref=${encodeURIComponent(branch)}`;
       const res = await safeSyncFetch(url, {
         headers: baseHeaders('application/vnd.github.raw+json'),
-        extraSecrets: [token],
+        extraSecrets: [getToken()],
       });
       if (res.status === 404) throw new SyncNotFoundError(`Not found: ${rawKey}`);
       if (res.status !== 200) await classifyError(res, `get ${rawKey}`);
@@ -271,7 +412,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
             method: 'PUT',
             headers: { ...baseHeaders(), 'Content-Type': 'application/json' },
             body: JSON.stringify(bodyObj),
-            extraSecrets: [token],
+            extraSecrets: [getToken()],
           });
           if (res.status === 200 || res.status === 201) {
             const json = JSON.parse((await readResponseBufferBounded(res, 256 * 1024)).toString('utf-8'));
@@ -302,7 +443,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
             sha: existing.sha,
             branch,
           }),
-          extraSecrets: [token],
+          extraSecrets: [getToken()],
         });
         if (res.status === 404) return { deleted: false };
         if (res.status !== 200) await classifyError(res, `delete ${rawKey}`);
@@ -313,7 +454,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
     async testConnection() {
       const started = Date.now();
       const repoUrl = `${apiBase}/repos/${owner}/${repo}`;
-      const res = await safeSyncFetch(repoUrl, { headers: baseHeaders(), extraSecrets: [token] });
+      const res = await safeSyncFetch(repoUrl, { headers: baseHeaders(), extraSecrets: [getToken()] });
       if (res.status !== 200) await classifyError(res, 'test repo');
       const repoJson = JSON.parse((await readResponseBufferBounded(res, 256 * 1024)).toString('utf-8'));
       const perms = repoJson.permissions || {};

@@ -122,6 +122,16 @@
       fldBranchTip: '存放加密快照的分支名（默认 agy-lens-sync，避免与代码主分支混杂）。',
       fldPat: '细粒度访问令牌 (Fine-grained PAT)',
       fldPatTip: '在 GitHub Settings → Developer settings → Fine-grained tokens 中创建，仅需授予该私有仓库的 Contents: Read & Write 权限。',
+      ghAuthModeLabel: 'GitHub 认证方式',
+      ghAuthModeTip: 'Fine-grained PAT 仅限单个私仓且可封入配对文件分发给其他设备；本机 gh CLI 零手填、动态取令牌不落盘（适合本机与 Agent 快速接入，不支持封入跨机配对包）。',
+      ghAuthPat: 'Fine-grained PAT',
+      ghAuthCli: '本机 gh CLI（免填令牌）',
+      ghCliReadyNote: '已检测到本机 gh CLI 登录（{owner}），同步时将动态取内存令牌，不落盘。',
+      ghCliNotReadyNote: '未检测到已登录的本机 gh CLI，请先在终端运行 gh auth login，或切换为 PAT 模式。',
+      ghCreateRepoBtn: '用 gh 一键创建私仓',
+      ghCreatingRepoBtn: '创建私仓中…',
+      msgGhRepoCreated: '已通过 gh 创建私有仓库 {repo}。',
+      msgGhRepoExists: '私有仓库 {repo} 已存在，可直接测试连接并启用。',
       fldEndpoint: '服务端点 URL',
       fldEndpointTip: 'S3 兼容存储的 HTTPS 端点地址。Cloudflare R2 为 https://<AccountID>.r2.cloudflarestorage.com。',
       fldBucket: '存储桶名称 (Bucket)',
@@ -394,6 +404,16 @@
       fldBranchTip: 'Dedicated branch for encrypted snapshots (default: agy-lens-sync).',
       fldPat: 'Fine-grained PAT Token',
       fldPatTip: 'Create in GitHub Settings → Developer settings → Fine-grained tokens with Contents: Read & Write permission scoped only to this private repo.',
+      ghAuthModeLabel: 'GitHub Auth Mode',
+      ghAuthModeTip: 'Fine-grained PAT is scoped to one private repo and works with Pairing Files; Local gh CLI needs zero manual token and keeps tokens in-memory (cannot be sealed into pairing files).',
+      ghAuthPat: 'Fine-grained PAT',
+      ghAuthCli: 'Local gh CLI (Zero-token)',
+      ghCliReadyNote: 'Local gh CLI is signed in ({owner}); tokens are fetched in-memory on demand and never saved to disk.',
+      ghCliNotReadyNote: 'Local gh CLI is not signed in. Run "gh auth login" first or switch to PAT mode.',
+      ghCreateRepoBtn: 'Create Private Repo via gh',
+      ghCreatingRepoBtn: 'Creating repo…',
+      msgGhRepoCreated: 'Created private repository {repo} via gh.',
+      msgGhRepoExists: 'Repository {repo} already exists and is ready.',
       fldEndpoint: 'Endpoint URL',
       fldEndpointTip: 'HTTPS endpoint for S3-compatible storage. For Cloudflare R2: https://<AccountID>.r2.cloudflarestorage.com.',
       fldBucket: 'Bucket',
@@ -856,6 +876,10 @@
         [/Valid GitHub owner and repo are required/i, '请填写有效的 GitHub 仓库所有者 (Owner) 与仓库名。'],
         [/Invalid GitHub branch name/i, 'GitHub 同步分支名格式无效。'],
         [/GitHub Personal Access Token \(PAT\) is required/i, '请填写 GitHub 细粒度访问令牌 (PAT)。'],
+        [/GitHub CLI \(gh\) is not installed/i, '本机未安装 GitHub CLI (gh)，请先安装或切换为 PAT 认证模式。'],
+        [/GitHub CLI \(gh\) is not logged in/i, '本机 gh CLI 尚未登录，请先在终端执行 gh auth login，或切换为 PAT 认证模式。'],
+        [/GitHub gh_cli mode uses machine-local gh auth/i, '当前为本机 gh CLI 免密模式，出于安全限制不能封入跨机配对包；请切换为单仓库 Fine-grained PAT 后再生成配对文件。'],
+        [/Failed to create GitHub private repo/i, '通过 gh 创建 GitHub 私有仓库失败，请检查仓库名权限及 gh 登录状态。'],
         [/GitHub token lacks write/i, 'GitHub 令牌缺少写入权限，请确保已授予该私有仓库的 Contents: Read & Write。'],
         [/GitHub authentication failed/i, 'GitHub 认证失败，请检查 PAT 是否正确或已过期。'],
         [/GitHub permission denied/i, 'GitHub 权限不足，请检查令牌是否已授权目标仓库。'],
@@ -1449,7 +1473,19 @@
           ),
         ].join('');
       } else if (type === 'github') {
+        const ghAuthMode = f.authMode === 'gh_cli' ? 'gh_cli' : 'pat';
+        const ghInfo = st.status?.localDefaults?.github || {};
         fieldsHtml = [
+          `<div class="sync-field">
+             <label class="sync-label-row">
+               <span>${esc(L('ghAuthModeLabel'))}</span>
+               ${tipBadge(L('ghAuthModeTip'))}
+             </label>
+             <div class="seg sync-seg-full">
+               <button type="button" class="seg-btn ${ghAuthMode === 'pat' ? 'active' : ''}" data-sync-action="set-gh-auth-mode" data-mode="pat" ${ro ? 'disabled' : ''}>${esc(L('ghAuthPat'))}</button>
+               <button type="button" class="seg-btn ${ghAuthMode === 'gh_cli' ? 'active' : ''}" data-sync-action="set-gh-auth-mode" data-mode="gh_cli" ${ro ? 'disabled' : ''}>${esc(L('ghAuthCli'))}</button>
+             </div>
+           </div>`,
           renderField(
             'fldOwner',
             'fldOwnerTip',
@@ -1458,7 +1494,14 @@
           renderField(
             'fldRepo',
             'fldRepoTip',
-            `<input type="text" data-sync-field="repo" value="${esc(f.repo || '')}" placeholder="agy-lens-sync" ${ro ? 'disabled' : ''}>`
+            `<div class="sync-inline-row">
+               <input type="text" data-sync-field="repo" value="${esc(f.repo || '')}" placeholder="agy-lens-sync" ${ro ? 'disabled' : ''}>
+               ${
+                 ghInfo.ghLoggedIn
+                   ? `<button type="button" class="btn-xs sync-btn-inline" data-sync-action="gh-create-repo" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('gh-create-repo', L('ghCreateRepoBtn'), L('ghCreatingRepoBtn'))}</button>`
+                   : ''
+               }
+             </div>`
           ),
           renderField(
             'fldBranch',
@@ -1470,11 +1513,17 @@
             'fldPrefixTip',
             `<input type="text" data-sync-field="prefix" value="${esc(f.prefix || '')}" placeholder="sync" ${ro ? 'disabled' : ''}>`
           ),
-          renderField(
-            'fldPat',
-            'fldPatTip',
-            `<input type="password" data-sync-auth="token" placeholder="${esc(hasCreds ? L('credsSavedPlaceholder') : 'github_pat_...')}" ${ro ? 'disabled' : ''}>`
-          ),
+          ghAuthMode === 'gh_cli'
+            ? `<div class="muted-note" style="font-size:10.5px;line-height:1.45">${esc(
+                ghInfo.ghLoggedIn
+                  ? L('ghCliReadyNote', { owner: ghInfo.owner || f.owner || 'gh' })
+                  : L('ghCliNotReadyNote')
+              )}</div>`
+            : renderField(
+                'fldPat',
+                'fldPatTip',
+                `<input type="password" data-sync-auth="token" placeholder="${esc(hasCreds ? L('credsSavedPlaceholder') : 'github_pat_...')}" ${ro ? 'disabled' : ''}>`
+              ),
         ].join('');
       } else if (type === 's3') {
         fieldsHtml = [
@@ -2244,6 +2293,7 @@
           'activate-profile',
           'migrate-profile',
           'delete-profile',
+          'gh-create-repo',
         ].includes(action)
       ) {
         return 'store';
@@ -2415,6 +2465,33 @@
             handled = true;
             applyPreset(st.draftType, actEl.getAttribute('data-preset'));
             setSectionMsg('store', '');
+            return;
+          }
+          if (action === 'set-gh-auth-mode') {
+            handled = true;
+            st.draftFields = {
+              ...(st.draftFields || {}),
+              authMode: actEl.getAttribute('data-mode') === 'gh_cli' ? 'gh_cli' : 'pat',
+            };
+            setSectionMsg('store', '');
+            return;
+          }
+          if (action === 'gh-create-repo') {
+            handled = true;
+            st.busyAction = 'gh-create-repo';
+            setSectionMsg('store', '');
+            renderSettings();
+            const res = await postJson('/api/sync/github/create-repo', {
+              owner: st.draftFields?.owner || '',
+              repo: st.draftFields?.repo || '',
+            });
+            setSectionMsg(
+              'store',
+              res.alreadyExists
+                ? L('msgGhRepoExists', { repo: res.fullName })
+                : L('msgGhRepoCreated', { repo: res.fullName }),
+              'ok'
+            );
             return;
           }
           if (action === 'onboard-tab') {

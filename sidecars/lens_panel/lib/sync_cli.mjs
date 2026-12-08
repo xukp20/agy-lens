@@ -15,6 +15,7 @@ import {
 } from './sync_bootstrap.mjs';
 import { enforcePrivatePermissions } from './sync_crypto.mjs';
 import { startSyncHubServer } from './sync_hub.mjs';
+import { createGitHubPrivateRepo } from './sync_store_github.mjs';
 
 function printSyncHelp() {
   process.stdout.write(`AGY Lens Multi-Device Sync CLI
@@ -75,6 +76,7 @@ function parseFlags(argv) {
           'virtual-host',
           'disable',
           'migrate',
+          'create-repo',
         ]);
         if (boolFlags.has(key) || i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
           flags[key] = true;
@@ -152,8 +154,14 @@ export async function runSyncCli(argv, { pluginRoot }) {
         store.owner = flags.owner || '';
         store.repo = flags.repo || '';
         store.branch = flags.branch || 'agy-lens-sync';
-        const tok = readSecretFlag(flags, 'token', 'token-env');
-        if (tok) storeAuth.token = tok;
+        store.authMode = String(flags['auth-mode'] || 'pat').toLowerCase() === 'gh_cli' ? 'gh_cli' : 'pat';
+        if (store.authMode === 'pat') {
+          const tok = readSecretFlag(flags, 'token', 'token-env');
+          if (tok) storeAuth.token = tok;
+        }
+        if (flags['create-repo']) {
+          createGitHubPrivateRepo({ owner: store.owner, repo: store.repo });
+        }
       } else if (type === 's3') {
         store.endpoint = flags.endpoint || '';
         store.bucket = flags.bucket || '';

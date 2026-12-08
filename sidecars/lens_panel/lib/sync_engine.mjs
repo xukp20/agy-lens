@@ -82,6 +82,7 @@ import {
   normalizePrefix,
 } from './sync_store.mjs';
 import { createBlobStore } from './sync_store_factory.mjs';
+import { probeGhCliStatus } from './sync_store_github.mjs';
 
 export const SYNC_IDENTITY_FILE = 'sync_identity.json';
 export const SYNC_CONFIG_FILE = 'sync_config.json';
@@ -123,29 +124,39 @@ function readJsonSafe(filePath) {
  */
 export function detectLocalSyncDefaults() {
   const home = homedir();
+  const ghProbe = probeGhCliStatus();
   const res = {
-    github: { owner: '', repo: 'agy-lens-sync', branch: 'agy-lens-sync', source: '' },
+    github: {
+      owner: ghProbe.owner || '',
+      repo: 'agy-lens-sync',
+      branch: 'agy-lens-sync',
+      source: ghProbe.owner ? 'gh' : '',
+      ghAvailable: Boolean(ghProbe.available),
+      ghLoggedIn: Boolean(ghProbe.loggedIn),
+    },
     fs: { gdrive: '', onedrive: '', icloud: '', dropbox: '' },
   };
 
-  // 1. GitHub owner (read-only public handle from gh CLI hosts.yml or ~/.gitconfig; NEVER reads tokens)
+  // 1. GitHub owner fallback (read-only public handle from gh CLI hosts.yml or ~/.gitconfig; NEVER reads tokens)
   const ghUsernameRe = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
-  const ghHostsCandidates = [
-    join(home, '.config', 'gh', 'hosts.yml'),
-    process.env.APPDATA ? join(process.env.APPDATA, 'GitHub CLI', 'hosts.yml') : '',
-  ].filter(Boolean);
-  for (const hp of ghHostsCandidates) {
-    try {
-      if (!existsSync(hp)) continue;
-      const txt = readFileSync(hp, 'utf-8');
-      const m = txt.match(/^\s+user:\s*([^\s#]+)/m);
-      if (m && ghUsernameRe.test(m[1])) {
-        res.github.owner = m[1];
-        res.github.source = 'gh';
-        break;
+  if (!res.github.owner) {
+    const ghHostsCandidates = [
+      join(home, '.config', 'gh', 'hosts.yml'),
+      process.env.APPDATA ? join(process.env.APPDATA, 'GitHub CLI', 'hosts.yml') : '',
+    ].filter(Boolean);
+    for (const hp of ghHostsCandidates) {
+      try {
+        if (!existsSync(hp)) continue;
+        const txt = readFileSync(hp, 'utf-8');
+        const m = txt.match(/^\s+user:\s*([^\s#]+)/m);
+        if (m && ghUsernameRe.test(m[1])) {
+          res.github.owner = m[1];
+          res.github.source = 'gh';
+          break;
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
   }
   if (!res.github.owner) {

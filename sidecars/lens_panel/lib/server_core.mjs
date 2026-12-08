@@ -119,6 +119,7 @@ import {
   previewPairingProfile,
   runSshBootstrap,
 } from './sync_bootstrap.mjs';
+import { createGitHubPrivateRepo } from './sync_store_github.mjs';
 import { normalizeDeviceScope } from './sync_schema.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -2143,6 +2144,21 @@ export function createLensRuntime({
           return await syncEngine.unlock(String(data?.passphrase || ''));
         } catch (err) {
           return jsonError(err?.status || 401, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
+      '/api/sync/github/create-repo',
+      guardWrite((data) => {
+        try {
+          return createGitHubPrivateRepo({
+            owner: String(data?.owner || ''),
+            repo: String(data?.repo || ''),
+          });
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
         }
       }, { domain: 'config', invalidateCache: false })
     );

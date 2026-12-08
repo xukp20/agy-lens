@@ -87,6 +87,11 @@ export async function exportPairingProfile(
   if (!cfg.enabled || !cfg.store || !cfg.syncGroupId) {
     throw new SyncStoreError('Configure and enable a sync backend before generating a pairing profile');
   }
+  if (cfg.store.type === 'github' && cfg.store.authMode === 'gh_cli') {
+    throw new SyncStoreError(
+      'GitHub gh_cli mode uses machine-local gh auth and cannot be sealed into a pairing file; switch to PAT mode to pair devices without gh CLI'
+    );
+  }
   const binding = computeDestinationBinding(cfg.store);
   const storeAuth = creds.destinationBinding === binding ? creds.storeAuth || {} : {};
   const masterKey = syncEngine.getUnlockedMasterKey();
