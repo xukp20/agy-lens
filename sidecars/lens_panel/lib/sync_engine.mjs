@@ -705,13 +705,24 @@ export function buildLocalGeneration(
     const tombstones = db
       .prepare('SELECT kind, entity_id, merged_into, deleted_at, origin_machine_id FROM sync_tombstones')
       .all()
-      .map((t) => ({
-        kind: t.kind,
-        entityId: t.entity_id,
-        mergedInto: t.merged_into || '',
-        deletedAt: Number(t.deleted_at || 0),
-        originMachineId: t.origin_machine_id || identity.machineId,
-      }));
+      .map((t) => {
+        const rawMerged = t.merged_into || '';
+        const canonicalMerged =
+          t.kind === 'account_merge' && rawMerged ? localToExportAccId.get(rawMerged) || rawMerged : rawMerged;
+        return {
+          kind: t.kind,
+          entityId: t.entity_id,
+          mergedInto: canonicalMerged,
+          deletedAt: Number(t.deleted_at || 0),
+          originMachineId: t.origin_machine_id || identity.machineId,
+        };
+      })
+      .filter((t) => {
+        if (t.kind !== 'account_merge') return true;
+        // Never export machine-local unbound default redirects or self-redirects across devices
+        if (!t.mergedInto || t.mergedInto === t.entityId || t.mergedInto.startsWith('default@')) return false;
+        return true;
+      });
     const tombstonedAnchorUids = new Set(
       tombstones.filter((t) => t.kind === 'quota_anchor').map((t) => t.entityId)
     );

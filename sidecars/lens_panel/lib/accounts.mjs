@@ -980,18 +980,29 @@ export function mergeAccount(db, { fromId, toId, anchorAction = 'reassign' } = {
   if (srcId === DEFAULT_ACCOUNT_ID) throw new Error('Default account cannot be merged away');
   if (srcId === dstId) throw new Error('Source and target accounts must differ');
 
-  const src = db.prepare('SELECT id FROM accounts WHERE id = ?').get(srcId);
-  const dst = db.prepare('SELECT id FROM accounts WHERE id = ?').get(dstId);
+  const src = db.prepare('SELECT * FROM accounts WHERE id = ?').get(srcId);
+  const dst = db.prepare('SELECT * FROM accounts WHERE id = ?').get(dstId);
   if (!src) throw new Error(`Account "${srcId}" not found`);
   if (!dst) throw new Error(`Target account "${dstId}" not found`);
 
   const action = anchorAction === 'delete' ? 'delete' : 'reassign';
+  const srcEmail = normalizeExternalEmail(src.external_email);
+  const dstEmail = normalizeExternalEmail(dst.external_email);
+  const dstIsUnboundPlaceholderDefault =
+    dstId === DEFAULT_ACCOUNT_ID && !dstEmail && isDefaultPlaceholderName(dst.name);
 
   db.exec('BEGIN IMMEDIATE');
   try {
     const hasTombTable = Boolean(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_tombstones'").get()
     );
+    const hasAliasTable = Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_account_aliases'").get()
+    );
+    const hasRemoteRollups = Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'remote_usage_rollups'").get()
+    );
+
     if (action === 'delete') {
       if (hasTombTable) {
         const delAnchors = db
@@ -1009,20 +1020,129 @@ export function mergeAccount(db, { fromId, toId, anchorAction = 'reassign' } = {
     } else {
       db.prepare('UPDATE quota_anchors SET account_id = ? WHERE account_id = ?').run(dstId, srcId);
     }
-    if (hasTombTable) {
-      db.prepare(
-        `INSERT OR REPLACE INTO sync_tombstones (kind, entity_id, merged_into, deleted_at, origin_machine_id)
-         VALUES ('account_merge', ?, ?, ?, '')`
-      ).run(srcId, dstId, nowMs);
-    }
-    // Rewrite switches & overrides to target account so [T_k, T_{k+1}) intervals never slip to prior account.
+
+    // Rewrite switches, overrides, aliases, and remote rollups to target account
     db.prepare('UPDATE account_switches SET account_id = ? WHERE account_id = ?').run(dstId, srcId);
     db.prepare('UPDATE conversation_account_overrides SET account_id = ?, updated_at = ? WHERE account_id = ?').run(
       dstId,
       nowMs,
       srcId
     );
+    if (hasAliasTable) {
+      db.prepare('UPDATE sync_account_aliases SET local_account_id = ? WHERE local_account_id = ?').run(dstId, srcId);
+      if (dstIsUnboundPlaceholderDefault && srcEmail) {
+        db.prepare(
+          `INSERT OR REPLACE INTO sync_account_aliases (source_machine_id, remote_account_id, local_account_id, reason, updated_at)
+           VALUES (?, ?, ?, 'merge_adopt', ?)`
+        ).run(String(src.origin_machine_id || '*'), srcId, dstId, nowMs);
+      }
+    }
+    if (hasRemoteRollups) {
+      const srcRollups = db.prepare('SELECT * FROM remote_usage_rollups WHERE account_id = ?').all(srcId);
+      for (const rr of srcRollups) {
+        db.prepare(
+          `INSERT INTO remote_usage_rollups
+           (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx,
+            turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, first_turn_ms, last_turn_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx) DO UPDATE SET
+             turns_count = turns_count + excluded.turns_count,
+             uncached_in = uncached_in + excluded.uncached_in,
+             cache_read = cache_read + excluded.cache_read,
+             cache_create = cache_create + excluded.cache_create,
+             thinking_out = thinking_out + excluded.thinking_out,
+             visible_out = visible_out + excluded.visible_out,
+             total_out = total_out + excluded.total_out,
+             first_turn_ms = MIN(first_turn_ms, excluded.first_turn_ms),
+             last_turn_ms = MAX(last_turn_ms, excluded.last_turn_ms)`
+        ).run(
+          rr.machine_id,
+          dstId,
+          rr.bucket_ms,
+          rr.bucket_size_ms,
+          rr.source,
+          rr.canonical_model_id,
+          rr.pool,
+          rr.long_ctx,
+          rr.turns_count,
+          rr.uncached_in,
+          rr.cache_read,
+          rr.cache_create,
+          rr.thinking_out,
+          rr.visible_out,
+          rr.total_out,
+          rr.first_turn_ms,
+          rr.last_turn_ms
+        );
+      }
+      db.prepare('DELETE FROM remote_usage_rollups WHERE account_id = ?').run(srcId);
+    }
+
+    // Delete source row BEFORE updating destination email so UNIQUE email constraint never trips
     db.prepare('DELETE FROM accounts WHERE id = ?').run(srcId);
+
+    // Auto-inherit name, email, tier, note, and color when merging into a placeholder/incomplete target
+    // (e.g., adopting a synced account into a local unbound `Default` slot in 1 click).
+    const patchFv = {};
+    const nextName =
+      isDefaultPlaceholderName(dst.name) && src.name && !isDefaultPlaceholderName(src.name) ? src.name : dst.name;
+    if (nextName !== dst.name) patchFv.name = nextName;
+    const nextEmail = !dstEmail && srcEmail ? srcEmail : dst.external_email || '';
+    if (nextEmail !== (dst.external_email || '')) patchFv.externalEmail = nextEmail;
+    const dstTier = normalizeAccountTier(dst.tier);
+    const srcTier = normalizeAccountTier(src.tier);
+    const inheritTier = dstTier === 'unknown' && srcTier !== 'unknown';
+    const nextTier = inheritTier ? srcTier : dstTier;
+    const nextTierSource = inheritTier ? normalizeTierSource(src.tier_source) : normalizeTierSource(dst.tier_source);
+    const nextTierChangedAt = inheritTier ? src.tier_changed_at ?? nowMs : dst.tier_changed_at ?? null;
+    if (inheritTier) patchFv.tier = { value: nextTier, source: nextTierSource };
+    const nextNote = !String(dst.note || '').trim() && String(src.note || '').trim() ? src.note : dst.note || '';
+    if (nextNote !== (dst.note || '')) patchFv.note = nextNote;
+    const nextColor = dstIsUnboundPlaceholderDefault && src.color ? src.color : dst.color;
+    if (nextColor !== dst.color) patchFv.color = nextColor;
+
+    if (Object.keys(patchFv).length > 0) {
+      const accCols = db.prepare('PRAGMA table_info(accounts)').all();
+      const hasSyncCols = accCols.some((c) => c.name === 'field_versions_json');
+      if (hasSyncCols) {
+        const nextFvJson = stampAccountFieldVersions(dst.field_versions_json, patchFv, {
+          nowMs,
+          authorMachineId: String(dst.origin_machine_id || src.origin_machine_id || ''),
+        });
+        db.prepare(
+          `UPDATE accounts
+           SET name = ?, color = ?, note = ?, external_email = ?, tier = ?, tier_source = ?, tier_changed_at = ?, updated_at = ?, field_versions_json = ?
+           WHERE id = ?`
+        ).run(
+          nextName,
+          nextColor,
+          nextNote,
+          nextEmail,
+          nextTier,
+          nextTierSource,
+          nextTierChangedAt,
+          nowMs,
+          nextFvJson,
+          dstId
+        );
+      } else {
+        db.prepare(
+          `UPDATE accounts
+           SET name = ?, color = ?, note = ?, external_email = ?, tier = ?, tier_source = ?, tier_changed_at = ?
+           WHERE id = ?`
+        ).run(nextName, nextColor, nextNote, nextEmail, nextTier, nextTierSource, nextTierChangedAt, dstId);
+      }
+    }
+
+    // Only emit a cross-device retirement tombstone when merging two distinct accounts
+    // (NOT when adopting a synced account into this machine's local unbound `Default` slot).
+    if (hasTombTable && !(dstIsUnboundPlaceholderDefault && srcEmail)) {
+      db.prepare(
+        `INSERT OR REPLACE INTO sync_tombstones (kind, entity_id, merged_into, deleted_at, origin_machine_id)
+         VALUES ('account_merge', ?, ?, ?, '')`
+      ).run(srcId, dstId, nowMs);
+    }
+
     rebuildAccountIntervals(db, { inTx: true });
     db.exec('COMMIT');
   } catch (err) {

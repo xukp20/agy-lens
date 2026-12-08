@@ -2181,7 +2181,7 @@
         ? L('disabled')
         : s?.needsUnlock
           ? L('needsUnlock')
-          : `${L('connected')} · ${activeProf?.name || (cfg.store?.type || '').toUpperCase()}`;
+          : `${L('connected')} · ${activeProf?.name || presetDefaultLabel(cfg.store?.type, cfg.store?.preset)}`;
       const lastSyncTs = Math.max(Number(cfg.lastPushAt || 0), Number(cfg.lastPullAt || 0));
       const { primary: warnPrimary, extraCount } = getPriorityWarning();
 
@@ -2316,7 +2316,7 @@
                   ${Number(cfg.autoSyncMinutes || 0) > 0 && !cfg.enabled ? `<div class="muted-note" style="font-size:10.5px;margin-top:-4px;line-height:1.4">${esc(L('autoSyncPausedNote'))}</div>` : ''}
                   ${renderSectionMsg('auto-sync')}
 
-                  ${accItem('store', L('accStore'), L('accStoreTip'), activeProf?.name || (cfg.store?.type ? cfg.store.type.toUpperCase() : ''), renderStoreForm(ro))}
+                  ${accItem('store', L('accStore'), L('accStoreTip'), activeProf?.name || (cfg.store?.type ? presetDefaultLabel(cfg.store.type, cfg.store.preset) : ''), renderStoreForm(ro))}
                   ${accItem('onboard', L('accOnboard'), L('accOnboardTip'), '', renderOnboardBody(ro))}
                   ${accItem('transfer', L('accTransfer'), L('accTransferTip'), '', renderTransferBody(ro))}
                   ${accItem('peers', L('accPeers'), L('accPeersTip'), String(peers.length), renderPeersBody(ro))}

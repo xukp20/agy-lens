@@ -798,6 +798,48 @@ await test('10. 3-layer key-loss fault tolerance: Crockford Base32 recovery key,
   }
 });
 
+await test('11. mergeAccount auto-inheritance into unbound placeholder Default without retiring peer account across sync', async () => {
+  const dirWin = mkTmp('merge-inh-win');
+  const dirMac = mkTmp('merge-inh-mac');
+  const sharedDir = mkTmp('merge-inh-store');
+  const { db: dbWin } = openTelemetryCacheDb(dirWin);
+  const { db: dbMac } = openTelemetryCacheDb(dirMac);
+  try {
+    // Win has default bound to xu (xukangping.jerry@gmail.com)
+    updateAccount(dbWin, { id: 'default', name: 'xu', externalEmail: 'xukangping.jerry@gmail.com', tier: 'pro', color: '#ec4899' });
+    const engWin = createSyncEngine({ dataDir: dirWin, cacheDb: dbWin });
+    const engMac = createSyncEngine({ dataDir: dirMac, cacheDb: dbMac });
+    await engWin.configure({ enabled: true, store: { type: 'fs', rootPath: sharedDir }, passphrase: 'merge-inh-pass', rememberMasterKey: true });
+    await engMac.configure({ enabled: true, store: { type: 'fs', rootPath: sharedDir }, passphrase: 'merge-inh-pass', rememberMasterKey: true });
+
+    await engWin.push();
+    await engMac.pull();
+
+    // Mac now has unbound `default` ("Default") + synced `xu` account
+    const macXu = dbMac.prepare("SELECT * FROM accounts WHERE external_email = 'xukangping.jerry@gmail.com'").get();
+    assert.ok(macXu && macXu.id !== 'default', 'Mac should have separate synced xu row before merge');
+
+    // Merge synced xu -> Mac's unbound Default in 1 step!
+    mergeAccount(dbMac, { fromId: macXu.id, toId: 'default' });
+    const macDef = dbMac.prepare("SELECT * FROM accounts WHERE id = 'default'").get();
+    assert.equal(macDef.name, 'xu', 'Placeholder Default must inherit source name');
+    assert.equal(macDef.external_email, 'xukangping.jerry@gmail.com', 'Unbound Default must inherit source email');
+    assert.equal(macDef.tier, 'pro', 'Unknown-tier Default must inherit source tier');
+    assert.equal(macDef.color, '#ec4899', 'Placeholder Default must inherit source color');
+    assert.equal(dbMac.prepare('SELECT COUNT(*) AS c FROM accounts').get().c, 1, 'Source duplicate row must be removed');
+
+    // Sync Mac -> Win: must converge seamlessly without emitting destructive cross-device tombstone!
+    await engMac.push();
+    await engWin.pull();
+    const winDef = dbWin.prepare("SELECT * FROM accounts WHERE id = 'default'").get();
+    assert.equal(winDef.name, 'xu');
+    assert.equal(winDef.external_email, 'xukangping.jerry@gmail.com');
+  } finally {
+    dbWin.close();
+    dbMac.close();
+  }
+});
+
 // Cleanup
 for (const d of tempDirs) {
   try {
