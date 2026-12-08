@@ -1030,7 +1030,7 @@ const I18N = {
         agy_cli_usage: {
           name: '官方 CLI（agy usage --json）',
           desc: '调用 `agy usage --json`（旧版本自动回退 `-p "/usage"`），0 模型 Token 消耗、自然退出。',
-          risk: '全平台常规后台同步默认主源。不启动 TUI、MCP 或 hooks；当前 CLI 版本不返回邮箱。'
+          risk: '全平台常规后台同步默认主源。0 模型 Token、不启动 TUI；部分 CLI 版本执行时可能初始化已配置的 stdio MCP 服务器，后台调用受冷却与活动阈值严格门控；当前 CLI 版本不返回邮箱。'
         },
         agy_cli_statusline_probe: {
           name: '按需 PTY 身份探针（statusLine）',
@@ -2381,7 +2381,7 @@ const I18N = {
         agy_cli_usage: {
           name: 'Official CLI (agy usage --json)',
           desc: 'Runs `agy usage --json` (with `-p "/usage"` fallback on older CLI versions) using 0 model tokens and exits cleanly.',
-          risk: 'Safe default for background polling across all platforms. Does not launch TUI, MCP servers, or hooks; current CLI builds do not expose account email.'
+          risk: 'Safe default for background polling across all platforms. Uses 0 model tokens without launching TUI; some CLI builds may initialize configured stdio MCP servers on invocation, so background polling is strictly cooldown- and activity-gated. Current CLI builds do not expose account email.'
         },
         agy_cli_statusline_probe: {
           name: 'On-Demand PTY Identity Probe (statusLine)',

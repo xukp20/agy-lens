@@ -106,7 +106,20 @@ test('resolveAgyCliPath supports Linux/macOS/Windows PATH, fallback dirs, and cu
   });
   assert.equal(r2, '/opt/homebrew/bin/agy');
 
-  // 3. Windows .exe/.cmd lookup with semicolon PATH and fallback
+  // 3. Windows .exe/.cmd lookup with semicolon PATH and fallbacks (including %LOCALAPPDATA%\agy\bin\agy.exe)
+  const winOfficialBin = new Set(['C:\\Users\\bob\\AppData\\Local\\agy\\bin\\agy.exe']);
+  const r3a = resolveAgyCliPath({
+    platform: 'win32',
+    env: {
+      PATH: 'C:\\Windows\\System32',
+      LOCALAPPDATA: 'C:\\Users\\bob\\AppData\\Local',
+      PATHEXT: '.EXE;.CMD;.BAT',
+    },
+    homeDir: 'C:\\Users\\bob',
+    fileExistsFn: (p) => winOfficialBin.has(p),
+  });
+  assert.equal(r3a, 'C:\\Users\\bob\\AppData\\Local\\agy\\bin\\agy.exe');
+
   const winFiles = new Set(['C:\\Users\\bob\\AppData\\Local\\Programs\\Antigravity\\agy.exe']);
   const r3 = resolveAgyCliPath({
     platform: 'win32',
@@ -1446,6 +1459,362 @@ process.exit(0);
     assert.equal(resNested.buckets.length, 1);
     assert.equal(resNested.buckets[0].remainingPct, 77);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('pauseAnchorWrite (pending_switch / idle_uncertain) and no_quota_buckets enforce per-account pause cooldown without polluting lastSyncAt', async () => {
+  const dir = makeTempDataDir();
+  const dirIdle = makeTempDataDir();
+  const dirNoBuckets = makeTempDataDir();
+  let rt = null;
+  let dbIdle = null;
+  let dbNoB = null;
+  try {
+    // 1. pending_switch (including B-level proposal where detection.accountId !== gate targetAccountId)
+    const nowMs = Date.now();
+    const oldResetMs = nowMs + 4 * 24 * 3600_000;
+    const accBResetMs = nowMs + 2 * 24 * 3600_000;
+    let pendingCliCalls = 0;
+
+    rt = createLensRuntime({
+      dataDir: dir,
+      readOnly: false,
+      autoQuotaOptions: {
+        platform: 'win32',
+        allowOnDemandProbe: false,
+        fileExistsFn: () => true,
+        execFileFn: async (_cmd, args) => {
+          if (args.includes('--version')) return { stdout: '1.5.22\n', stderr: '' };
+          pendingCliCalls += 1;
+          return {
+            stdout: JSON.stringify({
+              status: 'SUCCESS',
+              num_turns: 0,
+              command: {
+                name: 'usage',
+                data: {
+                  groups: [
+                    {
+                      name: 'Gemini Models',
+                      buckets: [
+                        {
+                          id: 'gemini-weekly',
+                          window: 'weekly',
+                          remaining_fraction: 0.75,
+                          reset_time: new Date(accBResetMs).toISOString(),
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            }),
+            stderr: '',
+          };
+        },
+      },
+    });
+    const routes = new Map();
+    rt.registerRoutes((method, p, handler) => routes.set(`${method} ${p}`, handler));
+
+    const pricing = loadPricingState(dir);
+    const { account: accB } = createAccount(rt.cacheDb, { name: 'Account B' }, nowMs - 6 * 24 * 3600_000);
+    // Give default an anchor from 3h ago (outside 120m cooldown) and accB a distinct reset fingerprint
+    addQuotaAnchor(
+      rt.cacheDb,
+      {
+        accountId: 'default',
+        pool: 'gemini',
+        windowType: '7d',
+        remainingPct: 80,
+        precisionStep: 0.01,
+        capturedAt: nowMs - 3 * 3600_000,
+        resetAt: oldResetMs,
+        resetPrecisionMs: 1000,
+        anchorSource: 'auto_agy_cli',
+      },
+      nowMs - 3 * 3600_000
+    );
+    addQuotaAnchor(
+      rt.cacheDb,
+      {
+        accountId: accB.id,
+        pool: 'gemini',
+        windowType: '7d',
+        remainingPct: 78,
+        precisionStep: 0.01,
+        capturedAt: nowMs - 4 * 3600_000,
+        resetAt: accBResetMs,
+        resetPrecisionMs: 1000,
+        anchorSource: 'auto_agy_cli',
+      },
+      nowMs - 4 * 3600_000
+    );
+    // Insert activity > 1h ago so B-level fingerprint match triggers pending_switch (detection.accountId === accB.id)
+    for (let i = 0; i < 5; i++) {
+      insertSyntheticTurn(rt.cacheDb, {
+        convId: 'conv-pending',
+        completedAtMs: nowMs - 90 * 60_000 + i * 60_000,
+        inputTokens: 200000,
+        outputTokens: 30000,
+      });
+    }
+
+    const cfg = {
+      enabled: true,
+      provider: 'agy_cli',
+      cliPath: 'C:\\agy.exe',
+      intervalMinutes: 120,
+      minTurns: 0,
+      minSpendUsd: 0,
+      include5h: true,
+    };
+    await routes.get('POST /api/config')({ autoQuota: cfg });
+
+    // Trigger 1st background poll via GET /api/quota/anchors -> runs CLI once & creates B-level proposal
+    await routes.get('GET /api/quota/anchors')({});
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(pendingCliCalls, 1, '1st poll must invoke CLI once');
+
+    // Consecutive polls must NOT spin-loop even though detection.accountId (accB) !== gate target (default)
+    await routes.get('GET /api/quota/anchors')({});
+    await new Promise((r) => setTimeout(r, 50));
+    await routes.get('GET /api/quota/anchors')({});
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(pendingCliCalls, 1, 'subsequent polls during pending_switch must obey pause cooldown');
+
+    const stPaused = await routes.get('GET /api/auto-quota/status')({});
+    assert.equal(stPaused.lastSyncAt, null, 'pending_switch pause cooldown must NOT pollute lastSyncAt');
+    assert.equal(stPaused.gate.eligible, false);
+    assert.equal(stPaused.gate.reason, 'cooldown');
+    assert.equal(stPaused.gate.pauseReason, 'pending_switch');
+    assert.ok(stPaused.gate.cooldownRemainingMs > 100 * 60_000);
+    assert.ok(stPaused.lastPausedAtByAccount?.default?.at > 0);
+
+    // Manual sync must remain unblocked during pause cooldown
+    const manualRes = await routes.get('POST /api/auto-quota/sync')({});
+    assert.equal(manualRes.syncResult.code, 'pending_switch');
+    assert.equal(pendingCliCalls, 2, 'manual sync must still bypass background pause cooldown');
+
+    // Dismissing the pending proposal must immediately clear the pending_switch pause cooldown
+    const dismissRes = await routes.get('POST /api/accounts/switch-proposals/dismiss')({});
+    assert.equal(dismissRes.ok, true);
+    assert.equal(dismissRes.decision, 'dismissed');
+    const stAfterDismiss = await routes.get('GET /api/auto-quota/status')({});
+    assert.equal(stAfterDismiss.gate.eligible, true, 'dismissing pending proposal must clear pause cooldown immediately');
+    assert.equal(stAfterDismiss.gate.pauseReason, null);
+
+    // Confirming a pending proposal must also clear the pending_switch pause cooldown
+    await routes.get('GET /api/quota/anchors')({});
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(pendingCliCalls, 3);
+    const stPausedAgain = await routes.get('GET /api/auto-quota/status')({});
+    assert.equal(stPausedAgain.gate.pauseReason, 'pending_switch');
+    const confirmRes = await routes.get('POST /api/accounts/switch-proposals/confirm')({
+      accountId: accB.id,
+      effectiveFromMs: nowMs - 10 * 60_000,
+    });
+    assert.equal(confirmRes.ok, true);
+    assert.equal(confirmRes.decision, 'confirmed');
+    const stAfterConfirm = await routes.get('GET /api/auto-quota/status')({});
+    assert.equal(stAfterConfirm.lastPausedAtByAccount?.default, undefined, 'confirming proposal must clear pending_switch pause cooldown');
+
+    // Per-account isolation & clock rollback / legacy state guards on evaluateAutoQuotaGate
+    // Evaluate 3h later so the anchor freshly committed by confirm above is past normal anchor cooldown.
+    const futureEvalMs = nowMs + 3 * 3600_000;
+    const gateLegacy = evaluateAutoQuotaGate(rt.cacheDb, pricing, cfg, {}, futureEvalMs);
+    assert.equal(gateLegacy.eligible, true, 'legacy state without lastPausedAtByAccount must remain eligible');
+    assert.equal(gateLegacy.pauseReason, null);
+
+    const gateFutureSkew = evaluateAutoQuotaGate(
+      rt.cacheDb,
+      pricing,
+      cfg,
+      { lastPausedAtByAccount: { [accB.id]: { at: futureEvalMs + 24 * 3600_000, reason: 'pending_switch' } } },
+      futureEvalMs
+    );
+    assert.equal(gateFutureSkew.eligible, true, 'corrupted future paused timestamp must not freeze auto-sync');
+
+    const gateOtherAcc = evaluateAutoQuotaGate(
+      rt.cacheDb,
+      pricing,
+      cfg,
+      { lastPausedAtByAccount: { default: { at: futureEvalMs - 60_000, reason: 'pending_switch' } } },
+      futureEvalMs
+    );
+    assert.equal(gateOtherAcc.targetAccountId, accB.id);
+    assert.equal(gateOtherAcc.eligible, true, 'Account B must NOT inherit default pause cooldown');
+    rt.close();
+    rt = null;
+
+    // 2. idle_uncertain pauseAnchorWrite must also obey pause cooldown
+    ({ db: dbIdle } = openTelemetryCacheDb(dirIdle));
+    const pricingIdle = loadPricingState(dirIdle);
+    addQuotaAnchor(
+      dbIdle,
+      {
+        accountId: 'default',
+        pool: 'gemini',
+        windowType: '7d',
+        remainingPct: 62,
+        precisionStep: 0.01,
+        capturedAt: nowMs - 3 * 3600_000,
+        resetAt: nowMs + 4 * 24 * 3600_000,
+        resetPrecisionMs: 1000,
+        anchorSource: 'auto_agy_cli',
+      },
+      nowMs - 3 * 3600_000
+    );
+    let idleCliCalls = 0;
+    const mgrIdle = createAutoQuotaManager({
+      dataDir: dirIdle,
+      platform: 'win32',
+      allowOnDemandProbe: false,
+      fileExistsFn: () => true,
+      execFileFn: async () => {
+        idleCliCalls += 1;
+        return {
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            num_turns: 0,
+            command: {
+              name: 'usage',
+              data: {
+                groups: [
+                  {
+                    name: 'Gemini Models',
+                    buckets: [
+                      {
+                        id: 'gemini-weekly',
+                        window: 'weekly',
+                        remaining_fraction: 1,
+                        reset_time: '1970-01-01T00:00:00Z',
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(mgrIdle.maybeTriggerBackgroundSync(dbIdle, pricingIdle, cfg), true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(idleCliCalls, 1);
+    assert.equal(mgrIdle.maybeTriggerBackgroundSync(dbIdle, pricingIdle, cfg), false, 'idle_uncertain must not spin-loop');
+    const stIdle = await mgrIdle.getStatus(dbIdle, pricingIdle, cfg, { readOnly: true });
+    assert.equal(stIdle.lastSyncAt, null);
+    assert.equal(stIdle.gate.reason, 'cooldown');
+    assert.equal(stIdle.gate.pauseReason, 'idle_uncertain');
+    dbIdle.close();
+    dbIdle = null;
+
+    // 3. no_quota_buckets (e.g. 5h-only output when include5h=false) must also obey pause cooldown
+    ({ db: dbNoB } = openTelemetryCacheDb(dirNoBuckets));
+    const pricingNoB = loadPricingState(dirNoBuckets);
+    let noBucketCliCalls = 0;
+    const mgrNoB = createAutoQuotaManager({
+      dataDir: dirNoBuckets,
+      platform: 'win32',
+      allowOnDemandProbe: false,
+      fileExistsFn: () => true,
+      execFileFn: async () => {
+        noBucketCliCalls += 1;
+        return {
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            num_turns: 0,
+            quota: {
+              'gemini-5h': { remaining_fraction: 0.72, reset_in_seconds: 7200 },
+            },
+          }),
+          stderr: '',
+        };
+      },
+    });
+    const cfg7dOnly = { ...cfg, include5h: false };
+    assert.equal(mgrNoB.maybeTriggerBackgroundSync(dbNoB, pricingNoB, cfg7dOnly), true);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(noBucketCliCalls, 1);
+    assert.equal(mgrNoB.maybeTriggerBackgroundSync(dbNoB, pricingNoB, cfg7dOnly), false, 'no_quota_buckets must not spin-loop');
+    const stNoB = await mgrNoB.getStatus(dbNoB, pricingNoB, cfg7dOnly, { readOnly: true });
+    assert.equal(stNoB.lastSyncAt, null, 'no_quota_buckets must still keep lastSyncAt unset');
+    assert.equal(stNoB.gate.reason, 'cooldown');
+    assert.equal(stNoB.gate.pauseReason, 'no_quota_buckets');
+
+    // 4. Prior consecutiveFailures > 0 must be cleared once CLI succeeds and hits no_quota_buckets,
+    //    and a subsequent successful manual sync must clear lastPausedAtByAccount, plus migrateAccountId migration.
+    let failFirst = true;
+    let returnFull7d = false;
+    const mgrRec = createAutoQuotaManager({
+      dataDir: dirNoBuckets,
+      platform: 'win32',
+      allowOnDemandProbe: false,
+      fileExistsFn: () => true,
+      execFileFn: async () => {
+        if (failFirst) {
+          failFirst = false;
+          throw new Error('dial tcp timeout');
+        }
+        if (returnFull7d) {
+          return {
+            stdout: JSON.stringify({
+              status: 'SUCCESS',
+              num_turns: 0,
+              quota: { 'gemini-weekly': { remaining_fraction: 0.66, reset_in_seconds: 86400 } },
+            }),
+            stderr: '',
+          };
+        }
+        return {
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            num_turns: 0,
+            quota: { 'gemini-5h': { remaining_fraction: 0.72, reset_in_seconds: 7200 } },
+          }),
+          stderr: '',
+        };
+      },
+    });
+    const errRes = await mgrRec.syncNow(dbNoB, pricingNoB, cfg7dOnly, { trigger: 'manual' });
+    assert.equal(errRes.ok, false);
+    const stErr = await mgrRec.getStatus(dbNoB, pricingNoB, cfg7dOnly, { readOnly: true });
+    assert.equal(stErr.consecutiveFailures, 1);
+    assert.equal(stErr.gate.reason, 'backoff');
+
+    // Next manual sync succeeds at CLI level but hits no_quota_buckets -> must clear stale error/backoff
+    const recRes = await mgrRec.syncNow(dbNoB, pricingNoB, cfg7dOnly, { trigger: 'manual' });
+    assert.equal(recRes.code, 'no_quota_buckets');
+    const stRec = await mgrRec.getStatus(dbNoB, pricingNoB, cfg7dOnly, { readOnly: true });
+    assert.equal(stRec.consecutiveFailures, 0, 'successful CLI call hitting no_quota_buckets must clear stale consecutiveFailures');
+    assert.equal(stRec.lastStatus, 'unchanged');
+    assert.equal(stRec.gate.reason, 'cooldown');
+    assert.equal(stRec.gate.pauseReason, 'no_quota_buckets');
+
+    // migrateAccountId migrates lastPausedAtByAccount entry cleanly
+    mgrRec.migrateAccountId('default', 'acc_merged_dst');
+    const stMigrated = await mgrRec.getStatus(dbNoB, pricingNoB, cfg7dOnly, { readOnly: true });
+    assert.equal(stMigrated.lastPausedAtByAccount?.default, undefined);
+    assert.ok(stMigrated.lastPausedAtByAccount?.acc_merged_dst?.at > 0);
+
+    // Manual sync writing real 7d bucket during pause cooldown clears pause entry for that account
+    returnFull7d = true;
+    const okRes = await mgrRec.syncNow(dbNoB, pricingNoB, cfg7dOnly, { trigger: 'manual' });
+    assert.equal(okRes.code, 'synced');
+    const stOk = await mgrRec.getStatus(dbNoB, pricingNoB, cfg7dOnly, { readOnly: true });
+    assert.equal(stOk.lastPausedAtByAccount?.default, undefined);
+    assert.equal(stOk.gate.pauseReason, null);
+    dbNoB.close();
+    dbNoB = null;
+  } finally {
+    try { rt?.close(); } catch {}
+    try { dbIdle?.close(); } catch {}
+    try { dbNoB?.close(); } catch {}
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(dirIdle, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    rmSync(dirNoBuckets, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });

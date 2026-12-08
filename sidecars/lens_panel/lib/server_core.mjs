@@ -1306,6 +1306,11 @@ export function createLensRuntime({
             decision: 'confirm',
           });
           if (res?.ok && res.decision === 'confirmed' && res.accountId) {
+            autoQuotaMgr.clearPauseCooldown({
+              accountIds: [res.accountId],
+              reason: 'pending_switch',
+              clearAllMatchingReason: true,
+            });
             const propSnap = res.proposalSnapshot;
             const obsBuckets = Array.isArray(propSnap?.observedBuckets) ? propSnap.observedBuckets : [];
             const sampleAt = Number(propSnap?.observedAt || propSnap?.updatedAt || propSnap?.createdAt || 0);
@@ -1368,6 +1373,12 @@ export function createLensRuntime({
             ...(data && typeof data === 'object' ? data : {}),
             decision: 'dismiss',
           });
+          if (res?.ok && res.decision === 'dismissed') {
+            autoQuotaMgr.clearPauseCooldown({
+              reason: 'pending_switch',
+              clearAllMatchingReason: true,
+            });
+          }
           if (res?.state && typeof res.state === 'object' && !res.state.settings) {
             res.state.settings = loadAccountsSettings(resolvedDataDir);
           }

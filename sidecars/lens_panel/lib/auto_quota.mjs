@@ -93,7 +93,7 @@ export function listAutoQuotaProviders({ platform = process.platform } = {}) {
       aliases: ['agy_cli'],
       name: 'Official CLI (agy usage --json)',
       description: 'Runs `agy usage --json` (with `-p "/usage"` fallback on older CLI versions) using 0 model tokens and exits cleanly.',
-      riskNotice: 'Safe default for background polling. Does not launch TUI, MCP servers, or hooks; does not expose account email in current CLI builds.',
+      riskNotice: 'Safe default for background polling. Uses 0 model tokens without launching TUI; note that some CLI builds may initialize configured stdio MCP servers on invocation, so background polling is strictly cooldown- and activity-gated. Does not expose account email in current CLI builds.',
       capabilities: {
         quota: true,
         email: false,
@@ -267,6 +267,7 @@ export function resolveAgyCliPath({
   // Standard fallback install directories (important when GUI Desktop sidecars inherit a minimal PATH).
   const fallbacks = isWin
     ? [
+        env?.LOCALAPPDATA ? pathMod.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe') : '',
         pathMod.join(homeDir, '.local', 'bin', 'agy.exe'),
         env?.LOCALAPPDATA ? pathMod.join(env.LOCALAPPDATA, 'Antigravity', 'agy.exe') : '',
         env?.LOCALAPPDATA ? pathMod.join(env.LOCALAPPDATA, 'Programs', 'Antigravity', 'agy.exe') : '',
@@ -1346,6 +1347,47 @@ function getLastSyncAtForAccount(state, accountId) {
   return 0;
 }
 
+const PAUSE_FUTURE_SKEW_MS = 60_000;
+
+function buildLastPausedByAccountMap(st) {
+  const raw = st?.lastPausedAtByAccount;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim();
+    if (!key) continue;
+    if (typeof v === 'number') {
+      if (Number.isFinite(v) && v > 0) {
+        out[key] = { at: Math.round(v), reason: '' };
+      }
+    } else if (v && typeof v === 'object') {
+      const at = Number(v.at || 0);
+      if (Number.isFinite(at) && at > 0) {
+        out[key] = {
+          at: Math.round(at),
+          reason: typeof v.reason === 'string' ? v.reason : '',
+        };
+      }
+    }
+  }
+  return out;
+}
+
+function getLastPausedForAccount(state, accountId, nowMs) {
+  if (!accountId) return { at: 0, reason: '' };
+  const raw = state?.lastPausedAtByAccount;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { at: 0, reason: '' };
+  const entry = raw[accountId];
+  const at = typeof entry === 'number' ? Number(entry) : Number(entry?.at || 0);
+  if (!Number.isFinite(at) || at <= 0) return { at: 0, reason: '' };
+  // Guard against backward clock jumps / corrupted future timestamps freezing auto-sync indefinitely.
+  if (Number.isFinite(nowMs) && at > nowMs + PAUSE_FUTURE_SKEW_MS) {
+    return { at: 0, reason: '' };
+  }
+  const reason = typeof entry === 'object' && typeof entry?.reason === 'string' ? entry.reason : '';
+  return { at: Math.round(at), reason };
+}
+
 /**
  * Evaluate whether automatic background quota alignment is eligible right now.
  * Strictly requires ALL 3: cooldown elapsed AND newTurns >= minTurns AND newSpendUsd >= minSpendUsd.
@@ -1362,6 +1404,7 @@ export function evaluateAutoQuotaGate(
   const target = resolveTargetAccount(cacheDb, cfg, { atMs: nowMs });
   const latestAnchorMs = getLatestAnchorTimeForAccount(cacheDb, target.accountId);
   const lastSyncAt = getLastSyncAtForAccount(state, target.accountId);
+  const paused = getLastPausedForAccount(state, target.accountId, nowMs);
   const lastAttemptAt = Number(state?.lastAttemptAt || 0);
   const sinceMs = Math.max(latestAnchorMs, lastSyncAt) || Math.max(0, nowMs - 7 * 24 * 3600_000);
 
@@ -1370,9 +1413,11 @@ export function evaluateAutoQuotaGate(
   const backoffIntervalMs =
     failures > 0 ? Math.min(24 * 3600_000, baseIntervalMs * Math.pow(2, Math.min(4, failures))) : baseIntervalMs;
 
-  const refCooldownAt = failures > 0 ? lastAttemptAt : Math.max(lastSyncAt, latestAnchorMs);
+  const syncCooldownRef = Math.max(lastSyncAt, latestAnchorMs);
+  const refCooldownAt = failures > 0 ? lastAttemptAt : Math.max(syncCooldownRef, paused.at);
   const nextAllowedAt = refCooldownAt > 0 ? refCooldownAt + backoffIntervalMs : 0;
   const cooldownRemainingMs = Math.max(0, nextAllowedAt - nowMs);
+  const pauseDrivenCooldown = failures === 0 && cooldownRemainingMs > 0 && paused.at > syncCooldownRef;
 
   let earlyReason = null;
   const inactiveBlock = target.blockedByInactiveAccount || target.blockedByFixedAccount || null;
@@ -1385,6 +1430,7 @@ export function evaluateAutoQuotaGate(
     return {
       eligible: false,
       reason: earlyReason,
+      pauseReason: pauseDrivenCooldown ? paused.reason || 'paused' : null,
       sinceMs,
       cooldownRemainingMs,
       nextAllowedAt: cooldownRemainingMs > 0 ? nextAllowedAt : null,
@@ -1415,6 +1461,7 @@ export function evaluateAutoQuotaGate(
   return {
     eligible: reason === 'eligible',
     reason,
+    pauseReason: pauseDrivenCooldown ? paused.reason || 'paused' : null,
     sinceMs,
     cooldownRemainingMs,
     nextAllowedAt: cooldownRemainingMs > 0 ? nextAllowedAt : null,
@@ -1794,6 +1841,65 @@ export function createAutoQuotaManager({
     return state;
   }
 
+  function stampPauseCooldown(accountIds, reason, atMs, { updateStatus = false, clearErrors = false } = {}) {
+    if (readOnly) return;
+    const ts = Number.isFinite(Number(atMs)) && Number(atMs) > 0 ? Math.round(Number(atMs)) : Date.now();
+    const ids = (Array.isArray(accountIds) ? accountIds : [accountIds])
+      .map((id) => String(id || '').trim())
+      .filter(Boolean);
+    if (ids.length === 0) return;
+    const nextPaused = buildLastPausedByAccountMap(state);
+    for (const id of ids) {
+      nextPaused[id] = { at: ts, reason: String(reason || '') };
+    }
+    const nextStatusPatch = updateStatus
+      ? { lastStatus: String(reason || 'paused') }
+      : clearErrors && state.lastStatus === 'error'
+        ? { lastStatus: 'unchanged' }
+        : {};
+    persistState({
+      lastPausedAtByAccount: nextPaused,
+      ...nextStatusPatch,
+      ...(clearErrors
+        ? {
+            consecutiveFailures: 0,
+            lastErrorCode: '',
+            lastError: '',
+          }
+        : {}),
+    });
+  }
+
+  function clearPauseCooldown({ accountIds = [], accountId = '', reason = '', clearAllMatchingReason = false } = {}) {
+    if (readOnly) return false;
+    const nextPaused = buildLastPausedByAccountMap(state);
+    let changed = false;
+    const targets = [
+      ...(Array.isArray(accountIds) ? accountIds : []),
+      ...(accountId ? [accountId] : []),
+    ]
+      .map((id) => String(id || '').trim())
+      .filter(Boolean);
+    for (const id of targets) {
+      if (Object.prototype.hasOwnProperty.call(nextPaused, id)) {
+        delete nextPaused[id];
+        changed = true;
+      }
+    }
+    if (clearAllMatchingReason && reason) {
+      for (const [k, v] of Object.entries(nextPaused)) {
+        if (v?.reason === reason) {
+          delete nextPaused[k];
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      persistState({ lastPausedAtByAccount: nextPaused });
+    }
+    return changed;
+  }
+
   async function probe(autoCfg, { force = false } = {}) {
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
     const nowMs = Date.now();
@@ -1867,6 +1973,7 @@ export function createAutoQuotaManager({
       lastAttemptAt: state.lastAttemptAt || null,
       lastSyncAt: state.lastSyncAt || null,
       lastSyncAtByAccount: buildLastSyncByAccountMap(state),
+      lastPausedAtByAccount: buildLastPausedByAccountMap(state),
       lastStatus: normalizedStatus, // 'idle' | 'synced' | 'unchanged' | 'error'
       lastErrorCode: normalizedErrCode,
       lastError: state.lastError || '',
@@ -1892,6 +1999,7 @@ export function createAutoQuotaManager({
     const runPromise = (async () => {
       const attemptStartedAt = Date.now();
       const explicitManualAcc = trigger === 'manual' ? accountId : '';
+      const gateTargetAccId = resolveTargetAccount(cacheDb, cfg, { atMs: attemptStartedAt }).accountId;
       const buildInactivePauseResult = (blockCode, { targetAccountId, matchedBy, layer = null } = {}) => {
         const blockMsg = inactiveTargetAccountMessage(blockCode);
         persistState({
@@ -2236,6 +2344,14 @@ export function createAutoQuotaManager({
 
         if (detection.pauseAnchorWrite) {
           const pauseCode = detection.action === 'idle_uncertain' ? 'idle_uncertain' : 'pending_switch';
+          // Stamp per-account pause cooldown on the exact account evaluateAutoQuotaGate resolves so
+          // background polling obeys `intervalMinutes` instead of spin-looping every frontend refresh,
+          // without mutating `lastSyncAt` / `lastSyncAtByAccount`. Also clear prior transient CLI
+          // failure counters since the CLI call & parse succeeded.
+          stampPauseCooldown([gateTargetAccId || targetCliId], pauseCode, attemptStartedAt, {
+            updateStatus: true,
+            clearErrors: true,
+          });
           return {
             ok: true,
             code: pauseCode,
@@ -2315,14 +2431,17 @@ export function createAutoQuotaManager({
       );
       if (eligibleBuckets.length === 0) {
         // No usable quota buckets remained after config window filtering (e.g. identity-only PTY probe
-        // or 5h-only output when include5h is disabled). Preserve previous `lastSyncAt` so auto-sync
-        // is NOT pushed into cooldown.
+        // or 5h-only output when include5h is disabled). Preserve previous `lastSyncAt` while stamping
+        // a per-account pause cooldown so background auto-sync respects `intervalMinutes` instead of spin-looping.
+        const resolvedNoBucketAcc = detectedForceAcc || targetCliId;
+        const noBucketStampIds = explicitManualAcc ? [resolvedNoBucketAcc] : [gateTargetAccId, resolvedNoBucketAcc];
+        stampPauseCooldown(noBucketStampIds, 'no_quota_buckets', attemptStartedAt, { clearErrors: true });
         return {
           ok: true,
           code: 'no_quota_buckets',
           status: 'unchanged',
           layer: parsed.layer,
-          accountId: detectedForceAcc || targetCliId,
+          accountId: resolvedNoBucketAcc,
           matchedBy: detection?.level === 'A' ? 'auto_email' : 'identity_only',
           inserted: [],
           skipped: [{ reason: 'no_quota_buckets' }],
@@ -2342,6 +2461,9 @@ export function createAutoQuotaManager({
 
       const inactiveAppliedCode = applied.skippedByInactiveAccount || applied.skippedByFixedAccount;
       if (inactiveAppliedCode) {
+        if (!explicitManualAcc && gateTargetAccId && applied.accountId !== gateTargetAccId) {
+          stampPauseCooldown([gateTargetAccId], inactiveAppliedCode, attemptStartedAt, { clearErrors: true });
+        }
         return buildInactivePauseResult(inactiveAppliedCode, {
           targetAccountId: applied.accountId,
           matchedBy: applied.matchedBy,
@@ -2379,9 +2501,13 @@ export function createAutoQuotaManager({
       if (applied.accountId) {
         nextByAcc[applied.accountId] = sampleAtMs;
       }
+      const nextPaused = buildLastPausedByAccountMap(state);
+      if (applied.accountId) delete nextPaused[applied.accountId];
+      if (gateTargetAccId) delete nextPaused[gateTargetAccId];
       persistState({
         lastSyncAt: sampleAtMs,
         lastSyncAtByAccount: nextByAcc,
+        lastPausedAtByAccount: nextPaused,
         lastStatus: status,
         lastErrorCode: '',
         lastError: '',
@@ -2505,6 +2631,12 @@ export function createAutoQuotaManager({
       readOnly,
       nowMs: evalNowMs,
     });
+    if (!readOnly && detection && !detection.pauseAnchorWrite) {
+      clearPauseCooldown({ reason: 'pending_switch', clearAllMatchingReason: true });
+      if (detection.action === 'accepted_idle_reset_as_current' || detection.action === 'auto_applied') {
+        clearPauseCooldown({ reason: 'idle_uncertain', clearAllMatchingReason: true });
+      }
+    }
 
     return {
       ok: true,
@@ -2526,6 +2658,7 @@ export function createAutoQuotaManager({
     const dst = String(toId || '').trim();
     if (!src || !dst || src === dst) return;
     const nextByAcc = buildLastSyncByAccountMap(state);
+    const nextPaused = buildLastPausedByAccountMap(state);
     let changed = false;
     if (Object.prototype.hasOwnProperty.call(nextByAcc, src)) {
       const srcTs = Number(nextByAcc[src] || 0);
@@ -2534,12 +2667,29 @@ export function createAutoQuotaManager({
       delete nextByAcc[src];
       changed = true;
     }
+    if (Object.prototype.hasOwnProperty.call(nextPaused, src)) {
+      const nowMs = Date.now();
+      const srcEntry = nextPaused[src];
+      const dstEntry = nextPaused[dst];
+      const srcAt = Number(srcEntry?.at || 0);
+      const dstAt = Number(dstEntry?.at || 0);
+      const srcValid = Number.isFinite(srcAt) && srcAt > 0 && srcAt <= nowMs + PAUSE_FUTURE_SKEW_MS;
+      const dstValid = Number.isFinite(dstAt) && dstAt > 0 && dstAt <= nowMs + PAUSE_FUTURE_SKEW_MS;
+      if (srcValid && (!dstValid || srcAt > dstAt)) {
+        nextPaused[dst] = srcEntry;
+      } else if (!dstValid) {
+        delete nextPaused[dst];
+      }
+      delete nextPaused[src];
+      changed = true;
+    }
     const nextLastAccountId = state.lastAccountId === src ? dst : state.lastAccountId;
     if (nextLastAccountId !== state.lastAccountId) changed = true;
     if (changed) {
       persistState({
         lastAccountId: nextLastAccountId,
         lastSyncAtByAccount: nextByAcc,
+        lastPausedAtByAccount: nextPaused,
       });
     }
   }
@@ -2617,9 +2767,15 @@ export function createAutoQuotaManager({
     const status = applied.inserted.length > 0 ? 'synced' : 'unchanged';
     const nextByAcc = buildLastSyncByAccountMap(state);
     nextByAcc[targetAccId] = Math.max(Number(nextByAcc[targetAccId] || 0), sampleAt);
+    const nextPaused = buildLastPausedByAccountMap(state);
+    delete nextPaused[targetAccId];
+    for (const [k, v] of Object.entries(nextPaused)) {
+      if (v?.reason === 'pending_switch') delete nextPaused[k];
+    }
     persistState({
       lastSyncAt: Math.max(Number(state.lastSyncAt || 0), sampleAt),
       lastSyncAtByAccount: nextByAcc,
+      lastPausedAtByAccount: nextPaused,
       lastStatus: status,
       lastErrorCode: '',
       lastError: '',
@@ -2728,6 +2884,7 @@ export function createAutoQuotaManager({
     detectAccountSwitch,
     probeAccountIdentityOnly,
     commitProposalBuckets,
+    clearPauseCooldown,
     migrateAccountId,
     maybeTriggerBackgroundSync,
   };
