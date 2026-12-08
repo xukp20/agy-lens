@@ -210,10 +210,28 @@ export async function readResponseBufferBounded(res, maxBytes = MAX_STORE_BLOB_B
   return Buffer.concat(chunks, total);
 }
 
+const IDEMPOTENT_HTTP_METHODS = new Set(['GET', 'HEAD', 'PUT', 'DELETE', 'PROPFIND', 'OPTIONS']);
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const MAX_RETRY_WAIT_MS = 10_000;
+
+function sleepMs(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function drainResponseBody(res) {
+  try {
+    res?.body?.cancel?.().catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
 /**
- * Hardened fetch wrapper for sync backends:
+ * Hardened fetch wrapper for remote sync stores:
  * - Rejects ALL HTTP 3xx redirects so saved auth headers are never forwarded across origins
- * - Enforces request deadline via AbortSignal.timeout
+ * - Enforces fresh per-attempt request deadline via AbortSignal.timeout
+ * - Automatic exponential backoff + jitter retries strictly gated on `idempotent === true`
+ * - Respects `Retry-After` (returning immediately if server mandates >10s wait)
  * - Redacts secrets in thrown errors
  */
 export async function safeSyncFetch(
@@ -224,32 +242,107 @@ export async function safeSyncFetch(
     body = undefined,
     timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
     extraSecrets = [],
+    maxRetries = 2,
+    idempotent = undefined,
+    retryOnServerErrors = true,
   } = {}
 ) {
-  let res;
-  try {
-    res = await fetch(url, {
-      method,
-      headers,
-      body,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (err) {
-    throw new SyncStoreError(`Network request failed: ${redactSecrets(err?.message || err, extraSecrets)}`, {
-      code: 'SYNC_NETWORK_ERROR',
-      retryable: true,
-      cause: err,
-    });
+  const upperMethod = String(method || 'GET').toUpperCase();
+  const isIdempotent = typeof idempotent === 'boolean' ? idempotent : IDEMPOTENT_HTTP_METHODS.has(upperMethod);
+  const attempts = isIdempotent ? Math.max(0, Number(maxRetries) || 0) + 1 : 1;
+
+  // Materialize body once so retries never attempt to re-read a consumed stream
+  let bufferedBody = body;
+  if (body !== undefined && body !== null && typeof body !== 'string' && !Buffer.isBuffer(body) && !(body instanceof Uint8Array)) {
+    bufferedBody = Buffer.from(body);
   }
-  if (res.status >= 300 && res.status < 400) {
-    const loc = res.headers.get('location') || '';
-    throw new SyncStoreError(
-      `Blocked HTTP ${res.status} redirect to ${redactSecrets(loc, extraSecrets)} (redirects are disallowed on authenticated sync requests)`,
-      { code: 'SYNC_REDIRECT_BLOCKED', status: res.status, retryable: false }
-    );
+
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    let res;
+    try {
+      res = await fetch(url, {
+        method: upperMethod,
+        headers,
+        body: bufferedBody,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      if (isIdempotent && attempt + 1 < attempts) {
+        const delay = Math.min(MAX_RETRY_WAIT_MS, 400 * 2 ** attempt + Math.floor(Math.random() * 250));
+        await sleepMs(delay);
+        continue;
+      }
+      throw new SyncStoreError(`Network request failed: ${redactSecrets(err?.message || err, extraSecrets)}`, {
+        code: 'SYNC_NETWORK_ERROR',
+        retryable: true,
+        cause: err,
+      });
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location') || '';
+      drainResponseBody(res);
+      throw new SyncStoreError(
+        `Blocked HTTP ${res.status} redirect to ${redactSecrets(loc, extraSecrets)} (redirects are disallowed on authenticated sync requests)`,
+        { code: 'SYNC_REDIRECT_BLOCKED', status: res.status, retryable: false }
+      );
+    }
+
+    if (
+      isIdempotent &&
+      retryOnServerErrors &&
+      RETRYABLE_HTTP_STATUSES.has(res.status) &&
+      attempt + 1 < attempts
+    ) {
+      const retryAfterHeader = res.headers.get('retry-after');
+      if (retryAfterHeader) {
+        const mandatedMs = parseRetryAfterMs(retryAfterHeader, 0);
+        // Never hammer earlier than a server-mandated long Retry-After; surface rate-limit instead
+        if (mandatedMs > MAX_RETRY_WAIT_MS) {
+          return res;
+        }
+        drainResponseBody(res);
+        await sleepMs(Math.max(250, mandatedMs));
+        continue;
+      }
+      drainResponseBody(res);
+      const delay = Math.min(MAX_RETRY_WAIT_MS, 450 * 2 ** attempt + Math.floor(Math.random() * 250));
+      await sleepMs(delay);
+      continue;
+    }
+
+    return res;
   }
-  return res;
+}
+
+/**
+ * Bounded-concurrency async map with fail-fast abort and clean drain of in-flight workers.
+ */
+export async function runWithConcurrency(items, concurrency, worker) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  const limit = Math.max(1, Math.min(Number(concurrency) || 1, list.length));
+  const results = new Array(list.length);
+  let nextIdx = 0;
+  let firstErr = null;
+
+  async function runWorker() {
+    while (!firstErr) {
+      const idx = nextIdx++;
+      if (idx >= list.length) break;
+      try {
+        results[idx] = await worker(list[idx], idx);
+      } catch (err) {
+        if (!firstErr) firstErr = err;
+        break;
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  if (firstErr) throw firstErr;
+  return results;
 }
 
 export function parseRetryAfterMs(headerVal, fallbackMs = 5000) {

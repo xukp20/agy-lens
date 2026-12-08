@@ -15,6 +15,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   openSync,
@@ -49,9 +50,13 @@ import {
   computeMetaHeaderMac,
   decryptBlob,
   deriveMasterKey,
+  encodeRecoveryKey,
   encryptBlob,
   enforcePrivatePermissions,
+  formatRecoveryCard,
   generateSaltB64,
+  isRecoveryKeyString,
+  parseRecoveryKey,
   redactSecrets,
   sha256Hex,
   validateKdfParams,
@@ -81,6 +86,7 @@ import {
   SyncStoreError,
   computeDestinationBinding,
   normalizePrefix,
+  runWithConcurrency,
 } from './sync_store.mjs';
 import { createBlobStore } from './sync_store_factory.mjs';
 import { probeGhCliStatus } from './sync_store_github.mjs';
@@ -2093,18 +2099,83 @@ export function createSyncEngine({
     return identity;
   }
 
+  async function resolveMasterKeyInput(
+    input,
+    { saltB64, kdfParams, syncGroupId = '', keyEpoch = 0, allowRecoveryKey = true } = {}
+  ) {
+    if (isRecoveryKeyString(input)) {
+      if (!allowRecoveryKey) {
+        throw new SyncAuthError(
+          'Please enter a regular passphrase (not a recovery key) when creating or rotating a sync group'
+        );
+      }
+      let parsed;
+      try {
+        parsed = parseRecoveryKey(input);
+      } catch (err) {
+        throw new SyncAuthError(err?.message || 'Invalid recovery key');
+      }
+      if (syncGroupId && parsed.syncGroupId !== syncGroupId) {
+        throw new SyncAuthError('Recovery key belongs to a different sync group');
+      }
+      if (keyEpoch && parsed.keyEpoch !== Number(keyEpoch)) {
+        throw new SyncAuthError('Recovery key is for an older or different key epoch');
+      }
+      if (saltB64 && parsed.saltB64 !== saltB64) {
+        throw new SyncAuthError('Recovery key does not match this sync group salt');
+      }
+      return parsed.masterKey;
+    }
+    return deriveMasterKey(input, saltB64, kdfParams);
+  }
+
+  function buildRecoveryBundle(masterKey, cfgLike) {
+    const syncGroupId = String(cfgLike?.syncGroupId || '');
+    const keyEpoch = Number(cfgLike?.keyEpoch || 1);
+    const saltB64 = String(cfgLike?.kdfSaltB64 || '');
+    const recoveryKey = encodeRecoveryKey({ masterKey, saltB64, syncGroupId, keyEpoch });
+    const safeGroup = syncGroupId.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24) || 'group';
+    const fileName = `agy-lens-recovery-${safeGroup}-e${keyEpoch}.txt`;
+    const cardText = formatRecoveryCard({
+      recoveryKey,
+      syncGroupId,
+      keyEpoch,
+      machineName: identity.displayName || identity.machineId,
+    });
+    return { recoveryKey, syncGroupId, keyEpoch, fileName, cardText };
+  }
+
   async function unlock(passphrase) {
     const cfg = loadSyncConfig(dataDir);
     const creds = loadSyncCredentials(dataDir);
     if (!cfg.kdfSaltB64 || !creds.keyCheckHmacB64) {
       throw new SyncAuthError('Sync is not configured with a passphrase yet');
     }
-    const mk = await deriveMasterKey(passphrase, cfg.kdfSaltB64, cfg.kdfParams);
+    const mk = await resolveMasterKeyInput(passphrase, {
+      saltB64: cfg.kdfSaltB64,
+      kdfParams: cfg.kdfParams,
+      syncGroupId: cfg.syncGroupId,
+      keyEpoch: cfg.keyEpoch,
+      allowRecoveryKey: true,
+    });
     if (!verifyKeyCheckHmac(mk, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
       throw new SyncAuthError('Incorrect sync passphrase');
     }
     sessionMasterKey = mk;
     return { ok: true, unlocked: true };
+  }
+
+  function exportRecoveryKey() {
+    const cfg = loadSyncConfig(dataDir);
+    const creds = loadSyncCredentials(dataDir);
+    if (!cfg.syncGroupId || !cfg.kdfSaltB64) {
+      throw new SyncStoreError('Multi-device sync is not configured or enabled', { code: 'NOT_CONFIGURED' });
+    }
+    const mk = getEffectiveMasterKey(cfg, creds);
+    if (!mk || !verifyKeyCheckHmac(mk, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
+      throw new SyncAuthError('Sync key is locked; unlock with your E2EE passphrase first');
+    }
+    return { ok: true, ...buildRecoveryBundle(mk, cfg) };
   }
 
   function defaultProfileName(storeConfig) {
@@ -2229,13 +2300,20 @@ export function createSyncEngine({
       let kdfParams = validateKdfParams(cfg.kdfParams || DEFAULT_KDF_PARAMS);
       let kdfSaltB64 = cfg.kdfSaltB64;
 
+      let coldInitialized = false;
       if (remoteMeta) {
         syncGroupId = remoteMeta.syncGroupId;
         keyEpoch = Number(remoteMeta.keyEpoch || 1);
         kdfParams = validateKdfParams(remoteMeta.kdfParams);
         kdfSaltB64 = remoteMeta.saltB64;
         if (passphrase) {
-          masterKey = await deriveMasterKey(passphrase, kdfSaltB64, kdfParams);
+          masterKey = await resolveMasterKeyInput(passphrase, {
+            saltB64: kdfSaltB64,
+            kdfParams,
+            syncGroupId,
+            keyEpoch,
+            allowRecoveryKey: true,
+          });
         } else {
           masterKey = getEffectiveMasterKey({ ...cfg, kdfSaltB64, kdfParams }, creds);
         }
@@ -2248,6 +2326,11 @@ export function createSyncEngine({
       } else {
         // Cold initialization of a brand-new sync group
         if (passphrase) {
+          if (isRecoveryKeyString(passphrase)) {
+            throw new SyncAuthError(
+              'Please enter a regular passphrase (not a recovery key) when creating a new sync group'
+            );
+          }
           if (String(passphrase).length < 8) {
             throw new SyncAuthError('E2EE sync passphrase must be at least 8 characters');
           }
@@ -2256,12 +2339,16 @@ export function createSyncEngine({
           kdfParams = { ...DEFAULT_KDF_PARAMS };
           kdfSaltB64 = generateSaltB64(16);
           masterKey = await deriveMasterKey(passphrase, kdfSaltB64, kdfParams);
+          coldInitialized = true;
         } else {
           masterKey = getEffectiveMasterKey(cfg, creds);
           if (!masterKey || !kdfSaltB64) {
             throw new SyncAuthError('E2EE sync passphrase is required when setting up sync');
           }
-          if (!syncGroupId) syncGroupId = `grp_${randomBytes(8).toString('hex')}`;
+          if (!syncGroupId) {
+            syncGroupId = `grp_${randomBytes(8).toString('hex')}`;
+            coldInitialized = true;
+          }
         }
         // Conditional create of meta.json so two cold machines cannot overwrite each other
         await ensureGroupMeta(
@@ -2359,7 +2446,12 @@ export function createSyncEngine({
       saveSyncCredentials(dataDir, nextCreds);
       saveSyncConfig(dataDir, nextCfg);
       rescheduleBackground();
-      return { ...getStatus(), connection: conn };
+      const recovery = coldInitialized ? buildRecoveryBundle(masterKey, nextCfg) : null;
+      return {
+        ...getStatus(),
+        connection: conn,
+        ...(recovery ? { recoveryKey: recovery.recoveryKey, recoveryCardText: recovery.cardText, recoveryFileName: recovery.fileName } : {}),
+      };
     });
   }
 
@@ -2515,12 +2607,16 @@ export function createSyncEngine({
   }
 
   /**
-   * Rotate group passphrase / keyEpoch (explicit revocation step 2 after revoking storage creds).
+   * Rotate group passphrase / keyEpoch (explicit revocation step 2 after revoking storage creds,
+   * OR passwordless recovery from any already-unlocked device).
    */
   async function rotateKey(newPassphrase) {
     assertWritable();
     if (!newPassphrase || String(newPassphrase).length < 8) {
       throw new SyncAuthError('New passphrase must be at least 8 characters');
+    }
+    if (isRecoveryKeyString(newPassphrase)) {
+      throw new SyncAuthError('Please enter a regular passphrase (not a recovery key) when rotating the sync key');
     }
     return withMutex(async () => {
       const cfg = loadSyncConfig(dataDir);
@@ -2551,39 +2647,262 @@ export function createSyncEngine({
       cfg.uploadedBlobs = {};
       cfg.prevManifestBlobs = [];
       cfg.lastManifestEtag = '';
+      cfg.lastError = '';
       saveSyncConfig(dataDir, cfg);
 
       creds.keyCheckHmacB64 = computeKeyCheckHmac(nextMasterKey, nextSalt);
       creds.masterKeyB64 = cfg.rememberMasterKey ? nextMasterKey.toString('base64') : '';
       saveSyncCredentials(dataDir, creds);
-      return { ok: true, keyEpoch: nextEpoch, syncGroupId: meta.syncGroupId };
+      const recovery = buildRecoveryBundle(nextMasterKey, cfg);
+      return {
+        ok: true,
+        keyEpoch: nextEpoch,
+        syncGroupId: meta.syncGroupId,
+        recoveryKey: recovery.recoveryKey,
+        cardText: recovery.cardText,
+        fileName: recovery.fileName,
+      };
     });
   }
 
   /**
-   * Push local generation atomically:
-   * 1) Writer lock + read snapshot
-   * 2) Chunk <= 512 KiB -> encrypt -> upload immutable blobs/<sha256>.enc
-   * 3) Journal pending seq -> commit manifest.enc (or immutable gens/gen-<seq>-<hash8>.enc on fs)
-   * 4) Mark journal committed + safe grace-period GC of old blobs
+   * Ultimate key-loss fallback: reset the remote sync group with a brand-new passphrase
+   * while preserving 100% of local SQLite history (with automatic pre-reset DB + config backup).
    */
-  async function push({ passphrase = '', dryRun = false } = {}) {
-    if (!dryRun) assertWritable();
+  async function resetRemoteGroup({
+    newPassphrase = '',
+    rememberMasterKey = true,
+    cleanRemote = true,
+    store: storeOverride = null,
+    storeAuth = null,
+    profileId = '',
+    profileName = '',
+    confirm = false,
+  } = {}) {
+    assertWritable();
+    if (!confirm) {
+      throw new SyncStoreError('Confirmation is required to reset the remote sync group', { code: 'CONFIRM_REQUIRED' });
+    }
+    if (!newPassphrase || String(newPassphrase).length < 8) {
+      throw new SyncAuthError('New passphrase must be at least 8 characters');
+    }
+    if (isRecoveryKeyString(newPassphrase)) {
+      throw new SyncAuthError('Please enter a regular passphrase (not a recovery key) for the new sync group');
+    }
+
     return withMutex(async () => {
       const cfg = loadSyncConfig(dataDir);
       const creds = loadSyncCredentials(dataDir);
-      if (!cfg.enabled || !cfg.store) {
-        throw new SyncStoreError('Multi-device sync is not configured or enabled', { code: 'NOT_CONFIGURED' });
-      }
-      const masterKey = passphrase
-        ? await deriveMasterKey(passphrase, cfg.kdfSaltB64, cfg.kdfParams)
-        : getEffectiveMasterKey(cfg, creds);
-      if (!masterKey || !verifyKeyCheckHmac(masterKey, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
-        throw new SyncAuthError('Sync key is locked; unlock with your E2EE passphrase first');
-      }
-      sessionMasterKey = masterKey;
 
-      const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, creds));
+      // Resolve target store + bound auth
+      let nextStore = storeOverride ? { ...storeOverride } : null;
+      let resolvedProfileId = profileId || cfg.activeProfileId || '';
+      let resolvedProfileName = profileName || '';
+      if (!nextStore && resolvedProfileId) {
+        const prof = (cfg.profiles || []).find((p) => p.id === resolvedProfileId);
+        if (prof?.store) {
+          nextStore = { ...prof.store };
+          if (!resolvedProfileName) resolvedProfileName = prof.name;
+        }
+      }
+      if (!nextStore && cfg.store) nextStore = { ...cfg.store };
+      if (!nextStore || !nextStore.type) {
+        throw new SyncStoreError('Storage backend configuration is required to reset sync group', {
+          code: 'INVALID_CONFIG',
+        });
+      }
+      if (nextStore.prefix) nextStore.prefix = normalizePrefix(nextStore.prefix);
+      const nextBinding = computeDestinationBinding(nextStore);
+
+      let nextAuth;
+      if (storeAuth && Object.keys(storeAuth).length > 0) {
+        nextAuth = { ...storeAuth };
+      } else if (resolvedProfileId && creds.profileAuthById?.[resolvedProfileId]?.destinationBinding === nextBinding) {
+        nextAuth = { ...(creds.profileAuthById[resolvedProfileId].storeAuth || {}) };
+      } else if (creds.destinationBinding === nextBinding) {
+        nextAuth = { ...(creds.storeAuth || {}) };
+      } else {
+        nextAuth = {};
+      }
+
+      const store = createBlobStore(nextStore, nextAuth);
+      await store.testConnection();
+
+      // Backup SQLite + prior sync config/credentials before mutating anything
+      createPreImportBackup(cacheDb, dataDir, 'reset-group');
+      try {
+        const cfgBackupDir = join(dataDir, SYNC_BACKUPS_DIR, `${new Date().toISOString().replace(/[:.]/g, '-')}_reset-group-config`);
+        mkdirSync(cfgBackupDir, { recursive: true });
+        enforcePrivatePermissions(cfgBackupDir, { isDir: true });
+        for (const fn of [SYNC_CONFIG_FILE, SYNC_CREDENTIALS_FILE]) {
+          const src = join(dataDir, fn);
+          if (existsSync(src)) {
+            const dst = join(cfgBackupDir, fn);
+            copyFileSync(src, dst);
+            enforcePrivatePermissions(dst);
+          }
+        }
+      } catch {
+        // best-effort config snapshot
+      }
+
+      // Clean old remote group objects (machines/* first, then meta.json; single commit on GitHub)
+      let cleanedObjects = 0;
+      const listed = await store.list('');
+      const allKeys = (listed.items || []).map((i) => i.key).filter(Boolean);
+      const keysToDelete = cleanRemote
+        ? allKeys.filter((k) => k === 'meta.json' || k.startsWith('machines/'))
+        : allKeys.filter((k) => k === 'meta.json');
+
+      if (keysToDelete.length > 0 && store.capabilities.supportsDelete) {
+        if (typeof store.deleteBatch === 'function') {
+          const delRes = await store.deleteBatch(keysToDelete, { message: 'agy-lens sync reset group' });
+          cleanedObjects = Number(delRes?.deletedCount || keysToDelete.length);
+        } else {
+          const machineKeys = keysToDelete.filter((k) => k !== 'meta.json');
+          if (machineKeys.length > 0) {
+            await runWithConcurrency(machineKeys, store.capabilities.writeConcurrency || 3, async (k) => {
+              try {
+                const r = await store.delete(k);
+                if (r?.deleted) cleanedObjects++;
+              } catch {
+                // best-effort cleanup for old undecryptable blobs
+              }
+            });
+          }
+          if (keysToDelete.includes('meta.json')) {
+            try {
+              const r = await store.delete('meta.json');
+              if (r?.deleted) cleanedObjects++;
+            } catch (err) {
+              if (!(err instanceof SyncNotFoundError)) throw err;
+            }
+          }
+        }
+      }
+
+      // Initialize brand-new sync group with fresh salt & masterKey
+      const syncGroupId = `grp_${randomBytes(8).toString('hex')}`;
+      const keyEpoch = 1;
+      const kdfParams = { ...DEFAULT_KDF_PARAMS };
+      const kdfSaltB64 = generateSaltB64(16);
+      const masterKey = await deriveMasterKey(newPassphrase, kdfSaltB64, kdfParams);
+
+      await ensureGroupMeta(
+        store,
+        { ...cfg, syncGroupId, keyEpoch, kdfParams, kdfSaltB64 },
+        masterKey,
+        { initIfMissing: true }
+      );
+
+      // Update profiles & local config/creds cleanly
+      const existingProfiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
+      let matchedIdx = resolvedProfileId ? existingProfiles.findIndex((p) => p.id === resolvedProfileId) : -1;
+      if (matchedIdx < 0) {
+        matchedIdx = existingProfiles.findIndex((p) => computeDestinationBinding(p.store || {}) === nextBinding);
+      }
+      const activeProfileId =
+        matchedIdx >= 0 ? existingProfiles[matchedIdx].id : resolvedProfileId || `prof_${randomBytes(6).toString('hex')}`;
+      const profileEntry = {
+        id: activeProfileId,
+        name: sanitizeProfileName(resolvedProfileName || (matchedIdx >= 0 ? existingProfiles[matchedIdx].name : ''), nextStore),
+        store: nextStore,
+        updatedAt: Date.now(),
+      };
+      if (matchedIdx >= 0) existingProfiles[matchedIdx] = profileEntry;
+      else existingProfiles.push(profileEntry);
+
+      const nextCfg = {
+        ...cfg,
+        enabled: true,
+        syncGroupId,
+        keyEpoch,
+        kdfParams,
+        kdfSaltB64,
+        store: nextStore,
+        activeProfileId,
+        profiles: existingProfiles,
+        rememberMasterKey: Boolean(rememberMasterKey),
+        localSeq: 0,
+        lastManifestSha256: '',
+        lastManifestEtag: '',
+        uploadedBlobs: {},
+        prevManifestBlobs: [],
+        lastError: '',
+      };
+
+      // Reset peer checkpoints to the new sync group so rejoining peers never trigger false forks
+      if (cacheDb) {
+        try {
+          cacheDb
+            .prepare(
+              `UPDATE sync_peers
+               SET last_seq = 0, last_manifest_sha256 = '', rollup_hashes_json = '{}',
+                   fork_detected = 0, fork_info_json = '', last_error = '', sync_group_id = ?`
+            )
+            .run(syncGroupId);
+        } catch {
+          // ignore if sync_peers unavailable
+        }
+      }
+
+      const nextProfileAuthById = { ...(creds.profileAuthById || {}) };
+      nextProfileAuthById[activeProfileId] = { destinationBinding: nextBinding, storeAuth: nextAuth };
+      const nextCreds = {
+        schemaVersion: 2,
+        destinationBinding: nextBinding,
+        keyCheckHmacB64: computeKeyCheckHmac(masterKey, kdfSaltB64),
+        masterKeyB64: rememberMasterKey ? masterKey.toString('base64') : '',
+        storeAuth: nextAuth,
+        profileAuthById: nextProfileAuthById,
+      };
+
+      sessionMasterKey = masterKey;
+      saveSyncCredentials(dataDir, nextCreds);
+      saveSyncConfig(dataDir, nextCfg);
+      rescheduleBackground();
+
+      // Immediately push this machine's full local history using internal unlocked helper (no mutex deadlock!)
+      const pushRes = await pushUnlockedInner({ passphrase: '', dryRun: false });
+      const recovery = buildRecoveryBundle(masterKey, nextCfg);
+      return {
+        ok: true,
+        cleanedObjects,
+        push: pushRes,
+        recoveryKey: recovery.recoveryKey,
+        cardText: recovery.cardText,
+        fileName: recovery.fileName,
+        status: getStatus(),
+      };
+    });
+  }
+
+  /**
+   * Internal push implementation (caller MUST hold `withMutex`).
+   * Used by both `push()` and `resetRemoteGroup()` to avoid non-reentrant mutex deadlocks.
+   */
+  async function pushUnlockedInner({ passphrase = '', dryRun = false } = {}) {
+    const cfg = loadSyncConfig(dataDir);
+    const creds = loadSyncCredentials(dataDir);
+    if (!cfg.enabled || !cfg.store) {
+      throw new SyncStoreError('Multi-device sync is not configured or enabled', { code: 'NOT_CONFIGURED' });
+    }
+    const masterKey = passphrase
+      ? await resolveMasterKeyInput(passphrase, {
+          saltB64: cfg.kdfSaltB64,
+          kdfParams: cfg.kdfParams,
+          syncGroupId: cfg.syncGroupId,
+          keyEpoch: cfg.keyEpoch,
+          allowRecoveryKey: true,
+        })
+      : getEffectiveMasterKey(cfg, creds);
+    if (!masterKey || !verifyKeyCheckHmac(masterKey, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
+      throw new SyncAuthError('Sync key is locked; unlock with your E2EE passphrase first');
+    }
+    sessionMasterKey = masterKey;
+
+    const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, creds));
+    try {
       const { meta } = await ensureGroupMeta(store, cfg, masterKey, { initIfMissing: !dryRun });
       if (meta.syncGroupId !== cfg.syncGroupId || Number(meta.keyEpoch) !== Number(cfg.keyEpoch)) {
         throw new SyncConflictError(
@@ -2726,18 +3045,7 @@ export function createSyncEngine({
           };
         }
 
-        // Step 1: Upload all new immutable content-addressed blobs FIRST
-        let uploadedCount = 0;
-        let uploadedBytes = 0;
-        for (const b of blobSpecs) {
-          if (!b.wire) continue;
-          await store.put(b.key, b.wire, store.capabilities.conditionalCreate ? { ifNoneMatch: '*' } : {});
-          cfg.uploadedBlobs[b.cacheKey] = { key: b.key, sha256: b.sha256, bytes: b.bytes, uploadedAt: nowMs };
-          uploadedCount++;
-          uploadedBytes += b.bytes;
-        }
-
-        // Step 2: Encrypt manifest and record durable publication intent BEFORE committing head
+        // Step 1: Prepare manifest & commit strategy (atomic putBatch on GitHub vs parallel blobs + manifest-last)
         let manifestKey;
         let manifestEnc;
         if (store.capabilities.useImmutableGens) {
@@ -2762,13 +3070,6 @@ export function createSyncEngine({
           });
         }
 
-        writeJsonAtomic(
-          journalPath,
-          { pendingSeq: nextSeq, manifestKey, manifestSha256: manifestEnc.sha256, state: 'committing', at: nowMs },
-          true
-        );
-
-        // Step 3: Commit manifest atomically (conditional head update when supported)
         const putOpts = {};
         if (store.capabilities.useImmutableGens) {
           putOpts.ifNoneMatch = '*';
@@ -2777,16 +3078,119 @@ export function createSyncEngine({
         } else if (store.capabilities.conditionalCreate && nextSeq === 1) {
           putOpts.ifNoneMatch = '*';
         }
-        let putRes;
-        try {
-          putRes = await store.put(manifestKey, manifestEnc.wire, putOpts);
-        } catch (err) {
-          if (err instanceof SyncConflictError) {
-            throw new SyncForkError(
-              `Remote manifest for ${identity.machineId} changed unexpectedly (another cloned/restored writer may share this machineId). Run "agy-lens sync machine reset-id" if this is a restored copy.`
-            );
+
+        // Helper: reconcile 412/conflict after a retried timeout — if remote already holds our exact bytes,
+        // our prior attempt committed on the server (success, NOT a fork!).
+        async function reconcileManifestConflict(err) {
+          try {
+            const remoteObj = await store.get(manifestKey);
+            if (sha256Hex(remoteObj.data) === manifestEnc.sha256) {
+              return { etag: remoteObj.etag || '', size: remoteObj.size || manifestEnc.bytes };
+            }
+          } catch {
+            // fall through to genuine SyncForkError
           }
-          throw err;
+          throw new SyncForkError(
+            `Remote manifest for ${identity.machineId} changed unexpectedly (another cloned/restored writer may share this machineId). Run "agy-lens sync machine reset-id" if this is a restored copy.`,
+            { cause: err }
+          );
+        }
+
+        const newBlobs = blobSpecs.filter((b) => Boolean(b.wire));
+        let uploadedCount = 0;
+        let uploadedBytes = 0;
+        let putRes;
+
+        if (typeof store.putBatch === 'function' && !store.capabilities.useImmutableGens) {
+          // Record durable publication intent BEFORE atomic batch commit
+          writeJsonAtomic(
+            journalPath,
+            {
+              pendingSeq: nextSeq,
+              manifestKey,
+              manifestSha256: manifestEnc.sha256,
+              blobsCount: newBlobs.length,
+              state: 'committing',
+              at: nowMs,
+            },
+            true
+          );
+
+          const batchEntries = newBlobs.map((b) => ({
+            key: b.key,
+            data: b.wire,
+            ifNoneMatch: store.capabilities.conditionalCreate ? '*' : undefined,
+          }));
+          batchEntries.push({
+            key: manifestKey,
+            data: manifestEnc.wire,
+            ...putOpts,
+          });
+
+          try {
+            const batchRes = await store.putBatch(batchEntries, {
+              message: `agy-lens sync: ${identity.machineId} seq ${nextSeq}`,
+            });
+            putRes = batchRes?.resultsByKey?.get(manifestKey) || { etag: '', size: manifestEnc.bytes };
+          } catch (err) {
+            if (err instanceof SyncConflictError) {
+              putRes = await reconcileManifestConflict(err);
+            } else {
+              throw err;
+            }
+          }
+
+          for (const b of newBlobs) {
+            cfg.uploadedBlobs[b.cacheKey] = { key: b.key, sha256: b.sha256, bytes: b.bytes, uploadedAt: nowMs };
+            uploadedCount++;
+            uploadedBytes += b.bytes;
+          }
+        } else {
+          // Standard path (S3 / WebDAV / HTTP / FS): upload all immutable blobs concurrently FIRST,
+          // then commit manifest.enc strictly last so peers never observe dangling blob pointers.
+          const writeLimit = Math.max(1, Number(store.capabilities.writeConcurrency || 4));
+          const uploadedEntries = await runWithConcurrency(newBlobs, writeLimit, async (b) => {
+            try {
+              await store.put(b.key, b.wire, store.capabilities.conditionalCreate ? { ifNoneMatch: '*' } : {});
+            } catch (err) {
+              if (err instanceof SyncConflictError && b.key.includes('/blobs/')) {
+                // Content-addressed blob already exists (e.g. retried after timeout): verify bytes match!
+                const existing = await store.get(b.key);
+                if (sha256Hex(existing.data) !== b.sha256) {
+                  throw err;
+                }
+              } else {
+                throw err;
+              }
+            }
+            return { cacheKey: b.cacheKey, key: b.key, sha256: b.sha256, bytes: b.bytes, uploadedAt: nowMs };
+          });
+          for (const entry of uploadedEntries) {
+            cfg.uploadedBlobs[entry.cacheKey] = {
+              key: entry.key,
+              sha256: entry.sha256,
+              bytes: entry.bytes,
+              uploadedAt: entry.uploadedAt,
+            };
+            uploadedCount++;
+            uploadedBytes += entry.bytes;
+          }
+
+          writeJsonAtomic(
+            journalPath,
+            { pendingSeq: nextSeq, manifestKey, manifestSha256: manifestEnc.sha256, state: 'committing', at: nowMs },
+            true
+          );
+
+          try {
+            putRes = await store.put(manifestKey, manifestEnc.wire, putOpts);
+          } catch (err) {
+            if (err instanceof SyncConflictError) {
+              putRes = await reconcileManifestConflict(err);
+            } else {
+              throw err;
+            }
+          }
         }
 
         // Step 4: Advance durable local state & mark journal committed
@@ -2838,7 +3242,30 @@ export function createSyncEngine({
       } finally {
         releaseLock();
       }
-    });
+    } catch (err) {
+      if (!dryRun) {
+        try {
+          patchSyncConfig(dataDir, (fresh) => {
+            fresh.lastError = redactSecrets(err?.message || err);
+          });
+        } catch {
+          // ignore
+        }
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Push local generation atomically:
+   * 1) Writer lock + read snapshot
+   * 2) Chunk <= 512 KiB -> encrypt -> upload immutable blobs/<sha256>.enc (batch or parallel)
+   * 3) Journal pending seq -> commit manifest.enc (or immutable gens/gen-<seq>-<hash8>.enc on fs)
+   * 4) Mark journal committed + safe grace-period GC of old blobs
+   */
+  async function push({ passphrase = '', dryRun = false } = {}) {
+    if (!dryRun) assertWritable();
+    return withMutex(() => pushUnlockedInner({ passphrase, dryRun }));
   }
 
   /**
@@ -2854,7 +3281,13 @@ export function createSyncEngine({
         throw new SyncStoreError('Multi-device sync is not configured or enabled', { code: 'NOT_CONFIGURED' });
       }
       const masterKey = passphrase
-        ? await deriveMasterKey(passphrase, cfg.kdfSaltB64, cfg.kdfParams)
+        ? await resolveMasterKeyInput(passphrase, {
+            saltB64: cfg.kdfSaltB64,
+            kdfParams: cfg.kdfParams,
+            syncGroupId: cfg.syncGroupId,
+            keyEpoch: cfg.keyEpoch,
+            allowRecoveryKey: true,
+          })
         : getEffectiveMasterKey(cfg, creds);
       if (!masterKey || !verifyKeyCheckHmac(masterKey, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
         throw new SyncAuthError('Sync key is locked; unlock with your E2EE passphrase first');
@@ -2862,6 +3295,7 @@ export function createSyncEngine({
       sessionMasterKey = masterKey;
 
       const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, creds));
+      try {
       const { meta } = await ensureGroupMeta(store, cfg, masterKey, { initIfMissing: false });
       if (meta.syncGroupId !== cfg.syncGroupId || Number(meta.keyEpoch) !== Number(cfg.keyEpoch)) {
         throw new SyncConflictError(
@@ -3031,10 +3465,11 @@ export function createSyncEngine({
             months: {},
           };
 
-          for (const b of manifestBlobs) {
-            if (b.kind === 'month_rollups' && b.month && !changedMonthsSet.has(b.month)) {
-              continue; // unchanged historical month -> skip network GET!
-            }
+          const blobsToFetch = manifestBlobs.filter(
+            (b) => !(b.kind === 'month_rollups' && b.month && !changedMonthsSet.has(b.month))
+          );
+          const readLimit = Math.max(1, Number(store.capabilities.readConcurrency || 4));
+          const decodedBlobs = await runWithConcurrency(blobsToFetch, readLimit, async (b) => {
             const obj = await store.get(b.key);
             const actualHash = sha256Hex(obj.data);
             if (actualHash !== b.sha256) {
@@ -3050,7 +3485,9 @@ export function createSyncEngine({
               kind: b.kind,
               objectKey: b.key,
             });
-            const arr = Array.isArray(dec?.items) ? dec.items : [];
+            return { b, arr: Array.isArray(dec?.items) ? dec.items : [] };
+          });
+          for (const { b, arr } of decodedBlobs) {
             if (b.kind === 'month_rollups' && b.month) {
               sections.months[b.month] = (sections.months[b.month] || []).concat(arr);
             } else if (sections[b.kind]) {
@@ -3119,6 +3556,18 @@ export function createSyncEngine({
         warnings: listed.warnings || [],
         results,
       };
+      } catch (err) {
+        if (!dryRun && !(err instanceof SyncNotFoundError)) {
+          try {
+            patchSyncConfig(dataDir, (fresh) => {
+              fresh.lastError = redactSecrets(err?.message || err);
+            });
+          } catch {
+            // ignore
+          }
+        }
+        throw err;
+      }
     });
   }
 
@@ -3355,12 +3804,14 @@ export function createSyncEngine({
     renameMachine,
     resetMachineId,
     unlock,
+    exportRecoveryKey,
     testStoreConfig,
     configure,
     saveProfile,
     deleteProfile,
     activateProfile,
     rotateKey,
+    resetRemoteGroup,
     push,
     pull,
     syncNow,

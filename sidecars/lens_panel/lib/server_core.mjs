@@ -5,7 +5,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -111,6 +111,7 @@ import {
 } from './ui_state.mjs';
 import { createCompanionWebManager } from './companion_web.mjs';
 import { createSyncEngine } from './sync_engine.mjs';
+import { enforcePrivatePermissions } from './sync_crypto.mjs';
 import {
   exportOfflineBundle,
   exportPairingProfile,
@@ -2245,6 +2246,30 @@ export function createLensRuntime({
 
     register(
       'POST',
+      '/api/sync/recovery-key',
+      guardWrite(() => {
+        try {
+          return syncEngine.exportRecoveryKey();
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
+      '/api/sync/reset-group',
+      guardWrite(async (data) => {
+        try {
+          return await syncEngine.resetRemoteGroup(data || {});
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
       '/api/sync/now',
       guardWrite(async (data) => {
         try {
@@ -2363,11 +2388,16 @@ export function createLensRuntime({
         try {
           const rawName = String(data?.filename || '').trim();
           const safeName = basename(rawName).replace(/[^A-Za-z0-9._-]/g, '_');
-          if (!safeName || !/\.(agylens|agylens-profile|json)$/i.test(safeName)) {
+          if (!safeName || !/\.(agylens|agylens-profile|json|txt)$/i.test(safeName)) {
             return jsonError(400, 'Invalid export filename');
           }
+          const isText = /\.txt$/i.test(safeName);
           const payload = data?.content;
-          if (!payload || typeof payload !== 'object') {
+          if (isText) {
+            if (typeof payload !== 'string' || !payload.trim()) {
+              return jsonError(400, 'Text export content must be a non-empty string');
+            }
+          } else if (!payload || typeof payload !== 'object') {
             return jsonError(400, 'Export content must be a JSON object');
           }
           const exportsDir = join(resolvedDataDir, 'exports');
@@ -2376,7 +2406,13 @@ export function createLensRuntime({
           if (!targetPath.startsWith(resolve(exportsDir))) {
             return jsonError(400, 'Invalid export path');
           }
-          writeJsonAtomic(targetPath, payload, true);
+          if (isText) {
+            writeFileSync(targetPath, payload, { encoding: 'utf-8', mode: 0o600 });
+            enforcePrivatePermissions(targetPath);
+          } else {
+            writeJsonAtomic(targetPath, payload, true);
+            enforcePrivatePermissions(targetPath);
+          }
           return { ok: true, fileName: safeName, filePath: targetPath, dirPath: exportsDir };
         } catch (err) {
           return jsonError(err?.status || 400, err.message);

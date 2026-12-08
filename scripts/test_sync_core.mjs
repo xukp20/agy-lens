@@ -22,10 +22,13 @@ import {
   computeMetaHeaderMac,
   decryptBlob,
   deriveMasterKey,
+  encodeRecoveryKey,
   encryptBlob,
   generatePairingCode,
   generateSaltB64,
+  isRecoveryKeyString,
   openPairingProfile,
+  parseRecoveryKey,
   redactSecrets,
   sealPairingProfile,
   validateKdfParams,
@@ -699,6 +702,99 @@ await test('9. Live 3-OS QA regressions: zero-fork migration, merge peer retirem
     dbA.close();
     dbB.close();
     dbC.close();
+  }
+});
+
+await test('10. 3-layer key-loss fault tolerance: Crockford Base32 recovery key, unlock/join/rotate, and resetRemoteGroup()', async () => {
+  const dirA = mkTmp('recov-a');
+  const dirB = mkTmp('recov-b');
+  const remoteDir = mkTmp('recov-remote');
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+  try {
+    createAccount(dbA, { name: 'RecoveredAcct', externalEmail: 'recov@example.com' });
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB });
+
+    // Cold init returns an Emergency Recovery Key (Crockford Base32)
+    const initRes = await engA.configure({
+      enabled: true,
+      store: { type: 'fs', rootPath: remoteDir },
+      passphrase: 'initial-pass-123',
+      rememberMasterKey: false, // force locked state on new engine instance!
+    });
+    assert.ok(initRes.recoveryKey && isRecoveryKeyString(initRes.recoveryKey), 'Cold init must return a valid AGYRK-1 recovery key');
+    assert.equal(redactSecrets(`leaked ${initRes.recoveryKey} here`).includes('AGYRK-1-'), false, 'redactSecrets must scrub recovery keys');
+
+    // Internal newlines/whitespace/lowercase must parse cleanly (Claude P0 base32 fix!)
+    const wrappedKey = `${initRes.recoveryKey.slice(0, 20)}\n  ${initRes.recoveryKey.slice(20).toLowerCase()}  `;
+    assert.equal(isRecoveryKeyString(wrappedKey), true, 'Newline-wrapped lowercase recovery key must be recognized');
+    const parsed = parseRecoveryKey(wrappedKey);
+    assert.equal(parsed.syncGroupId, initRes.config.syncGroupId);
+    assert.equal(parsed.keyEpoch, 1);
+
+    // Tampering a single character fails HMAC tag check
+    const tampered = initRes.recoveryKey.slice(0, -1) + (initRes.recoveryKey.endsWith('0') ? '1' : '0');
+    assert.throws(() => parseRecoveryKey(tampered), /checksum|character/i);
+
+    await engA.push();
+
+    // Fresh Machine B joins existing remote group using ONLY the wrapped Recovery Key (no passphrase!)
+    await engB.configure({
+      enabled: true,
+      store: { type: 'fs', rootPath: remoteDir },
+      passphrase: wrappedKey,
+      rememberMasterKey: false,
+    });
+    const pullB = await engB.pull();
+    assert.equal(pullB.peersProcessed, 1);
+    assert.equal(dbB.prepare("SELECT COUNT(*) AS c FROM accounts WHERE external_email = 'recov@example.com'").get().c, 1);
+
+    // Locked restart of Machine A can unlock directly with wrapped Recovery Key, then rotate passphrase
+    const engAReload = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    assert.equal(engAReload.getStatus().needsUnlock, true);
+    await engAReload.unlock(wrappedKey);
+    assert.equal(engAReload.getStatus().unlocked, true);
+
+    const rotRes = await engAReload.rotateKey('rotated-pass-456');
+    assert.equal(rotRes.keyEpoch, 2);
+    assert.ok(rotRes.recoveryKey && isRecoveryKeyString(rotRes.recoveryKey));
+    assert.notEqual(rotRes.recoveryKey, initRes.recoveryKey);
+
+    // Old epoch-1 recovery key must now be rejected on epoch-2 group
+    const engAReload2 = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    await assert.rejects(() => engAReload2.unlock(initRes.recoveryKey), /epoch/i);
+    await engAReload2.unlock(rotRes.recoveryKey);
+    assert.equal(engAReload2.getStatus().unlocked, true);
+
+    // Ultimate fallback: resetRemoteGroup() while locked (simulating forgotten passphrase & lost recovery key)
+    const engALocked = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    assert.equal(engALocked.getStatus().needsUnlock, true);
+    await assert.rejects(() => engALocked.resetRemoteGroup({ newPassphrase: 'brand-new-pass-789', confirm: false }), /Confirmation/i);
+    const resetRes = await engALocked.resetRemoteGroup({
+      newPassphrase: 'brand-new-pass-789',
+      rememberMasterKey: true,
+      cleanRemote: true,
+      confirm: true,
+    });
+    assert.equal(resetRes.ok, true);
+    assert.ok(resetRes.cleanedObjects >= 1, 'Reset must clean old remote group objects');
+    assert.equal(resetRes.push?.seq, 1, 'Reset must immediately push local history as seq=1');
+    assert.ok(isRecoveryKeyString(resetRes.recoveryKey), 'Reset must return new recovery key');
+    assert.equal(dbA.prepare("SELECT COUNT(*) AS c FROM accounts WHERE external_email = 'recov@example.com'").get().c, 1, 'Local DB must remain intact');
+
+    // Machine B rejoins the newly reset cloud group cleanly without false fork!
+    await engB.configure({
+      enabled: true,
+      store: { type: 'fs', rootPath: remoteDir },
+      passphrase: 'brand-new-pass-789',
+      rememberMasterKey: true,
+    });
+    const pullB2 = await engB.pull();
+    assert.equal(pullB2.results.some((r) => r.forkDetected), false, 'Rejoining reset cloud group must NOT trigger false fork');
+  } finally {
+    dbA.close();
+    dbB.close();
   }
 });
 

@@ -159,12 +159,13 @@
       passphrase: '端到端加密口令 (E2EE)',
       passphraseTip: '所有同步数据在上传前由本口令经 scrypt 派生密钥做 AES-256-GCM 加密，云端永远看不到明文。同一同步组内的所有设备必须使用相同口令（至少 8 位）。',
       passphraseHint: '已配置（留空保持不变）',
-      passphraseMin: '至少 8 位字符（同一同步组所有设备保持一致）',
+      passphraseMin: '至少 8 位字符（加入已有同步组时也可直接粘贴紧急恢复密钥 AGYRK-1-...）',
       rememberKey: '本机记住派生密钥',
       rememberKeyTip: '开启后，派生出的加密密钥会以当前系统用户独占权限保存在本机，用于重启后自动执行后台同步而无需每次手动解锁。若设备为公共电脑请关闭。',
-      unlockPlaceholder: '输入同步口令以解锁当前会话',
+      unlockPlaceholder: '输入同步口令或紧急恢复密钥 (AGYRK-1-...)',
       unlockBtn: '解锁',
       unlockingBtn: '解锁中…',
+      forgotPassLink: '忘记口令？',
       testConn: '测试连接',
       testing: '测试中…',
       saveProfileOnly: '仅保存配置',
@@ -235,6 +236,27 @@
       rotatePassPlaceholder: '输入新口令（至少 8 位）',
       rotateKeyBtn: '轮换口令',
       rotateKeyBusy: '轮换中…',
+      rotateUnlockedHint: '本机已解锁：即使忘记旧口令，也可直接输入新口令完成轮换，或立即导出紧急恢复密钥备用。',
+      recoveryKeyTitle: '紧急恢复密钥（防忘记口令）',
+      recoveryKeyTip: '恢复密钥封装了当前同步组的派生主密钥与校验码，永不上传云端。请妥善保存到密码管理器或本地文件；日后若忘记口令，可直接粘贴恢复密钥解锁并轮换新口令。',
+      recoveryKeyRevealBtn: '查看 / 导出恢复密钥',
+      recoveryKeyRevealBusy: '生成中…',
+      recoveryKeyCopyBtn: '复制恢复密钥',
+      recoveryKeyCopiedBtn: '已复制 ✓',
+      recoveryKeySaveBtn: '保存恢复卡片 (.txt)',
+      recoveryKeyDismissBtn: '收起',
+      recoveryKeyBannerHint: '请妥善保存这份紧急恢复密钥（轮换口令后旧恢复密钥会失效）：',
+      msgRecoverySaved: '恢复卡片已保存：{path}',
+      resetGroupTitle: '忘记口令？重置云端同步组（保留本机历史）',
+      resetGroupTip: '当所有设备均忘记口令且未留存恢复密钥时使用：自动备份本机 SQLite 数据库，清理云端旧密文，以新口令建立全新同步组并重新上传本机完整历史（不会删除本机数据）。',
+      resetGroupToggleBtn: '展开云端重建',
+      resetGroupHideBtn: '收起',
+      resetGroupDesc: '本机全部历史记录将完整保留并自动备份；云端旧同步组的不可解密密文将被清理，其他设备需使用新口令重新接入。',
+      resetGroupConfirmLabel: '我已了解：保留本机历史，清空云端旧密文并重建新同步组',
+      resetGroupPassPlaceholder: '设置新同步组口令（至少 8 位）',
+      resetGroupBtn: '重置并重建同步组',
+      resetGroupBusy: '重置中…',
+      msgGroupReset: '云端同步组已重建（清理 {cleaned} 个旧对象，已推送 seq={seq}），请保存下方新恢复密钥！',
       privacyTitle: '数据同步边界与信任模型',
       privacyYesLabel: '会同步（端到端加密）',
       privacyYesDesc: '账号目录、额度快照与重置记录、按模型/分钟/小时汇总的聚合用量。',
@@ -443,12 +465,13 @@
       passphrase: 'E2EE Passphrase',
       passphraseTip: 'Derives an AES-256-GCM key via scrypt on-device so cloud storage never sees plaintext. All devices in the same group must share the same passphrase (min 8 chars).',
       passphraseHint: 'Configured (leave blank to keep)',
-      passphraseMin: 'Min 8 characters (same across all devices in group)',
+      passphraseMin: 'Min 8 characters (or paste an AGYRK-1-... Recovery Key to join an existing group)',
       rememberKey: 'Remember derived key',
       rememberKeyTip: 'Saves the derived key locally with current-user ACL so background auto-sync works across restarts without unlocking manually. Disable on shared machines.',
-      unlockPlaceholder: 'Enter sync passphrase to unlock session',
+      unlockPlaceholder: 'Enter sync passphrase or Recovery Key (AGYRK-1-...)',
       unlockBtn: 'Unlock',
       unlockingBtn: 'Unlocking…',
+      forgotPassLink: 'Forgot passphrase?',
       testConn: 'Test Connection',
       testing: 'Testing…',
       saveProfileOnly: 'Save Profile',
@@ -515,6 +538,27 @@
       rotatePassPlaceholder: 'New passphrase (min 8 chars)',
       rotateKeyBtn: 'Rotate Key',
       rotateKeyBusy: 'Rotating…',
+      rotateUnlockedHint: 'Unlocked on this device: even if you forgot your old passphrase, you can rotate directly to a new passphrase or export an Emergency Recovery Key.',
+      recoveryKeyTitle: 'Emergency Recovery Key',
+      recoveryKeyTip: 'Encapsulates the derived master key & integrity tag locally (never uploaded). Store it in a password manager; if you forget your passphrase, paste it into any unlock/passphrase box.',
+      recoveryKeyRevealBtn: 'Reveal / Export Recovery Key',
+      recoveryKeyRevealBusy: 'Generating…',
+      recoveryKeyCopyBtn: 'Copy Recovery Key',
+      recoveryKeyCopiedBtn: 'Copied ✓',
+      recoveryKeySaveBtn: 'Save Recovery Card (.txt)',
+      recoveryKeyDismissBtn: 'Hide',
+      recoveryKeyBannerHint: 'Save this Emergency Recovery Key privately (key rotation supersedes older keys):',
+      msgRecoverySaved: 'Recovery card saved: {path}',
+      resetGroupTitle: 'Forgot Passphrase? Reset Cloud Sync Group (Keep Local History)',
+      resetGroupTip: 'Ultimate fallback when all devices are locked with no recovery key: backs up local SQLite, clears old undecryptable remote blobs, initializes a new group with a fresh passphrase, and pushes full local history.',
+      resetGroupToggleBtn: 'Open Cloud Reset',
+      resetGroupHideBtn: 'Hide',
+      resetGroupDesc: 'All local history is preserved and auto-backed up. Old undecryptable cloud blobs will be cleared and other devices must rejoin with the new passphrase.',
+      resetGroupConfirmLabel: 'I understand: keep local history, clear old cloud group, and create a new one',
+      resetGroupPassPlaceholder: 'New sync group passphrase (min 8 chars)',
+      resetGroupBtn: 'Reset & Rebuild Cloud Group',
+      resetGroupBusy: 'Resetting…',
+      msgGroupReset: 'Cloud sync group rebuilt (cleaned {cleaned} old objects, pushed seq={seq}). Save your new Recovery Key below!',
       privacyTitle: 'Privacy Boundary & Trust Model',
       privacyYesLabel: 'Synced (E2EE)',
       privacyYesDesc: 'Account catalog, quota anchors/resets, per-model/minute/hour usage aggregates.',
@@ -853,6 +897,11 @@
       importPreview: null,
       exportPassphrase: '',
       rotatePassphrase: '',
+      recoveryCard: null, // { recoveryKey, syncGroupId, keyEpoch, fileName, cardText, origin }
+      recoveryCopied: false,
+      resetGroupOpen: false,
+      resetGroupConfirm: false,
+      resetGroupPassphrase: '',
       lastSavedFile: {}, // { export?: { fileName, filePath }, pair?: { fileName, filePath } }
       devicesModalMsg: null, // { text, tone }
       fallbackNotice: '',
@@ -941,7 +990,14 @@
         [/Passphrase is required to decrypt this \.agylens bundle/i, '该 .agylens 备份包已加密，请输入解密口令。'],
         [/Sync is not configured with a passphrase yet/i, '尚未配置同步加密口令，请先在「远端存储配置」中设置。'],
         [/passphrase is required/i, '请输入端到端加密口令（至少 8 位）。'],
-        [/Incorrect sync passphrase|HMAC mismatch|Sync blob authentication failed/i, '同步口令不正确（或与远端 keyEpoch 不一致），请核对后重试。'],
+        [/Incorrect sync passphrase|HMAC mismatch|Sync blob authentication failed/i, '同步口令不正确（或与远端 keyEpoch 不一致），请核对后重试；若已遗忘，可使用紧急恢复密钥或重置云端同步组。'],
+        [/Please enter a regular passphrase \(not a recovery key\)/i, '新建同步组、轮换或重置时请填写常规口令（至少 8 位），不要粘贴恢复密钥。'],
+        [/Recovery key belongs to a different sync group/i, '该恢复密钥属于其他同步组，与当前远端不匹配。'],
+        [/Recovery key is for an older or different key epoch/i, '该恢复密钥对应旧代次密钥（keyEpoch），请使用轮换后的最新恢复密钥。'],
+        [/Recovery key does not match this sync group salt/i, '该恢复密钥与当前同步组盐值不匹配。'],
+        [/Recovery key checksum verification failed/i, '恢复密钥校验失败，请检查是否漏字或拼写错误。'],
+        [/Invalid recovery key|Recovery key is truncated|Recovery key payload truncated|Invalid character in recovery key|Unsupported recovery key/i, '恢复密钥格式无效（应以 AGYRK-1- 开头），请检查后重试。'],
+        [/Confirmation is required to reset the remote sync group/i, '请先勾选确认选项，再执行云端同步组重置。'],
         [/Pairing profile has expired/i, '该配对文件已超过 15 分钟有效期，请重新生成。'],
         [/Pairing code is required|Pairing code must contain at least 4 words/i, '请填写完整的 6 词配对码。'],
         [/Failed to decrypt pairing profile/i, '配对文件解密失败（配对码不正确或文件已损坏）。'],
@@ -1771,6 +1827,7 @@
           </div>
 
           ${renderSectionMsg('store')}
+          ${st.recoveryCard && st.recoveryCard.origin === 'store' ? renderRecoveryCardBox(ro) : ''}
 
           <div class="sync-sticky-actions">
             <button type="button" class="btn-sm sync-btn-inline" data-sync-action="test-store" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('test-store', L('testConn'), L('testing'))}</button>
@@ -1959,6 +2016,27 @@
       `;
     }
 
+    function renderRecoveryCardBox(ro) {
+      const rc = st.recoveryCard;
+      if (!rc || !rc.recoveryKey) return '';
+      return `
+        <div class="sync-recovery-box">
+          <div class="sync-label-row" style="justify-content:space-between">
+            <strong style="font-size:11px">${esc(L('recoveryKeyTitle'))}</strong>
+            <span class="muted-note mono" style="font-size:10px">${esc(rc.syncGroupId)} · e${esc(rc.keyEpoch)}</span>
+          </div>
+          <div class="muted-note" style="font-size:10.5px;line-height:1.4">${esc(L('recoveryKeyBannerHint'))}</div>
+          <div class="sync-code-display mono" style="font-size:10.5px;word-break:break-all;user-select:all">${esc(rc.recoveryKey)}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn-xs sync-btn-inline ${st.recoveryCopied ? 'ok' : ''}" data-sync-action="copy-recovery-key">${SVG_COPY}<span>${esc(st.recoveryCopied ? L('recoveryKeyCopiedBtn') : L('recoveryKeyCopyBtn'))}</span></button>
+            <button type="button" class="btn-xs" data-sync-action="save-recovery-card" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('recoveryKeySaveBtn'))}</button>
+            <button type="button" class="btn-xs" data-sync-action="dismiss-recovery-card">${esc(L('recoveryKeyDismissBtn'))}</button>
+          </div>
+          ${renderSavedFileHint('recovery')}
+        </div>
+      `;
+    }
+
     function renderPeersBody(ro) {
       const peers = st.status?.peers || [];
       const syncEnabled = Boolean(st.status?.config?.enabled);
@@ -2020,16 +2098,50 @@
           </div>
 
           <div class="sync-sub-block">
-            <div class="sync-label-row">
-              <strong style="font-size:11.5px">${esc(L('rotateKeyTitle'))}</strong>
-              ${tipBadge(L('rotateKeyTip'))}
+            <div class="sync-label-row" style="justify-content:space-between">
+              <span class="sync-label-row">
+                <strong style="font-size:11.5px">${esc(L('rotateKeyTitle'))}</strong>
+                ${tipBadge(L('rotateKeyTip'))}
+              </span>
+              <button type="button" class="btn-xs sync-btn-inline" data-sync-action="reveal-recovery-key" ${ro || isAnyBusy() || !canRotate ? 'disabled' : ''}>${btnContent('reveal-recovery-key', L('recoveryKeyRevealBtn'), L('recoveryKeyRevealBusy'))}</button>
             </div>
-            ${!canRotate ? `<div class="muted-note" style="font-size:10.5px;line-height:1.4">${esc(L('rotateNeedEnableHint'))}</div>` : ''}
+            ${
+              canRotate
+                ? `<div class="muted-note" style="font-size:10.5px;line-height:1.4;color:var(--green, #16a34a)">${esc(L('rotateUnlockedHint'))}</div>`
+                : `<div class="muted-note" style="font-size:10.5px;line-height:1.4">${esc(L('rotateNeedEnableHint'))}</div>`
+            }
             <div class="sync-inline-row">
               <input type="password" data-sync-input="rotatePassphrase" value="${esc(st.rotatePassphrase)}" placeholder="${esc(L('rotatePassPlaceholder'))}" ${ro || !canRotate ? 'disabled' : ''}>
               <button type="button" class="btn-xs sync-btn-inline" data-sync-action="rotate-key" ${ro || isAnyBusy() || !canRotate ? 'disabled' : ''}>${btnContent('rotate-key', L('rotateKeyBtn'), L('rotateKeyBusy'))}</button>
             </div>
             ${renderSectionMsg('rotate')}
+            ${st.recoveryCard && st.recoveryCard.origin !== 'store' ? renderRecoveryCardBox(ro) : ''}
+          </div>
+
+          <div class="sync-sub-block">
+            <div class="sync-label-row" style="justify-content:space-between">
+              <span class="sync-label-row">
+                <strong style="font-size:11.5px">${esc(L('resetGroupTitle'))}</strong>
+                ${tipBadge(L('resetGroupTip'))}
+              </span>
+              <button type="button" class="btn-xs" data-sync-action="toggle-reset-group" ${ro ? 'disabled' : ''}>${esc(st.resetGroupOpen ? L('resetGroupHideBtn') : L('resetGroupToggleBtn'))}</button>
+            </div>
+            ${
+              st.resetGroupOpen
+                ? `<div class="sync-reset-box">
+                     <div class="muted-note" style="font-size:10.5px;line-height:1.45">${esc(L('resetGroupDesc'))}</div>
+                     <label class="sync-check-row" style="font-size:11px;display:flex;gap:6px;align-items:flex-start;cursor:pointer">
+                       <input type="checkbox" data-sync-input="resetGroupConfirm" ${st.resetGroupConfirm ? 'checked' : ''} ${ro ? 'disabled' : ''} style="margin-top:2px">
+                       <span>${esc(L('resetGroupConfirmLabel'))}</span>
+                     </label>
+                     <div class="sync-inline-row">
+                       <input type="password" data-sync-input="resetGroupPassphrase" value="${esc(st.resetGroupPassphrase)}" placeholder="${esc(L('resetGroupPassPlaceholder'))}" ${ro ? 'disabled' : ''}>
+                       <button type="button" class="btn-xs danger sync-btn-inline" data-sync-action="reset-group" ${ro || isAnyBusy() || !st.resetGroupConfirm ? 'disabled' : ''}>${btnContent('reset-group', L('resetGroupBtn'), L('resetGroupBusy'))}</button>
+                     </div>
+                   </div>`
+                : ''
+            }
+            ${renderSectionMsg('reset-group')}
           </div>
 
           <div class="sync-sub-block">
@@ -2158,11 +2270,12 @@
                 ? `<div class="sync-inline-row">
                      <input type="password" data-sync-input="unlockPass" value="${esc(st.draftUnlockPass)}" placeholder="${esc(L('unlockPlaceholder'))}" ${ro ? 'disabled' : ''}>
                      <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="unlock-key" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('unlock-key', L('unlockBtn'), L('unlockingBtn'))}</button>
+                     <button type="button" class="btn-xs" data-sync-action="jump-reset-group" ${ro ? 'disabled' : ''}>${esc(L('forgotPassLink'))}</button>
                    </div>`
                 : ''
             }
             ${renderSectionMsg('top')}
-            ${cfg.lastError && !st.sectionMsg.top ? `<div class="sync-msg err">${esc(cfg.lastError)}</div>` : ''}
+            ${cfg.lastError && !st.sectionMsg.top ? `<div class="sync-msg err">${esc(localizeSyncError(cfg.lastError))}</div>` : ''}
 
             ${
               expanded
@@ -2256,24 +2369,26 @@
     }
 
     async function saveExportViaBrowser(obj, filename) {
-      const jsonText = JSON.stringify(obj, null, 2);
+      const isText = typeof obj === 'string';
+      const payloadText = isText ? obj : JSON.stringify(obj, null, 2);
+      const mimeType = isText ? 'text/plain;charset=utf-8' : 'application/json';
       const extMatch = filename.match(/(\.[a-z0-9-]+)$/i);
-      const ext = extMatch ? extMatch[1].toLowerCase() : '.json';
+      const ext = extMatch ? extMatch[1].toLowerCase() : isText ? '.txt' : '.json';
       if (typeof window.showSaveFilePicker === 'function') {
         try {
           const handle = await window.showSaveFilePicker({
             suggestedName: filename,
-            types: [{ description: 'AGY Lens Sync File', accept: { 'application/json': [ext] } }],
+            types: [{ description: isText ? 'AGY Lens Recovery Card' : 'AGY Lens Sync File', accept: { [isText ? 'text/plain' : 'application/json']: [ext] } }],
           });
           const writable = await handle.createWritable();
-          await writable.write(jsonText);
+          await writable.write(payloadText);
           await writable.close();
           return { mode: 'picker', fileName: handle.name || filename };
         } catch (err) {
           if (err && err.name === 'AbortError') return { cancelled: true };
         }
       }
-      const blob = new Blob([jsonText], { type: 'application/json' });
+      const blob = new Blob([payloadText], { type: mimeType });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -2317,7 +2432,8 @@
       if (['ssh-preview', 'ssh-run'].includes(action)) return 'ssh';
       if (['export-enc', 'export-plain'].includes(action)) return 'export';
       if (['import-dry', 'import-apply'].includes(action)) return 'import';
-      if (action === 'rotate-key') return 'rotate';
+      if (['rotate-key', 'reveal-recovery-key', 'save-recovery-card'].includes(action)) return 'rotate';
+      if (action === 'reset-group') return 'reset-group';
       if (action === 'peer-op') return 'peers';
       return 'top';
     }
@@ -2607,7 +2723,7 @@
             const store = buildCleanStoreDraft();
             const storeAuth = readStoreAuthInputs(section);
             const profName = st.draftProfileName || presetDefaultLabel(st.draftType, st.draftPreset);
-            await postJson('/api/sync/config', {
+            const cfgRes = await postJson('/api/sync/config', {
               enabled: true,
               store,
               storeAuth: Object.keys(storeAuth).length > 0 ? storeAuth : null,
@@ -2617,6 +2733,18 @@
               profileName: profName,
             });
             st.draftPassphrase = '';
+            if (cfgRes?.recoveryKey) {
+              st.recoveryCard = {
+                recoveryKey: cfgRes.recoveryKey,
+                syncGroupId: cfgRes.config?.syncGroupId || '',
+                keyEpoch: cfgRes.config?.keyEpoch || 1,
+                fileName: cfgRes.recoveryFileName || 'agy-lens-recovery.txt',
+                cardText: cfgRes.recoveryCardText || cfgRes.recoveryKey,
+                origin: 'store',
+              };
+              st.recoveryCopied = false;
+              delete st.lastSavedFile.recovery;
+            }
             setSectionMsg('store', L('msgStoreSaved'), 'ok');
             await fetchSyncStatus({ silent: true });
             return;
@@ -2763,8 +2891,128 @@
             renderSettings();
             const res = await postJson('/api/sync/rotate-key', { newPassphrase: st.rotatePassphrase });
             st.rotatePassphrase = '';
+            if (res?.recoveryKey) {
+              st.recoveryCard = {
+                recoveryKey: res.recoveryKey,
+                syncGroupId: res.syncGroupId || '',
+                keyEpoch: res.keyEpoch || 1,
+                fileName: res.fileName || 'agy-lens-recovery.txt',
+                cardText: res.cardText || res.recoveryKey,
+                origin: 'rotate',
+              };
+              st.recoveryCopied = false;
+              delete st.lastSavedFile.recovery;
+            }
             setSectionMsg('rotate', L('msgKeyRotated', { epoch: res.keyEpoch }), 'ok');
             await fetchSyncStatus({ silent: true });
+            return;
+          }
+          if (action === 'reveal-recovery-key') {
+            handled = true;
+            st.busyAction = 'reveal-recovery-key';
+            setSectionMsg('rotate', '');
+            renderSettings();
+            const res = await postJson('/api/sync/recovery-key', {});
+            st.recoveryCard = {
+              recoveryKey: res.recoveryKey,
+              syncGroupId: res.syncGroupId || '',
+              keyEpoch: res.keyEpoch || 1,
+              fileName: res.fileName || 'agy-lens-recovery.txt',
+              cardText: res.cardText || res.recoveryKey,
+              origin: 'rotate',
+            };
+            st.recoveryCopied = false;
+            delete st.lastSavedFile.recovery;
+            renderSettings();
+            return;
+          }
+          if (action === 'copy-recovery-key' && st.recoveryCard?.recoveryKey) {
+            handled = true;
+            try {
+              await navigator.clipboard.writeText(st.recoveryCard.recoveryKey);
+              st.recoveryCopied = true;
+              renderSettings();
+              setTimeout(() => {
+                st.recoveryCopied = false;
+                renderSettings();
+              }, 2000);
+            } catch {
+              // ignore clipboard restriction
+            }
+            return;
+          }
+          if (action === 'save-recovery-card' && st.recoveryCard?.cardText) {
+            handled = true;
+            const saved = await saveExportFile(
+              st.recoveryCard.cardText,
+              st.recoveryCard.fileName || 'agy-lens-recovery.txt',
+              'recovery'
+            );
+            if (!saved?.cancelled) {
+              setSectionMsg('rotate', L('msgRecoverySaved', { path: saved?.filePath || saved?.fileName || '' }), 'ok');
+            }
+            renderSettings();
+            return;
+          }
+          if (action === 'dismiss-recovery-card') {
+            handled = true;
+            st.recoveryCard = null;
+            st.recoveryCopied = false;
+            delete st.lastSavedFile.recovery;
+            renderSettings();
+            return;
+          }
+          if (action === 'toggle-reset-group') {
+            handled = true;
+            st.resetGroupOpen = !st.resetGroupOpen;
+            if (!st.resetGroupOpen) {
+              st.resetGroupConfirm = false;
+              st.resetGroupPassphrase = '';
+            }
+            renderSettings();
+            return;
+          }
+          if (action === 'jump-reset-group') {
+            handled = true;
+            st.sectionExpanded = true;
+            st.openAcc = 'peers';
+            st.resetGroupOpen = true;
+            renderSettings();
+            return;
+          }
+          if (action === 'reset-group') {
+            handled = true;
+            st.busyAction = 'reset-group';
+            setSectionMsg('reset-group', '');
+            renderSettings();
+            const res = await postJson('/api/sync/reset-group', {
+              newPassphrase: st.resetGroupPassphrase,
+              rememberMasterKey: st.draftRememberKey !== false,
+              cleanRemote: true,
+              confirm: Boolean(st.resetGroupConfirm),
+            });
+            st.resetGroupPassphrase = '';
+            st.resetGroupConfirm = false;
+            st.resetGroupOpen = false;
+            if (res?.recoveryKey) {
+              st.recoveryCard = {
+                recoveryKey: res.recoveryKey,
+                syncGroupId: res.status?.config?.syncGroupId || '',
+                keyEpoch: res.status?.config?.keyEpoch || 1,
+                fileName: res.fileName || 'agy-lens-recovery.txt',
+                cardText: res.cardText || res.recoveryKey,
+                origin: 'rotate',
+              };
+              st.recoveryCopied = false;
+              delete st.lastSavedFile.recovery;
+            }
+            setSectionMsg(
+              'reset-group',
+              L('msgGroupReset', { cleaned: res.cleanedObjects ?? 0, seq: res.push?.seq ?? 1 }),
+              'ok'
+            );
+            await fetchSyncStatus({ silent: true });
+            await refreshAll();
             return;
           }
           if (action === 'pairing-export') {
@@ -2939,6 +3187,7 @@
           else if (inp === 'exportPassphrase') st.exportPassphrase = el.value;
           else if (inp === 'importPassphrase') st.importPassphrase = el.value;
           else if (inp === 'rotatePassphrase') st.rotatePassphrase = el.value;
+          else if (inp === 'resetGroupPassphrase') st.resetGroupPassphrase = el.value;
           return;
         }
         const wIdx = el.getAttribute?.('data-sync-word');
@@ -2957,6 +3206,11 @@
       document.addEventListener('change', async (ev) => {
         const el = ev.target;
         const inp = el.getAttribute?.('data-sync-input');
+        if (inp === 'resetGroupConfirm') {
+          st.resetGroupConfirm = Boolean(el.checked);
+          renderSettings();
+          return;
+        }
         if (inp === 'masterEnabled') {
           if (isReadOnlyMode()) {
             el.checked = Boolean(st.status?.config?.enabled);

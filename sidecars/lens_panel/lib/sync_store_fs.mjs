@@ -85,6 +85,9 @@ export function createFsBlobStore(storeConfig = {}) {
     readAfterWrite: false,
     supportsDelete: true,
     useImmutableGens: true, // cloud-synced folders use immutable gens/gen-<seq>-<hash>.enc
+    supportsBatchPut: false,
+    readConcurrency: 4,
+    writeConcurrency: 4,
     maxBlobBytes: MAX_STORE_BLOB_BYTES,
   });
 

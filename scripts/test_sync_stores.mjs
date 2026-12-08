@@ -311,9 +311,18 @@ await test('5. s3 store: SigV4 headers, strict XML validation, pagination, condi
   }
 });
 
-await test('6. github store: raw media reads, tree listing, SHA conditional updates & round-trip', async () => {
-  const files = new Map();
+await test('6. github store: Git Data API putBatch/deleteBatch, raw media reads, 422 contention retry & round-trip', async () => {
+  const files = new Map(); // path -> { buf, sha }
+  const gitBlobs = new Map(); // blobSha -> buf
+  let headCommitSha = 'commit_init_000000000000000000000000000000';
+  let baseTreeSha = 'tree_init_00000000000000000000000000000000';
+  let commitCounter = 0;
+  let blobCreateCalls = 0;
+  let inject422Once = false;
+  let simulateTruncatedTree = false;
   let sawRawAccept = false;
+  let sawBatchCommit = false;
+
   const ghSrv = await startMockServer(async (req, res) => {
     if (req.headers.authorization !== 'Bearer ghp_mocktoken1234567890') {
       res.writeHead(401);
@@ -327,15 +336,75 @@ await test('6. github store: raw media reads, tree listing, SHA conditional upda
       res.end(JSON.stringify({ private: true, default_branch: 'main', permissions: { push: true } }));
       return;
     }
-    if (p === '/repos/me/sync-repo/git/ref/heads/agy-lens-sync') {
+    if (p === '/repos/me/sync-repo/git/ref/heads/agy-lens-sync' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ object: { sha: 'abc123' } }));
+      res.end(JSON.stringify({ object: { sha: headCommitSha } }));
       return;
     }
-    if (p === '/repos/me/sync-repo/git/trees/agy-lens-sync') {
-      const tree = [...files.entries()].map(([path, v]) => ({ path, type: 'blob', size: v.buf.length, sha: v.sha }));
+    if (p === `/repos/me/sync-repo/git/commits/${headCommitSha}` && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ tree, truncated: false }));
+      res.end(JSON.stringify({ sha: headCommitSha, tree: { sha: baseTreeSha } }));
+      return;
+    }
+    if (p === '/repos/me/sync-repo/git/blobs' && req.method === 'POST') {
+      blobCreateCalls++;
+      const body = JSON.parse((await readReqBuf(req)).toString('utf-8'));
+      const buf = Buffer.from(body.content, 'base64');
+      const sha = sha256Hex(buf).slice(0, 40);
+      gitBlobs.set(sha, buf);
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ sha }));
+      return;
+    }
+    if (p === '/repos/me/sync-repo/git/trees' && req.method === 'POST') {
+      const body = JSON.parse((await readReqBuf(req)).toString('utf-8'));
+      const nextTreeSha = `tree_${++commitCounter}_${sha256Hex(JSON.stringify(body)).slice(0, 12)}`;
+      // Stash pending tree mutations for commit+patch
+      gitBlobs.set(`__tree:${nextTreeSha}`, Buffer.from(JSON.stringify(body.tree || []), 'utf-8'));
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ sha: nextTreeSha }));
+      return;
+    }
+    if (p === '/repos/me/sync-repo/git/commits' && req.method === 'POST') {
+      const body = JSON.parse((await readReqBuf(req)).toString('utf-8'));
+      const nextCommitSha = `commit_${++commitCounter}_${sha256Hex(JSON.stringify(body)).slice(0, 12)}`;
+      gitBlobs.set(`__commit:${nextCommitSha}`, Buffer.from(body.tree, 'utf-8'));
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ sha: nextCommitSha }));
+      return;
+    }
+    if (p === '/repos/me/sync-repo/git/refs/heads/agy-lens-sync' && req.method === 'PATCH') {
+      const body = JSON.parse((await readReqBuf(req)).toString('utf-8'));
+      if (inject422Once) {
+        inject422Once = false;
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end('{"message":"Update is not a fast forward"}');
+        return;
+      }
+      const nextCommitSha = body.sha;
+      const nextTreeSha = gitBlobs.get(`__commit:${nextCommitSha}`).toString('utf-8');
+      const entries = JSON.parse(gitBlobs.get(`__tree:${nextTreeSha}`).toString('utf-8'));
+      for (const ent of entries) {
+        if (ent.sha === null) {
+          files.delete(ent.path);
+        } else {
+          const buf = gitBlobs.get(ent.sha);
+          files.set(ent.path, { buf, sha: ent.sha });
+        }
+      }
+      headCommitSha = nextCommitSha;
+      baseTreeSha = nextTreeSha;
+      sawBatchCommit = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ object: { sha: headCommitSha } }));
+      return;
+    }
+    if (p === '/repos/me/sync-repo/git/trees/agy-lens-sync' || p === `/repos/me/sync-repo/git/trees/${baseTreeSha}`) {
+      const tree = simulateTruncatedTree
+        ? []
+        : [...files.entries()].map(([path, v]) => ({ path, type: 'blob', size: v.buf.length, sha: v.sha }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ tree, truncated: simulateTruncatedTree }));
       return;
     }
     if (p.startsWith('/repos/me/sync-repo/contents/')) {
@@ -380,13 +449,160 @@ await test('6. github store: raw media reads, tree listing, SHA conditional upda
   });
 
   try {
-    await runTwoMachineRoundTrip(
-      { type: 'github', owner: 'me', repo: 'sync-repo', branch: 'agy-lens-sync', apiBase: ghSrv.url },
-      { token: 'ghp_mocktoken1234567890' }
-    );
+    const ghCfg = { type: 'github', owner: 'me', repo: 'sync-repo', branch: 'agy-lens-sync', apiBase: ghSrv.url };
+    const ghAuth = { token: 'ghp_mocktoken1234567890' };
+    await runTwoMachineRoundTrip(ghCfg, ghAuth);
     assert.equal(sawRawAccept, true, 'GitHub store must use application/vnd.github.raw+json for blob reads');
+    assert.equal(sawBatchCommit, true, 'GitHub push must use atomic Git Data API putBatch');
+
+    // Pre-upgrade ETag compatibility + 422 fast-forward contention retry (must NOT re-upload blobs!)
+    const ghStore = createGitHubBlobStore(ghCfg, ghAuth);
+    const put1 = await ghStore.put('compat/test.enc', Buffer.from('v1-content'));
+    const blobsBefore = blobCreateCalls;
+    inject422Once = true;
+    const batchRes = await ghStore.putBatch([
+      { key: 'compat/test.enc', data: Buffer.from('v2-content'), ifMatch: put1.etag },
+    ]);
+    assert.equal(blobCreateCalls - blobsBefore, 1, '422 fast-forward retry must reuse already-uploaded Git blob SHA');
+    assert.ok(batchRes.resultsByKey.get('compat/test.enc')?.etag);
+
+    // Truncated tree fallback must still enforce ifNoneMatch / ifMatch via per-file getFileMeta
+    simulateTruncatedTree = true;
+    await assert.rejects(
+      () => ghStore.putBatch([{ key: 'compat/test.enc', data: Buffer.from('clash'), ifNoneMatch: '*' }]),
+      (err) => err instanceof SyncConflictError
+    );
+    simulateTruncatedTree = false;
+
+    // Atomic deleteBatch removes keys cleanly in 1 commit
+    const delRes = await ghStore.deleteBatch(['compat/test.enc']);
+    assert.equal(delRes.deletedCount, 1);
+    assert.equal(files.has('compat/test.enc'), false);
   } finally {
     await ghSrv.close();
+  }
+});
+
+await test('7. Transport resilience: safeSyncFetch retry/idempotency, S3 SigV4 re-sign, WebDAV concurrent MKCOL dedupe & rejection eviction', async () => {
+  // 7a. safeSyncFetch retries GET on 503 + transient socket drop, but NEVER retries non-idempotent POST
+  let getHits = 0;
+  let postHits = 0;
+  const retrySrv = await startMockServer((req, res) => {
+    if (req.url === '/flaky-get') {
+      getHits++;
+      if (getHits === 1) {
+        req.socket.destroy();
+        return;
+      }
+      if (getHits === 2) {
+        res.writeHead(503, { 'Retry-After': '1' });
+        res.end('busy');
+        return;
+      }
+      res.writeHead(200);
+      res.end('ok-after-retry');
+      return;
+    }
+    if (req.url === '/non-idempotent-post') {
+      postHits++;
+      res.writeHead(503);
+      res.end('err');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    const r1 = await safeSyncFetch(`${retrySrv.url}/flaky-get`, { maxRetries: 2 });
+    assert.equal(r1.status, 200);
+    assert.equal(await r1.text(), 'ok-after-retry');
+    assert.equal(getHits, 3);
+
+    const r2 = await safeSyncFetch(`${retrySrv.url}/non-idempotent-post`, { method: 'POST', maxRetries: 2 });
+    assert.equal(r2.status, 503);
+    assert.equal(postHits, 1, 'Non-idempotent POST must never be retried automatically');
+  } finally {
+    await retrySrv.close();
+  }
+
+  // 7b. S3 SigV4 re-signs on retry after 503 SlowDown
+  let s3Attempts = 0;
+  const seenAmzDates = [];
+  const s3FlakySrv = await startMockServer((req, res) => {
+    s3Attempts++;
+    seenAmzDates.push(req.headers['x-amz-date']);
+    if (s3Attempts === 1) {
+      res.writeHead(503, { 'Content-Type': 'application/xml' });
+      res.end('<Error><Code>SlowDown</Code><Message>Slow down</Message></Error>');
+      return;
+    }
+    res.writeHead(200, { ETag: '"ok-etag"' });
+    res.end();
+  });
+  try {
+    const s3 = createS3BlobStore(
+      { type: 's3', endpoint: s3FlakySrv.url, bucket: 'my-bucket', region: 'auto' },
+      { accessKeyId: 'AKIA', secretAccessKey: 'SECRET' }
+    );
+    const pr = await s3.put('a/b.enc', Buffer.from('hello'));
+    assert.equal(pr.etag, 'ok-etag');
+    assert.equal(s3Attempts, 2, 'S3 should retry 503 SlowDown with fresh SigV4');
+    assert.equal(seenAmzDates.length, 2);
+  } finally {
+    await s3FlakySrv.close();
+  }
+
+  // 7c. WebDAV concurrent MKCOL deduplication AND eviction on transient rejection
+  let mkcolCalls = 0;
+  let failFirstMkcol = true;
+  const davDirs = new Set(['/dav/']);
+  const davFiles = new Map();
+  const davRaceSrv = await startMockServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const p = decodeURIComponent(u.pathname);
+    if (req.method === 'MKCOL') {
+      mkcolCalls++;
+      if (failFirstMkcol) {
+        failFirstMkcol = false;
+        res.writeHead(401); // non-retryable failure on first call to test pendingDirs eviction
+        res.end();
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      davDirs.add(p.endsWith('/') ? p : `${p}/`);
+      res.writeHead(201);
+      res.end();
+      return;
+    }
+    if (req.method === 'PUT') {
+      davFiles.set(p, await readReqBuf(req));
+      res.writeHead(201, { ETag: '"e1"' });
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  try {
+    const dav = createWebDavBlobStore(
+      { type: 'webdav', url: `${davRaceSrv.url}/dav/` },
+      { username: 'u', password: 'p' }
+    );
+    // First attempt fails -> pendingDirs MUST evict the rejected promise!
+    await assert.rejects(() => dav.put('shared/f0.enc', Buffer.from('0')), /authentication/i);
+    const afterFailCalls = mkcolCalls;
+    // Now 4 concurrent PUTs to the same directory must deduplicate to a SINGLE MKCOL call
+    await Promise.all([
+      dav.put('shared/f1.enc', Buffer.from('1')),
+      dav.put('shared/f2.enc', Buffer.from('2')),
+      dav.put('shared/f3.enc', Buffer.from('3')),
+      dav.put('shared/f4.enc', Buffer.from('4')),
+    ]);
+    assert.equal(mkcolCalls - afterFailCalls, 1, 'Concurrent PUTs to same WebDAV dir must deduplicate to 1 MKCOL');
+    assert.equal(davFiles.size, 4);
+  } finally {
+    await davRaceSrv.close();
   }
 });
 

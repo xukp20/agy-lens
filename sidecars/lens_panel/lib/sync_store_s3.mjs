@@ -131,6 +131,9 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
     readAfterWrite: true,
     supportsDelete: true,
     useImmutableGens: false,
+    supportsBatchPut: false,
+    readConcurrency: 6,
+    writeConcurrency: 6,
     maxBlobBytes: MAX_STORE_BLOB_BYTES,
   });
 
@@ -151,11 +154,9 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
     query = {},
     body = Buffer.alloc(0),
     extraHeaders = {},
+    maxRetries = 2,
   }) {
     const bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(body || '');
-    const now = new Date();
-    const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
-    const dateStamp = amzDate.slice(0, 8);
     const payloadHash = sha256HexBuf(bodyBuf);
 
     const basePath = endpointUrl.pathname.replace(/\/+$/, '');
@@ -175,60 +176,93 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
       .map(([k, v]) => [rfc3986Encode(k), rfc3986Encode(v)])
       .sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
     const canonicalQuery = queryPairs.map(([k, v]) => `${k}=${v}`).join('&');
-
-    const headersToSign = {
-      host,
-      'x-amz-content-sha256': payloadHash,
-      'x-amz-date': amzDate,
-    };
-    if (sessionToken) {
-      headersToSign['x-amz-security-token'] = sessionToken;
-    }
-    for (const [k, v] of Object.entries(extraHeaders)) {
-      if (v !== undefined && v !== null) {
-        headersToSign[k.toLowerCase()] = String(v).trim();
-      }
-    }
-
-    const sortedHeaderKeys = Object.keys(headersToSign).sort();
-    const canonicalHeaders = sortedHeaderKeys.map((k) => `${k}:${headersToSign[k]}\n`).join('');
-    const signedHeaders = sortedHeaderKeys.join(';');
-
-    const canonicalRequest = [
-      method,
-      canonicalUri,
-      canonicalQuery,
-      canonicalHeaders,
-      signedHeaders,
-      payloadHash,
-    ].join('\n');
-
-    const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
-    const stringToSign = [
-      'AWS4-HMAC-SHA256',
-      amzDate,
-      credentialScope,
-      sha256HexBuf(Buffer.from(canonicalRequest, 'utf-8')),
-    ].join('\n');
-
-    const kDate = hmacBuf(`AWS4${secretAccessKey}`, dateStamp);
-    const kRegion = hmacBuf(kDate, region);
-    const kService = hmacBuf(kRegion, 's3');
-    const kSigning = hmacBuf(kService, 'aws4_request');
-    const signature = createHmac('sha256', kSigning).update(stringToSign, 'utf-8').digest('hex');
-
-    const authHeader = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
-    const wireHeaders = { ...headersToSign, authorization: authHeader };
-    delete wireHeaders.host;
-
     const wireUrl = `${endpointUrl.protocol}//${host}${canonicalUri}${canonicalQuery ? `?${canonicalQuery}` : ''}`;
-    const res = await safeSyncFetch(wireUrl, {
-      method,
-      headers: wireHeaders,
-      body: method === 'GET' || method === 'HEAD' || method === 'DELETE' ? undefined : bodyBuf,
-      extraSecrets,
-    });
-    return res;
+
+    const attempts = Math.max(0, Number(maxRetries) || 0) + 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      // Fresh x-amz-date & SigV4 signature on every attempt (never reuse stale signed headers across backoff!)
+      const now = new Date();
+      const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+      const dateStamp = amzDate.slice(0, 8);
+
+      const headersToSign = {
+        host,
+        'x-amz-content-sha256': payloadHash,
+        'x-amz-date': amzDate,
+      };
+      if (sessionToken) {
+        headersToSign['x-amz-security-token'] = sessionToken;
+      }
+      for (const [k, v] of Object.entries(extraHeaders)) {
+        if (v !== undefined && v !== null) {
+          headersToSign[k.toLowerCase()] = String(v).trim();
+        }
+      }
+
+      const sortedHeaderKeys = Object.keys(headersToSign).sort();
+      const canonicalHeaders = sortedHeaderKeys.map((k) => `${k}:${headersToSign[k]}\n`).join('');
+      const signedHeaders = sortedHeaderKeys.join(';');
+
+      const canonicalRequest = [
+        method,
+        canonicalUri,
+        canonicalQuery,
+        canonicalHeaders,
+        signedHeaders,
+        payloadHash,
+      ].join('\n');
+
+      const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
+      const stringToSign = [
+        'AWS4-HMAC-SHA256',
+        amzDate,
+        credentialScope,
+        sha256HexBuf(Buffer.from(canonicalRequest, 'utf-8')),
+      ].join('\n');
+
+      const kDate = hmacBuf(`AWS4${secretAccessKey}`, dateStamp);
+      const kRegion = hmacBuf(kDate, region);
+      const kService = hmacBuf(kRegion, 's3');
+      const kSigning = hmacBuf(kService, 'aws4_request');
+      const signature = createHmac('sha256', kSigning).update(stringToSign, 'utf-8').digest('hex');
+
+      const authHeader = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+      const wireHeaders = { ...headersToSign, authorization: authHeader };
+      delete wireHeaders.host;
+
+      let res;
+      try {
+        res = await safeSyncFetch(wireUrl, {
+          method,
+          headers: wireHeaders,
+          body: method === 'GET' || method === 'HEAD' || method === 'DELETE' ? undefined : bodyBuf,
+          extraSecrets,
+          maxRetries: 0, // retries handled here so SigV4 timestamp is always fresh
+        });
+      } catch (err) {
+        if (err?.retryable && attempt + 1 < attempts) {
+          const delay = Math.min(8000, 450 * 2 ** attempt + Math.floor(Math.random() * 250));
+          await new Promise((r) => setTimeout(r, delay));
+          continue;
+        }
+        throw err;
+      }
+
+      if ((res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) && attempt + 1 < attempts) {
+        const ra = res.headers.get('retry-after');
+        const mandatedMs = ra ? parseRetryAfterMs(ra, 0) : 0;
+        if (mandatedMs > 10_000) return res;
+        try {
+          res.body?.cancel?.().catch(() => {});
+        } catch {
+          // ignore
+        }
+        const delay = mandatedMs > 0 ? Math.max(250, mandatedMs) : Math.min(8000, 450 * 2 ** attempt + Math.floor(Math.random() * 250));
+        await new Promise((r) => setTimeout(r, delay));
+        continue;
+      }
+      return res;
+    }
   }
 
   async function classifyS3Error(res, context) {
@@ -250,7 +284,7 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
     if (status === 404 || errCode === 'NoSuchKey' || errCode === 'NoSuchBucket') {
       throw new SyncNotFoundError(`S3 object/bucket not found (${context}): ${errCode || status}`, { status });
     }
-    if (status === 409 || status === 412 || errCode === 'PreconditionFailed') {
+    if (status === 409 || status === 412 || errCode === 'PreconditionFailed' || errCode === 'ConditionalRequestConflict') {
       throw new SyncConflictError(`S3 precondition conflict (${context}): ${errCode || status}`, { status });
     }
     if (status === 429 || status === 503 || errCode === 'SlowDown') {

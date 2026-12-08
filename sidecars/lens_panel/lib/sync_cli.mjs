@@ -37,7 +37,9 @@ Usage:
   agy-lens sync folder-init <dir> --passphrase-env <VAR> [--name <label>] [--prefix <p>] [--remember-key]
   agy-lens sync test [--profile <id|name>] [--data-dir <dir>]
   agy-lens sync push | pull | now [--dry-run] [--json] [--passphrase-env <VAR>]
-  agy-lens sync rotate-key --passphrase-env <VAR>
+  agy-lens sync rotate-key --passphrase-env <VAR> [--json]
+  agy-lens sync recovery-key [--out <file>] [--json]
+  agy-lens sync reset-group --new-passphrase-env <VAR> --confirm [--remember-key] [--keep-old-blobs] [--json]
   agy-lens sync export [--out <file> | --stdout] [--plaintext] [--passphrase-env <VAR>]
   agy-lens sync import <file> [--dry-run] [--force] [--passphrase-env <VAR>]
   agy-lens sync bootstrap --from-ssh <target> [--remote-data-dir <dir>] [--dry-run] [--accept-new-host-key]
@@ -77,6 +79,8 @@ function parseFlags(argv) {
           'disable',
           'migrate',
           'create-repo',
+          'confirm',
+          'keep-old-blobs',
         ]);
         if (boolFlags.has(key) || i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
           flags[key] = true;
@@ -128,6 +132,7 @@ export async function runSyncCli(argv, { pluginRoot }) {
     sub === 'status' ||
     sub === 'defaults' ||
     sub === 'test' ||
+    sub === 'recovery-key' ||
     (sub === 'profiles' && (pos[0] || 'list') === 'list') ||
     (sub === 'export' && Boolean(flags.stdout)) ||
     Boolean(flags['dry-run']);
@@ -472,7 +477,46 @@ export async function runSyncCli(argv, { pluginRoot }) {
     if (sub === 'rotate-key') {
       const newPassphrase = readSecretFlag(flags, 'passphrase', 'passphrase-env');
       const res = await engine.rotateKey(newPassphrase);
-      outResult(res, asJson, [`Rotated sync group key to keyEpoch=${res.keyEpoch}. Update passphrase on other devices.`]);
+      outResult(res, asJson, [
+        `Rotated sync group key to keyEpoch=${res.keyEpoch}. Update passphrase on other devices.`,
+        `New Emergency Recovery Key (save privately): ${res.recoveryKey}`,
+      ]);
+      return;
+    }
+
+    if (sub === 'recovery-key') {
+      const res = engine.exportRecoveryKey();
+      if (flags.out) {
+        const outPath = resolve(String(flags.out));
+        writeFileSync(outPath, res.cardText, { encoding: 'utf-8', mode: 0o600 });
+        enforcePrivatePermissions(outPath);
+        outResult({ ...res, outPath }, asJson, [
+          `Saved Emergency Recovery Card to ${outPath}`,
+          `Recovery Key: ${res.recoveryKey}`,
+        ]);
+      } else {
+        outResult(res, asJson, [res.cardText.trimEnd()]);
+      }
+      return;
+    }
+
+    if (sub === 'reset-group') {
+      const cfg = runtime.loadConfig();
+      const sources = runtime.enabledSourcesList(cfg, null);
+      runIncrementalIndex(runtime.cacheDb, { sources });
+      const newPassphrase =
+        readSecretFlag(flags, 'new-passphrase', 'new-passphrase-env') ||
+        readSecretFlag(flags, 'passphrase', 'passphrase-env');
+      const res = await engine.resetRemoteGroup({
+        newPassphrase,
+        rememberMasterKey: flags['remember-key'] !== false,
+        cleanRemote: !flags['keep-old-blobs'],
+        confirm: Boolean(flags.confirm),
+      });
+      outResult(res, asJson, [
+        `Reset remote sync group OK: new syncGroupId=${res.status?.config?.syncGroupId} (cleaned ${res.cleanedObjects} old remote objects, pushed seq=${res.push?.seq}).`,
+        `New Emergency Recovery Key (save privately): ${res.recoveryKey}`,
+      ]);
       return;
     }
 

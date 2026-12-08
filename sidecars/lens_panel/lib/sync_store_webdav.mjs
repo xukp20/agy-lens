@@ -22,6 +22,7 @@ import {
   normalizePrefix,
   parseRetryAfterMs,
   readResponseBufferBounded,
+  runWithConcurrency,
   safeSyncFetch,
   validateBlobKey,
   validateRemoteUrl,
@@ -170,11 +171,15 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
     readAfterWrite: true,
     supportsDelete: true,
     useImmutableGens: false,
+    supportsBatchPut: false,
+    readConcurrency: 3,
+    writeConcurrency: 2, // conservative for Jianguoyun 600 req/min & InfiniCLOUD limits
     maxBlobBytes: MAX_STORE_BLOB_BYTES,
   });
 
-  // Track created directories to avoid redundant MKCOL round-trips (respects Jianguoyun rate limit)
+  // Track created directories & deduplicate in-flight MKCOL promises across concurrent writes
   const knownDirs = new Set();
+  const pendingDirs = new Map();
 
   function fullRelKey(rawKey) {
     const key = validateBlobKey(rawKey);
@@ -218,22 +223,15 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
       'User-Agent': 'agy-lens-sync/2',
       ...(opts.headers || {}),
     };
-    const maxRetries = 2;
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const res = await safeSyncFetch(url, {
-        method: opts.method || 'GET',
-        headers,
-        body: opts.body,
-        timeoutMs: opts.timeoutMs,
-        extraSecrets,
-      });
-      if ((res.status === 429 || res.status === 503) && attempt < maxRetries) {
-        const waitMs = Math.min(8000, parseRetryAfterMs(res.headers.get('retry-after'), 1200 * (attempt + 1)));
-        await new Promise((r) => setTimeout(r, waitMs));
-        continue;
-      }
-      return res;
-    }
+    return safeSyncFetch(url, {
+      method: opts.method || 'GET',
+      headers,
+      body: opts.body,
+      timeoutMs: opts.timeoutMs,
+      extraSecrets,
+      maxRetries: 2,
+      idempotent: opts.idempotent !== undefined ? opts.idempotent : true,
+    });
   }
 
   async function classifyDavError(res, context) {
@@ -281,18 +279,16 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
     return false;
   }
 
-  async function ensureCollection(relDir) {
-    if (!relDir || knownDirs.has(relDir)) return;
-    const segs = relDir.split('/').filter(Boolean);
-    let cur = '';
-    for (const seg of segs) {
-      cur = cur ? `${cur}/${seg}` : seg;
-      if (knownDirs.has(cur)) continue;
+  async function ensureSingleCollection(cur) {
+    if (knownDirs.has(cur)) return;
+    const inflight = pendingDirs.get(cur);
+    if (inflight) return inflight;
+    const p = (async () => {
       const url = buildUrlForRelPath(cur, { trailingSlash: true });
-      const res = await davFetch(url, { method: 'MKCOL' });
+      const res = await davFetch(url, { method: 'MKCOL', idempotent: true });
       if (res.status === 201 || res.status === 200 || res.status === 204) {
         knownDirs.add(cur);
-        continue;
+        return;
       }
       if (res.status === 405 || res.status === 301 || res.status === 302) {
         // Codex P1-7: verify via PROPFIND Depth: 0 that path is actually a collection, not a file!
@@ -301,9 +297,27 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
           throw new SyncConflictError(`WebDAV path "${cur}" exists as a file, not a directory (MKCOL 405)`);
         }
         knownDirs.add(cur);
-        continue;
+        return;
       }
       await classifyDavError(res, `MKCOL ${cur}`);
+    })();
+    pendingDirs.set(cur, p);
+    try {
+      await p;
+    } finally {
+      // Always evict (including on rejection!) so a transient error never poisons the cache
+      pendingDirs.delete(cur);
+    }
+  }
+
+  async function ensureCollection(relDir) {
+    if (!relDir || knownDirs.has(relDir)) return;
+    const segs = relDir.split('/').filter(Boolean);
+    let cur = '';
+    for (const seg of segs) {
+      cur = cur ? `${cur}/${seg}` : seg;
+      if (knownDirs.has(cur)) continue;
+      await ensureSingleCollection(cur);
     }
   }
 
@@ -326,48 +340,54 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
       let truncated = false;
 
       while (queue.length > 0) {
-        if (reqCount >= MAX_REQUESTS) {
-          truncated = true;
-          warnings.push(`WebDAV directory walk hit request budget (${MAX_REQUESTS})`);
-          break;
-        }
-        const cur = queue.shift();
-        if (visited.has(cur.rel) || cur.depth > 5) continue;
-        visited.add(cur.rel);
-        reqCount++;
-
-        const url = buildUrlForRelPath(cur.rel, { trailingSlash: true });
-        const res = await davFetch(url, {
-          method: 'PROPFIND',
-          headers: { Depth: '1', 'Content-Type': 'application/xml; charset=utf-8' },
-          body: PROPFIND_BODY,
-        });
-        if (res.status === 404) {
-          continue;
-        }
-        if (res.status !== 207) {
-          await classifyDavError(res, `PROPFIND ${cur.rel || '/'}`);
-        }
-        const xml = (await readResponseBufferBounded(res, 2 * 1024 * 1024)).toString('utf-8');
-        const entries = parseMultiStatusXml(xml);
-        for (const ent of entries) {
-          const relKey = resolveHrefToRelKey(ent.hrefRaw);
-          if (relKey === null) continue;
-          const fullRel = prefix ? (relKey ? `${prefix}/${relKey}` : prefix) : relKey;
-          if (fullRel === cur.rel) continue; // skip directory self-entry
-          if (ent.isCollection) {
-            if (!visited.has(fullRel)) {
-              queue.push({ rel: fullRel, depth: cur.depth + 1 });
-            }
-          } else if (relKey) {
-            items.push({
-              key: relKey,
-              size: ent.size,
-              etag: ent.etag,
-              mtimeMs: ent.mtimeMs,
-            });
+        const batch = [];
+        while (queue.length > 0 && batch.length < 2) {
+          const cur = queue.shift();
+          if (visited.has(cur.rel) || cur.depth > 5) continue;
+          if (reqCount >= MAX_REQUESTS) {
+            truncated = true;
+            warnings.push(`WebDAV directory walk hit request budget (${MAX_REQUESTS})`);
+            queue.length = 0;
+            break;
           }
+          visited.add(cur.rel);
+          reqCount++;
+          batch.push(cur);
         }
+        if (batch.length === 0) break;
+
+        await runWithConcurrency(batch, 2, async (cur) => {
+          const url = buildUrlForRelPath(cur.rel, { trailingSlash: true });
+          const res = await davFetch(url, {
+            method: 'PROPFIND',
+            headers: { Depth: '1', 'Content-Type': 'application/xml; charset=utf-8' },
+            body: PROPFIND_BODY,
+          });
+          if (res.status === 404) return;
+          if (res.status !== 207) {
+            await classifyDavError(res, `PROPFIND ${cur.rel || '/'}`);
+          }
+          const xml = (await readResponseBufferBounded(res, 2 * 1024 * 1024)).toString('utf-8');
+          const entries = parseMultiStatusXml(xml);
+          for (const ent of entries) {
+            const relKey = resolveHrefToRelKey(ent.hrefRaw);
+            if (relKey === null) continue;
+            const fullRel = prefix ? (relKey ? `${prefix}/${relKey}` : prefix) : relKey;
+            if (fullRel === cur.rel) continue; // skip directory self-entry
+            if (ent.isCollection) {
+              if (!visited.has(fullRel)) {
+                queue.push({ rel: fullRel, depth: cur.depth + 1 });
+              }
+            } else if (relKey) {
+              items.push({
+                key: relKey,
+                size: ent.size,
+                etag: ent.etag,
+                mtimeMs: ent.mtimeMs,
+              });
+            }
+          }
+        });
       }
 
       items.sort((a, b) => a.key.localeCompare(b.key));

@@ -46,6 +46,9 @@ export function createHttpBlobStore(storeConfig = {}, storeAuth = {}) {
     readAfterWrite: true,
     supportsDelete: true,
     useImmutableGens: false,
+    supportsBatchPut: false,
+    readConcurrency: 6,
+    writeConcurrency: 6,
     maxBlobBytes: MAX_STORE_BLOB_BYTES,
   });
 

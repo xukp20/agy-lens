@@ -22,6 +22,7 @@ import {
   normalizePrefix,
   parseRetryAfterMs,
   readResponseBufferBounded,
+  runWithConcurrency,
   safeSyncFetch,
   validateBlobKey,
   validateRemoteUrl,
@@ -33,6 +34,8 @@ const SAFE_REPO_PART_RE = /^[A-Za-z0-9._-]+$/;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]{1,120}$/;
 
 let _ghProbeCache = { at: 0, value: null };
+const _branchReadyCache = new Map(); // key -> timestampMs
+const BRANCH_READY_TTL_MS = 5 * 60_000;
 
 export function findGhBinary() {
   const candidates =
@@ -204,8 +207,12 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
     readAfterWrite: true,
     supportsDelete: true,
     useImmutableGens: false,
+    supportsBatchPut: true,
+    readConcurrency: 4,
+    writeConcurrency: 4,
     maxBlobBytes: MAX_STORE_BLOB_BYTES,
   });
+  const branchCacheKey = `${apiBase}|${owner}/${repo}@${branch}`;
 
   // Serialize writes on one branch to avoid GitHub Contents API head-ref 409 contention
   let writeChain = Promise.resolve();
@@ -272,14 +279,24 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
     });
   }
 
-  async function ensureBranchReady() {
+  async function ensureBranchReady({ forceCheck = false } = {}) {
+    if (!forceCheck) {
+      const cachedAt = _branchReadyCache.get(branchCacheKey) || 0;
+      if (cachedAt && Date.now() - cachedAt < BRANCH_READY_TTL_MS) {
+        return true;
+      }
+    }
     // Check if target branch exists
     const refUrl = `${apiBase}/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`;
     const refRes = await safeSyncFetch(refUrl, { headers: baseHeaders(), extraSecrets: [getToken()] });
-    if (refRes.status === 200) return true;
+    if (refRes.status === 200) {
+      _branchReadyCache.set(branchCacheKey, Date.now());
+      return true;
+    }
     if (refRes.status !== 404 && refRes.status !== 409) {
       await classifyError(refRes, 'check branch');
     }
+    _branchReadyCache.delete(branchCacheKey);
 
     // Check repo metadata to see default_branch
     const repoUrl = `${apiBase}/repos/${owner}/${repo}`;
@@ -301,9 +318,13 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
           body: JSON.stringify({ ref: `refs/heads/${branch}`, sha: baseSha }),
           extraSecrets: [getToken()],
         });
-        if (createRefRes.status === 201 || createRefRes.status === 422) return true;
+        if (createRefRes.status === 201 || createRefRes.status === 422) {
+          _branchReadyCache.set(branchCacheKey, Date.now());
+          return true;
+        }
         await classifyError(createRefRes, 'create sync branch');
       }
+      _branchReadyCache.set(branchCacheKey, Date.now());
       return true;
     }
     // Empty repo: GitHub Contents API initializes branch automatically on first PUT
@@ -321,6 +342,61 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
     return { sha: json.sha, size: Number(json.size || 0) };
   }
 
+  function normalizeSha(etag) {
+    return String(etag || '').trim().replace(/^W\//, '').replace(/^"|"$/g, '');
+  }
+
+  async function putSingleUnlocked(rawKey, dataBuf, opts = {}) {
+    const buf = Buffer.isBuffer(dataBuf) ? dataBuf : Buffer.from(dataBuf);
+    if (buf.length > MAX_STORE_BLOB_BYTES) {
+      throw new SyncStoreError(`Blob exceeds ${MAX_STORE_BLOB_BYTES} bytes`, { code: 'BLOB_TOO_LARGE' });
+    }
+    const path = fullKeyPath(rawKey);
+    await ensureBranchReady();
+    const url = `${apiBase}/repos/${owner}/${repo}/contents/${encodeGitHubPath(path)}`;
+    const maxAttempts = opts.ifMatch || opts.ifNoneMatch ? 1 : 2;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      let sha = undefined;
+      if (opts.ifMatch) {
+        sha = normalizeSha(opts.ifMatch);
+      } else if (opts.ifNoneMatch === '*') {
+        const existing = await getFileMeta(path);
+        if (existing) {
+          throw new SyncConflictError(`Object already exists on GitHub: ${rawKey}`);
+        }
+      } else {
+        const existing = await getFileMeta(path);
+        if (existing) sha = existing.sha;
+      }
+
+      const bodyObj = {
+        message: `agy-lens sync: ${rawKey}`,
+        content: buf.toString('base64'),
+        branch,
+      };
+      if (sha) bodyObj.sha = sha;
+
+      const res = await safeSyncFetch(url, {
+        method: 'PUT',
+        headers: { ...baseHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyObj),
+        extraSecrets: [getToken()],
+      });
+      if (res.status === 200 || res.status === 201) {
+        _branchReadyCache.set(branchCacheKey, Date.now());
+        const json = JSON.parse((await readResponseBufferBounded(res, 256 * 1024)).toString('utf-8'));
+        return {
+          etag: json?.content?.sha || '',
+          size: buf.length,
+        };
+      }
+      if ((res.status === 409 || res.status === 422) && attempt < maxAttempts) {
+        continue;
+      }
+      await classifyError(res, `put ${rawKey}`);
+    }
+  }
+
   return {
     type: 'github',
     capabilities,
@@ -335,6 +411,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
       const treeUrl = `${apiBase}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`;
       const res = await safeSyncFetch(treeUrl, { headers: baseHeaders(), extraSecrets: [getToken()] });
       if (res.status === 404 || res.status === 409) {
+        _branchReadyCache.delete(branchCacheKey);
         return { items: [], warnings: [], truncated: false };
       }
       if (res.status !== 200) await classifyError(res, 'list tree');
@@ -372,60 +449,278 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
       if (res.status === 404) throw new SyncNotFoundError(`Not found: ${rawKey}`);
       if (res.status !== 200) await classifyError(res, `get ${rawKey}`);
       const data = await readResponseBufferBounded(res, MAX_STORE_BLOB_BYTES);
-      const etag = (res.headers.get('etag') || '').replace(/^W\//, '').replace(/^"|"$/g, '');
+      const etag = normalizeSha(res.headers.get('etag') || '');
       return { data, etag, size: data.length };
     },
 
     async put(rawKey, dataBuf, opts = {}) {
-      const buf = Buffer.isBuffer(dataBuf) ? dataBuf : Buffer.from(dataBuf);
-      if (buf.length > MAX_STORE_BLOB_BYTES) {
-        throw new SyncStoreError(`Blob exceeds ${MAX_STORE_BLOB_BYTES} bytes`, { code: 'BLOB_TOO_LARGE' });
-      }
-      const path = fullKeyPath(rawKey);
+      return runSerialized(() => putSingleUnlocked(rawKey, dataBuf, opts));
+    },
+
+    /**
+     * Atomically upload multiple blobs + manifest in a single Git commit via Git Data API:
+     * 1. Upload blobs in parallel (`POST /git/blobs`, content-addressed & idempotent).
+     * 2. Verify preconditions (`ifMatch`/`ifNoneMatch`) against current branch tree (falling back to
+     *    per-file `getFileMeta` if GitHub truncates a huge tree).
+     * 3. Create 1 Git tree + 1 Git commit + fast-forward `PATCH /git/refs/heads/<branch>`.
+     * 4. On 422 fast-forward conflict (concurrent push from another device), retry ref update up to 2x
+     *    reusing already-uploaded blob SHAs (zero re-upload).
+     */
+    async putBatch(entries, { message = 'agy-lens sync batch' } = {}) {
+      const list = Array.isArray(entries) ? entries : [];
+      if (list.length === 0) return { resultsByKey: new Map() };
+      const prepared = list.map((e) => {
+        const buf = Buffer.isBuffer(e.data) ? e.data : Buffer.from(e.data);
+        if (buf.length > MAX_STORE_BLOB_BYTES) {
+          throw new SyncStoreError(`Blob exceeds ${MAX_STORE_BLOB_BYTES} bytes`, { code: 'BLOB_TOO_LARGE' });
+        }
+        return {
+          key: e.key,
+          path: fullKeyPath(e.key),
+          buf,
+          ifMatch: e.ifMatch ? normalizeSha(e.ifMatch) : '',
+          ifNoneMatch: e.ifNoneMatch || '',
+          blobSha: '',
+        };
+      });
 
       return runSerialized(async () => {
-        await ensureBranchReady();
-        const url = `${apiBase}/repos/${owner}/${repo}/contents/${encodeGitHubPath(path)}`;
-        const maxAttempts = opts.ifMatch || opts.ifNoneMatch ? 1 : 2;
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-          let sha = undefined;
-          if (opts.ifMatch) {
-            sha = String(opts.ifMatch).replace(/^"|"$/g, '');
-          } else if (opts.ifNoneMatch === '*') {
-            const existing = await getFileMeta(path);
-            if (existing) {
-              throw new SyncConflictError(`Object already exists on GitHub: ${rawKey}`);
-            }
-          } else {
-            const existing = await getFileMeta(path);
-            if (existing) sha = existing.sha;
+        const ready = await ensureBranchReady();
+        if (!ready) {
+          // Brand-new empty repo with 0 commits: Contents API initializes the branch cleanly
+          const resultsByKey = new Map();
+          for (const item of prepared) {
+            const r = await putSingleUnlocked(item.key, item.buf, {
+              ifMatch: item.ifMatch || undefined,
+              ifNoneMatch: item.ifNoneMatch || undefined,
+            });
+            resultsByKey.set(item.key, r);
           }
+          return { resultsByKey };
+        }
 
-          const bodyObj = {
-            message: `agy-lens sync: ${rawKey}`,
-            content: buf.toString('base64'),
-            branch,
-          };
-          if (sha) bodyObj.sha = sha;
-
-          const res = await safeSyncFetch(url, {
-            method: 'PUT',
+        // Step 1: Upload all blobs concurrently once (content-addressed, safe across ref-update retries)
+        await runWithConcurrency(prepared, capabilities.writeConcurrency, async (item) => {
+          const blobRes = await safeSyncFetch(`${apiBase}/repos/${owner}/${repo}/git/blobs`, {
+            method: 'POST',
             headers: { ...baseHeaders(), 'Content-Type': 'application/json' },
-            body: JSON.stringify(bodyObj),
+            body: JSON.stringify({
+              content: item.buf.toString('base64'),
+              encoding: 'base64',
+            }),
+            idempotent: true,
             extraSecrets: [getToken()],
           });
-          if (res.status === 200 || res.status === 201) {
-            const json = JSON.parse((await readResponseBufferBounded(res, 256 * 1024)).toString('utf-8'));
-            return {
-              etag: json?.content?.sha || '',
-              size: buf.length,
-            };
+          if (blobRes.status !== 201 && blobRes.status !== 200) {
+            await classifyError(blobRes, `create git blob ${item.key}`);
           }
-          if ((res.status === 409 || res.status === 422) && attempt < maxAttempts) {
+          const blobJson = JSON.parse((await readResponseBufferBounded(blobRes, 128 * 1024)).toString('utf-8'));
+          if (!blobJson?.sha) {
+            throw new SyncStoreError(`GitHub create blob returned no sha for ${item.key}`, { code: 'INVALID_RESPONSE' });
+          }
+          item.blobSha = blobJson.sha;
+        });
+
+        // Step 2: Atomic tree + commit + fast-forward ref update (retry up to 2x on 422 contention)
+        const needsPrecheck = prepared.some((it) => it.ifMatch || it.ifNoneMatch === '*');
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const refRes = await safeSyncFetch(
+            `${apiBase}/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`,
+            { headers: baseHeaders(), extraSecrets: [getToken()] }
+          );
+          if (refRes.status === 404) {
+            _branchReadyCache.delete(branchCacheKey);
+            const resultsByKey = new Map();
+            for (const item of prepared) {
+              const r = await putSingleUnlocked(item.key, item.buf, {
+                ifMatch: item.ifMatch || undefined,
+                ifNoneMatch: item.ifNoneMatch || undefined,
+              });
+              resultsByKey.set(item.key, r);
+            }
+            return { resultsByKey };
+          }
+          if (refRes.status !== 200) await classifyError(refRes, 'read sync ref');
+          const refJson = JSON.parse((await readResponseBufferBounded(refRes, 128 * 1024)).toString('utf-8'));
+          const headCommitSha = refJson?.object?.sha;
+          if (!headCommitSha) {
+            throw new SyncStoreError('GitHub ref missing commit sha', { code: 'INVALID_RESPONSE' });
+          }
+
+          const commitGetRes = await safeSyncFetch(
+            `${apiBase}/repos/${owner}/${repo}/git/commits/${encodeURIComponent(headCommitSha)}`,
+            { headers: baseHeaders(), extraSecrets: [getToken()] }
+          );
+          if (commitGetRes.status !== 200) await classifyError(commitGetRes, 'read head commit');
+          const commitGetJson = JSON.parse((await readResponseBufferBounded(commitGetRes, 256 * 1024)).toString('utf-8'));
+          const baseTreeSha = commitGetJson?.tree?.sha;
+          if (!baseTreeSha) {
+            throw new SyncStoreError('GitHub commit missing tree sha', { code: 'INVALID_RESPONSE' });
+          }
+
+          if (needsPrecheck) {
+            const treeRes = await safeSyncFetch(
+              `${apiBase}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(baseTreeSha)}?recursive=1`,
+              { headers: baseHeaders(), extraSecrets: [getToken()] }
+            );
+            if (treeRes.status !== 200) await classifyError(treeRes, 'read base tree');
+            const treeJson = JSON.parse((await readResponseBufferBounded(treeRes, 4 * 1024 * 1024)).toString('utf-8'));
+            let existingByPath = null;
+            if (!treeJson.truncated) {
+              existingByPath = new Map();
+              for (const ent of treeJson.tree || []) {
+                if (ent.type === 'blob' && ent.path) existingByPath.set(ent.path, ent.sha || '');
+              }
+            }
+            for (const item of prepared) {
+              if (!item.ifMatch && item.ifNoneMatch !== '*') continue;
+              let existingSha = '';
+              if (existingByPath) {
+                existingSha = existingByPath.get(item.path) || '';
+              } else {
+                const meta = await getFileMeta(item.path);
+                existingSha = meta?.sha || '';
+              }
+              if (item.ifMatch && existingSha !== item.ifMatch) {
+                // Allow idempotent success if our exact uploaded blob is already committed at this path
+                if (existingSha !== item.blobSha) {
+                  throw new SyncConflictError(`GitHub precondition mismatch for ${item.key}`);
+                }
+              }
+              if (item.ifNoneMatch === '*' && existingSha && existingSha !== item.blobSha) {
+                throw new SyncConflictError(`Object already exists on GitHub: ${item.key}`);
+              }
+            }
+          }
+
+          const newTreeRes = await safeSyncFetch(`${apiBase}/repos/${owner}/${repo}/git/trees`, {
+            method: 'POST',
+            headers: { ...baseHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              base_tree: baseTreeSha,
+              tree: prepared.map((item) => ({
+                path: item.path,
+                mode: '100644',
+                type: 'blob',
+                sha: item.blobSha,
+              })),
+            }),
+            idempotent: true,
+            extraSecrets: [getToken()],
+          });
+          if (newTreeRes.status !== 201 && newTreeRes.status !== 200) {
+            await classifyError(newTreeRes, 'create git tree');
+          }
+          const newTreeJson = JSON.parse((await readResponseBufferBounded(newTreeRes, 512 * 1024)).toString('utf-8'));
+
+          const newCommitRes = await safeSyncFetch(`${apiBase}/repos/${owner}/${repo}/git/commits`, {
+            method: 'POST',
+            headers: { ...baseHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              message,
+              tree: newTreeJson.sha,
+              parents: [headCommitSha],
+            }),
+            idempotent: true,
+            extraSecrets: [getToken()],
+          });
+          if (newCommitRes.status !== 201 && newCommitRes.status !== 200) {
+            await classifyError(newCommitRes, 'create git commit');
+          }
+          const newCommitJson = JSON.parse((await readResponseBufferBounded(newCommitRes, 256 * 1024)).toString('utf-8'));
+
+          const patchRefRes = await safeSyncFetch(
+            `${apiBase}/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`,
+            {
+              method: 'PATCH',
+              headers: { ...baseHeaders(), 'Content-Type': 'application/json' },
+              body: JSON.stringify({ sha: newCommitJson.sha, force: false }),
+              idempotent: false,
+              extraSecrets: [getToken()],
+            }
+          );
+          if (patchRefRes.status === 200) {
+            _branchReadyCache.set(branchCacheKey, Date.now());
+            const resultsByKey = new Map();
+            for (const item of prepared) {
+              resultsByKey.set(item.key, { etag: item.blobSha, size: item.buf.length });
+            }
+            return { resultsByKey };
+          }
+          if ((patchRefRes.status === 422 || patchRefRes.status === 409) && attempt < 2) {
             continue;
           }
-          await classifyError(res, `put ${rawKey}`);
+          await classifyError(patchRefRes, 'update sync ref');
         }
+      });
+    },
+
+    /**
+     * Atomically delete multiple keys in a single Git commit (`sha: null` tree entries).
+     */
+    async deleteBatch(rawKeys, { message = 'agy-lens sync cleanup' } = {}) {
+      const uniquePaths = [...new Set((rawKeys || []).map((k) => fullKeyPath(k)))];
+      if (uniquePaths.length === 0) return { deletedCount: 0 };
+      return runSerialized(async () => {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const refRes = await safeSyncFetch(
+            `${apiBase}/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`,
+            { headers: baseHeaders(), extraSecrets: [getToken()] }
+          );
+          if (refRes.status === 404) {
+            _branchReadyCache.delete(branchCacheKey);
+            return { deletedCount: 0 };
+          }
+          if (refRes.status !== 200) await classifyError(refRes, 'read sync ref for deleteBatch');
+          const refJson = JSON.parse((await readResponseBufferBounded(refRes, 128 * 1024)).toString('utf-8'));
+          const headCommitSha = refJson?.object?.sha;
+          const commitGetRes = await safeSyncFetch(
+            `${apiBase}/repos/${owner}/${repo}/git/commits/${encodeURIComponent(headCommitSha)}`,
+            { headers: baseHeaders(), extraSecrets: [getToken()] }
+          );
+          if (commitGetRes.status !== 200) await classifyError(commitGetRes, 'read head commit for deleteBatch');
+          const baseTreeSha = JSON.parse((await readResponseBufferBounded(commitGetRes, 256 * 1024)).toString('utf-8'))?.tree?.sha;
+
+          const newTreeRes = await safeSyncFetch(`${apiBase}/repos/${owner}/${repo}/git/trees`, {
+            method: 'POST',
+            headers: { ...baseHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              base_tree: baseTreeSha,
+              tree: uniquePaths.map((p) => ({ path: p, mode: '100644', type: 'blob', sha: null })),
+            }),
+            idempotent: true,
+            extraSecrets: [getToken()],
+          });
+          if (newTreeRes.status !== 201 && newTreeRes.status !== 200) {
+            await classifyError(newTreeRes, 'create delete tree');
+          }
+          const newTreeJson = JSON.parse((await readResponseBufferBounded(newTreeRes, 512 * 1024)).toString('utf-8'));
+          const newCommitRes = await safeSyncFetch(`${apiBase}/repos/${owner}/${repo}/git/commits`, {
+            method: 'POST',
+            headers: { ...baseHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message, tree: newTreeJson.sha, parents: [headCommitSha] }),
+            idempotent: true,
+            extraSecrets: [getToken()],
+          });
+          if (newCommitRes.status !== 201 && newCommitRes.status !== 200) {
+            await classifyError(newCommitRes, 'create delete commit');
+          }
+          const newCommitJson = JSON.parse((await readResponseBufferBounded(newCommitRes, 256 * 1024)).toString('utf-8'));
+          const patchRefRes = await safeSyncFetch(
+            `${apiBase}/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`,
+            {
+              method: 'PATCH',
+              headers: { ...baseHeaders(), 'Content-Type': 'application/json' },
+              body: JSON.stringify({ sha: newCommitJson.sha, force: false }),
+              idempotent: false,
+              extraSecrets: [getToken()],
+            }
+          );
+          if (patchRefRes.status === 200) return { deletedCount: uniquePaths.length };
+          if ((patchRefRes.status === 422 || patchRefRes.status === 409) && attempt < 2) continue;
+          await classifyError(patchRefRes, 'update sync ref after deleteBatch');
+        }
+        return { deletedCount: 0 };
       });
     },
 

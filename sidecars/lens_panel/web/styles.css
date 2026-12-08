@@ -6595,6 +6595,24 @@ button { cursor: pointer; }
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
+.sync-recovery-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid color-mix(in srgb, var(--green, #16a34a) 35%, var(--line));
+  background: color-mix(in srgb, var(--green, #16a34a) 5%, var(--field));
+}
+.sync-reset-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid color-mix(in srgb, var(--red, #dc2626) 35%, var(--line));
+  background: color-mix(in srgb, var(--red, #dc2626) 4%, var(--field));
+}
 /* Privacy Boundary Unified Block (monochrome SVG icons, no emojis) */
 .sync-privacy-list {
   display: flex;
