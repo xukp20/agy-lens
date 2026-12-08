@@ -88,7 +88,6 @@ export const DEFAULT_AUTO_QUOTA_CONFIG = {
  * Return metadata registry for all quota alignment providers.
  */
 export function listAutoQuotaProviders({ platform = process.platform } = {}) {
-  const isPosix = platform !== 'win32';
   return [
     {
       id: 'agy_cli_usage',
@@ -117,8 +116,8 @@ export function listAutoQuotaProviders({ platform = process.platform } = {}) {
       id: 'agy_cli_statusline_probe',
       aliases: [],
       name: 'On-Demand PTY Identity Probe (statusLine)',
-      description: 'Spawns an isolated temporary POSIX PTY with inline `--settings` statusLine hook to read account email, plan_tier, and quota, then terminates.',
-      riskNotice: 'On-demand only (manual detect, S2 anomaly, or <=1/hr check). Briefly initializes CLI session runtime (MCP/hooks) inside a 0700 temp dir; never modifies user settings.json.',
+      description: 'Spawns an isolated temporary PTY (POSIX PTY / Windows ConPTY) with inline `--settings` statusLine hook to read account email, plan_tier, and quota, then terminates.',
+      riskNotice: 'On-demand only (manual detect, S2 anomaly, or <=1/hr check). Briefly initializes CLI session runtime (MCP/hooks) inside an isolated temp dir; never modifies user settings.json.',
       capabilities: {
         quota: true,
         email: true,
@@ -131,10 +130,9 @@ export function listAutoQuotaProviders({ platform = process.platform } = {}) {
       platformSupport: {
         linux: true,
         darwin: true,
-        win32: false,
-        windowsNote: 'TODO(windows-conpty)',
+        win32: true,
       },
-      available: isPosix,
+      available: true,
       defaultForBackground: false,
     },
     {
@@ -2385,14 +2383,10 @@ export function createAutoQuotaManager({
       const preProbeSwitchGen = hasAccountSchema(cacheDb) ? getSwitchGeneration(cacheDb) : null;
       persistState({ lastAttemptAt: attemptStartedAt, lastTrigger: trigger });
 
-      const hasPtyRunner =
-        Boolean(ptyRunnerFn) ||
-        Boolean(resolvePosixHelperBinary('python3', env, fileExistsFn)) ||
-        Boolean(resolvePosixHelperBinary('script', env, fileExistsFn));
+      const hasPtyRunner = hasStatusLinePtyRunner({ platform, env, fileExistsFn, ptyRunnerFn });
       const usePtyPrimary =
         cfg.provider === 'agy_cli_statusline_probe' &&
         allowOnDemandProbe &&
-        platform !== 'win32' &&
         hasPtyRunner;
 
       let raw = null;
@@ -2586,7 +2580,7 @@ export function createAutoQuotaManager({
       };
 
       // If user explicitly runs manual sync and the target account has no bound email yet,
-      // opportunistically run on-demand PTY identity probe on Linux/macOS to auto-identify & bind it.
+      // opportunistically run on-demand PTY identity probe to auto-identify & bind it.
       if (
         trigger === 'manual' &&
         !usePtyPrimary &&
@@ -2594,7 +2588,6 @@ export function createAutoQuotaManager({
         targetAccObj &&
         !targetAccObj.externalEmail &&
         allowOnDemandProbe &&
-        platform !== 'win32' &&
         hasPtyRunner
       ) {
         const probeManual = await probeIdentityOnDemand({
@@ -2632,7 +2625,7 @@ export function createAutoQuotaManager({
             // Contradiction between fresh buckets and cached identity: drop stale email and force fresh PTY probe!
             email = '';
             planTier = '';
-            if (allowOnDemandProbe && platform !== 'win32' && hasPtyRunner) {
+            if (allowOnDemandProbe && hasPtyRunner) {
               const freshProbe = await probeIdentityOnDemand({
                 dataDir,
                 force: true,
@@ -2663,7 +2656,7 @@ export function createAutoQuotaManager({
           nowMs: evalNowMs,
         });
 
-        if (detection.shouldProbeIdentity && !emailFromLiveOrFreshProbe && allowOnDemandProbe && platform !== 'win32' && hasPtyRunner) {
+        if (detection.shouldProbeIdentity && !emailFromLiveOrFreshProbe && allowOnDemandProbe && hasPtyRunner) {
           const probeRes = await probeIdentityOnDemand({
             dataDir,
             force: true,
@@ -2912,13 +2905,10 @@ export function createAutoQuotaManager({
       ? parseAgyUsageOutput(usageRaw.stdout, usageRaw.stderr, usageSampleAt)
       : { ok: false, buckets: [], email: '' };
 
-    const hasPtyRunner =
-      Boolean(ptyRunnerFn) ||
-      Boolean(resolvePosixHelperBinary('python3', env, fileExistsFn)) ||
-      Boolean(resolvePosixHelperBinary('script', env, fileExistsFn));
+    const hasPtyRunner = hasStatusLinePtyRunner({ platform, env, fileExistsFn, ptyRunnerFn });
 
     let probeRes = null;
-    if (allowOnDemandProbe && platform !== 'win32' && hasPtyRunner) {
+    if (allowOnDemandProbe && hasPtyRunner) {
       probeRes = await probeIdentityOnDemand({
         dataDir,
         force: forceProbe,
@@ -2994,7 +2984,7 @@ export function createAutoQuotaManager({
       buckets,
       usageOk: Boolean(usageParsed.ok),
       probeOk: Boolean(probeRes?.ok),
-      probeCode: probeRes?.code || (platform === 'win32' ? 'unsupported_platform' : null),
+      probeCode: probeRes?.code || (!hasPtyRunner ? 'pty_unavailable' : null),
       proposal: detection.proposal || null,
       notice: detection.notice || null,
       state: listAccountsState(cacheDb, evalNowMs),
@@ -3153,13 +3143,10 @@ export function createAutoQuotaManager({
   async function probeAccountIdentityOnly(cacheDb, autoCfg, { force = true } = {}) {
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
     const nowMs = Date.now();
-    const hasPtyRunner =
-      Boolean(ptyRunnerFn) ||
-      Boolean(resolvePosixHelperBinary('python3', env, fileExistsFn)) ||
-      Boolean(resolvePosixHelperBinary('script', env, fileExistsFn));
+    const hasPtyRunner = hasStatusLinePtyRunner({ platform, env, fileExistsFn, ptyRunnerFn });
 
     let probeRes = null;
-    const canRunPtyProbe = !readOnly && allowOnDemandProbe && platform !== 'win32' && hasPtyRunner;
+    const canRunPtyProbe = !readOnly && allowOnDemandProbe && hasPtyRunner;
     if (canRunPtyProbe) {
       probeRes = await probeIdentityOnDemand({
         dataDir,
@@ -3203,14 +3190,11 @@ export function createAutoQuotaManager({
     const existingNamesLower = new Set(existingAccs.map((a) => String(a.name || '').trim().toLowerCase()));
     const suggestedName = email ? buildSuggestedAccountNameFromEmail(email, existingNamesLower) : '';
 
-    const unsupportedCode =
-      platform === 'win32'
-        ? 'unsupported_platform'
-        : !hasPtyRunner
-          ? 'pty_unavailable'
-          : !allowOnDemandProbe
-            ? 'probe_disabled'
-            : 'no_identity';
+    const unsupportedCode = !hasPtyRunner
+      ? 'pty_unavailable'
+      : !allowOnDemandProbe
+        ? 'probe_disabled'
+        : 'no_identity';
 
     return {
       ok: Boolean(email),
@@ -3515,6 +3499,74 @@ function resolvePosixHelperBinary(name, env = process.env, fileExistsFn = isExec
   return '';
 }
 
+function resolveWindowsPowerShellBinary(env = process.env, fileExistsFn = isExecutableFile) {
+  const sysRoot = String(env?.SystemRoot || env?.SYSTEMROOT || 'C:\\Windows').trim() || 'C:\\Windows';
+  const defaultPs = path.win32.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  if (fileExistsFn(defaultPs, 'win32')) return defaultPs;
+
+  const pathEnv = String(env?.PATH || env?.Path || '');
+  for (const name of ['powershell.exe', 'pwsh.exe']) {
+    for (const dir of pathEnv.split(';')) {
+      const clean = dir.trim().replace(/^"|"$/g, '');
+      if (!clean) continue;
+      const candidate = path.win32.join(clean, name);
+      if (fileExistsFn(candidate, 'win32')) return candidate;
+    }
+  }
+  return '';
+}
+
+function hasStatusLinePtyRunner({ platform = process.platform, env = process.env, fileExistsFn = isExecutableFile, ptyRunnerFn = null } = {}) {
+  if (ptyRunnerFn) return true;
+  if (platform === 'win32') {
+    return Boolean(resolveWindowsPowerShellBinary(env, fileExistsFn));
+  }
+  return (
+    Boolean(resolvePosixHelperBinary('python3', env, fileExistsFn)) ||
+    Boolean(resolvePosixHelperBinary('script', env, fileExistsFn))
+  );
+}
+
+/**
+ * Quote a single argument for Win32 CreateProcessW (`CommandLineToArgvW` rules).
+ */
+export function quoteWinArg(arg) {
+  const s = String(arg ?? '');
+  if (s.length > 0 && !/[\s"&|<>^()]/.test(s)) return s;
+  let out = '"';
+  let backslashes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\') {
+      backslashes += 1;
+    } else if (ch === '"') {
+      out += '\\'.repeat(backslashes * 2 + 1) + '"';
+      backslashes = 0;
+    } else {
+      if (backslashes > 0) {
+        out += '\\'.repeat(backslashes);
+        backslashes = 0;
+      }
+      out += ch;
+    }
+  }
+  if (backslashes > 0) out += '\\'.repeat(backslashes * 2);
+  out += '"';
+  return out;
+}
+
+/**
+ * Build a Win32 CreateProcessW command line for `agy --settings <settingsFile>`.
+ * Wraps `.cmd`/`.bat` shims via `cmd.exe /d /s /c "..."` so batch wrappers work cleanly in ConPTY.
+ */
+export function buildWindowsConPtyCommandLine({ cliPath, settingsFile, comSpec = 'cmd.exe' } = {}) {
+  const inner = `${quoteWinArg(cliPath)} --settings ${quoteWinArg(settingsFile)}`;
+  if (/\.(cmd|bat)$/i.test(String(cliPath || ''))) {
+    return `${quoteWinArg(comSpec || 'cmd.exe')} /d /s /c "${inner}"`;
+  }
+  return inner;
+}
+
 async function detectGnuScript(scriptBin, env, execFileFn) {
   try {
     const res = await execFileFn(scriptBin, ['--version'], { timeout: 2000, env, encoding: 'utf8' });
@@ -3565,6 +3617,568 @@ function resolveProbeTierGraceMs(tierGraceMs, env = process.env) {
     if (Number.isFinite(envSec) && envSec >= 0) return Math.round(envSec * 1000);
   }
   return PROBE_TIER_GRACE_MS;
+}
+
+async function pollStatuslineOutFile({
+  outFile,
+  timeoutMs = PROBE_TIMEOUT_MS,
+  effTierGraceMs = PROBE_TIER_GRACE_MS,
+  isExited,
+  stopFn,
+  waitExitFn,
+  extraErrorFn = null,
+}) {
+  let capturedRaw = '';
+  let timedOut = false;
+
+  const readFileWriteTimeMs = (fallbackMs) => {
+    try {
+      const st = statSync(outFile);
+      if (Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) {
+        return Math.min(fallbackMs, Math.round(st.mtimeMs));
+      }
+    } catch {
+      // ignore stat error
+    }
+    return fallbackMs;
+  };
+
+  const inspectPayload = (obj) => {
+    const hasEmail = Boolean(
+      extractEmailFromObject(obj) || (typeof obj.email === 'string' && EMAIL_RE.test(obj.email.trim()))
+    );
+    const q = obj.quota || obj.groups || obj.buckets;
+    const hasQuota = Boolean(
+      q && ((Array.isArray(q) && q.length > 0) || (typeof q === 'object' && Object.keys(q).length > 0))
+    );
+    const hasTier = Boolean(String(obj.plan_tier ?? obj.planTier ?? '').trim());
+    const score = (hasEmail ? 2 : 0) + (hasQuota ? 2 : 0) + (hasTier ? 1 : 0);
+    return { hasEmail, hasQuota, hasTier, score };
+  };
+
+  const deadlineAt = Date.now() + timeoutMs;
+  let partialSinceMs = 0;
+  let readyNoTierSinceMs = 0;
+  let bestPartialRaw = '';
+  let bestPartialAtMs = 0;
+  let bestPartialMtimeMs = 0;
+  let bestPartialScore = 0;
+  let capturedScore = 0;
+  let capturedAtMs = 0;
+  while (Date.now() < deadlineAt) {
+    if (existsSync(outFile)) {
+      try {
+        const text = readFileSync(outFile, 'utf8').trim();
+        const pollNowMs = Date.now();
+        const obj = text ? extractJsonObject(text) : null;
+        if (obj) {
+          const fileMtimeMs = readFileWriteTimeMs(pollNowMs);
+          const { hasEmail, hasQuota, hasTier, score } = inspectPayload(obj);
+          if (hasEmail && hasQuota && hasTier) {
+            capturedRaw = text;
+            capturedScore = score;
+            capturedAtMs = fileMtimeMs;
+            break;
+          }
+          if (hasEmail || hasQuota || hasTier) {
+            const isContentChanged = text !== bestPartialRaw;
+            const isMtimeChanged = fileMtimeMs > 0 && fileMtimeMs !== bestPartialMtimeMs;
+            if (!bestPartialRaw || score > bestPartialScore || (score === bestPartialScore && (isContentChanged || isMtimeChanged))) {
+              bestPartialRaw = text;
+              bestPartialScore = score;
+              bestPartialAtMs =
+                isContentChanged && !isMtimeChanged && bestPartialMtimeMs > 0 ? pollNowMs : fileMtimeMs;
+              bestPartialMtimeMs = fileMtimeMs;
+            }
+            if (hasEmail && hasQuota && !readyNoTierSinceMs) {
+              readyNoTierSinceMs = pollNowMs;
+            }
+            if (!readyNoTierSinceMs) {
+              if (!partialSinceMs) {
+                partialSinceMs = pollNowMs;
+              } else if (pollNowMs - partialSinceMs >= 8500) {
+                capturedRaw = bestPartialRaw;
+                capturedScore = bestPartialScore;
+                capturedAtMs = bestPartialAtMs;
+                break;
+              }
+            }
+          }
+          if (readyNoTierSinceMs > 0 && pollNowMs - readyNoTierSinceMs >= effTierGraceMs) {
+            capturedRaw = bestPartialRaw;
+            capturedScore = bestPartialScore;
+            capturedAtMs = bestPartialAtMs;
+            break;
+          }
+        }
+      } catch {
+        // Wait for complete atomic write
+      }
+    }
+    if (isExited()) break;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+
+  if (!capturedRaw && Date.now() >= deadlineAt && !bestPartialRaw) {
+    timedOut = true;
+  }
+
+  await stopFn();
+  if (typeof waitExitFn === 'function') {
+    await waitExitFn();
+  }
+
+  // Final quiescent read after shutdown: upgrade to a more complete frame (e.g. plan_tier
+  // flushed right before termination) even when an earlier grace-expired partial was selected,
+  // and preserve any parser-supported payload (e.g. nested command.data.quota) when no
+  // earlier candidate was captured.
+  if (capturedScore < 5 && existsSync(outFile)) {
+    try {
+      const finalText = readFileSync(outFile, 'utf8').trim();
+      const finalObj = finalText ? extractJsonObject(finalText) : null;
+      if (finalObj) {
+        const { score } = inspectPayload(finalObj);
+        const baselineScore = capturedRaw ? capturedScore : bestPartialScore;
+        if (score > 0 && (capturedRaw ? score > baselineScore : score >= baselineScore)) {
+          capturedRaw = finalText;
+          capturedScore = score;
+          capturedAtMs = readFileWriteTimeMs(Date.now());
+        } else if (!capturedRaw && !bestPartialRaw && finalText) {
+          capturedRaw = finalText;
+          capturedAtMs = readFileWriteTimeMs(Date.now());
+        }
+      } else if (!capturedRaw && !bestPartialRaw && finalText) {
+        capturedRaw = finalText;
+        capturedAtMs = readFileWriteTimeMs(Date.now());
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!capturedRaw && bestPartialRaw) {
+    capturedRaw = bestPartialRaw;
+    capturedAtMs = bestPartialAtMs || readFileWriteTimeMs(Date.now());
+  }
+
+  if (!capturedRaw) {
+    const extraErr = typeof extraErrorFn === 'function' ? extraErrorFn() : null;
+    if (extraErr) return extraErr;
+    return {
+      ok: false,
+      code: timedOut ? 'timeout' : 'probe_empty',
+      error: timedOut
+        ? `statusLine PTY probe timed out after ${timeoutMs}ms`
+        : 'statusLine PTY probe exited without capturing identity JSON',
+    };
+  }
+
+  return { ok: true, stdout: capturedRaw, capturedAt: capturedAtMs || Date.now() };
+}
+
+async function runWindowsConPtyStatusline({
+  cliPath,
+  env = process.env,
+  timeoutMs = PROBE_TIMEOUT_MS,
+  tierGraceMs = undefined,
+  fileExistsFn = isExecutableFile,
+} = {}) {
+  const psBin = resolveWindowsPowerShellBinary(env, fileExistsFn);
+  if (!psBin) {
+    return {
+      ok: false,
+      code: 'no_pty_helper',
+      error: 'PowerShell is not available for Windows ConPTY statusLine probe',
+    };
+  }
+
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'agy-lens-sl-'));
+  try {
+    const outFile = path.join(tmpDir, 'statusline.json');
+    const stopFile = path.join(tmpDir, 'stop.flag');
+    const hookMjs = path.join(tmpDir, 'hook.mjs');
+    const hookCmd = path.join(tmpDir, 'hook.cmd');
+    const settingsFile = path.join(tmpDir, 'settings.json');
+    const ps1File = path.join(tmpDir, 'conpty_runner.ps1');
+
+    writeFileSync(
+      hookMjs,
+      [
+        "import { readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs';",
+        "import path from 'node:path';",
+        'const dest = process.argv[2];',
+        "const input = readFileSync(0, 'utf8');",
+        'const tmp = path.join(path.dirname(dest), `statusline.${process.pid}.${Date.now()}.tmp`);',
+        "writeFileSync(tmp, input, 'utf8');",
+        'for (let i = 0; i < 3; i++) {',
+        '  try { renameSync(tmp, dest); break; } catch (err) {',
+        '    if (i === 2) { try { unlinkSync(tmp); } catch {} throw err; }',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+    writeFileSync(
+      hookCmd,
+      `@echo off\r\n"${process.execPath}" "%~dp0hook.mjs" "%~dp0statusline.json"\r\n`,
+      'utf8'
+    );
+    writeFileSync(
+      settingsFile,
+      JSON.stringify({
+        statusLine: {
+          type: 'command',
+          command: hookCmd.includes(' ') ? `"${hookCmd}"` : hookCmd,
+          enabled: true,
+        },
+      }),
+      'utf8'
+    );
+
+    const psScript = `
+param(
+  [Parameter(Mandatory=$true)][string]$CommandLine,
+  [Parameter(Mandatory=$true)][string]$WorkDir,
+  [Parameter(Mandatory=$true)][string]$StopFile,
+  [int]$TimeoutMs = 17500
+)
+$ErrorActionPreference = 'Stop'
+
+$cs = @"
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public static class AgyConPtyRunner {
+  private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+  private const uint CREATE_SUSPENDED = 0x00000004;
+  private const uint CREATE_NO_WINDOW = 0x08000000;
+  private const int STARTF_USESHOWWINDOW = 0x00000001;
+  private const short SW_HIDE = 0;
+  private static readonly IntPtr PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = new IntPtr(0x00020016);
+  private const int JobObjectExtendedLimitInformation = 9;
+  private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+  private const uint WAIT_OBJECT_0 = 0x00000000;
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct COORD { public short X; public short Y; }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct STARTUPINFO {
+    public int cb;
+    public string lpReserved;
+    public string lpDesktop;
+    public string lpTitle;
+    public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+    public short wShowWindow, cbReserved2;
+    public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+  }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  private struct STARTUPINFOEX {
+    public STARTUPINFO StartupInfo;
+    public IntPtr lpAttributeList;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct PROCESS_INFORMATION {
+    public IntPtr hProcess;
+    public IntPtr hThread;
+    public int dwProcessId;
+    public int dwThreadId;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct SECURITY_ATTRIBUTES {
+    public int nLength;
+    public IntPtr lpSecurityDescriptor;
+    public bool bInheritHandle;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    public long PerProcessUserTimeLimit;
+    public long PerJobUserTimeLimit;
+    public uint LimitFlags;
+    public UIntPtr MinimumWorkingSetSize;
+    public UIntPtr MaximumWorkingSetSize;
+    public uint ActiveProcessLimit;
+    public UIntPtr Affinity;
+    public uint PriorityClass;
+    public uint SchedulingClass;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct IO_COUNTERS {
+    public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+    public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+    public IO_COUNTERS IoInfo;
+    public UIntPtr ProcessMemoryLimit;
+    public UIntPtr JobMemoryLimit;
+    public UIntPtr PeakProcessMemoryUsed;
+    public UIntPtr PeakJobMemoryUsed;
+  }
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, ref SECURITY_ATTRIBUTES lpPipeAttributes, uint nSize);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern int CreatePseudoConsole(COORD size, IntPtr hInput, IntPtr hOutput, uint dwFlags, out IntPtr phPC);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern void ClosePseudoConsole(IntPtr hPC);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern bool CreateProcessW(string lpApplicationName, string lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFOEX lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbInfo);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern uint ResumeThread(IntPtr hThread);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool CloseHandle(IntPtr hObject);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
+
+  public static int Run(string cmdLine, string workDir, string stopFile, int timeoutMs) {
+    IntPtr hInRead = IntPtr.Zero, hInWrite = IntPtr.Zero;
+    IntPtr hOutRead = IntPtr.Zero, hOutWrite = IntPtr.Zero;
+    IntPtr hPC = IntPtr.Zero;
+    IntPtr attrList = IntPtr.Zero;
+    IntPtr hJob = IntPtr.Zero;
+    PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
+    bool attrInit = false;
+
+    try {
+      SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = false };
+      if (!CreatePipe(out hInRead, out hInWrite, ref sa, 0)) throw new Exception("CONPTY_PIPE_ERR:" + Marshal.GetLastWin32Error());
+      if (!CreatePipe(out hOutRead, out hOutWrite, ref sa, 0)) throw new Exception("CONPTY_PIPE_ERR:" + Marshal.GetLastWin32Error());
+
+      COORD size = new COORD { X = 120, Y = 30 };
+      int hr = CreatePseudoConsole(size, hInRead, hOutWrite, 0, out hPC);
+      if (hr != 0) throw new Exception("CONPTY_UNAVAILABLE:0x" + hr.ToString("X"));
+
+      CloseHandle(hInRead); hInRead = IntPtr.Zero;
+      CloseHandle(hOutWrite); hOutWrite = IntPtr.Zero;
+
+      IntPtr lpSize = IntPtr.Zero;
+      InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref lpSize);
+      attrList = Marshal.AllocHGlobal(lpSize);
+      if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref lpSize)) throw new Exception("CONPTY_ATTR_ERR:" + Marshal.GetLastWin32Error());
+      attrInit = true;
+
+      if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hPC, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero)) {
+        throw new Exception("CONPTY_ATTR_UPDATE_ERR:" + Marshal.GetLastWin32Error());
+      }
+
+      hJob = CreateJobObjectW(IntPtr.Zero, null);
+      if (hJob != IntPtr.Zero) {
+        var jeli = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        int jSize = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+        IntPtr jPtr = Marshal.AllocHGlobal(jSize);
+        try {
+          Marshal.StructureToPtr(jeli, jPtr, false);
+          SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, jPtr, (uint)jSize);
+        } finally {
+          Marshal.FreeHGlobal(jPtr);
+        }
+      }
+
+      STARTUPINFOEX si = new STARTUPINFOEX();
+      si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+      si.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+      si.StartupInfo.wShowWindow = SW_HIDE;
+      si.lpAttributeList = attrList;
+
+      uint flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW;
+      if (!CreateProcessW(null, cmdLine, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, workDir, ref si, out pi)) {
+        throw new Exception("CONPTY_SPAWN_ERR:" + Marshal.GetLastWin32Error());
+      }
+
+      if (hJob != IntPtr.Zero) {
+        AssignProcessToJobObject(hJob, pi.hProcess);
+      }
+      ResumeThread(pi.hThread);
+
+      IntPtr drainHandle = hOutRead;
+      Thread drainThread = new Thread(() => {
+        byte[] buf = new byte[4096];
+        uint read = 0;
+        try {
+          while (ReadFile(drainHandle, buf, (uint)buf.Length, out read, IntPtr.Zero) && read > 0) {}
+        } catch {}
+      });
+      drainThread.IsBackground = true;
+      drainThread.Start();
+
+      var sw = Stopwatch.StartNew();
+      while (sw.ElapsedMilliseconds < timeoutMs) {
+        if (File.Exists(stopFile)) break;
+        if (WaitForSingleObject(pi.hProcess, 80) == WAIT_OBJECT_0) break;
+      }
+      return 0;
+    } finally {
+      if (pi.hProcess != IntPtr.Zero) {
+        try { TerminateProcess(pi.hProcess, 0); } catch {}
+        CloseHandle(pi.hProcess);
+      }
+      if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+      if (hJob != IntPtr.Zero) CloseHandle(hJob);
+      if (hPC != IntPtr.Zero) ClosePseudoConsole(hPC);
+      if (hInRead != IntPtr.Zero) CloseHandle(hInRead);
+      if (hInWrite != IntPtr.Zero) CloseHandle(hInWrite);
+      if (hOutRead != IntPtr.Zero) CloseHandle(hOutRead);
+      if (hOutWrite != IntPtr.Zero) CloseHandle(hOutWrite);
+      if (attrInit) DeleteProcThreadAttributeList(attrList);
+      if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
+    }
+  }
+}
+"@
+
+Add-Type -TypeDefinition $cs -Language CSharp
+[AgyConPtyRunner]::Run($CommandLine, $WorkDir, $StopFile, $TimeoutMs) | Out-Null
+`;
+    writeFileSync(ps1File, psScript, 'utf8');
+
+    const comSpec = String(env?.ComSpec || env?.COMSPEC || 'cmd.exe');
+    const cmdLine = buildWindowsConPtyCommandLine({ cliPath, settingsFile, comSpec });
+    const effTierGraceMs = resolveProbeTierGraceMs(tierGraceMs, env);
+    const child = spawn(
+      psBin,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        ps1File,
+        '-CommandLine',
+        cmdLine,
+        '-WorkDir',
+        tmpDir,
+        '-StopFile',
+        stopFile,
+        '-TimeoutMs',
+        String(Math.max(1000, timeoutMs - 500)),
+      ],
+      {
+        cwd: tmpDir,
+        env,
+        windowsHide: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      }
+    );
+
+    let stderrBuf = '';
+    if (child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        if (stderrBuf.length < 4096) {
+          stderrBuf += String(chunk).slice(0, 4096 - stderrBuf.length);
+        }
+      });
+    }
+
+    let exited = false;
+    const exitPromise = new Promise((resolveExit) => {
+      child.once('exit', () => {
+        exited = true;
+        resolveExit();
+      });
+      child.once('error', () => {
+        exited = true;
+        resolveExit();
+      });
+    });
+
+    const stopWindowsRunner = async () => {
+      try {
+        writeFileSync(stopFile, '1', 'utf8');
+      } catch {
+        // ignore
+      }
+      if (!exited) {
+        await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 1500))]);
+      }
+      if (!exited && child.pid) {
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+        try {
+          await execFileAsync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            timeout: 3000,
+            windowsHide: true,
+          });
+        } catch {
+          // ignore already-exited errors
+        }
+      }
+    };
+
+    return await pollStatuslineOutFile({
+      outFile,
+      timeoutMs,
+      effTierGraceMs,
+      isExited: () => exited,
+      stopFn: stopWindowsRunner,
+      waitExitFn: () => Promise.race([exitPromise, new Promise((r) => setTimeout(r, 300))]),
+      extraErrorFn: () => {
+        if (stderrBuf.includes('CONPTY_UNAVAILABLE') || stderrBuf.includes('EntryPointNotFoundException')) {
+          return {
+            ok: false,
+            code: 'conpty_unavailable',
+            error: 'Windows ConPTY (CreatePseudoConsole) is unavailable on this OS build',
+          };
+        }
+        return null;
+      },
+    });
+  } finally {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        rmSync(tmpDir, { recursive: true, force: true });
+        break;
+      } catch {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+      }
+    }
+  }
 }
 
 async function runPosixPtyStatusline({
@@ -3681,8 +4295,6 @@ async function runPosixPtyStatusline({
       stdio: 'ignore',
     });
 
-    let capturedRaw = '';
-    let timedOut = false;
     let exited = false;
 
     const exitPromise = new Promise((resolveExit) => {
@@ -3738,144 +4350,14 @@ async function runPosixPtyStatusline({
       }
     };
 
-    const readFileWriteTimeMs = (fallbackMs) => {
-      try {
-        const st = statSync(outFile);
-        if (Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) {
-          return Math.min(fallbackMs, Math.round(st.mtimeMs));
-        }
-      } catch {
-        // ignore stat error
-      }
-      return fallbackMs;
-    };
-
-    const inspectPayload = (obj) => {
-      const hasEmail = Boolean(
-        extractEmailFromObject(obj) || (typeof obj.email === 'string' && EMAIL_RE.test(obj.email.trim()))
-      );
-      const q = obj.quota || obj.groups || obj.buckets;
-      const hasQuota = Boolean(
-        q && ((Array.isArray(q) && q.length > 0) || (typeof q === 'object' && Object.keys(q).length > 0))
-      );
-      const hasTier = Boolean(String(obj.plan_tier ?? obj.planTier ?? '').trim());
-      const score = (hasEmail ? 2 : 0) + (hasQuota ? 2 : 0) + (hasTier ? 1 : 0);
-      return { hasEmail, hasQuota, hasTier, score };
-    };
-
-    const deadlineAt = Date.now() + timeoutMs;
-    let partialSinceMs = 0;
-    let readyNoTierSinceMs = 0;
-    let bestPartialRaw = '';
-    let bestPartialAtMs = 0;
-    let bestPartialMtimeMs = 0;
-    let bestPartialScore = 0;
-    let capturedScore = 0;
-    let capturedAtMs = 0;
-    while (Date.now() < deadlineAt) {
-      if (existsSync(outFile)) {
-        try {
-          const text = readFileSync(outFile, 'utf8').trim();
-          const pollNowMs = Date.now();
-          const obj = text ? extractJsonObject(text) : null;
-          if (obj) {
-            const fileMtimeMs = readFileWriteTimeMs(pollNowMs);
-            const { hasEmail, hasQuota, hasTier, score } = inspectPayload(obj);
-            if (hasEmail && hasQuota && hasTier) {
-              capturedRaw = text;
-              capturedScore = score;
-              capturedAtMs = fileMtimeMs;
-              break;
-            }
-            if (hasEmail || hasQuota || hasTier) {
-              const isContentChanged = text !== bestPartialRaw;
-              const isMtimeChanged = fileMtimeMs > 0 && fileMtimeMs !== bestPartialMtimeMs;
-              if (!bestPartialRaw || score > bestPartialScore || (score === bestPartialScore && (isContentChanged || isMtimeChanged))) {
-                bestPartialRaw = text;
-                bestPartialScore = score;
-                bestPartialAtMs =
-                  isContentChanged && !isMtimeChanged && bestPartialMtimeMs > 0 ? pollNowMs : fileMtimeMs;
-                bestPartialMtimeMs = fileMtimeMs;
-              }
-              if (hasEmail && hasQuota && !readyNoTierSinceMs) {
-                readyNoTierSinceMs = pollNowMs;
-              }
-              if (!readyNoTierSinceMs) {
-                if (!partialSinceMs) {
-                  partialSinceMs = pollNowMs;
-                } else if (pollNowMs - partialSinceMs >= 8500) {
-                  capturedRaw = bestPartialRaw;
-                  capturedScore = bestPartialScore;
-                  capturedAtMs = bestPartialAtMs;
-                  break;
-                }
-              }
-            }
-            if (readyNoTierSinceMs > 0 && pollNowMs - readyNoTierSinceMs >= effTierGraceMs) {
-              capturedRaw = bestPartialRaw;
-              capturedScore = bestPartialScore;
-              capturedAtMs = bestPartialAtMs;
-              break;
-            }
-          }
-        } catch {
-          // Wait for complete atomic write
-        }
-      }
-      if (exited) break;
-      await new Promise((r) => setTimeout(r, 80));
-    }
-
-    if (!capturedRaw && Date.now() >= deadlineAt && !bestPartialRaw) {
-      timedOut = true;
-    }
-
-    await stopChildGroup();
-    await Promise.race([exitPromise, new Promise((r) => setTimeout(r, 150))]);
-
-    // Final quiescent read after shutdown: upgrade to a more complete frame (e.g. plan_tier
-    // flushed right before SIGTERM) even when an earlier grace-expired partial was selected,
-    // and preserve any parser-supported payload (e.g. nested command.data.quota) when no
-    // earlier candidate was captured.
-    if (capturedScore < 5 && existsSync(outFile)) {
-      try {
-        const finalText = readFileSync(outFile, 'utf8').trim();
-        const finalObj = finalText ? extractJsonObject(finalText) : null;
-        if (finalObj) {
-          const { score } = inspectPayload(finalObj);
-          const baselineScore = capturedRaw ? capturedScore : bestPartialScore;
-          if (score > 0 && (capturedRaw ? score > baselineScore : score >= baselineScore)) {
-            capturedRaw = finalText;
-            capturedScore = score;
-            capturedAtMs = readFileWriteTimeMs(Date.now());
-          } else if (!capturedRaw && !bestPartialRaw && finalText) {
-            capturedRaw = finalText;
-            capturedAtMs = readFileWriteTimeMs(Date.now());
-          }
-        } else if (!capturedRaw && !bestPartialRaw && finalText) {
-          capturedRaw = finalText;
-          capturedAtMs = readFileWriteTimeMs(Date.now());
-        }
-      } catch {
-        // ignore
-      }
-    }
-    if (!capturedRaw && bestPartialRaw) {
-      capturedRaw = bestPartialRaw;
-      capturedAtMs = bestPartialAtMs || readFileWriteTimeMs(Date.now());
-    }
-
-    if (!capturedRaw) {
-      return {
-        ok: false,
-        code: timedOut ? 'timeout' : 'probe_empty',
-        error: timedOut
-          ? `statusLine PTY probe timed out after ${timeoutMs}ms`
-          : 'statusLine PTY probe exited without capturing identity JSON',
-      };
-    }
-
-    return { ok: true, stdout: capturedRaw, capturedAt: capturedAtMs || Date.now() };
+    return await pollStatuslineOutFile({
+      outFile,
+      timeoutMs,
+      effTierGraceMs,
+      isExited: () => exited,
+      stopFn: stopChildGroup,
+      waitExitFn: () => Promise.race([exitPromise, new Promise((r) => setTimeout(r, 150))]),
+    });
   } finally {
     try {
       rmSync(tmpDir, { recursive: true, force: true });
@@ -3886,14 +4368,14 @@ async function runPosixPtyStatusline({
 }
 
 /**
- * On-demand isolated POSIX PTY statusLine probe (`agy_cli_statusline_probe`).
+ * On-demand isolated PTY statusLine probe (`agy_cli_statusline_probe`).
+ * Supports POSIX PTY (Linux/macOS via python3/script) and Windows ConPTY (Win10 1809+).
  * Guardrails:
  * - Never modifies `~/.gemini/antigravity-cli/settings.json`
  * - Writes zero user input to PTY
- * - Cross-process single-flight lock + 60s TTL result cache + 15s hard timeout
- * - Detached process group SIGTERM -> 2s SIGKILL cleanup + temp dir removal
+ * - Cross-process single-flight lock + 60s TTL result cache + 18s hard timeout
+ * - Clean process-tree teardown (POSIX process group SIGTERM->SIGKILL; Windows Job Object KILL_ON_JOB_CLOSE)
  * - Failure exponential backoff with automatic recovery on next successful probe
- * - Graceful unavailability on Windows (TODO(windows-conpty))
  */
 export async function probeIdentityOnDemand({
   dataDir,
@@ -3912,18 +4394,6 @@ export async function probeIdentityOnDemand({
   ptyRunnerFn = null,
 } = {}) {
   const nowMs = nowFn();
-
-  // TODO(windows-conpty): implement Windows ConPTY transport for statusLine identity probe.
-  if (platform === 'win32') {
-    return {
-      ok: false,
-      code: 'unsupported_platform',
-      unavailable: true,
-      reason,
-      error: 'On-demand statusLine PTY probe is not yet supported on Windows (TODO(windows-conpty))',
-      snapshot: null,
-    };
-  }
 
   if (!dataDir) {
     return { ok: false, code: 'missing_data_dir', error: 'dataDir is required for identity probe', snapshot: null };
@@ -4059,7 +4529,8 @@ export async function probeIdentityOnDemand({
         return recordFailure('not_installed', 'agy CLI not found');
       }
 
-      const runner = ptyRunnerFn || runPosixPtyStatusline;
+      const runner =
+        ptyRunnerFn || (platform === 'win32' ? runWindowsConPtyStatusline : runPosixPtyStatusline);
       const raw = await runner({
         cliPath: resolvedCli,
         env,

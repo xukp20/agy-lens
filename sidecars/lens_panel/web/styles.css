@@ -4461,6 +4461,28 @@ button { cursor: pointer; }
   background: color-mix(in srgb, var(--fg) 3.5%, var(--surface));
   border-left: 2px solid var(--border-c);
 }
+.aq-provider-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  border: 1px solid var(--border-c);
+  border-left: 2px solid var(--accent);
+}
+.aq-provider-hint-text {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-2);
+  word-break: break-word;
+}
+.aq-provider-hint-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
 .aq-bridge-box {
   display: flex;
   flex-direction: column;

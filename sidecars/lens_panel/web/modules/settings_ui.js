@@ -1525,6 +1525,23 @@ function createSettingsUi(ctx) {
         w5: cfg.include5h ? ' · 5h' : ''
       });
 
+      const hasPtyProvider = providerItems.some((it) => it.value === 'agy_cli_statusline_probe');
+      const providerHintHtml =
+        curProviderVal === 'agy_cli'
+          ? `
+            <div class="aq-provider-hint">
+              <div class="aq-provider-hint-text">${esc(t('autoQuota.usageProviderPtyHint'))}</div>
+              ${hasPtyProvider ? `<div class="aq-provider-hint-actions"><button type="button" class="btn-xs" data-action="pick-aq-provider" data-value="agy_cli_statusline_probe" ${ro ? 'disabled' : ''}>${esc(t('autoQuota.switchToPtyProbeBtn'))}</button></div>` : ''}
+            </div>
+          `
+          : curProviderVal === 'agy_cli_statusline_probe'
+            ? `
+              <div class="aq-provider-hint">
+                <div class="aq-provider-hint-text">${esc(t('autoQuota.ptyProviderHint'))}</div>
+              </div>
+            `
+            : '';
+
       const bridgeInlineHtml =
         curProviderVal === 'agy_cli_statusline_bridge' && bridgeSnippet
           ? `
@@ -1563,6 +1580,7 @@ function createSettingsUi(ctx) {
                 })}
               </div>
             </div>
+            ${providerHintHtml}
             ${bridgeInlineHtml}
 
             <div class="set-mod-row">

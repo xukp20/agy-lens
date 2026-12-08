@@ -1034,8 +1034,8 @@ const I18N = {
         },
         agy_cli_statusline_probe: {
           name: '按需 PTY 身份探针（statusLine）',
-          desc: '在独立 0700 临时目录的 POSIX PTY 中通过内联 `--settings` 读取邮箱、plan_tier 与额度后立即终止进程。',
-          risk: '仅按需触发（手动检测、S2 异常或 ≤1 次/小时）。会短暂初始化 CLI 会话运行时（MCP/hooks）；绝不修改你的 settings.json；Windows 暂未支持（TODO(windows-conpty)）。'
+          desc: '在隔离临时目录的 PTY（Linux/macOS POSIX PTY、Windows ConPTY）中通过内联 `--settings` 读取邮箱、plan_tier 与额度后立即终止进程。',
+          risk: '支持 Linux / macOS / Windows。仅按需触发（手动检测、S2 异常、手动同步补测或作为主方式时）；会短暂初始化 CLI 会话运行时（MCP/hooks），绝不修改你的 settings.json。'
         },
         agy_cli_statusline_bridge: {
           name: '被动只读 StatusLine 桥接',
@@ -1051,6 +1051,9 @@ const I18N = {
       syncPausedTargetMissing: '当前同步目标账号已不存在，已暂停写入额度锚点；请重新选择有效账号后再同步',
       providerLabel: '方式',
       providerAgyCli: '官方 agy CLI (usage --json)',
+      usageProviderPtyHint: '提示：默认的 agy usage --json 后台最轻量，但仅返回额度与重置时间（不含账号邮箱与订阅档位）。如需每次同步自动获取邮箱、plan_tier 等完整信息，可切换为「按需 PTY 身份探针（--settings）」；保留默认时，系统也会在未绑邮箱或疑似切号时自动按需补测。',
+      switchToPtyProbeBtn: '切换为 PTY 身份探针',
+      ptyProviderHint: '当前已启用 --settings PTY 身份探针（支持 Linux / macOS / Windows ConPTY），同步时将自动获取账号邮箱、plan_tier 与额度信息。',
       intervalLabel: '最短间隔',
       minTurnsLabel: '新增轮次 ≥',
       minSpendLabel: '新增等价费 ≥ ($)',
@@ -2390,8 +2393,8 @@ const I18N = {
         },
         agy_cli_statusline_probe: {
           name: 'On-Demand PTY Identity Probe (statusLine)',
-          desc: 'Spawns an isolated temporary POSIX PTY in a 0700 temp dir with inline `--settings` statusLine hook to read email, plan_tier, and quota, then terminates.',
-          risk: 'On-demand only (manual detect, S2 anomaly, or <=1/hr check). Briefly initializes CLI session runtime (MCP/hooks); never modifies settings.json; Windows pending (TODO(windows-conpty)).'
+          desc: 'Spawns an isolated temporary PTY (Linux/macOS POSIX PTY, Windows ConPTY) with inline `--settings` statusLine hook to read email, plan_tier, and quota, then terminates.',
+          risk: 'Supported on Linux, macOS, and Windows. On-demand (manual detect, S2 anomaly, identity bind, or when selected as primary); briefly initializes CLI session runtime (MCP/hooks) and never modifies settings.json.'
         },
         agy_cli_statusline_bridge: {
           name: 'Passive Read-Only StatusLine Bridge',
@@ -2407,6 +2410,9 @@ const I18N = {
       syncPausedTargetMissing: 'Current sync target account no longer exists — paused anchor write; select an active account first',
       providerLabel: 'Method',
       providerAgyCli: 'Official agy CLI (usage --json)',
+      usageProviderPtyHint: 'Tip: Default `agy usage --json` is lightest for background polling, but only returns quota & reset times (no email or plan tier). Switch to "On-Demand PTY Identity Probe (--settings)" to fetch email, plan_tier, and fuller account details on every sync; keeping default still triggers on-demand probing automatically when needed.',
+      switchToPtyProbeBtn: 'Switch to PTY Identity Probe',
+      ptyProviderHint: 'Using `--settings` PTY identity probe (Linux / macOS / Windows ConPTY): sync automatically captures account email, plan_tier, and quota.',
       intervalLabel: 'Min Interval',
       minTurnsLabel: 'New Turns ≥',
       minSpendLabel: 'New Spend ≥ ($)',

@@ -554,7 +554,7 @@ test('audit regressions: P0-1 stale identity bind guard, P0-2 atomic switch upda
     const aq = createAutoQuotaManager({
       dataDir: tmpDir,
       readOnly: false,
-      platform: 'win32', // disable on-demand PTY so only stale cache exists
+      allowOnDemandProbe: false, // disable on-demand PTY so only stale cache exists
       execFileFn: (_cmd, _args, _opts, cb) => {
         cb(null, JSON.stringify({ groups: { gemini: { remaining_pct: 80, reset_in_seconds: 86400 } } }), '');
       },
@@ -1687,8 +1687,10 @@ test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite rev
 
   // 4. Manual 5h/7d ratio aligns limitingWindow & window=5h preserves cross-window estimation; NULL row keeps index query plan
   const tmpQ = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-dot-quota-'));
+  let rtQ = null;
   try {
     const rt = createLensRuntime({ dataDir: tmpQ, mode: 'sidecar', readOnly: false });
+    rtQ = rt;
     const r = new Map();
     rt.registerRoutes((m, p, h) => r.set(`${m} ${p}`, h));
     const { updateAccount } = await import('../sidecars/lens_panel/lib/accounts.mjs');
@@ -1743,8 +1745,8 @@ test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite rev
       .join(' | ');
     assert.ok(singlePoolPlan.includes('idx_turns_pool_completed_src'), `single-pool range query must use idx_turns_pool_completed_src, got: ${singlePoolPlan}`);
     assert.ok(!singlePoolPlan.includes('TEMP B-TREE'), `single-pool ordered query must not sort in TEMP B-TREE, got: ${singlePoolPlan}`);
-    rt.close();
   } finally {
+    try { rtQ?.close(); } catch {}
     fs.rmSync(tmpQ, { recursive: true, force: true });
   }
 });
@@ -2225,16 +2227,38 @@ test('Codex audit regressions: P0 same-sample detect, P1 email dedup/atomic crea
     assert.equal(probeFailed.ok, false, 'forced probe failure must return ok:false instead of stale cache');
     assert.equal(probeFailed.email, '');
 
-    // Windows platform probe returns explicit unsupported_platform even when cached identity exists
-    const aqProbeWin = createAutoQuotaManager({
+    // Windows platform probe without PowerShell helper returns explicit pty_unavailable even when cached identity exists,
+    // and succeeds cleanly when ConPTY runner is available.
+    const aqProbeWinNoPs = createAutoQuotaManager({
+      dataDir: tmpSim,
+      readOnly: false,
+      platform: 'win32',
+      env: { SystemRoot: 'C:\\MissingWin', PATH: '' },
+      fileExistsFn: (p) => p === 'agy.exe',
+    });
+    const probeWinNoPs = await aqProbeWinNoPs.probeAccountIdentityOnly(rt.cacheDb, { enabled: true, cliPath: 'agy.exe' }, { force: true });
+    assert.equal(probeWinNoPs.ok, false);
+    assert.equal(probeWinNoPs.code, 'pty_unavailable');
+
+    const aqProbeWinOk = createAutoQuotaManager({
       dataDir: tmpSim,
       readOnly: false,
       platform: 'win32',
       fileExistsFn: () => true,
+      ptyRunnerFn: async () => ({
+        ok: true,
+        stdout: JSON.stringify({
+          conversation_id: '',
+          email: 'win-conpty@example.com',
+          plan_tier: 'Google AI Pro',
+          quota: { 'gemini-weekly': { remaining_fraction: 0.77, reset_in_seconds: 360000 } },
+        }),
+      }),
     });
-    const probeWin = await aqProbeWin.probeAccountIdentityOnly(rt.cacheDb, { enabled: true, cliPath: 'agy.exe' }, { force: true });
-    assert.equal(probeWin.ok, false);
-    assert.equal(probeWin.code, 'unsupported_platform');
+    const probeWinOk = await aqProbeWinOk.probeAccountIdentityOnly(rt.cacheDb, { enabled: true, cliPath: 'agy.exe' }, { force: true });
+    assert.equal(probeWinOk.ok, true);
+    assert.equal(probeWinOk.email, 'win-conpty@example.com');
+    assert.equal(probeWinOk.tier, 'pro');
     rt.close();
   } finally {
     fs.rmSync(tmpSim, { recursive: true, force: true });

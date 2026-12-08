@@ -25,6 +25,8 @@ import {
   readStatuslineBridgeSnapshot,
   getStatuslineBridgeSnippet,
   buildScriptPtyCommandArgs,
+  quoteWinArg,
+  buildWindowsConPtyCommandLine,
   probeIdentityOnDemand,
   getLatestIdentitySnapshot,
 } from '../sidecars/lens_panel/lib/auto_quota.mjs';
@@ -1088,12 +1090,12 @@ test('C1: listAutoQuotaProviders exposes provider metadata, capabilities, and pl
   }
   const probeLinux = linuxProviders.find((p) => p.id === 'agy_cli_statusline_probe');
   assert.equal(probeLinux.available, true);
-  assert.equal(probeLinux.platformSupport.win32, false);
+  assert.equal(probeLinux.platformSupport.win32, true);
 
   const winProviders = listAutoQuotaProviders({ platform: 'win32' });
   const probeWin = winProviders.find((p) => p.id === 'agy_cli_statusline_probe');
-  assert.equal(probeWin.available, false);
-  assert.match(probeWin.platformSupport.windowsNote, /TODO\(windows-conpty\)/);
+  assert.equal(probeWin.available, true);
+  assert.equal(probeWin.platformSupport.win32, true);
 });
 
 test('C3: parseStatuslineIdentityPayload validates conversation_id==="" and maps plan_tier & quota', () => {
@@ -1226,12 +1228,42 @@ test('C3: probeIdentityOnDemand enforces 60s TTL cache, single-flight lock conte
     assert.equal(stateJson.consecutiveFailures, 0);
     assert.equal(stateJson.backoffUntil, 0);
 
-    // 6. Windows unavailable fallback + GNU/BSD script args
-    const winRes = await probeIdentityOnDemand({ ...baseOpts, platform: 'win32' });
-    assert.equal(winRes.ok, false);
-    assert.equal(winRes.code, 'unsupported_platform');
-    assert.equal(winRes.unavailable, true);
-    assert.match(winRes.error, /TODO\(windows-conpty\)/);
+    // 6. Windows ConPTY support + command-line quoting + GNU/BSD script args
+    fakeNow += 120_000;
+    const winRes = await probeIdentityOnDemand({ ...baseOpts, platform: 'win32', force: true });
+    assert.equal(winRes.ok, true);
+    assert.equal(winRes.email, 'probe@example.com');
+    assert.equal(winRes.plan_tier, 'Google AI Pro');
+
+    // Missing PowerShell on Windows degrades cleanly to no_pty_helper
+    const winNoPs = await probeIdentityOnDemand({
+      dataDir: dir,
+      force: true,
+      platform: 'win32',
+      cliPath: 'C:\\Tools\\agy.exe',
+      env: { SystemRoot: 'C:\\MissingWin', PATH: '' },
+      fileExistsFn: (p) => p === 'C:\\Tools\\agy.exe',
+      nowFn: () => fakeNow + 5000,
+    });
+    assert.equal(winNoPs.ok, false);
+    assert.equal(winNoPs.code, 'no_pty_helper');
+
+    assert.equal(quoteWinArg('C:\\Tools\\agy.exe'), 'C:\\Tools\\agy.exe');
+    assert.equal(quoteWinArg('C:\\Program Files\\agy\\agy.exe'), '"C:\\Program Files\\agy\\agy.exe"');
+    assert.equal(
+      buildWindowsConPtyCommandLine({
+        cliPath: 'C:\\Program Files\\agy\\agy.exe',
+        settingsFile: 'C:\\Users\\Alice Smith\\Temp\\settings.json',
+      }),
+      '"C:\\Program Files\\agy\\agy.exe" --settings "C:\\Users\\Alice Smith\\Temp\\settings.json"'
+    );
+    const cmdLineBatch = buildWindowsConPtyCommandLine({
+      cliPath: 'C:\\Users\\Alice Smith\\agy.cmd',
+      settingsFile: 'C:\\Temp\\settings.json',
+      comSpec: 'C:\\Windows\\System32\\cmd.exe',
+    });
+    assert.ok(cmdLineBatch.startsWith('C:\\Windows\\System32\\cmd.exe /d /s /c "'));
+    assert.ok(cmdLineBatch.includes('"C:\\Users\\Alice Smith\\agy.cmd" --settings C:\\Temp\\settings.json'));
 
     const gnuArgs = buildScriptPtyCommandArgs({ cliPath: '/usr/bin/agy', settingsJson: '{}', isGnu: true });
     assert.ok(gnuArgs.includes('-c'));
@@ -1289,11 +1321,12 @@ test('C3b: statusLine PTY probe waits briefly for late-arriving plan_tier after 
   if (process.platform === 'win32') return;
   const dir = makeTempDataDir();
   try {
+    const shebang = process.execPath.includes(' ') ? '#!/usr/bin/env node' : `#!${process.execPath}`;
     // 1. Fake CLI that flushes email+quota first, then flushes plan_tier 300ms later (real agy CLI sequence)
     const fakeCliLateTier = path.join(dir, 'fake-agy-late-tier.mjs');
     writeFileSync(
       fakeCliLateTier,
-      `#!${process.execPath}
+      `${shebang}
 import { execFileSync } from 'node:child_process';
 const idx = process.argv.indexOf('--settings');
 const settings = JSON.parse(process.argv[idx + 1]);
@@ -1334,7 +1367,7 @@ setTimeout(() => process.exit(0), 6000);
     const fakeCliNoTier = path.join(dir, 'fake-agy-no-tier.mjs');
     writeFileSync(
       fakeCliNoTier,
-      `#!${process.execPath}
+      `${shebang}
 import { execFileSync } from 'node:child_process';
 const idx = process.argv.indexOf('--settings');
 const settings = JSON.parse(process.argv[idx + 1]);
@@ -1389,7 +1422,7 @@ setTimeout(() => process.exit(0), 8000);
     const fakeCliSigtermTier = path.join(dir, 'fake-agy-sigterm-tier.mjs');
     writeFileSync(
       fakeCliSigtermTier,
-      `#!${process.execPath}
+      `${shebang}
 import { execFileSync } from 'node:child_process';
 const idx = process.argv.indexOf('--settings');
 const settings = JSON.parse(process.argv[idx + 1]);
@@ -1427,7 +1460,7 @@ setTimeout(() => process.exit(0), 8000);
     const fakeCliNestedQuota = path.join(dir, 'fake-agy-nested-quota.mjs');
     writeFileSync(
       fakeCliNestedQuota,
-      `#!${process.execPath}
+      `${shebang}
 import { execFileSync } from 'node:child_process';
 const idx = process.argv.indexOf('--settings');
 const settings = JSON.parse(process.argv[idx + 1]);
