@@ -74,7 +74,12 @@ function parseArgs(argv) {
 
 function runCmd(cmd, args, { cwd, allowFail = false } = {}) {
   try {
-    return execFileSync(cmd, args, { cwd, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    return execFileSync(cmd, args, {
+      cwd,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    }).trim();
   } catch (err) {
     if (allowFail) return null;
     const stderr = (err.stderr || '').toString().trim();
@@ -83,26 +88,67 @@ function runCmd(cmd, args, { cwd, allowFail = false } = {}) {
   }
 }
 
-function findSidecarBootPids(sidecarDir) {
+function findSidecarBootPids(sidecarDir, logPath = DEFAULT_LOG_FILE) {
   const expectedCwd = resolve(sidecarDir);
-  const pids = [];
-  if (!existsSync('/proc')) return pids;
-  for (const name of readdirSync('/proc')) {
-    if (!/^\d+$/.test(name)) continue;
-    const pid = Number(name);
-    if (pid === process.pid) continue;
-    try {
-      const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf-8');
-      if (!cmdline.includes('boot.mjs')) continue;
-      const cwd = readlinkSync(`/proc/${pid}/cwd`);
-      if (resolve(cwd) === expectedCwd) {
-        pids.push(pid);
+  const pids = new Set();
+
+  if (process.platform === 'win32') {
+    const logInfo = readLatestSidecarLogEntry(logPath);
+    const portMatch = String(logInfo?.listenAddr || '').match(/:(\d+)$/);
+    const portNum = portMatch ? Number(portMatch[1]) : 0;
+    const psScript = [
+      '$out = New-Object System.Collections.Generic.HashSet[int]',
+      portNum > 0
+        ? `Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ${portNum} -State Listen -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($_.OwningProcess)" -ErrorAction SilentlyContinue; if ($p -and $p.CommandLine -match 'boot\\.mjs') { [void]$out.Add([int]$p.ProcessId) } }`
+        : '',
+      `Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'cmd.exe' -and $_.CommandLine -match 'sidecar_sdk[/\\\\]register_loader\\.js' -and $_.CommandLine -match 'boot\\.mjs' } | ForEach-Object { [void]$out.Add([int]$_.ProcessId) }`,
+      '$out | Sort-Object | ForEach-Object { Write-Output $_ }',
+    ]
+      .filter(Boolean)
+      .join('; ');
+    const out = runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], { allowFail: true });
+    if (out) {
+      for (const line of out.split(/\r?\n/)) {
+        const pid = Number(line.trim());
+        if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) pids.add(pid);
       }
-    } catch {
-      // process exited or inaccessible
+    }
+    return [...pids].sort((a, b) => a - b);
+  }
+
+  if (existsSync('/proc')) {
+    for (const name of readdirSync('/proc')) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number(name);
+      if (pid === process.pid) continue;
+      try {
+        const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf-8');
+        if (!cmdline.includes('boot.mjs')) continue;
+        const cwd = readlinkSync(`/proc/${pid}/cwd`);
+        if (resolve(cwd) === expectedCwd) {
+          pids.add(pid);
+        }
+      } catch {
+        // process exited or inaccessible
+      }
+    }
+    return [...pids].sort((a, b) => a - b);
+  }
+
+  // macOS / BSD fallback: pgrep + lsof cwd verification
+  const pgrepOut = runCmd('pgrep', ['-f', 'boot\\.mjs'], { allowFail: true });
+  if (pgrepOut) {
+    for (const line of pgrepOut.split(/\r?\n/)) {
+      const pid = Number(line.trim());
+      if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+      const lsofOut = runCmd('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { allowFail: true });
+      const cwdLine = (lsofOut || '').split(/\r?\n/).find((l) => l.startsWith('n'));
+      if (cwdLine && resolve(cwdLine.slice(1)) === expectedCwd) {
+        pids.add(pid);
+      }
     }
   }
-  return pids.sort((a, b) => a - b);
+  return [...pids].sort((a, b) => a - b);
 }
 
 function readLatestSidecarLogEntry(logPath) {
@@ -186,9 +232,12 @@ async function main() {
   // 1. Fast syntax verification on source repo
   syntaxCheckRepo(opts.source);
 
-  // 2. Sync into installed plugin directory
+  // 2. Sync into installed plugin directory (skip copy/pull when editing directly in target dir)
   const prevSig = computeWebAssetSignature(targetWebDir);
-  if (opts.workingTree) {
+  const sameDir = resolve(opts.source).toLowerCase() === resolve(opts.target).toLowerCase();
+  if (sameDir) {
+    console.log(`[sync] Source and installed target are the same directory (${opts.target}); skipping copy/pull.`);
+  } else if (opts.workingTree) {
     for (const rel of ['sidecars', 'bin', 'assets/logo.svg', 'plugin.json', 'package.json']) {
       const from = join(opts.source, rel);
       const to = join(opts.target, rel);
@@ -213,6 +262,7 @@ async function main() {
     execFileSync('agy', ['plugin', 'validate', '--strict', opts.target], {
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
     });
     console.log('[validate] agy plugin validate --strict passed');
   } catch (err) {
