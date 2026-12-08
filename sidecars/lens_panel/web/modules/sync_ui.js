@@ -1769,10 +1769,10 @@
             </label>
             <div class="sync-type-pills">
               ${[
-                ['github', L('typeGithubRec')],
                 ['webdav', L('typeWebdav')],
                 ['s3', L('typeS3')],
                 ['fs', L('typeFs')],
+                ['github', L('typeGithub')],
                 ['http', L('typeHttp')],
               ]
                 .map(
@@ -2032,7 +2032,7 @@
             <button type="button" class="btn-xs" data-sync-action="save-recovery-card" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('recoveryKeySaveBtn'))}</button>
             <button type="button" class="btn-xs" data-sync-action="dismiss-recovery-card">${esc(L('recoveryKeyDismissBtn'))}</button>
           </div>
-          ${renderSavedFileHint('recovery')}
+          ${renderSectionMsg('recovery')}
         </div>
       `;
     }
@@ -2949,7 +2949,7 @@
               'recovery'
             );
             if (!saved?.cancelled) {
-              setSectionMsg('rotate', L('msgRecoverySaved', { path: saved?.filePath || saved?.fileName || '' }), 'ok');
+              setSectionMsg('recovery', L('msgRecoverySaved', { path: saved?.filePath || saved?.fileName || '' }), 'ok');
             }
             renderSettings();
             return;

@@ -10,6 +10,7 @@
  *   (or explicit `accept-new` opt-in), fixed remote command, 16 MiB stdout cap, and NEVER transfers credentials.
  */
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   computeKeyCheckHmac,
   generatePairingCode,
@@ -100,6 +101,7 @@ export async function exportPairingProfile(
     throw new SyncAuthError('Unlock sync passphrase first to include key in pairing profile');
   }
 
+  const activeProf = (cfg.profiles || []).find((p) => p.id === cfg.activeProfileId);
   const code = pairingCode || generatePairingCode();
   const payload = {
     v: 2,
@@ -109,6 +111,7 @@ export async function exportPairingProfile(
     kdfSaltB64: cfg.kdfSaltB64,
     keyCheckHmacB64: creds.keyCheckHmacB64,
     masterKeyB64: includeMasterKey && masterKey ? masterKey.toString('base64') : '',
+    profileName: activeProf?.name || '',
     store: cfg.store,
     storeAuth,
     exportedBy: syncEngine.identity.displayName,
@@ -186,8 +189,44 @@ export async function joinWithPairingProfile(
     throw new SyncAuthError('Failed to verify group key against remote meta.json');
   }
 
-  // Save config & destination-bound credentials under THIS machine's own fresh machineId
+  // Save config & destination-bound credentials under THIS machine's own fresh machineId,
+  // also registering the joined remote in `profiles` + `activeProfileId` while preserving existing profiles.
   const cfg = loadSyncConfig(dataDir);
+  const prevCreds = loadSyncCredentials(dataDir);
+  const nextBinding = computeDestinationBinding(payload.store);
+  const existingProfiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
+  const matchedIdx = existingProfiles.findIndex((p) => computeDestinationBinding(p.store || {}) === nextBinding);
+  const activeProfileId = matchedIdx >= 0 ? existingProfiles[matchedIdx].id : `prof_${randomBytes(6).toString('hex')}`;
+  const presetLabels = {
+    r2: 'Cloudflare R2',
+    aws: 'AWS S3',
+    b2: 'Backblaze B2',
+    jianguoyun: '坚果云',
+    infinicloud: 'InfiniCLOUD',
+    nextcloud: 'Nextcloud',
+    github: 'GitHub',
+    gdrive: 'Google Drive',
+    onedrive: 'OneDrive',
+    icloud: 'iCloud',
+    dropbox: 'Dropbox',
+    hub: 'sync-hub',
+    worker: 'CF Worker',
+  };
+  const fallbackName =
+    presetLabels[String(payload.store?.preset || '').trim()] || String(payload.store?.type || 'remote').toUpperCase();
+  const resolvedProfileName =
+    String(payload.profileName || '').trim().slice(0, 40) ||
+    (matchedIdx >= 0 ? existingProfiles[matchedIdx].name : '') ||
+    fallbackName;
+  const profileEntry = {
+    id: activeProfileId,
+    name: resolvedProfileName,
+    store: payload.store,
+    updatedAt: Date.now(),
+  };
+  if (matchedIdx >= 0) existingProfiles[matchedIdx] = profileEntry;
+  else existingProfiles.push(profileEntry);
+
   const nextCfg = {
     ...cfg,
     enabled: true,
@@ -196,6 +235,8 @@ export async function joinWithPairingProfile(
     kdfParams: meta.kdfParams,
     kdfSaltB64: meta.saltB64,
     store: payload.store,
+    activeProfileId,
+    profiles: existingProfiles,
     autoSyncMinutes: Math.max(0, Number(autoSyncMinutes) || 0),
     rememberMasterKey: Boolean(rememberMasterKey),
     localSeq: 0,
@@ -205,12 +246,18 @@ export async function joinWithPairingProfile(
     prevManifestBlobs: [],
     lastError: '',
   };
+  const nextProfileAuthById = { ...(prevCreds.profileAuthById || {}) };
+  nextProfileAuthById[activeProfileId] = {
+    destinationBinding: nextBinding,
+    storeAuth: payload.storeAuth || {},
+  };
   const nextCreds = {
     schemaVersion: 2,
-    destinationBinding: computeDestinationBinding(payload.store),
+    destinationBinding: nextBinding,
     keyCheckHmacB64: computeKeyCheckHmac(masterKey, meta.saltB64),
     masterKeyB64: rememberMasterKey ? masterKey.toString('base64') : '',
     storeAuth: payload.storeAuth || {},
+    profileAuthById: nextProfileAuthById,
   };
 
   syncEngine.setSessionMasterKey(masterKey);
