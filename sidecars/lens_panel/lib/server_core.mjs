@@ -2153,6 +2153,7 @@ export function createLensRuntime({
         try {
           const res = await syncEngine.testStoreConfig(data?.store, data?.storeAuth || null, {
             useSavedAuth: data?.useSavedAuth !== false,
+            profileId: String(data?.profileId || ''),
           });
           return res;
         } catch (err) {
@@ -2171,6 +2172,46 @@ export function createLensRuntime({
           return jsonError(err?.status || 400, err.message);
         }
       }, { domain: 'config' })
+    );
+
+    register(
+      'POST',
+      '/api/sync/profiles/save',
+      guardWrite(async (data) => {
+        try {
+          return await syncEngine.saveProfile(data || {});
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
+      '/api/sync/profiles/delete',
+      guardWrite(async (data) => {
+        try {
+          return await syncEngine.deleteProfile(data?.id);
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
+      '/api/sync/profiles/activate',
+      guardWrite(async (data) => {
+        try {
+          return await syncEngine.activateProfile(data?.id, {
+            passphrase: String(data?.passphrase || ''),
+            rememberMasterKey: data?.rememberMasterKey,
+            migrateFromCurrent: Boolean(data?.migrateFromCurrent),
+          });
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'accounts' })
     );
 
     register(

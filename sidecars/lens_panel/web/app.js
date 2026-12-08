@@ -4764,6 +4764,8 @@
           getJson,
           postJson,
           isReadOnlyMode,
+          renderCustomDropdown,
+          copyTextWithFallback,
           renderSettings: () => renderSettings(),
           renderGrid: () => renderGrid(),
           refreshAll: () => refreshAll(),
@@ -8028,6 +8030,14 @@
       state.config.autoQuota = { ...DEFAULT_CONFIG.autoQuota, ...(state.config.autoQuota || {}), provider: val };
       renderSettings();
       await saveConfigPatch({ autoQuota: { provider: val } });
+      return;
+    }
+
+    if (action === 'pick-sync-auto-interval') {
+      e.stopPropagation();
+      state.openDropdown = '';
+      if (isReadOnlyMode() || !syncUiRef?.setAutoSyncMinutes) return;
+      await syncUiRef.setAutoSyncMinutes(Number(actionEl.dataset.value || 0));
       return;
     }
 

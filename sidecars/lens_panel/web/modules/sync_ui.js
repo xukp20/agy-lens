@@ -2,9 +2,18 @@
   'use strict';
   const M = (window.__AGY_LENS_MODULES__ = window.__AGY_LENS_MODULES__ || {});
 
+  const SVG_COPY = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg>`;
+  const SVG_CHECK = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8.4 6.5 11.7 13 4.8"/></svg>`;
+  const SVG_SYNC_OK = `<svg class="sync-priv-ico ok" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.4 8.2 7.2 10 10.8 6.2"/></svg>`;
+  const SVG_SYNC_LOCK = `<svg class="sync-priv-ico muted" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>`;
+  const SVG_SYNC_SHIELD = `<svg class="sync-priv-ico warn" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13 4.2v3.6c0 3-2.1 5.1-5 6-2.9-.9-5-3-5-6V4.2L8 2.2z"/><path d="M8 5.8v3"/><circle cx="8" cy="11" r=".6" fill="currentColor" stroke="none"/></svg>`;
+  const SVG_UPLOAD = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 11V3.5"/><path d="M5 6.2 8 3.2l3 3"/><path d="M2.5 11.5v1.3c0 .4.3.7.7.7h9.6c.4 0 .7-.3.7-.7v-1.3"/></svg>`;
+  const SPINNER_HTML = `<span class="sync-spinner" aria-hidden="true"></span>`;
+
   const STRINGS = {
     'zh-CN': {
       sectionTitle: '多设备同步',
+      sectionTip: '在多台电脑（Windows / macOS / Linux）之间端到端加密同步账号目录、额度锚点与聚合用量。展开即可配置云端后端、快速配对或导入导出离线包。',
       connected: '已连接',
       disabled: '未启用',
       needsUnlock: '已暂停：需要解锁口令',
@@ -15,59 +24,202 @@
       never: '从未',
       devicesCount: '{n} 台设备',
       machineName: '本机名称',
+      machineNameTip: '用于在多设备总览和额度锚点来源中区分当前电脑（例如 "Win-台式机"、"MacBook-Neo"）。',
       saveName: '保存',
+      savingShort: '保存中…',
       defaultScope: '分析默认视图',
+      defaultScopeTip: '设置打开面板时分析图表默认展示「仅本机」还是「全部已同步设备」的汇总用量。额度预算卡在多设备同步后始终按全设备合并计算。',
       scopeLocal: '本机',
       scopeAll: '全部设备',
       autoSync: '后台自动同步',
+      autoSyncTip: '定时在后台执行拉取与推送。需要开启「本机记住派生密钥」或已在当前会话中解锁口令才会自动运行。',
       off: '关闭',
       everyMin: '每 {n} 分钟',
-      accStore: '远端存储配置（唯一远端）',
-      accOnboard: '新设备快速接入（配对 / SSH）',
-      accTransfer: '手动备份与导入导出（.agylens）',
-      accPeers: '已连接设备管理与隐私说明',
+      accStore: '远端存储配置',
+      accStoreTip: '配置并保存多个同步后端（同步盘、WebDAV、S3/R2、GitHub、自建 Hub），同一时间仅启用一个远端，并支持在已保存的远端之间切换或一键迁移。',
+      accOnboard: '新设备快速接入',
+      accOnboardTip: '提供两种零手填接入方式：\n1. 限时配对文件：导出 15 分钟有效加密配对包 + 6 词口令，在新设备导入即可自动配置好同一远端与密钥；\n2. SSH 一次性拉取：无需云端，直接通过 SSH 从另一台机器拉取其已同步快照到本地。',
+      accTransfer: '手动备份与导入导出',
+      accTransferTip: '离线导出当前机器的加密同步包（.agylens）或明文 JSON，用于在无网络/隔离环境下手动迁移数据，或导入他人/旧机器备份文件。',
+      accPeers: '设备管理与安全边界',
+      accPeersTip: '查看与管理已同步的对端设备（忽略、恢复、分叉重拉、删除远端数据）、轮换同步组加密口令（keyEpoch），以及查看严格的数据同步边界声明。',
+      savedRemotesTitle: '已保存的远端',
+      savedRemotesTip: '可以预先添加多个远端配置（例如坚果云 + Cloudflare R2 + Google Drive），仅启用其中一个，随时切换或将当前同步组数据迁移到另一远端。',
+      addRemoteBtn: '+ 新增远端',
+      activeTag: '当前启用',
+      credsSavedTag: '已存凭据',
+      credsEmptyTag: '无凭据',
+      editBtn: '编辑',
+      switchBtn: '启用',
+      switchingBtn: '切换中…',
+      migrateBtn: '迁移至此',
+      migratingBtn: '迁移中…',
+      deleteBtn: '删除',
+      profileNameLabel: '配置名称',
+      profileNameTip: '给这组远端配置起一个好认的名字（如 "坚果云主力"、"R2 备用"），方便在多远端列表中区分。',
+      profileNamePlaceholder: '例如：坚果云 / Cloudflare R2',
       backendType: '同步方式',
+      backendTypeTip: '选择云端或本地同步盘后端类型。所有数据在离开本机前都会进行 AES-256-GCM 端到端加密。',
       preset: '快速预设',
+      presetTip: '一键预填常见服务商的默认端点、区域与路径格式，并生成对应的分步配置教程。',
+      typeFs: '同步文件夹',
+      typeGithub: 'GitHub',
+      typeS3: 'S3 / R2',
+      typeWebdav: 'WebDAV',
+      typeHttp: 'HTTP Hub',
+      presetGdrive: 'Google Drive',
+      presetOnedrive: 'OneDrive',
+      presetIcloud: 'iCloud',
+      presetDropbox: 'Dropbox',
+      presetCustom: '自定义目录',
+      presetGithub: 'GitHub 私有仓库',
+      presetR2: 'Cloudflare R2',
+      presetAws: 'AWS S3',
+      presetB2: 'Backblaze B2',
+      presetGenericS3: 'MinIO / 通用 S3',
+      presetJianguoyun: '坚果云',
+      presetInfinicloud: 'InfiniCLOUD',
+      presetNextcloud: 'Nextcloud',
+      presetGenericDav: '通用 WebDAV',
+      presetHub: '自建 sync-hub',
+      presetWorker: 'CF Worker / HTTP',
+      guideToggle: '快速配置指南与 Agent 教程',
+      guideRepoHint: '完整图文教程见仓库：{doc}',
+      guideCopyBtn: '复制给 Agent',
+      guideCopiedBtn: '已复制',
+      // Field labels & tips
+      fldRootPath: '同步文件夹路径',
+      fldRootPathTip: '指向本机同步盘客户端（Google Drive / OneDrive / iCloud / Dropbox）里的一个专属空文件夹绝对路径。',
+      fldPrefix: '子目录前缀（可选）',
+      fldPrefixTip: '在远端存储根目录下划分的英文子目录名（仅支持字母、数字、点、下划线、连字符和斜杠），例如 agy-lens。',
+      fldOwner: '仓库所有者 (Owner)',
+      fldOwnerTip: '你的 GitHub 用户名或组织名（即 github.com/<owner>/<repo> 中的第一段）。',
+      fldRepo: '私有仓库名',
+      fldRepoTip: '专门用于存放 AGY Lens 加密同步数据的 GitHub 私有仓库名称，强烈建议设为 Private。',
+      fldBranch: '同步分支',
+      fldBranchTip: '存放加密快照的分支名（默认 agy-lens-sync，避免与代码主分支混杂）。',
+      fldPat: '细粒度访问令牌 (Fine-grained PAT)',
+      fldPatTip: '在 GitHub Settings → Developer settings → Fine-grained tokens 中创建，仅需授予该私有仓库的 Contents: Read & Write 权限。',
+      fldEndpoint: '服务端点 URL',
+      fldEndpointTip: 'S3 兼容存储的 HTTPS 端点地址。Cloudflare R2 为 https://<AccountID>.r2.cloudflarestorage.com。',
+      fldBucket: '存储桶名称 (Bucket)',
+      fldBucketTip: '你在对象存储控制台创建的 Bucket 名称（例如 agy-lens）。',
+      fldRegion: '区域 (Region)',
+      fldRegionTip: '对象存储所在区域。Cloudflare R2 填 auto；AWS S3 / Backblaze B2 填桶对应的区域代码（如 us-east-1）。',
+      fldAccessKey: '访问密钥 ID (Access Key ID)',
+      fldAccessKeyTip: '对象存储 API Token 对应的 Access Key ID，建议只授予目标 Bucket 的读写权限。',
+      fldSecretKey: '访问密钥 Secret (Secret Access Key)',
+      fldSecretKeyTip: '与 Access Key ID 成对生成的 Secret Access Key，仅保存在本机 0600 权限凭据文件中。',
+      fldDavUrl: 'WebDAV 服务地址',
+      fldDavUrlTip: 'WebDAV 根目录 URL。坚果云请填 https://dav.jianguoyun.com/dav/我的坚果云/（或已创建的顶层同步文件夹地址）。',
+      fldDavUser: '用户名 / 账号',
+      fldDavUserTip: 'WebDAV 登录账号（坚果云为注册邮箱，InfiniCLOUD / Nextcloud 为对应用户名）。',
+      fldDavPass: '应用专用密码',
+      fldDavPassTip: '请在网盘安全设置中生成的 WebDAV 第三方应用密码（不要使用网页登录密码）。',
+      fldHttpUrl: 'Hub / HTTP 服务地址',
+      fldHttpUrlTip: '自建 agy-lens sync-hub 或 Cloudflare Worker HTTP 同步服务的根地址（例如 https://sync.example.com）。',
+      fldBearer: '访问令牌 (Bearer Token)',
+      fldBearerTip: '服务端配置的访问令牌（对应 sync-hub 启动时的 --token-env 或 Worker 环境变量）。',
+      credsSavedPlaceholder: '已保存（留空保持不变）',
+      destBoundNote: '安全保护：若修改存储地址、桶或仓库路径，旧凭据会自动失效，需重新填写以防凭据发送到错误目标。',
+      passphrase: '端到端加密口令 (E2EE)',
+      passphraseTip: '所有同步数据在上传前由本口令经 scrypt 派生密钥做 AES-256-GCM 加密，云端永远看不到明文。同一同步组内的所有设备必须使用相同口令（至少 8 位）。',
+      passphraseHint: '已配置（留空保持不变）',
+      passphraseMin: '至少 8 位字符（同一同步组所有设备保持一致）',
+      rememberKey: '本机记住派生密钥',
+      rememberKeyTip: '开启后，派生出的加密密钥会以当前系统用户独占权限保存在本机，用于重启后自动执行后台同步而无需每次手动解锁。若设备为公共电脑请关闭。',
+      unlockPlaceholder: '输入同步口令以解锁当前会话',
+      unlockBtn: '解锁',
+      unlockingBtn: '解锁中…',
       testConn: '测试连接',
       testing: '测试中…',
+      saveProfileOnly: '仅保存配置',
+      savingProfile: '保存中…',
       saveEnable: '保存并启用',
-      saving: '保存中…',
+      saving: '启用中…',
       disableSync: '停用同步',
-      passphrase: '端到端加密口令 (E2EE)',
-      passphraseHint: '已配置（留空保持不变）',
-      rememberKey: '本机保存派生密钥（用于后台自动同步，仅当前系统用户可读）',
-      unlockPlaceholder: '输入同步口令以解锁自动同步',
-      unlockBtn: '解锁',
-      destBoundNote: '安全提示：修改存储地址/桶/仓库将自动清除已存凭据，需重新填写以防凭据泄露。',
+      disabling: '停用中…',
+      // Onboarding
       pairTab: '限时配对文件',
       sshTab: 'SSH 一次性拉取',
+      pairExportTitle: '在已配置的设备上生成配对包',
+      pairExportTip: '将当前已启用的远端配置与同步密钥用随机 6 词配对码临时封包（15 分钟过期）。发送文件与配对码给另一台机器即可 10 秒完成接入。',
       pairGenBtn: '生成 15 分钟配对文件',
-      pairCodeLabel: '6 词配对码（请安全传输，文件有效期内可解密，用后请删除）',
-      pairJoinTitle: '加入已有同步组',
-      pairFileLabel: '选择 .agylens-profile 文件',
-      pairCodeInput: '输入 6 词配对码（支持整段粘贴自动拆分）',
+      pairGenBusy: '生成中…',
+      pairCodeLabel: '6 词配对码（请与文件分渠道传输，用后删除）',
+      pairDownloadBtn: '下载 .agylens-profile',
+      pairCopyBtn: '复制配对码',
+      pairJoinTitle: '在新设备上导入配对包加入',
+      pairJoinTip: '选择另一台设备生成的 .agylens-profile 文件，粘贴 6 词配对码，先预览确认目标地址无误，再点击确认接入。',
+      pairFileLabel: '配对文件 (.agylens-profile)',
+      pairCodeInput: '6 词配对码（支持整段粘贴自动拆分）',
       pairPreviewBtn: '1. 预览目标配置',
+      pairPreviewBusy: '预览中…',
       pairConfirmBtn: '2. 确认目标并接入',
-      sshTargetLabel: 'SSH 目标主机（使用严格主机密钥校验）',
+      pairConfirmBusy: '接入中…',
+      pairDestType: '存储类型',
+      pairDestGroup: '同步组',
+      pairDestTarget: '目标地址',
+      sshIntroTip: '无需任何云盘：通过本机已配好的 SSH（如 ~/.ssh/config 中的主机别名）一次性调用远端 agy-lens 导出加密/结构化快照并合并到本机。不会上传本机任何凭据。',
+      sshTargetLabel: 'SSH 目标主机',
+      sshTargetTip: '支持 ~/.ssh/config 中的别名（如 k8s-gpu、mac-local）或 user@host 格式。默认启用严格主机密钥校验。',
+      sshAcceptNew: '首次连接自动信任主机指纹',
+      sshAcceptNewTip: '对应 SSH StrictHostKeyChecking=accept-new。仅首次连接新主机时建议开启，已有主机指纹变更时仍会被拒绝。',
       sshPreviewBtn: '预览拉取差异',
+      sshPreviewBusy: '预览拉取中…',
       sshRunBtn: '确认拉取',
+      sshRunBusy: '拉取合并中…',
+      // File picker
+      chooseFileBtn: '选择文件',
+      noFileChosen: '未选择文件',
+      clearFileBtn: '清除',
+      // Offline transfer
+      exportTitle: '导出本机离线同步包',
+      exportTip: '将本机的账号目录、额度锚点与聚合用量打包导出。加密包（.agylens）使用下方口令做 AES-256-GCM 加密，适合跨机器安全拷贝；明文 JSON 便于人工核对或归档。',
+      exportPassLabel: '导出加密口令 (.agylens)',
+      exportPassTip: '导出加密 .agylens 离线包时必填（至少 8 位），导入时需输入相同口令解密；导出明文 JSON 无需填写。',
+      exportPassPlaceholder: '至少 8 位（仅加密导出必填）',
       exportEnc: '导出加密包 (.agylens)',
+      exportEncBusy: '加密导出中…',
       exportPlain: '导出明文 JSON',
+      exportPlainBusy: '导出中…',
       importTitle: '导入离线同步包',
+      importTip: '选择另一台机器导出的 .agylens 或 .json 备份文件，先预览将新增的账号与锚点数量，确认无误后再写入本机（写入前自动创建 SQLite 备份）。',
+      importFileLabel: '选择备份文件 (.agylens / .json)',
+      importPassLabel: '解密口令（加密包必填）',
+      importPassPlaceholder: '若导入 .agylens 加密包请输入口令',
       importDryRun: '预览合并差异',
+      importDryBusy: '解析预览中…',
       importApply: '确认导入',
+      importApplyBusy: '导入合并中…',
+      previewSummary: '{name} · 新增 {acc} 个账号 · 新增 {anc} 条锚点 · 写入 {rol} 条聚合记录',
+      // Peers & Rotate & Privacy
+      peersSubTitle: '已同步对端设备',
+      rotateKeyTitle: '轮换同步组加密口令',
+      rotateKeyTip: '当某台设备丢失或需更换口令时，轮换会升级云端 keyEpoch 并重新加密后续快照。轮换后需在其余信任设备上使用新口令重新解锁。',
+      rotateNeedEnableHint: '需先在「远端存储配置」中启用并解锁云端同步后，才可轮换同步组口令。',
+      rotatePassPlaceholder: '输入新口令（至少 8 位）',
+      rotateKeyBtn: '轮换口令',
+      rotateKeyBusy: '轮换中…',
       privacyTitle: '数据同步边界与信任模型',
-      privacyYes: '✅ 同步：账号目录、额度快照与重置记录、按模型/分钟/小时汇总的聚合用量（端到端加密）',
-      privacyNo: '🔒 绝不上传：对话正文、提示词、会话标题、会话 ID、工作区路径、本地切号时间线、OAuth 凭据',
-      privacyRevoke: '⚠️ 吊销丢失设备：仅点击“从远端删除”不足以阻止其继续写入，须同时吊销其云端访问凭据并轮换同步口令（keyEpoch）。',
+      privacyYesLabel: '会同步（端到端加密）',
+      privacyYesDesc: '账号目录、额度快照与重置记录、按模型/分钟/小时汇总的聚合用量。',
+      privacyNoLabel: '绝不上传',
+      privacyNoDesc: '对话正文、提示词、会话标题、会话 ID、工作区路径、本地切号时间线、OAuth 凭据。',
+      privacyRevokeLabel: '丢失设备吊销',
+      privacyRevokeDesc: '仅删除远端数据不足以阻止旧设备继续写入，须同时吊销其云端访问凭据并轮换同步口令（keyEpoch）。',
+      backupsLine: '本地自动导入前备份（{n} 份）：{dir}',
+      // Devices modal & statuses
       devicesModalTitle: '已同步设备',
       localBadge: '本机',
+      ignoredTag: '已忽略',
+      forkTag: '分叉',
       filterThisDevice: '在主面板筛选此设备',
       compareAllLink: '查看各设备用量对比…',
       singleDevicesHdr: '单台设备',
       localOnlyTag: '仅本机',
       quotaGlobalTag: '全设备',
-      forkBanner: '检测到设备分叉（{n} 台），已自动隔离。请在设备管理中“从远端重拉”恢复。',
+      forkBanner: '检测到设备分叉（{n} 台），已自动隔离。请在设备管理中「从远端重拉」恢复。',
       staleBanner: '{n} 台设备同步滞后（>2h），跨设备额度为估算值。',
       calibIncomplete: '部分设备滞后或存在边界桶，已跳过自动校准（~ 估算）',
       ignore: '忽略',
@@ -78,15 +230,41 @@
       confirmRemoteDel: '确认删除远端数据？',
       readOnlyHint: '只读模式下无法执行同步写入或拉取',
       peerFallbackNotice: '所选设备已移除或忽略，已自动切回本机视图。',
-      noPeersYet: '暂无其他已同步设备。可在上方生成配对文件或在新设备配置同一远端。',
+      noPeersYet: '暂无其他已同步设备。可在「新设备快速接入」生成配对文件，或在新设备配置同一远端。',
       activeAccShow: '展开当前活跃账号',
       activeAccHide: '收起活跃账号',
       noActiveAcc: '无活跃账号信息',
-      rotateKeyTitle: '轮换加密口令 (keyEpoch)',
-      rotateKeyBtn: '轮换口令',
+      loadingText: '加载中…',
+      turnsUnit: '{n} 轮',
+      // Action feedback messages (localized!)
+      msgMachineSaved: '本机名称已保存。',
+      msgUnlocked: '同步口令已在当前会话解锁。',
+      msgTestOk: '连接成功 · 延迟 {ms}ms · {n} 个对象 · 同步组{meta}',
+      msgMetaFound: '已存在',
+      msgMetaNew: '将新建',
+      msgStoreSaved: '远端配置已验证并启用。',
+      msgProfileSaved: '远端配置「{name}」已保存（未更改当前启用的远端）。',
+      msgProfileDeleted: '已删除远端配置。',
+      msgProfileSwitched: '已切换并启用远端「{name}」。',
+      msgProfileMigrated: '已迁移至「{name}」（迁移前拉取 {pulled} 台对端，已推送 seq={seq}）。请在其余设备上切换或重新配对此远端。',
+      msgSyncDisabled: '已停用云端同步。',
+      msgSyncedOk: '同步完成：推送 seq={seq}，处理 {peers} 台对端设备。',
+      msgPeerOpOk: '对端设备操作已完成。',
+      msgKeyRotated: '同步组口令已轮换至 keyEpoch={epoch}，请在其他设备上更新口令。',
+      msgPairGenerated: '已生成 15 分钟限时配对包，请下载文件并安全发送 6 词配对码。',
+      msgPairCopied: '6 词配对码已复制。',
+      msgPairJoined: '已成功接入同步组并拉取对端数据！',
+      msgSshPulled: '已从 {name} 拉取并合并数据。',
+      msgExported: '离线同步包已生成并下载。',
+      msgImported: '已导入来自 {name} 的离线同步数据。',
+      msgInvalidJson: '所选文件不是有效的 JSON / .agylens 同步包。',
+      msgAutoSyncSaved: '后台自动同步间隔已更新。',
+      msgNeedEnableForPair: '请先在「远端存储配置」启用云端同步，再生成配对文件。',
+      msgNeedPassForActivate: '如果目标远端为新同步组或需验证，请先在下方填写端到端加密口令（至少 8 位）后再点击启用/迁移。',
     },
     en: {
       sectionTitle: 'Multi-Device Sync',
+      sectionTip: 'End-to-end encrypted sync for accounts, quota anchors, and usage aggregates across Windows, macOS, and Linux.',
       connected: 'Connected',
       disabled: 'Disabled',
       needsUnlock: 'Paused: Passphrase required',
@@ -97,59 +275,196 @@
       never: 'Never',
       devicesCount: '{n} devices',
       machineName: 'Machine Name',
+      machineNameTip: 'Friendly display name used in Devices Overview and quota anchor provenance (e.g. "Win-Desktop", "MacBook-Neo").',
       saveName: 'Save',
+      savingShort: 'Saving…',
       defaultScope: 'Default Analytics Scope',
+      defaultScopeTip: 'Controls whether dashboard analytics default to This Machine or All Devices. Quota budget always merges across all synced devices.',
       scopeLocal: 'This Machine',
       scopeAll: 'All Devices',
       autoSync: 'Background Auto-Sync',
+      autoSyncTip: 'Automatically push and pull on a schedule. Requires "Remember derived key" or an unlocked session passphrase.',
       off: 'Off',
       everyMin: 'Every {n} min',
-      accStore: 'Remote Storage (Single Remote)',
-      accOnboard: 'New Device Onboarding (Pairing / SSH)',
-      accTransfer: 'Manual Backup & Export/Import (.agylens)',
-      accPeers: 'Connected Devices & Privacy',
+      accStore: 'Remote Storage',
+      accStoreTip: 'Save multiple remote backends (Drive, WebDAV, S3/R2, GitHub, Self-Hosted Hub), keep one active at a time, and switch or migrate between them.',
+      accOnboard: 'New Device Onboarding',
+      accOnboardTip: 'Two zero-typing ways to connect another machine:\n1. Pairing File: generate a 15-minute sealed profile + 6-word code to join in 10 seconds;\n2. SSH One-Shot Pull: pull a peer snapshot directly over SSH with no cloud storage.',
+      accTransfer: 'Manual Backup & Export/Import',
+      accTransferTip: 'Export an encrypted .agylens bundle or plaintext JSON for offline transfer, or import a bundle from another machine.',
+      accPeers: 'Devices & Privacy Boundary',
+      accPeersTip: 'Manage synced peers (ignore, restore, rebuild forked peer, delete remote data), rotate group passphrase (keyEpoch), and inspect privacy guarantees.',
+      savedRemotesTitle: 'Saved Remotes',
+      savedRemotesTip: 'Pre-configure multiple remotes (e.g. Jianguoyun + Cloudflare R2 + Google Drive), keep one active, and switch or migrate data anytime.',
+      addRemoteBtn: '+ Add Remote',
+      activeTag: 'Active',
+      credsSavedTag: 'Creds saved',
+      credsEmptyTag: 'No creds',
+      editBtn: 'Edit',
+      switchBtn: 'Activate',
+      switchingBtn: 'Switching…',
+      migrateBtn: 'Migrate Here',
+      migratingBtn: 'Migrating…',
+      deleteBtn: 'Delete',
+      profileNameLabel: 'Profile Name',
+      profileNameTip: 'A friendly label to distinguish this remote in your Saved Remotes list (e.g. "R2 Primary", "Jianguoyun").',
+      profileNamePlaceholder: 'e.g. Cloudflare R2 / Jianguoyun',
       backendType: 'Storage Type',
-      preset: 'Preset',
+      backendTypeTip: 'Choose your storage backend. All payloads are AES-256-GCM encrypted on-device before upload.',
+      preset: 'Quick Preset',
+      presetTip: 'Pre-fills standard endpoint, region, and path defaults for popular providers with a step-by-step quick guide.',
+      typeFs: 'Sync Folder',
+      typeGithub: 'GitHub',
+      typeS3: 'S3 / R2',
+      typeWebdav: 'WebDAV',
+      typeHttp: 'HTTP Hub',
+      presetGdrive: 'Google Drive',
+      presetOnedrive: 'OneDrive',
+      presetIcloud: 'iCloud',
+      presetDropbox: 'Dropbox',
+      presetCustom: 'Custom Folder',
+      presetGithub: 'GitHub Private Repo',
+      presetR2: 'Cloudflare R2',
+      presetAws: 'AWS S3',
+      presetB2: 'Backblaze B2',
+      presetGenericS3: 'MinIO / S3',
+      presetJianguoyun: 'Jianguoyun',
+      presetInfinicloud: 'InfiniCLOUD',
+      presetNextcloud: 'Nextcloud',
+      presetGenericDav: 'Generic WebDAV',
+      presetHub: 'agy-lens sync-hub',
+      presetWorker: 'CF Worker / HTTP',
+      guideToggle: 'Quick Setup Steps & Agent Guide',
+      guideRepoHint: 'Full tutorial in repo: {doc}',
+      guideCopyBtn: 'Copy for Agent',
+      guideCopiedBtn: 'Copied',
+      fldRootPath: 'Sync Folder Path',
+      fldRootPathTip: 'Absolute local path to a dedicated subfolder inside your desktop sync drive (Google Drive / OneDrive / iCloud / Dropbox).',
+      fldPrefix: 'Subfolder Prefix (optional)',
+      fldPrefixTip: 'ASCII subfolder path under the storage root (letters, digits, dot, underscore, hyphen, slash), e.g. agy-lens.',
+      fldOwner: 'Owner',
+      fldOwnerTip: 'Your GitHub username or organization name (the first segment in github.com/<owner>/<repo>).',
+      fldRepo: 'Private Repo',
+      fldRepoTip: 'Dedicated GitHub private repository name for AGY Lens encrypted sync data.',
+      fldBranch: 'Branch',
+      fldBranchTip: 'Dedicated branch for encrypted snapshots (default: agy-lens-sync).',
+      fldPat: 'Fine-grained PAT Token',
+      fldPatTip: 'Create in GitHub Settings → Developer settings → Fine-grained tokens with Contents: Read & Write permission scoped only to this private repo.',
+      fldEndpoint: 'Endpoint URL',
+      fldEndpointTip: 'HTTPS endpoint for S3-compatible storage. For Cloudflare R2: https://<AccountID>.r2.cloudflarestorage.com.',
+      fldBucket: 'Bucket',
+      fldBucketTip: 'Bucket name created in your object storage console (e.g. agy-lens).',
+      fldRegion: 'Region',
+      fldRegionTip: 'Bucket region. Use "auto" for Cloudflare R2, or the provider region code (e.g. us-east-1) for AWS S3 / B2.',
+      fldAccessKey: 'Access Key ID',
+      fldAccessKeyTip: 'S3 API Access Key ID, scoped to the target bucket only.',
+      fldSecretKey: 'Secret Access Key',
+      fldSecretKeyTip: 'Paired S3 Secret Access Key, stored locally with current-user 0600 permissions.',
+      fldDavUrl: 'WebDAV Server URL',
+      fldDavUrlTip: 'WebDAV root URL. For Jianguoyun, include your top-level sync folder (e.g. https://dav.jianguoyun.com/dav/我的坚果云/).',
+      fldDavUser: 'Username',
+      fldDavUserTip: 'WebDAV login username (registered email for Jianguoyun, username for InfiniCLOUD / Nextcloud).',
+      fldDavPass: 'App Password',
+      fldDavPassTip: 'App-specific WebDAV password generated in your provider security settings (not your main login password).',
+      fldHttpUrl: 'Hub / HTTP URL',
+      fldHttpUrlTip: 'Base URL of your self-hosted agy-lens sync-hub or Cloudflare Worker sync endpoint.',
+      fldBearer: 'Bearer Token',
+      fldBearerTip: 'Authorization token configured on the sync-hub (--token-env) or Worker server.',
+      credsSavedPlaceholder: 'Saved (leave blank to keep)',
+      destBoundNote: 'Security: changing endpoint, bucket, or repo clears saved credentials to prevent misdirected secrets.',
+      passphrase: 'E2EE Passphrase',
+      passphraseTip: 'Derives an AES-256-GCM key via scrypt on-device so cloud storage never sees plaintext. All devices in the same group must share the same passphrase (min 8 chars).',
+      passphraseHint: 'Configured (leave blank to keep)',
+      passphraseMin: 'Min 8 characters (same across all devices in group)',
+      rememberKey: 'Remember derived key',
+      rememberKeyTip: 'Saves the derived key locally with current-user ACL so background auto-sync works across restarts without unlocking manually. Disable on shared machines.',
+      unlockPlaceholder: 'Enter sync passphrase to unlock session',
+      unlockBtn: 'Unlock',
+      unlockingBtn: 'Unlocking…',
       testConn: 'Test Connection',
       testing: 'Testing…',
+      saveProfileOnly: 'Save Profile',
+      savingProfile: 'Saving…',
       saveEnable: 'Save & Enable',
-      saving: 'Saving…',
+      saving: 'Enabling…',
       disableSync: 'Disable Sync',
-      passphrase: 'E2EE Passphrase',
-      passphraseHint: 'Configured (leave blank to keep)',
-      rememberKey: 'Remember derived key on this device (for background auto-sync; current-user ACL)',
-      unlockPlaceholder: 'Enter sync passphrase to unlock',
-      unlockBtn: 'Unlock',
-      destBoundNote: 'Security: changing endpoint/bucket/repo clears saved credentials to prevent misdirected secrets.',
+      disabling: 'Disabling…',
       pairTab: 'Pairing File',
       sshTab: 'SSH One-Shot Pull',
+      pairExportTitle: 'Generate Pairing Profile on Configured Device',
+      pairExportTip: 'Seals your active remote config and sync key with a random 6-word code (expires in 15 min) for 10-second onboarding on another device.',
       pairGenBtn: 'Generate 15m Pairing Profile',
-      pairCodeLabel: '6-Word Pairing Code (sealed file is valid until expiry; delete after use)',
+      pairGenBusy: 'Generating…',
+      pairCodeLabel: '6-Word Pairing Code (send separately from file; delete after use)',
+      pairDownloadBtn: 'Download .agylens-profile',
+      pairCopyBtn: 'Copy Code',
       pairJoinTitle: 'Join Existing Sync Group',
-      pairFileLabel: 'Select .agylens-profile file',
-      pairCodeInput: 'Enter 6-word pairing code (paste full code into first box)',
+      pairJoinTip: 'Select the .agylens-profile file from another device, paste the 6-word code, preview destination, then approve to join.',
+      pairFileLabel: 'Pairing Profile (.agylens-profile)',
+      pairCodeInput: '6-Word Pairing Code (paste full code into first box)',
       pairPreviewBtn: '1. Preview Destination',
+      pairPreviewBusy: 'Previewing…',
       pairConfirmBtn: '2. Approve & Join',
-      sshTargetLabel: 'SSH Target (strict host-key checking enforced)',
+      pairConfirmBusy: 'Joining…',
+      pairDestType: 'Type',
+      pairDestGroup: 'Group',
+      pairDestTarget: 'Destination',
+      sshIntroTip: 'Zero cloud required: runs a one-shot SSH pull from another host configured in ~/.ssh/config and merges its snapshot locally without copying credentials.',
+      sshTargetLabel: 'SSH Target Host',
+      sshTargetTip: 'SSH host alias from ~/.ssh/config (e.g. k8s-gpu, mac-local) or user@host. Strict host-key checking is enforced.',
+      sshAcceptNew: 'Trust host key on first connect',
+      sshAcceptNewTip: 'Passes StrictHostKeyChecking=accept-new. Trusts unknown hosts once while still blocking changed fingerprints.',
       sshPreviewBtn: 'Preview Diff',
-      sshRunBtn: 'Pull Now',
+      sshPreviewBusy: 'Previewing…',
+      sshRunBtn: 'Confirm Pull',
+      sshRunBusy: 'Pulling…',
+      chooseFileBtn: 'Choose File',
+      noFileChosen: 'No file selected',
+      clearFileBtn: 'Clear',
+      exportTitle: 'Export Offline Bundle',
+      exportTip: 'Package local accounts, quota anchors, and usage aggregates. Encrypted (.agylens) bundles use AES-256-GCM; plaintext JSON is human-readable.',
+      exportPassLabel: 'Export Passphrase (.agylens)',
+      exportPassTip: 'Required (min 8 chars) for encrypted .agylens export. Not needed for plaintext JSON.',
+      exportPassPlaceholder: 'Min 8 chars (required for encrypted export)',
       exportEnc: 'Export Encrypted (.agylens)',
+      exportEncBusy: 'Exporting…',
       exportPlain: 'Export Plaintext JSON',
+      exportPlainBusy: 'Exporting…',
       importTitle: 'Import Offline Bundle',
+      importTip: 'Select an exported .agylens or .json file, preview merge counts, then confirm import (creates an automatic pre-import SQLite backup).',
+      importFileLabel: 'Backup File (.agylens / .json)',
+      importPassLabel: 'Decryption Passphrase (if encrypted)',
+      importPassPlaceholder: 'Enter passphrase for .agylens bundle',
       importDryRun: 'Preview Merge Diff',
+      importDryBusy: 'Previewing…',
       importApply: 'Confirm Import',
+      importApplyBusy: 'Importing…',
+      previewSummary: '{name} · +{acc} accounts · +{anc} anchors · {rol} rollups',
+      peersSubTitle: 'Synced Peer Devices',
+      rotateKeyTitle: 'Rotate Group Passphrase',
+      rotateKeyTip: 'Upgrades keyEpoch on the remote store and re-encrypts future snapshots. Update the passphrase on other trusted devices afterward.',
+      rotateNeedEnableHint: 'Enable and unlock cloud sync in Remote Storage first to rotate the group passphrase.',
+      rotatePassPlaceholder: 'New passphrase (min 8 chars)',
+      rotateKeyBtn: 'Rotate Key',
+      rotateKeyBusy: 'Rotating…',
       privacyTitle: 'Privacy Boundary & Trust Model',
-      privacyYes: '✅ Synced (E2EE): account catalog, quota anchors/resets, per-model/minute/hour usage aggregates',
-      privacyNo: '🔒 Never uploaded: prompts, responses, titles, conversation IDs, workspace paths, local switch history, OAuth tokens',
-      privacyRevoke: '⚠️ Revoking a lost device requires revoking its storage access AND rotating the group passphrase (keyEpoch).',
+      privacyYesLabel: 'Synced (E2EE)',
+      privacyYesDesc: 'Account catalog, quota anchors/resets, per-model/minute/hour usage aggregates.',
+      privacyNoLabel: 'Never uploaded',
+      privacyNoDesc: 'Prompts, responses, titles, conversation IDs, workspace paths, local switch history, OAuth tokens.',
+      privacyRevokeLabel: 'Revoking a lost device',
+      privacyRevokeDesc: 'Deleting remote data alone cannot block writes; also revoke its storage credentials and rotate the passphrase (keyEpoch).',
+      backupsLine: 'Local pre-import backups ({n}): {dir}',
       devicesModalTitle: 'Synced Devices',
       localBadge: 'Local',
+      ignoredTag: 'Ignored',
+      forkTag: 'FORK',
       filterThisDevice: 'Filter in Dashboard',
       compareAllLink: 'Compare All Devices…',
       singleDevicesHdr: 'Single Device',
       localOnlyTag: 'Local only',
       quotaGlobalTag: 'All devices',
-      forkBanner: 'Fork detected on {n} peer(s) and quarantined. Use "Rebuild from remote" in Peers to recover.',
+      forkBanner: 'Fork detected on {n} peer(s) and quarantined. Use "Rebuild from remote" in Devices to recover.',
       staleBanner: '{n} peer(s) stale (>2h); cross-device quota is an estimate.',
       calibIncomplete: 'Stale peer or boundary bucket present; calibration skipped (~ estimate)',
       ignore: 'Ignore',
@@ -164,10 +479,253 @@
       activeAccShow: 'Show active accounts',
       activeAccHide: 'Hide active accounts',
       noActiveAcc: 'No active account info',
-      rotateKeyTitle: 'Rotate Passphrase (keyEpoch)',
-      rotateKeyBtn: 'Rotate Key',
+      loadingText: 'Loading…',
+      turnsUnit: '{n} turns',
+      msgMachineSaved: 'Machine name saved.',
+      msgUnlocked: 'Sync key unlocked for this session.',
+      msgTestOk: 'Connected · {ms}ms · {n} objects · group {meta}',
+      msgMetaFound: 'found',
+      msgMetaNew: 'new',
+      msgStoreSaved: 'Sync configuration verified and enabled.',
+      msgProfileSaved: 'Remote profile "{name}" saved (active remote unchanged).',
+      msgProfileDeleted: 'Saved remote profile deleted.',
+      msgProfileSwitched: 'Switched active remote to "{name}".',
+      msgProfileMigrated: 'Migrated to "{name}" (pulled {pulled} peer(s) first, pushed seq={seq}). Switch or re-pair other devices to this remote.',
+      msgSyncDisabled: 'Sync disabled.',
+      msgSyncedOk: 'Synced: pushed seq={seq}, processed {peers} peer(s).',
+      msgPeerOpOk: 'Peer action completed.',
+      msgKeyRotated: 'Key rotated to keyEpoch={epoch}. Update passphrase on other devices.',
+      msgPairGenerated: '15-minute pairing profile generated. Download the file and share the 6-word code separately.',
+      msgPairCopied: 'Pairing code copied.',
+      msgPairJoined: 'Joined sync group and pulled peers!',
+      msgSshPulled: 'SSH pull completed from {name}.',
+      msgExported: 'Offline bundle downloaded.',
+      msgImported: 'Imported offline bundle from {name}.',
+      msgInvalidJson: 'Invalid JSON / .agylens file selected.',
+      msgAutoSyncSaved: 'Background auto-sync interval saved.',
+      msgNeedEnableForPair: 'Enable cloud sync in Remote Storage first before generating a pairing file.',
+      msgNeedPassForActivate: 'Enter your E2EE passphrase (min 8 chars) below if the target remote is new or requires verification.',
     },
   };
+
+  function getPresetGuide(type, preset, lang) {
+    const isEn = lang === 'en';
+    const key = `${type}:${preset}`;
+    const guides = {
+      'fs:gdrive': {
+        doc: 'docs/sync/local-folder.md',
+        steps: isEn
+          ? [
+              'Install Google Drive for Desktop and mirror/stream a folder on each device.',
+              'Create a dedicated subfolder (e.g. agy-lens) and paste its local absolute path above.',
+              'Set the same E2EE passphrase on all devices and click Save & Enable.',
+            ]
+          : [
+              '在各设备安装 Google Drive 桌面客户端并挂载本地目录。',
+              '在云盘目录内新建专属子文件夹（如 agy-lens），把本机绝对路径填入上方。',
+              '设置 8 位以上 E2EE 口令并点击「保存并启用」，其他设备填各自对应的本地挂载路径与相同口令即可。',
+            ],
+      },
+      'fs:onedrive': {
+        doc: 'docs/sync/local-folder.md',
+        steps: isEn
+          ? [
+              'Ensure OneDrive desktop sync is running and choose "Always keep on this device" for the subfolder.',
+              'Paste the absolute folder path (e.g. C:\\Users\\<you>\\OneDrive\\agy-lens) above.',
+              'Set an E2EE passphrase (8+ chars) and click Save & Enable.',
+            ]
+          : [
+              '确保 OneDrive 桌面客户端已同步，建议对同步目录勾选「始终保留在此设备上」。',
+              '填入专属子文件夹绝对路径（如 C:\\Users\\你的用户名\\OneDrive\\agy-lens）。',
+              '设置 8 位以上 E2EE 口令后点击「保存并启用」。',
+            ],
+      },
+      'fs:icloud': {
+        doc: 'docs/sync/local-folder.md',
+        steps: isEn
+          ? [
+              'Create an agy-lens folder in iCloud Drive.',
+              'On macOS use ~/Library/Mobile Documents/com~apple~CloudDocs/agy-lens; on Windows use iCloudDrive\\agy-lens.',
+              'Set the same E2EE passphrase and click Save & Enable.',
+            ]
+          : [
+              '在 iCloud 云盘内新建 agy-lens 文件夹。',
+              'macOS 路径通常为 ~/Library/Mobile Documents/com~apple~CloudDocs/agy-lens；Windows 为 iCloudDrive\\agy-lens。',
+              '设置相同 E2EE 口令并点击「保存并启用」。',
+            ],
+      },
+      'fs:dropbox': {
+        doc: 'docs/sync/local-folder.md',
+        steps: isEn
+          ? [
+              'Create an agy-lens subfolder inside your local Dropbox directory.',
+              'Paste its local path above, set an E2EE passphrase, and click Save & Enable.',
+            ]
+          : [
+              '在本地 Dropbox 目录下新建 agy-lens 子文件夹。',
+              '填入本地绝对路径并设置 E2EE 口令，点击「保存并启用」。',
+            ],
+      },
+      'fs:custom': {
+        doc: 'docs/sync/local-folder.md',
+        steps: isEn
+          ? [
+              'Point to any folder synced by Syncthing, Resilio, NAS SMB/NFS, or another cloud client.',
+              'Ensure the folder is writable by the current user, then test & enable.',
+            ]
+          : [
+              '填入任意由 Syncthing、NAS（SMB/NFS）或其他网盘同步的本地目录绝对路径。',
+              '确认当前用户有读写权限后，测试连接并启用即可。',
+            ],
+      },
+      'webdav:jianguoyun': {
+        doc: 'docs/sync/webdav.md',
+        steps: isEn
+          ? [
+              'In Jianguoyun Web → Account Info → Security Options → Add Third-Party App to generate an App Password.',
+              'Set WebDAV URL to https://dav.jianguoyun.com/dav/我的坚果云/ (or an existing top-level sync folder) and Prefix to agy-lens.',
+              'Enter your email + App Password + E2EE passphrase, Test Connection, then Save & Enable.',
+            ]
+          : [
+              '登录坚果云网页版 → 账户信息 → 安全选项 → 第三方应用管理 → 添加应用，生成「应用专用密码」。',
+              'WebDAV 地址填 https://dav.jianguoyun.com/dav/我的坚果云/（必须是已有顶层同步目录），子目录前缀填 agy-lens。',
+              '填写坚果云注册邮箱、应用密码和 E2EE 口令，先「测试连接」再「保存并启用」（国内三机直连最稳）。',
+            ],
+      },
+      'webdav:infinicloud': {
+        doc: 'docs/sync/webdav.md',
+        steps: isEn
+          ? [
+              'Open InfiniCLOUD My Page → enable Apps Connection (WebDAV) to get your server URL & App Password.',
+              'Paste the https://<node>.teracloud.jp/dav/ URL, Username, and App Password above.',
+              'Set Prefix (e.g. agy-lens) and E2EE passphrase, then Test & Save.',
+            ]
+          : [
+              '登录 InfiniCLOUD My Page → 开启「Apps Connection (WebDAV)」获取节点 URL 与应用密码。',
+              '填入 https://<节点>.teracloud.jp/dav/、用户名和应用密码，前缀填 agy-lens。',
+              '设置 E2EE 口令后点击「测试连接」→「保存并启用」。',
+            ],
+      },
+      'webdav:nextcloud': {
+        doc: 'docs/sync/webdav.md',
+        steps: isEn
+          ? [
+              'In Nextcloud Settings → Security → Devices & sessions, create a dedicated App Password.',
+              'Paste your WebDAV URL (https://<host>/remote.php/dav/files/<user>/), Username, and App Password.',
+              'Set Prefix (e.g. agy-lens) and E2EE passphrase, then Test & Save.',
+            ]
+          : [
+              '在 Nextcloud 设置 → 安全 → 设备与会话中创建专用应用密码。',
+              '填入 WebDAV 地址（https://<域名>/remote.php/dav/files/<用户名>/）、用户名与应用密码。',
+              '设置前缀与 E2EE 口令后测试连接并启用。',
+            ],
+      },
+      'webdav:generic': {
+        doc: 'docs/sync/webdav.md',
+        steps: isEn
+          ? [
+              'Enter any RFC 4918 WebDAV server URL supporting PROPFIND/MKCOL/PUT/GET/DELETE.',
+              'Provide Basic Auth username & password + Prefix + E2EE passphrase.',
+            ]
+          : [
+              '填入任意支持 PROPFIND/MKCOL/PUT/GET/DELETE 的标准 WebDAV 地址（如 Alist、群晖 NAS 等）。',
+              '填写用户名、密码、前缀与 E2EE 口令后测试并启用。',
+            ],
+      },
+      's3:r2': {
+        doc: 'docs/sync/cloudflare-r2.md',
+        steps: isEn
+          ? [
+              'In Cloudflare Dashboard → R2 → create a Bucket (e.g. agy-lens; 10 GB free tier).',
+              'Manage R2 API Tokens → Create API Token with Object Read & Write scoped to that bucket.',
+              'Fill Endpoint (https://<AccountID>.r2.cloudflarestorage.com), Bucket, Region=auto, Access Key & Secret, and E2EE passphrase.',
+            ]
+          : [
+              '登录 Cloudflare 控制台 → R2 对象存储 → 创建 Bucket（如 agy-lens，免费 10GB 额度）。',
+              '点击「管理 R2 API 令牌」创建令牌，权限仅勾选该 Bucket 的「对象读和写」，拿到 Access Key ID 与 Secret。',
+              'Endpoint 填 https://<AccountID>.r2.cloudflarestorage.com，Region 填 auto，填入密钥和 E2EE 口令即可测试启用。',
+            ],
+      },
+      's3:aws': {
+        doc: 'docs/sync/cloudflare-r2.md',
+        steps: isEn
+          ? [
+              'Create a private S3 bucket and an IAM user/policy limited to s3:GetObject/PutObject/DeleteObject/ListBucket on that bucket.',
+              'Fill Endpoint (https://s3.<region>.amazonaws.com), Bucket, Region, and Access/Secret keys.',
+            ]
+          : [
+              '创建私有 AWS S3 Bucket 及仅限该桶读写的最小权限 IAM 密钥。',
+              '填入 Endpoint（https://s3.<region>.amazonaws.com）、Bucket、Region 与密钥并启用。',
+            ],
+      },
+      's3:b2': {
+        doc: 'docs/sync/cloudflare-r2.md',
+        steps: isEn
+          ? [
+              'Create a private Backblaze B2 bucket and note its S3-compatible Endpoint URL.',
+              'Generate an Application Key scoped to that bucket, then fill Endpoint, Bucket, Region, and keys.',
+            ]
+          : [
+              '在 Backblaze B2 创建私有 Bucket 并复制其 S3 Endpoint 地址。',
+              '生成仅限该 Bucket 的 Application Key，填入上方字段并测试启用。',
+            ],
+      },
+      's3:generic': {
+        doc: 'docs/sync/cloudflare-r2.md',
+        steps: isEn
+          ? [
+              'Works with MinIO, Garage, Ceph RGW, Alibaba OSS / Tencent COS (S3 compatible).',
+              'Fill HTTPS Endpoint, Bucket, Region, and S3 Access/Secret keys.',
+            ]
+          : [
+              '适用于 MinIO、Garage、OSS/COS（S3 兼容模式）等任意 S3 协议对象存储。',
+              '填入 Endpoint、Bucket、Region 与 Access/Secret Key 即可测试启用。',
+            ],
+      },
+      'github:github': {
+        doc: 'docs/sync/github.md',
+        steps: isEn
+          ? [
+              'Create an empty Private GitHub repo (e.g. agy-lens-sync).',
+              'Create a Fine-grained PAT scoped ONLY to this repo with Contents: Read & Write.',
+              'Fill Owner, Repo, Branch (default agy-lens-sync), PAT, and E2EE passphrase.',
+            ]
+          : [
+              '在 GitHub 新建一个私有仓库（建议命名为 agy-lens-sync，勾选 Private）。',
+              '在 GitHub Settings → Developer settings → Fine-grained tokens 中生成令牌，仅选择该仓库并授予 Contents: Read and write。',
+              '填入 Owner、仓库名、分支（默认 agy-lens-sync）、PAT 和 E2EE 口令即可测试启用。',
+            ],
+      },
+      'http:hub': {
+        doc: 'docs/sync/self-hosted.md',
+        steps: isEn
+          ? [
+              'Start the built-in zero-dep server on your VPS/LAN: SYNC_TOKEN=... agy-lens sync-hub --dir /var/lib/agy-sync --port 4329 --token-env SYNC_TOKEN.',
+              'Put it behind HTTPS reverse proxy (Caddy/Nginx) for internet access, then fill URL & Bearer Token above.',
+            ]
+          : [
+              '在你的 VPS 或局域网主机启动内置零依赖同步服务：SYNC_TOKEN=你的令牌 agy-lens sync-hub --dir ./sync-data --port 4329 --token-env SYNC_TOKEN。',
+              '公网使用建议套一层 Caddy/Nginx HTTPS 反代，再将服务 URL 与 Bearer Token 填入上方。',
+            ],
+      },
+      'http:worker': {
+        doc: 'docs/sync/self-hosted.md',
+        steps: isEn
+          ? [
+              'Deploy a Cloudflare Worker (or custom HTTP blob endpoint) matching the agy-lens HTTP store API.',
+              'Enter the HTTPS URL, optional Prefix, Bearer Token, and E2EE passphrase.',
+            ]
+          : [
+              '部署兼容 AGY Lens HTTP Blob API 的 Cloudflare Worker 或自建 HTTPS 端点。',
+              '填入服务 URL、可选前缀、Bearer Token 与 E2EE 口令后测试并启用。',
+            ],
+      },
+    };
+    return guides[key] || guides[`${type}:${Object.keys(guides).find((k) => k.startsWith(`${type}:`))?.split(':')[1]}`] || {
+      doc: 'docs/sync/README.md',
+      steps: [],
+    };
+  }
 
   function createSyncUi(ctx) {
     const {
@@ -176,20 +734,22 @@
       getJson,
       postJson,
       isReadOnlyMode,
+      renderCustomDropdown,
+      copyTextWithFallback,
       renderSettings,
-      renderGrid,
       refreshAll,
-      fmt: { esc, fmtRelTime, fmtTokens, fmtUsd, getAccountDisplayName },
+      fmt: { esc, helpTip, fmtRelTime, fmtTokens, fmtUsd, getAccountDisplayName },
     } = ctx;
 
     const st = {
       status: null,
       loading: false,
-      busy: false,
-      testing: false,
-      msg: '',
-      msgTone: '',
-      openAccordion: '', // single-open accordion: '' | 'store' | 'onboard' | 'transfer' | 'peers'
+      busyAction: '', // exact action running for inline spinner
+      sectionCollapsed: true, // collapsible top-level Sync section so settings stays compact
+      sectionMsg: {}, // scoped feedback: { top, machine, store, pair, ssh, export, import, rotate, peers }
+      openAccordion: '', // '' | 'store' | 'onboard' | 'transfer' | 'peers'
+      guideOpen: false,
+      guideCopied: false,
       onboardTab: 'pair', // 'pair' | 'ssh'
       scopeMenuOpen: false,
       devicesModalOpen: false,
@@ -200,27 +760,30 @@
       peerMenuOpenId: '',
       confirmRemoteDeleteId: '',
       // Drafts
-      draftType: 'fs',
-      draftPreset: 'gdrive',
+      editingProfileId: '',
+      draftProfileName: '',
+      draftType: 'webdav',
+      draftPreset: 'jianguoyun',
       draftFields: {},
       draftPassphrase: '',
-      draftRememberKey: false,
+      draftRememberKey: true,
       draftUnlockPass: '',
       draftMachineName: '',
       // Pairing / Transfer / SSH drafts
       pairingExport: null,
       pairingFileObj: null,
+      pairingFileName: '',
       pairingWords: ['', '', '', '', '', ''],
       pairingPreview: null,
       sshTarget: '',
       sshAcceptNew: false,
       sshPreview: null,
       importBundleObj: null,
+      importFileName: '',
       importPassphrase: '',
       importPreview: null,
       exportPassphrase: '',
       rotatePassphrase: '',
-      // Fallback notice when selected peer disappears
       fallbackNotice: '',
     };
 
@@ -235,6 +798,41 @@
       return s;
     }
 
+    function setSectionMsg(scope, text, tone = 'ok') {
+      if (!text) {
+        delete st.sectionMsg[scope];
+      } else {
+        st.sectionMsg[scope] = { text: String(text), tone };
+      }
+    }
+
+    function renderSectionMsg(scope) {
+      const m = st.sectionMsg[scope];
+      if (!m || !m.text) return '';
+      return `<div class="sync-msg ${esc(m.tone || 'ok')}">${esc(m.text)}</div>`;
+    }
+
+    function tipBadge(tipText, { inlineSpan = false } = {}) {
+      if (!tipText) return '';
+      if (inlineSpan) {
+        return `<span class="help-tip" data-tip="${esc(tipText)}" data-sync-stop="1" role="note" aria-label="?">?</span>`;
+      }
+      return typeof helpTip === 'function'
+        ? helpTip(tipText)
+        : `<button type="button" class="help-tip" data-tip="${esc(tipText)}" data-stop-card aria-label="?">?</button>`;
+    }
+
+    function btnContent(actionKey, idleText, busyText) {
+      if (st.busyAction === actionKey) {
+        return `${SPINNER_HTML}<span>${esc(busyText || idleText)}</span>`;
+      }
+      return esc(idleText);
+    }
+
+    function isAnyBusy() {
+      return Boolean(st.busyAction);
+    }
+
     function initDraftFromStatus(data) {
       if (!data) return;
       if (!st.draftMachineName && data.identity?.displayName) {
@@ -246,9 +844,13 @@
         st.draftPreset = store.preset || store.type;
         st.draftFields = { ...store };
         st.draftRememberKey = Boolean(data.config?.rememberMasterKey);
-      } else if (!store && !st.openAccordion) {
-        // Default expand store accordion when unconfigured
-        st.openAccordion = 'store';
+        const activeProf = (data.profiles || []).find((p) => p.isActive);
+        if (activeProf) {
+          st.editingProfileId = activeProf.id;
+          st.draftProfileName = activeProf.name || '';
+        }
+      } else if (!store && Object.keys(st.draftFields).length === 0) {
+        applyPreset('webdav', 'jianguoyun');
       }
     }
 
@@ -259,7 +861,6 @@
         const data = await getJson('/api/sync/status');
         st.status = data;
         initDraftFromStatus(data);
-        // Validate current deviceScope against active peers (Claude P1 fallback)
         if (state.deviceScope && state.deviceScope.startsWith('peer:')) {
           const pid = state.deviceScope.slice(5);
           const found = (data.peers || []).find((p) => p.machineId === pid && !p.ignored);
@@ -281,6 +882,22 @@
       }
     }
 
+    async function setAutoSyncMinutes(minutes) {
+      if (isReadOnlyMode()) return;
+      try {
+        setSectionMsg('top', '');
+        await postJson('/api/sync/config', {
+          enabled: Boolean(st.status?.config?.enabled),
+          autoSyncMinutes: Number(minutes || 0),
+        });
+        setSectionMsg('top', L('msgAutoSyncSaved'), 'ok');
+        await fetchSyncStatus({ silent: false });
+      } catch (err) {
+        setSectionMsg('top', err?.message || String(err), 'err');
+        if (state.settingsOpen) renderSettings();
+      }
+    }
+
     function getActivePeers() {
       return (st.status?.peers || []).filter((p) => !p.ignored);
     }
@@ -289,32 +906,20 @@
       const meta = st.status?.syncMeta || state.quotaData?.syncMeta || state.analytics?.syncMeta;
       const warnings = [];
       if (meta?.forkedPeers?.length > 0) {
-        warnings.push({
-          tone: 'error',
-          icon: '✕',
-          text: L('forkBanner', { n: meta.forkedPeers.length }),
-        });
+        warnings.push({ tone: 'error', icon: '✕', text: L('forkBanner', { n: meta.forkedPeers.length }) });
       }
       if (st.status?.needsUnlock) {
-        warnings.push({
-          tone: 'warn',
-          icon: '▲',
-          text: L('needsUnlock'),
-        });
+        warnings.push({ tone: 'warn', icon: '▲', text: L('needsUnlock') });
       }
       if (meta?.stalePeers?.length > 0) {
-        warnings.push({
-          tone: 'warn',
-          icon: '▲',
-          text: L('staleBanner', { n: meta.stalePeers.length }),
-        });
+        warnings.push({ tone: 'warn', icon: '▲', text: L('staleBanner', { n: meta.stalePeers.length }) });
       }
       return { primary: warnings[0] || null, extraCount: Math.max(0, warnings.length - 1) };
     }
 
     function freshnessGlyph(peer) {
       if (peer.forkDetected || peer.lastError) {
-        return { ch: '✕', cls: 'err', label: peer.forkDetected ? 'Fork detected' : 'Sync error' };
+        return { ch: '✕', cls: 'err', label: peer.forkDetected ? L('forkTag') : 'Error' };
       }
       if (peer.stale) {
         return { ch: '▲', cls: 'warn', label: 'Stale (>2h)' };
@@ -344,7 +949,6 @@
       } else if (scope.startsWith('peer:')) {
         const pid = scope.slice(5);
         const peer = peers.find((p) => p.machineId === pid);
-        icon = '🖥';
         label = peer ? peer.displayName : pid;
         btn.classList.add('is-peer');
       }
@@ -381,10 +985,10 @@
         }),
         `<div class="ds-menu-divider"></div>`,
         `<button type="button" class="ds-menu-item" data-sync-action="open-devices-modal">
-           <span class="ds-menu-main">📊 ${esc(L('compareAllLink'))}</span>
+           <span class="ds-menu-main">${esc(L('compareAllLink'))}</span>
          </button>`,
-        `<button type="button" class="ds-menu-item" data-sync-action="quick-sync-now" ${ro || st.busy ? 'disabled' : ''} title="${ro ? esc(L('readOnlyHint')) : ''}">
-           <span class="ds-menu-main">↻ ${esc(st.busy ? L('syncing') : L('syncNow'))}</span>
+        `<button type="button" class="ds-menu-item" data-sync-action="quick-sync-now" ${ro || isAnyBusy() ? 'disabled' : ''} title="${ro ? esc(L('readOnlyHint')) : ''}">
+           <span class="ds-menu-main">${btnContent('quick-sync-now', `↻ ${L('syncNow')}`, L('syncing'))}</span>
          </button>`,
       ];
       menu.innerHTML = rows.join('');
@@ -439,14 +1043,12 @@
       const ro = isReadOnlyMode();
       const devices = st.devicesData?.devices || [];
       const cardsHtml = st.devicesLoading
-        ? `<div class="muted-note" style="padding:16px;text-align:center">Loading…</div>`
+        ? `<div class="muted-note" style="padding:16px;text-align:center">${esc(L('loadingText'))}</div>`
         : devices.length === 0
           ? `<div class="muted-note" style="padding:16px;text-align:center">${esc(L('noPeersYet'))}</div>`
           : devices
               .map((d) => {
-                const g = d.isLocal
-                  ? { ch: '●', cls: 'ok', label: 'Local' }
-                  : freshnessGlyph(d);
+                const g = d.isLocal ? { ch: '●', cls: 'ok', label: L('localBadge') } : freshnessGlyph(d);
                 const age = d.isLocal ? L('localBadge') : d.lastContactAt ? fmtRelTime(d.lastContactAt) : L('never');
                 const k = d.kpi || {};
                 const totUsd = Number(k.costUsd || 0);
@@ -471,7 +1073,7 @@
                       <span class="muted-note num" style="font-size:10.5px">${esc(age)}</span>
                     </div>
                     <div class="sync-dev-kpis num">
-                      <span>${Number(k.turns || 0)} turns</span>
+                      <span>${esc(L('turnsUnit', { n: Number(k.turns || 0) }))}</span>
                       <span>·</span>
                       <span>${esc(fmtTokens(k.totalTokens || 0))}</span>
                       <span>·</span>
@@ -502,7 +1104,7 @@
           <div class="sync-modal-title-row">
             <h3 id="devices-modal-title">${esc(L('devicesModalTitle'))} (${devices.length})</h3>
             <div style="display:flex;gap:6px;align-items:center">
-              <button type="button" class="btn-xs" data-sync-action="quick-sync-now" ${ro || st.busy ? 'disabled' : ''} title="${ro ? esc(L('readOnlyHint')) : ''}">↻ ${esc(st.busy ? L('syncing') : L('syncNow'))}</button>
+              <button type="button" class="btn-xs sync-btn-inline" data-sync-action="quick-sync-now" ${ro || isAnyBusy() ? 'disabled' : ''} title="${ro ? esc(L('readOnlyHint')) : ''}">${btnContent('quick-sync-now', `↻ ${L('syncNow')}`, L('syncing'))}</button>
               <button type="button" class="icon-btn" data-sync-action="close-devices-modal" aria-label="Close">×</button>
             </div>
           </div>
@@ -516,17 +1118,42 @@
           </div>
         </div>
         <div class="sync-modal-body">${cardsHtml}</div>
-        <div class="sync-modal-foot muted-note">${esc(L('privacyNo'))}</div>
+        <div class="sync-modal-foot muted-note">${esc(L('privacyNoLabel'))}：${esc(L('privacyNoDesc'))}</div>
       `;
+    }
+
+    function presetDefaultLabel(type, preset) {
+      const map = {
+        gdrive: L('presetGdrive'),
+        onedrive: L('presetOnedrive'),
+        icloud: L('presetIcloud'),
+        dropbox: L('presetDropbox'),
+        custom: L('presetCustom'),
+        github: L('presetGithub'),
+        r2: L('presetR2'),
+        aws: L('presetAws'),
+        b2: L('presetB2'),
+        generic: type === 's3' ? L('presetGenericS3') : L('presetGenericDav'),
+        jianguoyun: L('presetJianguoyun'),
+        infinicloud: L('presetInfinicloud'),
+        nextcloud: L('presetNextcloud'),
+        hub: L('presetHub'),
+        worker: L('presetWorker'),
+      };
+      return map[preset] || type.toUpperCase();
     }
 
     function applyPreset(type, preset) {
       st.draftType = type;
       st.draftPreset = preset;
+      st.guideCopied = false;
       const cur = { ...(st.draftFields || {}), type, preset };
+      if (!st.editingProfileId) {
+        st.draftProfileName = presetDefaultLabel(type, preset);
+      }
       if (type === 'webdav') {
         if (preset === 'jianguoyun') {
-          cur.url = 'https://dav.jianguoyun.com/dav/';
+          cur.url = 'https://dav.jianguoyun.com/dav/我的坚果云/';
           cur.prefix = cur.prefix || 'agy-lens';
         } else if (preset === 'infinicloud') {
           cur.url = cur.url && cur.url.includes('teracloud.jp') ? cur.url : 'https://<node>.teracloud.jp/dav/';
@@ -555,125 +1182,349 @@
       st.draftFields = cur;
     }
 
+    function renderField(labelKey, tipKey, inputHtml) {
+      return `
+        <div class="sync-field">
+          <label class="sync-label-row">
+            <span>${esc(L(labelKey))}</span>
+            ${tipKey ? tipBadge(L(tipKey)) : ''}
+          </label>
+          ${inputHtml}
+        </div>
+      `;
+    }
+
+    function renderFilePicker({ kind, fileName, accept, ro }) {
+      const id = `sync-file-${kind}`;
+      return `
+        <div class="sync-file-picker ${ro ? 'is-disabled' : ''}">
+          <input id="${id}" type="file" class="sync-file-native" accept="${esc(accept)}" data-sync-file="${esc(kind)}" ${ro ? 'disabled' : ''}>
+          <label for="${id}" class="btn-xs sync-file-btn">${SVG_UPLOAD}<span>${esc(L('chooseFileBtn'))}</span></label>
+          <span class="sync-file-name truncate ${fileName ? 'has-file' : ''}" title="${esc(fileName || L('noFileChosen'))}">${esc(fileName || L('noFileChosen'))}</span>
+          ${fileName && !ro ? `<button type="button" class="btn-link sync-file-clear" data-sync-action="clear-file" data-kind="${esc(kind)}">${esc(L('clearFileBtn'))}</button>` : ''}
+        </div>
+      `;
+    }
+
     function renderStoreForm(ro) {
-      const type = st.draftType || 'fs';
+      const type = st.draftType || 'webdav';
       const f = st.draftFields || {};
-      const hasCreds = Boolean(st.status?.hasCredentials);
+      const profiles = st.status?.profiles || [];
+      const editingProf = st.editingProfileId ? profiles.find((p) => p.id === st.editingProfileId) : null;
+      const hasCreds = editingProf ? Boolean(editingProf.hasCredentials) : Boolean(st.status?.hasCredentials);
       const hasPass = Boolean(st.status?.hasPassphrase);
+      const activeProfId = st.status?.config?.activeProfileId || '';
+      const syncEnabled = Boolean(st.status?.config?.enabled);
+
       const presetMap = {
         fs: [
-          ['gdrive', 'Google Drive'],
-          ['onedrive', 'OneDrive'],
-          ['icloud', 'iCloud'],
-          ['dropbox', 'Dropbox'],
-          ['custom', 'Custom'],
+          ['gdrive', L('presetGdrive')],
+          ['onedrive', L('presetOnedrive')],
+          ['icloud', L('presetIcloud')],
+          ['dropbox', L('presetDropbox')],
+          ['custom', L('presetCustom')],
         ],
-        github: [['github', 'GitHub Private Repo']],
+        github: [['github', L('presetGithub')]],
         s3: [
-          ['r2', 'Cloudflare R2'],
-          ['aws', 'AWS S3'],
-          ['b2', 'Backblaze B2'],
-          ['generic', 'MinIO / S3'],
+          ['r2', L('presetR2')],
+          ['aws', L('presetAws')],
+          ['b2', L('presetB2')],
+          ['generic', L('presetGenericS3')],
         ],
         webdav: [
-          ['jianguoyun', '坚果云'],
-          ['infinicloud', 'InfiniCLOUD'],
-          ['nextcloud', 'Nextcloud'],
-          ['generic', 'Generic WebDAV'],
+          ['jianguoyun', L('presetJianguoyun')],
+          ['infinicloud', L('presetInfinicloud')],
+          ['nextcloud', L('presetNextcloud')],
+          ['generic', L('presetGenericDav')],
         ],
         http: [
-          ['hub', 'agy-lens sync-hub'],
-          ['worker', 'CF Worker / HTTP'],
+          ['hub', L('presetHub')],
+          ['worker', L('presetWorker')],
         ],
       };
 
       let fieldsHtml = '';
       if (type === 'fs') {
-        fieldsHtml = `
-          <div class="sync-field"><label>Sync Folder Path</label>
-            <input type="text" data-sync-field="rootPath" value="${esc(f.rootPath || '')}" placeholder="D:\\Files\\googledrive\\agy-lens" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Subfolder Prefix (optional)</label>
-            <input type="text" data-sync-field="prefix" value="${esc(f.prefix || '')}" placeholder="agy-lens" ${ro ? 'disabled' : ''}></div>
-        `;
+        fieldsHtml = [
+          renderField(
+            'fldRootPath',
+            'fldRootPathTip',
+            `<input type="text" data-sync-field="rootPath" value="${esc(f.rootPath || '')}" placeholder="D:\\Files\\GoogleDrive\\agy-lens" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldPrefix',
+            'fldPrefixTip',
+            `<input type="text" data-sync-field="prefix" value="${esc(f.prefix || '')}" placeholder="agy-lens" ${ro ? 'disabled' : ''}>`
+          ),
+        ].join('');
       } else if (type === 'github') {
-        fieldsHtml = `
-          <div class="sync-field"><label>Owner</label><input type="text" data-sync-field="owner" value="${esc(f.owner || '')}" placeholder="username" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Private Repo</label><input type="text" data-sync-field="repo" value="${esc(f.repo || '')}" placeholder="agy-lens-sync" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Branch</label><input type="text" data-sync-field="branch" value="${esc(f.branch || 'agy-lens-sync')}" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Prefix (optional)</label><input type="text" data-sync-field="prefix" value="${esc(f.prefix || '')}" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Fine-grained PAT Token</label><input type="password" data-sync-auth="token" placeholder="${hasCreds ? 'Saved (leave blank to keep)' : 'github_pat_...'}" ${ro ? 'disabled' : ''}></div>
-        `;
+        fieldsHtml = [
+          renderField(
+            'fldOwner',
+            'fldOwnerTip',
+            `<input type="text" data-sync-field="owner" value="${esc(f.owner || '')}" placeholder="username" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldRepo',
+            'fldRepoTip',
+            `<input type="text" data-sync-field="repo" value="${esc(f.repo || '')}" placeholder="agy-lens-sync" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldBranch',
+            'fldBranchTip',
+            `<input type="text" data-sync-field="branch" value="${esc(f.branch || 'agy-lens-sync')}" placeholder="agy-lens-sync" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldPrefix',
+            'fldPrefixTip',
+            `<input type="text" data-sync-field="prefix" value="${esc(f.prefix || '')}" placeholder="sync" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldPat',
+            'fldPatTip',
+            `<input type="password" data-sync-auth="token" placeholder="${esc(hasCreds ? L('credsSavedPlaceholder') : 'github_pat_...')}" ${ro ? 'disabled' : ''}>`
+          ),
+        ].join('');
       } else if (type === 's3') {
-        fieldsHtml = `
-          <div class="sync-field"><label>Endpoint URL</label><input type="text" data-sync-field="endpoint" value="${esc(f.endpoint || '')}" placeholder="https://<account>.r2.cloudflarestorage.com" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Bucket</label><input type="text" data-sync-field="bucket" value="${esc(f.bucket || '')}" placeholder="agy-lens" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Region</label><input type="text" data-sync-field="region" value="${esc(f.region || 'auto')}" placeholder="auto" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Prefix (optional)</label><input type="text" data-sync-field="prefix" value="${esc(f.prefix || '')}" placeholder="sync" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Access Key ID</label><input type="password" data-sync-auth="accessKeyId" placeholder="${hasCreds ? 'Saved (leave blank to keep)' : ''}" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Secret Access Key</label><input type="password" data-sync-auth="secretAccessKey" placeholder="${hasCreds ? 'Saved (leave blank to keep)' : ''}" ${ro ? 'disabled' : ''}></div>
-        `;
+        fieldsHtml = [
+          renderField(
+            'fldEndpoint',
+            'fldEndpointTip',
+            `<input type="text" data-sync-field="endpoint" value="${esc(f.endpoint || '')}" placeholder="https://<account-id>.r2.cloudflarestorage.com" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldBucket',
+            'fldBucketTip',
+            `<input type="text" data-sync-field="bucket" value="${esc(f.bucket || '')}" placeholder="agy-lens" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldRegion',
+            'fldRegionTip',
+            `<input type="text" data-sync-field="region" value="${esc(f.region || 'auto')}" placeholder="auto" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldPrefix',
+            'fldPrefixTip',
+            `<input type="text" data-sync-field="prefix" value="${esc(f.prefix || '')}" placeholder="sync" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldAccessKey',
+            'fldAccessKeyTip',
+            `<input type="password" data-sync-auth="accessKeyId" placeholder="${esc(hasCreds ? L('credsSavedPlaceholder') : '')}" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldSecretKey',
+            'fldSecretKeyTip',
+            `<input type="password" data-sync-auth="secretAccessKey" placeholder="${esc(hasCreds ? L('credsSavedPlaceholder') : '')}" ${ro ? 'disabled' : ''}>`
+          ),
+        ].join('');
       } else if (type === 'webdav') {
-        fieldsHtml = `
-          <div class="sync-field"><label>WebDAV Server URL</label><input type="text" data-sync-field="url" value="${esc(f.url || '')}" placeholder="https://dav.jianguoyun.com/dav/" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Subfolder Prefix</label><input type="text" data-sync-field="prefix" value="${esc(f.prefix || 'agy-lens')}" placeholder="agy-lens" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Username</label><input type="text" data-sync-auth="username" placeholder="${hasCreds ? 'Saved (leave blank to keep)' : 'user@example.com'}" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>App Password</label><input type="password" data-sync-auth="password" placeholder="${hasCreds ? 'Saved (leave blank to keep)' : ''}" ${ro ? 'disabled' : ''}></div>
-        `;
+        fieldsHtml = [
+          renderField(
+            'fldDavUrl',
+            'fldDavUrlTip',
+            `<input type="text" data-sync-field="url" value="${esc(f.url || '')}" placeholder="https://dav.jianguoyun.com/dav/我的坚果云/" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldPrefix',
+            'fldPrefixTip',
+            `<input type="text" data-sync-field="prefix" value="${esc(f.prefix || 'agy-lens')}" placeholder="agy-lens" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldDavUser',
+            'fldDavUserTip',
+            `<input type="text" data-sync-auth="username" placeholder="${esc(hasCreds ? L('credsSavedPlaceholder') : 'user@example.com')}" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldDavPass',
+            'fldDavPassTip',
+            `<input type="password" data-sync-auth="password" placeholder="${esc(hasCreds ? L('credsSavedPlaceholder') : '')}" ${ro ? 'disabled' : ''}>`
+          ),
+        ].join('');
       } else if (type === 'http') {
-        fieldsHtml = `
-          <div class="sync-field"><label>Hub / HTTP URL</label><input type="text" data-sync-field="url" value="${esc(f.url || '')}" placeholder="https://sync.example.com" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Prefix (optional)</label><input type="text" data-sync-field="prefix" value="${esc(f.prefix || '')}" ${ro ? 'disabled' : ''}></div>
-          <div class="sync-field"><label>Bearer Token</label><input type="password" data-sync-auth="token" placeholder="${hasCreds ? 'Saved (leave blank to keep)' : ''}" ${ro ? 'disabled' : ''}></div>
-        `;
+        fieldsHtml = [
+          renderField(
+            'fldHttpUrl',
+            'fldHttpUrlTip',
+            `<input type="text" data-sync-field="url" value="${esc(f.url || '')}" placeholder="https://sync.example.com" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldPrefix',
+            'fldPrefixTip',
+            `<input type="text" data-sync-field="prefix" value="${esc(f.prefix || '')}" placeholder="agy-lens" ${ro ? 'disabled' : ''}>`
+          ),
+          renderField(
+            'fldBearer',
+            'fldBearerTip',
+            `<input type="password" data-sync-auth="token" placeholder="${esc(hasCreds ? L('credsSavedPlaceholder') : '')}" ${ro ? 'disabled' : ''}>`
+          ),
+        ].join('');
       }
 
       const presets = presetMap[type] || [];
+      const guide = getPresetGuide(type, st.draftPreset, getLang());
+
+      const profilesHtml =
+        profiles.length > 0
+          ? `
+            <div class="sync-profiles-wrap">
+              <div class="sync-profiles-head">
+                <span class="sync-label-row">
+                  <span>${esc(L('savedRemotesTitle'))} (${profiles.length})</span>
+                  ${tipBadge(L('savedRemotesTip'))}
+                </span>
+                <button type="button" class="btn-xs" data-sync-action="new-profile" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('addRemoteBtn'))}</button>
+              </div>
+              <div class="sync-profiles-list">
+                ${profiles
+                  .map((p) => {
+                    const isAct = syncEnabled && p.id === activeProfId;
+                    const isEdit = p.id === st.editingProfileId;
+                    const switchActKey = `profile-activate:${p.id}`;
+                    const migrateActKey = `profile-migrate:${p.id}`;
+                    return `
+                      <div class="sync-profile-item ${isAct ? 'is-active' : ''} ${isEdit ? 'is-editing' : ''}">
+                        <div class="sync-profile-main">
+                          <span class="ds-dot ${isAct ? 'ok' : 'muted'}" aria-hidden="true">●</span>
+                          <strong class="truncate">${esc(p.name)}</strong>
+                          <span class="pill xs outline">${esc((p.store?.type || '').toUpperCase())}</span>
+                          ${isAct ? `<span class="pill xs accent">${esc(L('activeTag'))}</span>` : ''}
+                        </div>
+                        <div class="sync-profile-ops">
+                          <button type="button" class="btn-xs" data-sync-action="edit-profile" data-id="${esc(p.id)}" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('editBtn'))}</button>
+                          ${
+                            !isAct
+                              ? `<button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="activate-profile" data-id="${esc(p.id)}" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent(switchActKey, L('switchBtn'), L('switchingBtn'))}</button>`
+                              : ''
+                          }
+                          ${
+                            !isAct && syncEnabled
+                              ? `<button type="button" class="btn-xs sync-btn-inline" data-sync-action="migrate-profile" data-id="${esc(p.id)}" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent(migrateActKey, L('migrateBtn'), L('migratingBtn'))}</button>`
+                              : ''
+                          }
+                          ${
+                            !isAct
+                              ? `<button type="button" class="btn-xs danger" data-sync-action="delete-profile" data-id="${esc(p.id)}" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('deleteBtn'))}</button>`
+                              : ''
+                          }
+                        </div>
+                      </div>
+                    `;
+                  })
+                  .join('')}
+              </div>
+            </div>
+          `
+          : '';
+
+      const guideHtml =
+        guide.steps.length > 0
+          ? `
+            <div class="sync-guide-box">
+              <div class="sync-guide-head">
+                <button type="button" class="sync-guide-toggle ${st.guideOpen ? 'open' : ''}" data-sync-action="toggle-guide" aria-expanded="${st.guideOpen}">
+                  <svg class="icon chevron" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                  <span>${esc(L('guideToggle'))}</span>
+                </button>
+                <button type="button" class="btn-xs sync-btn-inline" data-sync-action="copy-guide" title="${esc(L('guideCopyBtn'))}">
+                  ${st.guideCopied ? SVG_CHECK : SVG_COPY}
+                  <span>${esc(st.guideCopied ? L('guideCopiedBtn') : L('guideCopyBtn'))}</span>
+                </button>
+              </div>
+              ${
+                st.guideOpen
+                  ? `<div class="sync-guide-body">
+                       <ol class="sync-guide-steps">${guide.steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>
+                       <div class="muted-note mono sync-guide-doc">${esc(L('guideRepoHint', { doc: guide.doc }))}</div>
+                     </div>`
+                  : ''
+              }
+            </div>
+          `
+          : '';
+
       return `
         <div class="sync-fold-body">
+          ${profilesHtml}
+
+          ${renderField(
+            'profileNameLabel',
+            'profileNameTip',
+            `<input type="text" data-sync-input="profileName" value="${esc(st.draftProfileName || '')}" placeholder="${esc(L('profileNamePlaceholder'))}" maxlength="40" ${ro ? 'disabled' : ''}>`
+          )}
+
           <div class="sync-field">
-            <label>${esc(L('backendType'))}</label>
+            <label class="sync-label-row">
+              <span>${esc(L('backendType'))}</span>
+              ${tipBadge(L('backendTypeTip'))}
+            </label>
             <div class="sync-type-pills">
               ${[
-                ['fs', 'Folder'],
-                ['github', 'GitHub'],
-                ['s3', 'S3 / R2'],
-                ['webdav', 'WebDAV'],
-                ['http', 'HTTP Hub'],
+                ['webdav', L('typeWebdav')],
+                ['s3', L('typeS3')],
+                ['fs', L('typeFs')],
+                ['github', L('typeGithub')],
+                ['http', L('typeHttp')],
               ]
                 .map(
                   ([k, lbl]) =>
-                    `<button type="button" class="btn-xs ${type === k ? 'primary' : ''}" data-sync-action="select-type" data-type="${k}" ${ro ? 'disabled' : ''}>${lbl}</button>`
+                    `<button type="button" class="btn-xs ${type === k ? 'primary' : ''}" data-sync-action="select-type" data-type="${k}" ${ro ? 'disabled' : ''}>${esc(lbl)}</button>`
                 )
                 .join('')}
             </div>
           </div>
+
           ${
             presets.length > 1
-              ? `<div class="sync-field"><label>${esc(L('preset'))}</label>
-                 <div class="sync-type-pills">${presets
-                   .map(
-                     ([pk, pl]) =>
-                       `<button type="button" class="btn-xs ${st.draftPreset === pk ? 'primary' : ''}" data-sync-action="select-preset" data-preset="${pk}" ${ro ? 'disabled' : ''}>${pl}</button>`
-                   )
-                   .join('')}</div></div>`
+              ? `<div class="sync-field">
+                   <label class="sync-label-row">
+                     <span>${esc(L('preset'))}</span>
+                     ${tipBadge(L('presetTip'))}
+                   </label>
+                   <div class="sync-type-pills">
+                     ${presets
+                       .map(
+                         ([pk, pl]) =>
+                           `<button type="button" class="btn-xs ${st.draftPreset === pk ? 'primary' : ''}" data-sync-action="select-preset" data-preset="${pk}" ${ro ? 'disabled' : ''}>${esc(pl)}</button>`
+                       )
+                       .join('')}
+                   </div>
+                 </div>`
               : ''
           }
+
+          ${guideHtml}
           ${fieldsHtml}
-          <div class="muted-note" style="font-size:10.5px">${esc(L('destBoundNote'))}</div>
-          <div class="sync-field">
-            <label>${esc(L('passphrase'))}</label>
-            <input type="password" data-sync-input="passphrase" value="${esc(st.draftPassphrase)}" placeholder="${esc(hasPass ? L('passphraseHint') : 'Min 6 characters')}" ${ro ? 'disabled' : ''}>
+          <div class="muted-note" style="font-size:10.5px;line-height:1.4">${esc(L('destBoundNote'))}</div>
+
+          <hr class="sync-divider">
+
+          ${renderField(
+            'passphrase',
+            'passphraseTip',
+            `<input type="password" data-sync-input="passphrase" value="${esc(st.draftPassphrase)}" placeholder="${esc(hasPass ? L('passphraseHint') : L('passphraseMin'))}" ${ro ? 'disabled' : ''}>`
+          )}
+
+          <div class="set-mod-row sync-toggle-row">
+            <span class="sync-label-row">
+              <span>${esc(L('rememberKey'))}</span>
+              ${tipBadge(L('rememberKeyTip'))}
+            </span>
+            <label class="switch">
+              <input type="checkbox" data-sync-input="rememberKey" ${st.draftRememberKey ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+              <span class="switch-track"></span>
+            </label>
           </div>
-          <label class="sync-check-row">
-            <input type="checkbox" data-sync-input="rememberKey" ${st.draftRememberKey ? 'checked' : ''} ${ro ? 'disabled' : ''}>
-            <span>${esc(L('rememberKey'))}</span>
-          </label>
+
+          ${renderSectionMsg('store')}
+
           <div class="sync-sticky-actions">
-            <button type="button" class="btn-sm" data-sync-action="test-store" ${ro || st.testing ? 'disabled' : ''}>${esc(st.testing ? L('testing') : L('testConn'))}</button>
-            <button type="button" class="btn-sm primary" data-sync-action="save-store" ${ro || st.busy ? 'disabled' : ''}>${esc(st.busy ? L('saving') : L('saveEnable'))}</button>
+            <button type="button" class="btn-sm sync-btn-inline" data-sync-action="test-store" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('test-store', L('testConn'), L('testing'))}</button>
+            <button type="button" class="btn-sm sync-btn-inline" data-sync-action="save-profile" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('save-profile', L('saveProfileOnly'), L('savingProfile'))}</button>
+            <button type="button" class="btn-sm primary sync-btn-inline" data-sync-action="save-store" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('save-store', L('saveEnable'), L('saving'))}</button>
             ${
-              st.status?.config?.enabled
-                ? `<button type="button" class="btn-sm danger" data-sync-action="disable-sync" ${ro || st.busy ? 'disabled' : ''}>${esc(L('disableSync'))}</button>`
+              syncEnabled
+                ? `<button type="button" class="btn-sm danger sync-btn-inline" data-sync-action="disable-sync" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('disable-sync', L('disableSync'), L('disabling'))}</button>`
                 : ''
             }
           </div>
@@ -682,27 +1533,38 @@
     }
 
     function renderOnboardBody(ro) {
+      const syncEnabled = Boolean(st.status?.config?.enabled);
       const pairHtml = `
-        <div class="sync-sub-block">
-          <button type="button" class="btn-sm" data-sync-action="pairing-export" ${ro || st.busy || !st.status?.config?.enabled ? 'disabled' : ''}>${esc(L('pairGenBtn'))}</button>
+        <div class="sync-sub-block is-first">
+          <div class="sync-label-row">
+            <strong style="font-size:11.5px">${esc(L('pairExportTitle'))}</strong>
+            ${tipBadge(L('pairExportTip'))}
+          </div>
+          ${!syncEnabled ? `<div class="muted-note" style="font-size:10.5px">${esc(L('msgNeedEnableForPair'))}</div>` : ''}
+          <div>
+            <button type="button" class="btn-sm sync-btn-inline" data-sync-action="pairing-export" ${ro || isAnyBusy() || !syncEnabled ? 'disabled' : ''}>${btnContent('pairing-export', L('pairGenBtn'), L('pairGenBusy'))}</button>
+          </div>
           ${
             st.pairingExport
               ? `<div class="sync-pair-box">
                    <div class="muted-note" style="font-size:10.5px">${esc(L('pairCodeLabel'))}</div>
                    <div class="sync-code-display mono">${esc(st.pairingExport.pairingCode)}</div>
                    <div style="display:flex;gap:6px;flex-wrap:wrap">
-                     <button type="button" class="btn-xs" data-sync-action="download-pairing">Download .agylens-profile</button>
-                     <button type="button" class="btn-xs" data-sync-action="copy-pairing-code">Copy Code</button>
+                     <button type="button" class="btn-xs" data-sync-action="download-pairing">${esc(L('pairDownloadBtn'))}</button>
+                     <button type="button" class="btn-xs sync-btn-inline" data-sync-action="copy-pairing-code">${SVG_COPY}<span>${esc(L('pairCopyBtn'))}</span></button>
                    </div>
                  </div>`
               : ''
           }
         </div>
         <div class="sync-sub-block">
-          <strong style="font-size:11.5px">${esc(L('pairJoinTitle'))}</strong>
+          <div class="sync-label-row">
+            <strong style="font-size:11.5px">${esc(L('pairJoinTitle'))}</strong>
+            ${tipBadge(L('pairJoinTip'))}
+          </div>
           <div class="sync-field">
             <label>${esc(L('pairFileLabel'))}</label>
-            <input type="file" accept=".agylens-profile,.json" data-sync-file="pairing" ${ro ? 'disabled' : ''}>
+            ${renderFilePicker({ kind: 'pairing', fileName: st.pairingFileName, accept: '.agylens-profile,.json', ro })}
           </div>
           <div class="sync-field">
             <label>${esc(L('pairCodeInput'))}</label>
@@ -716,49 +1578,69 @@
             </div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" class="btn-sm" data-sync-action="pairing-preview" ${ro || st.busy || !st.pairingFileObj ? 'disabled' : ''}>${esc(L('pairPreviewBtn'))}</button>
+            <button type="button" class="btn-sm sync-btn-inline" data-sync-action="pairing-preview" ${ro || isAnyBusy() || !st.pairingFileObj ? 'disabled' : ''}>${btnContent('pairing-preview', L('pairPreviewBtn'), L('pairPreviewBusy'))}</button>
             ${
               st.pairingPreview
-                ? `<button type="button" class="btn-sm primary" data-sync-action="pairing-join" ${ro || st.busy ? 'disabled' : ''}>${esc(L('pairConfirmBtn'))}</button>`
+                ? `<button type="button" class="btn-sm primary sync-btn-inline" data-sync-action="pairing-join" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('pairing-join', L('pairConfirmBtn'), L('pairConfirmBusy'))}</button>`
                 : ''
             }
           </div>
           ${
             st.pairingPreview
               ? `<div class="sync-preview-box mono">
-                   <div>Type: ${esc(st.pairingPreview.storeType)} · Group: ${esc(st.pairingPreview.syncGroupId)}</div>
-                   <div class="truncate">Dest: ${esc(st.pairingPreview.destination)}</div>
+                   <div>${esc(L('pairDestType'))}: ${esc(st.pairingPreview.storeType)} · ${esc(L('pairDestGroup'))}: ${esc(st.pairingPreview.syncGroupId)}</div>
+                   <div class="truncate">${esc(L('pairDestTarget'))}: ${esc(st.pairingPreview.destination)}</div>
                  </div>`
               : ''
           }
+          ${renderSectionMsg('pair')}
         </div>
       `;
 
       const sshHtml = `
-        <div class="sync-sub-block">
-          <div class="sync-field">
-            <label>${esc(L('sshTargetLabel'))}</label>
-            <input type="text" data-sync-input="sshTarget" value="${esc(st.sshTarget)}" placeholder="k8s-gpu" ${ro ? 'disabled' : ''}>
+        <div class="sync-sub-block is-first">
+          <div class="sync-label-row">
+            <strong style="font-size:11.5px">${esc(L('sshTab'))}</strong>
+            ${tipBadge(L('sshIntroTip'))}
           </div>
-          <label class="sync-check-row">
-            <input type="checkbox" data-sync-input="sshAcceptNew" ${st.sshAcceptNew ? 'checked' : ''} ${ro ? 'disabled' : ''}>
-            <span>accept-new host key (first connection)</span>
-          </label>
+          ${renderField(
+            'sshTargetLabel',
+            'sshTargetTip',
+            `<input type="text" data-sync-input="sshTarget" value="${esc(st.sshTarget)}" placeholder="k8s-gpu / mac-local" ${ro ? 'disabled' : ''}>`
+          )}
+          <div class="set-mod-row sync-toggle-row">
+            <span class="sync-label-row">
+              <span>${esc(L('sshAcceptNew'))}</span>
+              ${tipBadge(L('sshAcceptNewTip'))}
+            </span>
+            <label class="switch">
+              <input type="checkbox" data-sync-input="sshAcceptNew" ${st.sshAcceptNew ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+              <span class="switch-track"></span>
+            </label>
+          </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" class="btn-sm" data-sync-action="ssh-preview" ${ro || st.busy || !st.sshTarget ? 'disabled' : ''}>${esc(L('sshPreviewBtn'))}</button>
-            <button type="button" class="btn-sm primary" data-sync-action="ssh-run" ${ro || st.busy || !st.sshTarget ? 'disabled' : ''}>${esc(L('sshRunBtn'))}</button>
+            <button type="button" class="btn-sm sync-btn-inline" data-sync-action="ssh-preview" ${ro || isAnyBusy() || !st.sshTarget ? 'disabled' : ''}>${btnContent('ssh-preview', L('sshPreviewBtn'), L('sshPreviewBusy'))}</button>
+            <button type="button" class="btn-sm primary sync-btn-inline" data-sync-action="ssh-run" ${ro || isAnyBusy() || !st.sshTarget ? 'disabled' : ''}>${btnContent('ssh-run', L('sshRunBtn'), L('sshRunBusy'))}</button>
           </div>
           ${
             st.sshPreview
-              ? `<div class="sync-preview-box mono">Peer: ${esc(st.sshPreview.displayName || st.sshPreview.machineId)} · +${st.sshPreview.accountsAdded || 0} acc · +${st.sshPreview.anchorsAdded || 0} anchors · ${st.sshPreview.rollupsWritten || 0} rollups</div>`
+              ? `<div class="sync-preview-box mono">${esc(
+                  L('previewSummary', {
+                    name: st.sshPreview.displayName || st.sshPreview.machineId || '?',
+                    acc: st.sshPreview.accountsAdded || 0,
+                    anc: st.sshPreview.anchorsAdded || 0,
+                    rol: st.sshPreview.rollupsWritten || 0,
+                  })
+                )}</div>`
               : ''
           }
+          ${renderSectionMsg('ssh')}
         </div>
       `;
 
       return `
         <div class="sync-fold-body">
-          <div class="seg">
+          <div class="seg sync-seg-full">
             <button type="button" class="seg-btn ${st.onboardTab === 'pair' ? 'active' : ''}" data-sync-action="onboard-tab" data-tab="pair">${esc(L('pairTab'))}</button>
             <button type="button" class="seg-btn ${st.onboardTab === 'ssh' ? 'active' : ''}" data-sync-action="onboard-tab" data-tab="ssh">${esc(L('sshTab'))}</button>
           </div>
@@ -770,27 +1652,53 @@
     function renderTransferBody(ro) {
       return `
         <div class="sync-fold-body">
-          <div class="sync-field">
-            <label>Export Passphrase (.agylens)</label>
-            <input type="password" data-sync-input="exportPassphrase" value="${esc(st.exportPassphrase)}" placeholder="Required for encrypted export" ${ro ? 'disabled' : ''}>
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" class="btn-sm" data-sync-action="export-enc" ${ro || st.busy ? 'disabled' : ''}>${esc(L('exportEnc'))}</button>
-            <button type="button" class="btn-sm" data-sync-action="export-plain" ${ro || st.busy ? 'disabled' : ''}>${esc(L('exportPlain'))}</button>
-          </div>
-          <div class="sync-sub-block">
-            <strong style="font-size:11.5px">${esc(L('importTitle'))}</strong>
-            <input type="file" accept=".agylens,.json" data-sync-file="import" ${ro ? 'disabled' : ''}>
-            <input type="password" data-sync-input="importPassphrase" value="${esc(st.importPassphrase)}" placeholder="Passphrase (if encrypted)" ${ro ? 'disabled' : ''}>
+          <div class="sync-sub-block is-first">
+            <div class="sync-label-row">
+              <strong style="font-size:11.5px">${esc(L('exportTitle'))}</strong>
+              ${tipBadge(L('exportTip'))}
+            </div>
+            ${renderField(
+              'exportPassLabel',
+              'exportPassTip',
+              `<input type="password" data-sync-input="exportPassphrase" value="${esc(st.exportPassphrase)}" placeholder="${esc(L('exportPassPlaceholder'))}" ${ro ? 'disabled' : ''}>`
+            )}
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button type="button" class="btn-sm" data-sync-action="import-dry" ${ro || st.busy || !st.importBundleObj ? 'disabled' : ''}>${esc(L('importDryRun'))}</button>
-              <button type="button" class="btn-sm primary" data-sync-action="import-apply" ${ro || st.busy || !st.importBundleObj ? 'disabled' : ''}>${esc(L('importApply'))}</button>
+              <button type="button" class="btn-sm primary sync-btn-inline" data-sync-action="export-enc" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('export-enc', L('exportEnc'), L('exportEncBusy'))}</button>
+              <button type="button" class="btn-sm sync-btn-inline" data-sync-action="export-plain" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('export-plain', L('exportPlain'), L('exportPlainBusy'))}</button>
+            </div>
+            ${renderSectionMsg('export')}
+          </div>
+
+          <div class="sync-sub-block">
+            <div class="sync-label-row">
+              <strong style="font-size:11.5px">${esc(L('importTitle'))}</strong>
+              ${tipBadge(L('importTip'))}
+            </div>
+            <div class="sync-field">
+              <label>${esc(L('importFileLabel'))}</label>
+              ${renderFilePicker({ kind: 'import', fileName: st.importFileName, accept: '.agylens,.json', ro })}
+            </div>
+            <div class="sync-field">
+              <label>${esc(L('importPassLabel'))}</label>
+              <input type="password" data-sync-input="importPassphrase" value="${esc(st.importPassphrase)}" placeholder="${esc(L('importPassPlaceholder'))}" ${ro ? 'disabled' : ''}>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="btn-sm sync-btn-inline" data-sync-action="import-dry" ${ro || isAnyBusy() || !st.importBundleObj ? 'disabled' : ''}>${btnContent('import-dry', L('importDryRun'), L('importDryBusy'))}</button>
+              <button type="button" class="btn-sm primary sync-btn-inline" data-sync-action="import-apply" ${ro || isAnyBusy() || !st.importBundleObj ? 'disabled' : ''}>${btnContent('import-apply', L('importApply'), L('importApplyBusy'))}</button>
             </div>
             ${
               st.importPreview
-                ? `<div class="sync-preview-box mono">${esc(st.importPreview.displayName || st.importPreview.machineId)} · +${st.importPreview.accountsAdded || 0} acc · +${st.importPreview.anchorsAdded || 0} anchors · ${st.importPreview.rollupsWritten || 0} rollups</div>`
+                ? `<div class="sync-preview-box mono">${esc(
+                    L('previewSummary', {
+                      name: st.importPreview.displayName || st.importPreview.machineId || '?',
+                      acc: st.importPreview.accountsAdded || 0,
+                      anc: st.importPreview.anchorsAdded || 0,
+                      rol: st.importPreview.rollupsWritten || 0,
+                    })
+                  )}</div>`
                 : ''
             }
+            ${renderSectionMsg('import')}
           </div>
         </div>
       `;
@@ -798,6 +1706,9 @@
 
     function renderPeersBody(ro) {
       const peers = st.status?.peers || [];
+      const syncEnabled = Boolean(st.status?.config?.enabled);
+      const canRotate = syncEnabled && Boolean(st.status?.unlocked);
+
       const listHtml =
         peers.length === 0
           ? `<div class="muted-note" style="font-size:11px">${esc(L('noPeersYet'))}</div>`
@@ -813,15 +1724,15 @@
                       <div class="sync-peer-top">
                         <span class="ds-dot ${g.cls}" aria-label="${esc(g.label)}">${g.ch}</span>
                         <strong class="truncate">${esc(p.displayName)}</strong>
-                        ${p.ignored ? `<span class="pill xs outline">ignored</span>` : ''}
-                        ${p.forkDetected ? `<span class="pill xs err">FORK</span>` : ''}
+                        ${p.ignored ? `<span class="pill xs outline">${esc(L('ignoredTag'))}</span>` : ''}
+                        ${p.forkDetected ? `<span class="pill xs err">${esc(L('forkTag'))}</span>` : ''}
                       </div>
                       <div class="muted-note num" style="font-size:10px">${esc(p.platform || '?')} · seq ${p.lastSeq} · ${esc(age)}</div>
                     </div>
                     <div class="sync-peer-ops">
                       ${
                         p.forkDetected
-                          ? `<button type="button" class="btn-xs primary" data-sync-action="peer-op" data-id="${esc(p.machineId)}" data-op="reset_from_remote" ${ro || st.busy ? 'disabled' : ''}>${esc(L('resetFork'))}</button>`
+                          ? `<button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="peer-op" data-id="${esc(p.machineId)}" data-op="reset_from_remote" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent(`peer-op:${p.machineId}`, L('resetFork'), L('syncing'))}</button>`
                           : ''
                       }
                       <button type="button" class="icon-btn" data-sync-action="toggle-peer-menu" data-id="${esc(p.machineId)}" aria-label="Peer actions">⋯</button>
@@ -829,13 +1740,13 @@
                     ${
                       menuOpen
                         ? `<div class="sync-peer-menu">
-                             <button type="button" class="btn-xs" data-sync-action="peer-op" data-id="${esc(p.machineId)}" data-op="${p.ignored ? 'unignore' : 'ignore'}" ${ro ? 'disabled' : ''}>${esc(p.ignored ? L('unignore') : L('ignore'))}</button>
-                             <button type="button" class="btn-xs" data-sync-action="peer-op" data-id="${esc(p.machineId)}" data-op="reset_from_remote" ${ro ? 'disabled' : ''}>${esc(L('resetFork'))}</button>
-                             <button type="button" class="btn-xs" data-sync-action="peer-op" data-id="${esc(p.machineId)}" data-op="remove_local" ${ro ? 'disabled' : ''}>${esc(L('removeLocal'))}</button>
+                             <button type="button" class="btn-xs" data-sync-action="peer-op" data-id="${esc(p.machineId)}" data-op="${p.ignored ? 'unignore' : 'ignore'}" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(p.ignored ? L('unignore') : L('ignore'))}</button>
+                             <button type="button" class="btn-xs" data-sync-action="peer-op" data-id="${esc(p.machineId)}" data-op="reset_from_remote" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('resetFork'))}</button>
+                             <button type="button" class="btn-xs" data-sync-action="peer-op" data-id="${esc(p.machineId)}" data-op="remove_local" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('removeLocal'))}</button>
                              ${
                                confirmingDel
-                                 ? `<button type="button" class="btn-xs danger" data-sync-action="peer-op" data-id="${esc(p.machineId)}" data-op="remove_remote" ${ro ? 'disabled' : ''}>${esc(L('confirmRemoteDel'))}</button>`
-                                 : `<button type="button" class="btn-xs danger" data-sync-action="ask-remote-del" data-id="${esc(p.machineId)}" ${ro ? 'disabled' : ''}>${esc(L('removeRemote'))}</button>`
+                                 ? `<button type="button" class="btn-xs danger" data-sync-action="peer-op" data-id="${esc(p.machineId)}" data-op="remove_remote" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('confirmRemoteDel'))}</button>`
+                                 : `<button type="button" class="btn-xs danger" data-sync-action="ask-remote-del" data-id="${esc(p.machineId)}" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('removeRemote'))}</button>`
                              }
                            </div>`
                         : ''
@@ -847,20 +1758,42 @@
 
       return `
         <div class="sync-fold-body">
-          ${listHtml}
-          <div class="sync-sub-block">
-            <strong style="font-size:11px">${esc(L('rotateKeyTitle'))}</strong>
-            <div class="sync-inline-row">
-              <input type="password" data-sync-input="rotatePassphrase" value="${esc(st.rotatePassphrase)}" placeholder="New passphrase (min 6 chars)" ${ro || !st.status?.config?.enabled ? 'disabled' : ''}>
-              <button type="button" class="btn-xs" data-sync-action="rotate-key" ${ro || st.busy || !st.status?.config?.enabled ? 'disabled' : ''}>${esc(L('rotateKeyBtn'))}</button>
-            </div>
+          <div class="sync-sub-block is-first">
+            <strong style="font-size:11.5px">${esc(L('peersSubTitle'))}</strong>
+            ${listHtml}
+            ${renderSectionMsg('peers')}
           </div>
-          <div class="sync-privacy-box">
-            <strong>${esc(L('privacyTitle'))}</strong>
-            <div>${esc(L('privacyYes'))}</div>
-            <div>${esc(L('privacyNo'))}</div>
-            <div class="muted-note">${esc(L('privacyRevoke'))}</div>
-            ${st.status?.backupsDir ? `<div class="muted-note mono" style="font-size:10px">Backups (${st.status.backupCount}): ${esc(st.status.backupsDir)}</div>` : ''}
+
+          <div class="sync-sub-block">
+            <div class="sync-label-row">
+              <strong style="font-size:11.5px">${esc(L('rotateKeyTitle'))}</strong>
+              ${tipBadge(L('rotateKeyTip'))}
+            </div>
+            ${!canRotate ? `<div class="muted-note" style="font-size:10.5px;line-height:1.4">${esc(L('rotateNeedEnableHint'))}</div>` : ''}
+            <div class="sync-inline-row">
+              <input type="password" data-sync-input="rotatePassphrase" value="${esc(st.rotatePassphrase)}" placeholder="${esc(L('rotatePassPlaceholder'))}" ${ro || !canRotate ? 'disabled' : ''}>
+              <button type="button" class="btn-xs sync-btn-inline" data-sync-action="rotate-key" ${ro || isAnyBusy() || !canRotate ? 'disabled' : ''}>${btnContent('rotate-key', L('rotateKeyBtn'), L('rotateKeyBusy'))}</button>
+            </div>
+            ${renderSectionMsg('rotate')}
+          </div>
+
+          <div class="sync-sub-block">
+            <strong style="font-size:11.5px">${esc(L('privacyTitle'))}</strong>
+            <div class="sync-privacy-list">
+              <div class="sync-privacy-row">
+                ${SVG_SYNC_OK}
+                <div class="sync-privacy-text"><strong>${esc(L('privacyYesLabel'))}：</strong>${esc(L('privacyYesDesc'))}</div>
+              </div>
+              <div class="sync-privacy-row">
+                ${SVG_SYNC_LOCK}
+                <div class="sync-privacy-text"><strong>${esc(L('privacyNoLabel'))}：</strong>${esc(L('privacyNoDesc'))}</div>
+              </div>
+              <div class="sync-privacy-row">
+                ${SVG_SYNC_SHIELD}
+                <div class="sync-privacy-text muted-note"><strong>${esc(L('privacyRevokeLabel'))}：</strong>${esc(L('privacyRevokeDesc'))}</div>
+              </div>
+            </div>
+            ${st.status?.backupsDir ? `<div class="muted-note mono" style="font-size:10px;word-break:break-all">${esc(L('backupsLine', { n: st.status.backupCount, dir: st.status.backupsDir }))}</div>` : ''}
           </div>
         </div>
       `;
@@ -874,15 +1807,39 @@
       const peers = s?.peers || [];
       const activeCount = peers.filter((p) => !p.ignored).length;
       const statusDot = !cfg.enabled ? 'muted' : s?.needsUnlock ? 'warn' : cfg.lastError ? 'err' : 'ok';
+      const activeProf = (s?.profiles || []).find((p) => p.isActive);
       const statusLabel = !cfg.enabled
         ? L('disabled')
         : s?.needsUnlock
           ? L('needsUnlock')
-          : `${L('connected')} · ${(cfg.store?.type || '').toUpperCase()}`;
+          : `${L('connected')} · ${activeProf?.name || (cfg.store?.type || '').toUpperCase()}`;
       const lastSyncTs = Math.max(Number(cfg.lastPushAt || 0), Number(cfg.lastPullAt || 0));
       const { primary: warnPrimary, extraCount } = getPriorityWarning();
 
-      const accItem = (key, title, summary, bodyHtml) => {
+      const autoItems = [0, 5, 15, 30, 60].map((m) => ({
+        value: String(m),
+        label: m === 0 ? L('off') : L('everyMin', { n: m }),
+      }));
+      const curAutoVal = String(Number(cfg.autoSyncMinutes || 0));
+      const curAutoItem = autoItems.find((it) => it.value === curAutoVal) || autoItems[0];
+      const autoSyncControlHtml =
+        typeof renderCustomDropdown === 'function'
+          ? `<div style="min-width:116px">${renderCustomDropdown({
+              id: 'set-sync-auto-interval',
+              label: curAutoItem.label,
+              items: autoItems,
+              activeVal: curAutoItem.value,
+              pickAction: 'pick-sync-auto-interval',
+              alignRight: true,
+              small: true,
+              fullWidth: true,
+              disabled: ro,
+            })}</div>`
+          : `<select class="sync-select" data-sync-select="auto-sync" ${ro ? 'disabled' : ''}>${autoItems
+              .map((it) => `<option value="${it.value}" ${it.value === curAutoVal ? 'selected' : ''}>${esc(it.label)}</option>`)
+              .join('')}</select>`;
+
+      const accItem = (key, title, tipText, summary, bodyHtml) => {
         const open = st.openAccordion === key;
         return `
           <div class="set-fold-block">
@@ -890,6 +1847,7 @@
               <span class="set-fold-toggle-left">
                 <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
                 <span class="truncate">${esc(title)}</span>
+                ${tipBadge(tipText, { inlineSpan: true })}
               </span>
               ${summary ? `<span class="set-fold-summary num truncate">${esc(summary)}</span>` : ''}
             </button>
@@ -898,10 +1856,15 @@
         `;
       };
 
+      const expanded = !st.sectionCollapsed;
       return `
         <section class="set-section" id="set-section-sync">
           <div class="set-title-row">
-            <h3 class="set-title"><span>${esc(L('sectionTitle'))}</span></h3>
+            <button type="button" class="sync-section-toggle ${expanded ? 'open' : ''}" data-sync-action="toggle-section" aria-expanded="${expanded}">
+              <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+              <h3 class="set-title"><span>${esc(L('sectionTitle'))}</span></h3>
+              ${tipBadge(L('sectionTip'), { inlineSpan: true })}
+            </button>
             <span class="pill outline num">${esc(L('devicesCount', { n: activeCount + 1 }))}</span>
           </div>
           <div class="set-card">
@@ -916,7 +1879,7 @@
                 </div>
               </div>
               <div class="sync-status-btns">
-                <button type="button" class="btn-xs primary" data-sync-action="quick-sync-now" ${ro || st.busy || !cfg.enabled || s?.needsUnlock ? 'disabled' : ''} title="${ro ? esc(L('readOnlyHint')) : ''}">${esc(st.busy ? L('syncing') : L('syncNow'))}</button>
+                <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="quick-sync-now" ${ro || isAnyBusy() || !cfg.enabled || s?.needsUnlock ? 'disabled' : ''} title="${ro ? esc(L('readOnlyHint')) : ''}">${btnContent('quick-sync-now', L('syncNow'), L('syncing'))}</button>
                 <button type="button" class="btn-xs" data-sync-action="open-devices-modal">${esc(L('viewDevices'))}</button>
               </div>
             </div>
@@ -933,45 +1896,57 @@
               s?.needsUnlock
                 ? `<div class="sync-inline-row">
                      <input type="password" data-sync-input="unlockPass" value="${esc(st.draftUnlockPass)}" placeholder="${esc(L('unlockPlaceholder'))}" ${ro ? 'disabled' : ''}>
-                     <button type="button" class="btn-xs primary" data-sync-action="unlock-key" ${ro || st.busy ? 'disabled' : ''}>${esc(L('unlockBtn'))}</button>
+                     <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="unlock-key" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('unlock-key', L('unlockBtn'), L('unlockingBtn'))}</button>
                    </div>`
                 : ''
             }
-            ${st.msg ? `<div class="sync-msg ${st.msgTone}">${esc(st.msg)}</div>` : ''}
-            ${cfg.lastError && !st.msg ? `<div class="sync-msg err">${esc(cfg.lastError)}</div>` : ''}
+            ${renderSectionMsg('top')}
+            ${cfg.lastError && !st.sectionMsg.top ? `<div class="sync-msg err">${esc(cfg.lastError)}</div>` : ''}
 
-            <div class="sync-field">
-              <label>${esc(L('machineName'))} <span class="muted-note mono" style="font-size:10px">${esc(id.machineId || '')}</span></label>
-              <div class="sync-inline-row">
-                <input type="text" data-sync-input="machineName" value="${esc(st.draftMachineName || id.displayName || '')}" maxlength="48" ${ro ? 'disabled' : ''}>
-                <button type="button" class="btn-xs" data-sync-action="save-machine-name" ${ro || st.busy ? 'disabled' : ''}>${esc(L('saveName'))}</button>
-              </div>
-            </div>
+            ${
+              expanded
+                ? `
+                  <hr class="sync-divider">
 
-            <div class="set-mod-row">
-              <span class="set-mod-name">${esc(L('defaultScope'))}</span>
-              <div class="seg">
-                <button type="button" class="seg-btn ${(cfg.defaultAnalyticsDeviceScope || 'local_only') === 'local_only' ? 'active' : ''}" data-sync-action="set-def-scope" data-scope="local_only" ${ro ? 'disabled' : ''}>${esc(L('scopeLocal'))}</button>
-                <button type="button" class="seg-btn ${cfg.defaultAnalyticsDeviceScope === 'all_devices' ? 'active' : ''}" data-sync-action="set-def-scope" data-scope="all_devices" ${ro ? 'disabled' : ''}>${esc(L('scopeAll'))}</button>
-              </div>
-            </div>
+                  <div class="sync-field">
+                    <label class="sync-label-row">
+                      <span>${esc(L('machineName'))}</span>
+                      ${tipBadge(L('machineNameTip'))}
+                      <span class="muted-note mono" style="font-size:10px;margin-left:auto">${esc(id.machineId || '')}</span>
+                    </label>
+                    <div class="sync-inline-row">
+                      <input type="text" data-sync-input="machineName" value="${esc(st.draftMachineName || id.displayName || '')}" maxlength="48" ${ro ? 'disabled' : ''}>
+                      <button type="button" class="btn-xs sync-btn-inline" data-sync-action="save-machine-name" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('save-machine-name', L('saveName'), L('savingShort'))}</button>
+                    </div>
+                    ${renderSectionMsg('machine')}
+                  </div>
 
-            <div class="set-mod-row">
-              <span class="set-mod-name">${esc(L('autoSync'))}</span>
-              <select class="sync-select" data-sync-action="set-auto-sync" ${ro ? 'disabled' : ''}>
-                ${[0, 5, 15, 30, 60]
-                  .map(
-                    (m) =>
-                      `<option value="${m}" ${Number(cfg.autoSyncMinutes || 0) === m ? 'selected' : ''}>${esc(m === 0 ? L('off') : L('everyMin', { n: m }))}</option>`
-                  )
-                  .join('')}
-              </select>
-            </div>
+                  <div class="set-mod-row">
+                    <span class="sync-label-row">
+                      <span>${esc(L('defaultScope'))}</span>
+                      ${tipBadge(L('defaultScopeTip'))}
+                    </span>
+                    <div class="seg">
+                      <button type="button" class="seg-btn ${(cfg.defaultAnalyticsDeviceScope || 'local_only') === 'local_only' ? 'active' : ''}" data-sync-action="set-def-scope" data-scope="local_only" ${ro ? 'disabled' : ''}>${esc(L('scopeLocal'))}</button>
+                      <button type="button" class="seg-btn ${cfg.defaultAnalyticsDeviceScope === 'all_devices' ? 'active' : ''}" data-sync-action="set-def-scope" data-scope="all_devices" ${ro ? 'disabled' : ''}>${esc(L('scopeAll'))}</button>
+                    </div>
+                  </div>
 
-            ${accItem('store', L('accStore'), cfg.store?.type ? cfg.store.type.toUpperCase() : '', renderStoreForm(ro))}
-            ${accItem('onboard', L('accOnboard'), '', renderOnboardBody(ro))}
-            ${accItem('transfer', L('accTransfer'), '', renderTransferBody(ro))}
-            ${accItem('peers', L('accPeers'), String(peers.length), renderPeersBody(ro))}
+                  <div class="set-mod-row">
+                    <span class="sync-label-row">
+                      <span>${esc(L('autoSync'))}</span>
+                      ${tipBadge(L('autoSyncTip'))}
+                    </span>
+                    ${autoSyncControlHtml}
+                  </div>
+
+                  ${accItem('store', L('accStore'), L('accStoreTip'), activeProf?.name || (cfg.store?.type ? cfg.store.type.toUpperCase() : ''), renderStoreForm(ro))}
+                  ${accItem('onboard', L('accOnboard'), L('accOnboardTip'), '', renderOnboardBody(ro))}
+                  ${accItem('transfer', L('accTransfer'), L('accTransferTip'), '', renderTransferBody(ro))}
+                  ${accItem('peers', L('accPeers'), L('accPeersTip'), String(peers.length), renderPeersBody(ro))}
+                `
+                : ''
+            }
           </div>
         </section>
       `;
@@ -1000,8 +1975,47 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
+    async function copyText(text) {
+      if (typeof copyTextWithFallback === 'function') {
+        return copyTextWithFallback(text);
+      }
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+      return false;
+    }
+
+    function scopeForAction(action) {
+      if (action === 'save-machine-name') return 'machine';
+      if (
+        [
+          'test-store',
+          'save-store',
+          'save-profile',
+          'disable-sync',
+          'activate-profile',
+          'migrate-profile',
+          'delete-profile',
+        ].includes(action)
+      ) {
+        return 'store';
+      }
+      if (['pairing-export', 'copy-pairing-code', 'pairing-preview', 'pairing-join'].includes(action)) return 'pair';
+      if (['ssh-preview', 'ssh-run'].includes(action)) return 'ssh';
+      if (['export-enc', 'export-plain'].includes(action)) return 'export';
+      if (['import-dry', 'import-apply'].includes(action)) return 'import';
+      if (action === 'rotate-key') return 'rotate';
+      if (action === 'peer-op') return 'peers';
+      return 'top';
+    }
+
     function bindEvents() {
       document.addEventListener('click', async (ev) => {
+        if (ev.target.closest?.('[data-sync-stop="1"], .help-tip')) {
+          return;
+        }
+
         const scopeBtn = ev.target.closest('#btn-device-scope');
         if (scopeBtn) {
           ev.stopPropagation();
@@ -1039,191 +2053,362 @@
         if (!actEl) return;
         const action = actEl.getAttribute('data-sync-action');
         const section = document.getElementById('set-section-sync');
+        const msgScope = scopeForAction(action);
 
+        let handled = false;
         try {
+          if (action === 'toggle-section') {
+            handled = true;
+            st.sectionCollapsed = !st.sectionCollapsed;
+            if (!st.sectionCollapsed && !st.openAccordion && !st.status?.config?.enabled) {
+              st.openAccordion = 'store';
+            }
+            return;
+          }
           if (action === 'toggle-acc') {
+            handled = true;
             const acc = actEl.getAttribute('data-acc');
             st.openAccordion = st.openAccordion === acc ? '' : acc;
-            renderSettings();
+            return;
+          }
+          if (action === 'toggle-guide') {
+            handled = true;
+            st.guideOpen = !st.guideOpen;
+            return;
+          }
+          if (action === 'copy-guide') {
+            handled = true;
+            const guide = getPresetGuide(st.draftType, st.draftPreset, getLang());
+            const presetName = presetDefaultLabel(st.draftType, st.draftPreset);
+            const payload = [
+              `# AGY Lens Sync Setup (${presetName})`,
+              ...guide.steps.map((s, idx) => `${idx + 1}. ${s}`),
+              '',
+              `Full guide in repo: ${guide.doc}`,
+            ].join('\n');
+            await copyText(payload).catch(() => {});
+            st.guideCopied = true;
+            setTimeout(() => {
+              st.guideCopied = false;
+              if (state.settingsOpen) renderSettings();
+            }, 2000);
+            return;
+          }
+          if (action === 'clear-file') {
+            handled = true;
+            const kind = actEl.getAttribute('data-kind');
+            if (kind === 'pairing') {
+              st.pairingFileObj = null;
+              st.pairingFileName = '';
+              st.pairingPreview = null;
+            } else if (kind === 'import') {
+              st.importBundleObj = null;
+              st.importFileName = '';
+              st.importPreview = null;
+            }
             return;
           }
           if (action === 'open-devices-modal') {
+            handled = true;
             await openDevicesModal();
             return;
           }
           if (action === 'close-devices-modal') {
+            handled = true;
             closeDevicesModal();
             return;
           }
           if (action === 'set-devices-range') {
+            handled = true;
             st.devicesRange = actEl.getAttribute('data-range') || '7d';
             await loadDevicesData();
             return;
           }
           if (action === 'toggle-dev-acc') {
+            handled = true;
             const id = actEl.getAttribute('data-id');
             if (st.expandedDeviceAccounts.has(id)) st.expandedDeviceAccounts.delete(id);
             else st.expandedDeviceAccounts.add(id);
             renderDevicesModal();
             return;
           }
+          if (action === 'new-profile') {
+            handled = true;
+            st.editingProfileId = '';
+            st.draftFields = {};
+            applyPreset('webdav', 'jianguoyun');
+            setSectionMsg('store', '');
+            return;
+          }
+          if (action === 'edit-profile') {
+            handled = true;
+            const pid = actEl.getAttribute('data-id');
+            const prof = (st.status?.profiles || []).find((p) => p.id === pid);
+            if (prof) {
+              st.editingProfileId = prof.id;
+              st.draftProfileName = prof.name || '';
+              st.draftType = prof.store?.type || 'webdav';
+              st.draftPreset = prof.store?.preset || st.draftType;
+              st.draftFields = { ...(prof.store || {}) };
+              setSectionMsg('store', '');
+            }
+            return;
+          }
           if (action === 'select-type') {
+            handled = true;
             const nextType = actEl.getAttribute('data-type');
             const defaultPreset =
-              nextType === 's3' ? 'r2' : nextType === 'webdav' ? 'jianguoyun' : nextType === 'fs' ? 'gdrive' : nextType;
+              nextType === 's3' ? 'r2' : nextType === 'webdav' ? 'jianguoyun' : nextType === 'fs' ? 'gdrive' : nextType === 'http' ? 'hub' : nextType;
             st.draftFields = {};
             applyPreset(nextType, defaultPreset);
-            renderSettings();
+            setSectionMsg('store', '');
             return;
           }
           if (action === 'select-preset') {
+            handled = true;
             applyPreset(st.draftType, actEl.getAttribute('data-preset'));
-            renderSettings();
+            setSectionMsg('store', '');
             return;
           }
           if (action === 'onboard-tab') {
+            handled = true;
             st.onboardTab = actEl.getAttribute('data-tab') || 'pair';
-            renderSettings();
             return;
           }
           if (action === 'toggle-peer-menu') {
+            handled = true;
             const pid = actEl.getAttribute('data-id');
             st.peerMenuOpenId = st.peerMenuOpenId === pid ? '' : pid;
             st.confirmRemoteDeleteId = '';
-            renderSettings();
             return;
           }
           if (action === 'ask-remote-del') {
+            handled = true;
             st.confirmRemoteDeleteId = actEl.getAttribute('data-id') || '';
-            renderSettings();
             return;
           }
           if (action === 'save-machine-name') {
-            st.busy = true;
-            st.msg = '';
+            handled = true;
+            st.busyAction = 'save-machine-name';
+            setSectionMsg('machine', '');
             renderSettings();
             await postJson('/api/sync/machine', { displayName: st.draftMachineName });
-            st.msg = 'Machine name saved.';
-            st.msgTone = 'ok';
-            await fetchSyncStatus({ silent: false });
+            setSectionMsg('machine', L('msgMachineSaved'), 'ok');
+            await fetchSyncStatus({ silent: true });
             return;
           }
           if (action === 'set-def-scope') {
+            handled = true;
             await postJson('/api/sync/config', {
               enabled: Boolean(st.status?.config?.enabled),
               defaultAnalyticsDeviceScope: actEl.getAttribute('data-scope'),
             });
-            await fetchSyncStatus({ silent: false });
+            await fetchSyncStatus({ silent: true });
             return;
           }
           if (action === 'unlock-key') {
-            st.busy = true;
-            st.msg = '';
+            handled = true;
+            st.busyAction = 'unlock-key';
+            setSectionMsg('top', '');
             renderSettings();
             await postJson('/api/sync/unlock', { passphrase: st.draftUnlockPass });
             st.draftUnlockPass = '';
-            st.msg = 'Sync key unlocked for this session.';
-            st.msgTone = 'ok';
-            await fetchSyncStatus({ silent: false });
+            setSectionMsg('top', L('msgUnlocked'), 'ok');
+            await fetchSyncStatus({ silent: true });
             return;
           }
           if (action === 'test-store') {
-            st.testing = true;
-            st.msg = '';
+            handled = true;
+            st.busyAction = 'test-store';
+            setSectionMsg('store', '');
             renderSettings();
             const store = { ...st.draftFields, type: st.draftType, preset: st.draftPreset };
             const storeAuth = readStoreAuthInputs(section);
-            const res = await postJson('/api/sync/test', { store, storeAuth, useSavedAuth: true });
-            st.msg = `OK · ${res.latencyMs}ms · ${res.objectCount} objects · meta=${res.hasMeta ? 'found' : 'new'}`;
-            st.msgTone = 'ok';
+            const res = await postJson('/api/sync/test', {
+              store,
+              storeAuth,
+              useSavedAuth: true,
+              profileId: st.editingProfileId || '',
+            });
+            setSectionMsg(
+              'store',
+              L('msgTestOk', {
+                ms: res.latencyMs,
+                n: res.objectCount,
+                meta: res.hasMeta ? L('msgMetaFound') : L('msgMetaNew'),
+              }),
+              'ok'
+            );
+            return;
+          }
+          if (action === 'save-profile') {
+            handled = true;
+            st.busyAction = 'save-profile';
+            setSectionMsg('store', '');
+            renderSettings();
+            const store = { ...st.draftFields, type: st.draftType, preset: st.draftPreset };
+            const storeAuth = readStoreAuthInputs(section);
+            const profName = st.draftProfileName || presetDefaultLabel(st.draftType, st.draftPreset);
+            const res = await postJson('/api/sync/profiles/save', {
+              id: st.editingProfileId || '',
+              name: profName,
+              store,
+              storeAuth: Object.keys(storeAuth).length > 0 ? storeAuth : null,
+            });
+            st.editingProfileId = res.profileId || st.editingProfileId;
+            setSectionMsg('store', L('msgProfileSaved', { name: profName }), 'ok');
+            await fetchSyncStatus({ silent: true });
             return;
           }
           if (action === 'save-store') {
-            st.busy = true;
-            st.msg = '';
+            handled = true;
+            st.busyAction = 'save-store';
+            setSectionMsg('store', '');
             renderSettings();
             const store = { ...st.draftFields, type: st.draftType, preset: st.draftPreset };
             const storeAuth = readStoreAuthInputs(section);
+            const profName = st.draftProfileName || presetDefaultLabel(st.draftType, st.draftPreset);
             await postJson('/api/sync/config', {
               enabled: true,
               store,
               storeAuth: Object.keys(storeAuth).length > 0 ? storeAuth : null,
               passphrase: st.draftPassphrase,
               rememberMasterKey: st.draftRememberKey,
+              profileId: st.editingProfileId || '',
+              profileName: profName,
             });
             st.draftPassphrase = '';
-            st.msg = 'Sync configuration verified and saved.';
-            st.msgTone = 'ok';
-            await fetchSyncStatus({ silent: false });
+            setSectionMsg('store', L('msgStoreSaved'), 'ok');
+            await fetchSyncStatus({ silent: true });
+            return;
+          }
+          if (action === 'activate-profile' || action === 'migrate-profile') {
+            handled = true;
+            const pid = actEl.getAttribute('data-id');
+            const migrate = action === 'migrate-profile';
+            const prof = (st.status?.profiles || []).find((p) => p.id === pid);
+            st.busyAction = `${migrate ? 'profile-migrate' : 'profile-activate'}:${pid}`;
+            setSectionMsg('store', '');
+            renderSettings();
+            const res = await postJson('/api/sync/profiles/activate', {
+              id: pid,
+              passphrase: st.draftPassphrase,
+              rememberMasterKey: st.draftRememberKey,
+              migrateFromCurrent: migrate,
+            });
+            st.editingProfileId = pid;
+            st.draftPassphrase = '';
+            if (prof) {
+              st.draftProfileName = prof.name || '';
+              st.draftType = prof.store?.type || st.draftType;
+              st.draftPreset = prof.store?.preset || st.draftType;
+              st.draftFields = { ...(prof.store || {}) };
+            }
+            setSectionMsg(
+              'store',
+              migrate
+                ? L('msgProfileMigrated', {
+                    name: prof?.name || pid,
+                    pulled: res.pulledPeersBeforeMigrate ?? 0,
+                    seq: res.pushedSeq ?? '-',
+                  })
+                : L('msgProfileSwitched', { name: prof?.name || pid }),
+              'ok'
+            );
+            await fetchSyncStatus({ silent: true });
+            await refreshAll();
+            return;
+          }
+          if (action === 'delete-profile') {
+            handled = true;
+            const pid = actEl.getAttribute('data-id');
+            st.busyAction = 'delete-profile';
+            setSectionMsg('store', '');
+            renderSettings();
+            await postJson('/api/sync/profiles/delete', { id: pid });
+            if (st.editingProfileId === pid) st.editingProfileId = '';
+            setSectionMsg('store', L('msgProfileDeleted'), 'ok');
+            await fetchSyncStatus({ silent: true });
             return;
           }
           if (action === 'disable-sync') {
-            st.busy = true;
+            handled = true;
+            st.busyAction = 'disable-sync';
+            setSectionMsg('store', '');
             renderSettings();
             await postJson('/api/sync/config', { enabled: false });
-            st.msg = 'Sync disabled.';
-            st.msgTone = 'ok';
-            await fetchSyncStatus({ silent: false });
+            setSectionMsg('store', L('msgSyncDisabled'), 'ok');
+            await fetchSyncStatus({ silent: true });
             return;
           }
           if (action === 'quick-sync-now') {
-            st.busy = true;
-            st.msg = '';
+            handled = true;
+            st.busyAction = 'quick-sync-now';
+            setSectionMsg('top', '');
             renderDeviceScopePill();
             if (state.settingsOpen) renderSettings();
             if (st.devicesModalOpen) renderDevicesModal();
             const res = await postJson('/api/sync/now', {});
-            st.msg = `Synced: seq=${res.push?.seq || '-'}, peers=${res.pull?.peersProcessed ?? 0}`;
-            st.msgTone = 'ok';
-            await fetchSyncStatus({ silent: false });
+            setSectionMsg(
+              'top',
+              L('msgSyncedOk', { seq: res.push?.seq || '-', peers: res.pull?.peersProcessed ?? 0 }),
+              'ok'
+            );
+            await fetchSyncStatus({ silent: true });
             if (st.devicesModalOpen) await loadDevicesData();
             await refreshAll();
             return;
           }
           if (action === 'peer-op') {
+            handled = true;
             const machineId = actEl.getAttribute('data-id');
             const op = actEl.getAttribute('data-op');
-            st.busy = true;
+            st.busyAction = `peer-op:${machineId}`;
             st.peerMenuOpenId = '';
             st.confirmRemoteDeleteId = '';
+            setSectionMsg('peers', '');
             renderSettings();
             await postJson('/api/sync/peer', { machineId, action: op });
-            st.msg = `Peer ${op} completed.`;
-            st.msgTone = 'ok';
-            await fetchSyncStatus({ silent: false });
+            setSectionMsg('peers', L('msgPeerOpOk'), 'ok');
+            await fetchSyncStatus({ silent: true });
             await refreshAll();
             return;
           }
           if (action === 'rotate-key') {
-            st.busy = true;
+            handled = true;
+            st.busyAction = 'rotate-key';
+            setSectionMsg('rotate', '');
             renderSettings();
             const res = await postJson('/api/sync/rotate-key', { newPassphrase: st.rotatePassphrase });
             st.rotatePassphrase = '';
-            st.msg = `Key rotated to keyEpoch=${res.keyEpoch}. Update passphrase on other devices.`;
-            st.msgTone = 'ok';
-            await fetchSyncStatus({ silent: false });
+            setSectionMsg('rotate', L('msgKeyRotated', { epoch: res.keyEpoch }), 'ok');
+            await fetchSyncStatus({ silent: true });
             return;
           }
           if (action === 'pairing-export') {
-            st.busy = true;
+            handled = true;
+            st.busyAction = 'pairing-export';
+            setSectionMsg('pair', '');
             renderSettings();
             st.pairingExport = await postJson('/api/sync/pairing/export', { ttlMinutes: 15 });
-            st.msg = '15-minute pairing profile generated.';
-            st.msgTone = 'ok';
+            setSectionMsg('pair', L('msgPairGenerated'), 'ok');
             return;
           }
           if (action === 'download-pairing' && st.pairingExport?.profile) {
+            handled = true;
             downloadJsonFile(st.pairingExport.profile, 'agy-lens.agylens-profile');
             return;
           }
           if (action === 'copy-pairing-code' && st.pairingExport?.pairingCode) {
-            navigator.clipboard?.writeText?.(st.pairingExport.pairingCode).catch(() => {});
-            st.msg = 'Pairing code copied.';
-            st.msgTone = 'ok';
+            handled = true;
+            await copyText(st.pairingExport.pairingCode).catch(() => {});
+            setSectionMsg('pair', L('msgPairCopied'), 'ok');
             return;
           }
           if (action === 'pairing-preview') {
-            st.busy = true;
+            handled = true;
+            st.busyAction = 'pairing-preview';
+            setSectionMsg('pair', '');
             renderSettings();
             const code = st.pairingWords.map((w) => w.trim()).filter(Boolean).join('-');
             st.pairingPreview = await postJson('/api/sync/pairing/preview', {
@@ -1233,7 +2418,9 @@
             return;
           }
           if (action === 'pairing-join') {
-            st.busy = true;
+            handled = true;
+            st.busyAction = 'pairing-join';
+            setSectionMsg('pair', '');
             renderSettings();
             const code = st.pairingWords.map((w) => w.trim()).filter(Boolean).join('-');
             await postJson('/api/sync/pairing/join', {
@@ -1244,15 +2431,17 @@
             });
             st.pairingPreview = null;
             st.pairingFileObj = null;
+            st.pairingFileName = '';
             st.pairingWords = ['', '', '', '', '', ''];
-            st.msg = 'Joined sync group and pulled peers!';
-            st.msgTone = 'ok';
-            await fetchSyncStatus({ silent: false });
+            setSectionMsg('pair', L('msgPairJoined'), 'ok');
+            await fetchSyncStatus({ silent: true });
             await refreshAll();
             return;
           }
           if (action === 'ssh-preview' || action === 'ssh-run') {
-            st.busy = true;
+            handled = true;
+            st.busyAction = action;
+            setSectionMsg('ssh', '');
             renderSettings();
             const res = await postJson('/api/sync/bootstrap/ssh', {
               target: st.sshTarget,
@@ -1261,15 +2450,16 @@
             });
             st.sshPreview = res;
             if (action === 'ssh-run') {
-              st.msg = `SSH pull completed from ${res.displayName || res.machineId}.`;
-              st.msgTone = 'ok';
-              await fetchSyncStatus({ silent: false });
+              setSectionMsg('ssh', L('msgSshPulled', { name: res.displayName || res.machineId }), 'ok');
+              await fetchSyncStatus({ silent: true });
               await refreshAll();
             }
             return;
           }
           if (action === 'export-enc' || action === 'export-plain') {
-            st.busy = true;
+            handled = true;
+            st.busyAction = action;
+            setSectionMsg('export', '');
             renderSettings();
             const plain = action === 'export-plain';
             const res = await postJson('/api/sync/export', {
@@ -1277,12 +2467,13 @@
               passphrase: st.exportPassphrase,
             });
             downloadJsonFile(res.bundle, plain ? 'agy-lens-backup.json' : 'agy-lens-backup.agylens');
-            st.msg = 'Bundle downloaded.';
-            st.msgTone = 'ok';
+            setSectionMsg('export', L('msgExported'), 'ok');
             return;
           }
           if (action === 'import-dry' || action === 'import-apply') {
-            st.busy = true;
+            handled = true;
+            st.busyAction = action;
+            setSectionMsg('import', '');
             renderSettings();
             const res = await postJson('/api/sync/import', {
               bundle: st.importBundleObj,
@@ -1291,22 +2482,27 @@
             });
             st.importPreview = res;
             if (action === 'import-apply') {
-              st.msg = `Imported from ${res.displayName || res.machineId}.`;
-              st.msgTone = 'ok';
-              await fetchSyncStatus({ silent: false });
+              setSectionMsg('import', L('msgImported', { name: res.displayName || res.machineId }), 'ok');
+              await fetchSyncStatus({ silent: true });
               await refreshAll();
             }
             return;
           }
         } catch (err) {
-          st.msg = err?.message || String(err);
-          st.msgTone = 'err';
+          handled = true;
+          const rawMsg = err?.message || String(err);
+          const extraHint =
+            (action === 'activate-profile' || action === 'migrate-profile') && /passphrase/i.test(rawMsg)
+              ? ` ${L('msgNeedPassForActivate')}`
+              : '';
+          setSectionMsg(msgScope, `${rawMsg}${extraHint}`, 'err');
         } finally {
-          st.busy = false;
-          st.testing = false;
-          renderDeviceScopePill();
-          if (state.settingsOpen) renderSettings();
-          if (st.devicesModalOpen) renderDevicesModal();
+          if (handled) {
+            st.busyAction = '';
+            renderDeviceScopePill();
+            if (state.settingsOpen) renderSettings();
+            if (st.devicesModalOpen) renderDevicesModal();
+          }
         }
       });
 
@@ -1319,10 +2515,17 @@
         }
         const inp = el.getAttribute?.('data-sync-input');
         if (inp) {
-          if (inp === 'passphrase') st.draftPassphrase = el.value;
+          if (inp === 'profileName') st.draftProfileName = el.value;
+          else if (inp === 'passphrase') st.draftPassphrase = el.value;
           else if (inp === 'unlockPass') st.draftUnlockPass = el.value;
           else if (inp === 'machineName') st.draftMachineName = el.value;
-          else if (inp === 'sshTarget') st.sshTarget = el.value;
+          else if (inp === 'sshTarget') {
+            st.sshTarget = el.value;
+            const dis = isReadOnlyMode() || isAnyBusy() || !st.sshTarget.trim();
+            document.querySelectorAll('[data-sync-action="ssh-preview"], [data-sync-action="ssh-run"]').forEach((b) => {
+              b.disabled = dis;
+            });
+          }
           else if (inp === 'exportPassphrase') st.exportPassphrase = el.value;
           else if (inp === 'importPassphrase') st.importPassphrase = el.value;
           else if (inp === 'rotatePassphrase') st.rotatePassphrase = el.value;
@@ -1352,36 +2555,30 @@
           st.sshAcceptNew = Boolean(el.checked);
           return;
         }
-        if (el.getAttribute?.('data-sync-action') === 'set-auto-sync') {
-          try {
-            await postJson('/api/sync/config', {
-              enabled: Boolean(st.status?.config?.enabled),
-              autoSyncMinutes: Number(el.value || 0),
-            });
-            await fetchSyncStatus({ silent: false });
-          } catch (err) {
-            st.msg = err.message;
-            st.msgTone = 'err';
-            renderSettings();
-          }
+        if (el.getAttribute?.('data-sync-select') === 'auto-sync') {
+          await setAutoSyncMinutes(Number(el.value || 0));
           return;
         }
         const fileKind = el.getAttribute?.('data-sync-file');
         if (fileKind && el.files && el.files[0]) {
+          const file = el.files[0];
           try {
-            const text = await el.files[0].text();
+            const text = await file.text();
             const parsed = JSON.parse(text);
             if (fileKind === 'pairing') {
               st.pairingFileObj = parsed;
+              st.pairingFileName = file.name;
               st.pairingPreview = null;
+              setSectionMsg('pair', '');
             } else if (fileKind === 'import') {
               st.importBundleObj = parsed;
+              st.importFileName = file.name;
               st.importPreview = null;
+              setSectionMsg('import', '');
             }
             renderSettings();
           } catch {
-            st.msg = 'Invalid JSON file selected.';
-            st.msgTone = 'err';
+            setSectionMsg(fileKind === 'pairing' ? 'pair' : 'import', L('msgInvalidJson'), 'err');
             renderSettings();
           }
         }
@@ -1395,6 +2592,7 @@
       renderSettingsSyncSection,
       renderDeviceScopePill,
       openDevicesModal,
+      setAutoSyncMinutes,
       getActivePeers,
       getPriorityWarning,
       L,

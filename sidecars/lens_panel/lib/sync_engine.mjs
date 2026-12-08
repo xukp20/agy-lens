@@ -168,6 +168,8 @@ export function defaultSyncConfig() {
     kdfParams: { ...DEFAULT_KDF_PARAMS },
     kdfSaltB64: '',
     store: null,
+    activeProfileId: '',
+    profiles: [],
     autoSyncMinutes: 0,
     defaultAnalyticsDeviceScope: 'local_only',
     probeRole: 'auto', // 'auto' | 'primary' | 'passive'
@@ -190,6 +192,8 @@ export function loadSyncConfig(dataDir) {
     ...defaultSyncConfig(),
     ...raw,
     kdfParams: raw.kdfParams || { ...DEFAULT_KDF_PARAMS },
+    activeProfileId: String(raw.activeProfileId || ''),
+    profiles: Array.isArray(raw.profiles) ? raw.profiles.filter((p) => p && typeof p === 'object' && p.id && p.store?.type) : [],
     uploadedBlobs: raw.uploadedBlobs && typeof raw.uploadedBlobs === 'object' ? raw.uploadedBlobs : {},
     prevManifestBlobs: Array.isArray(raw.prevManifestBlobs) ? raw.prevManifestBlobs : [],
     defaultAnalyticsDeviceScope: normalizeDeviceScope(raw.defaultAnalyticsDeviceScope, 'local_only'),
@@ -210,6 +214,7 @@ export function loadSyncCredentials(dataDir) {
       keyCheckHmacB64: '',
       masterKeyB64: '',
       storeAuth: {},
+      profileAuthById: {},
     };
   }
   return {
@@ -218,6 +223,7 @@ export function loadSyncCredentials(dataDir) {
     keyCheckHmacB64: String(raw.keyCheckHmacB64 || ''),
     masterKeyB64: String(raw.masterKeyB64 || ''),
     storeAuth: raw.storeAuth && typeof raw.storeAuth === 'object' ? raw.storeAuth : {},
+    profileAuthById: raw.profileAuthById && typeof raw.profileAuthById === 'object' ? raw.profileAuthById : {},
   };
 }
 
@@ -1543,6 +1549,23 @@ export function createSyncEngine({
       // ignore
     }
 
+    const profiles = (cfg.profiles || []).map((p) => {
+      const binding = computeDestinationBinding(p.store || {});
+      const pa = creds.profileAuthById?.[p.id];
+      const hasProfileCreds = Boolean(
+        pa && pa.destinationBinding === binding && pa.storeAuth && Object.keys(pa.storeAuth).length > 0
+      );
+      return {
+        id: p.id,
+        name: p.name || defaultProfileName(p.store),
+        store: p.store,
+        destinationBinding: binding,
+        hasCredentials: hasProfileCreds,
+        isActive: Boolean(cfg.activeProfileId && cfg.activeProfileId === p.id),
+        updatedAt: Number(p.updatedAt || 0),
+      };
+    });
+
     return {
       readOnly,
       identity,
@@ -1551,6 +1574,7 @@ export function createSyncEngine({
         syncGroupId: cfg.syncGroupId,
         keyEpoch: cfg.keyEpoch,
         store: cfg.store,
+        activeProfileId: cfg.activeProfileId || '',
         autoSyncMinutes: Number(cfg.autoSyncMinutes || 0),
         defaultAnalyticsDeviceScope: cfg.defaultAnalyticsDeviceScope,
         probeRole: cfg.probeRole || 'auto',
@@ -1560,6 +1584,7 @@ export function createSyncEngine({
         lastPullAt: Number(cfg.lastPullAt || 0),
         lastError: cfg.lastError || '',
       },
+      profiles,
       hasCredentials,
       hasPassphrase: Boolean(creds.keyCheckHmacB64),
       unlocked,
@@ -1614,13 +1639,43 @@ export function createSyncEngine({
     return { ok: true, unlocked: true };
   }
 
-  async function testStoreConfig(storeConfig, storeAuth = null, { useSavedAuth = true } = {}) {
-    const cfg = loadSyncConfig(dataDir);
+  function defaultProfileName(storeConfig) {
+    const presetLabels = {
+      gdrive: 'Google Drive',
+      onedrive: 'OneDrive',
+      icloud: 'iCloud',
+      dropbox: 'Dropbox',
+      github: 'GitHub',
+      r2: 'Cloudflare R2',
+      aws: 'AWS S3',
+      b2: 'Backblaze B2',
+      jianguoyun: '坚果云',
+      infinicloud: 'InfiniCLOUD',
+      nextcloud: 'Nextcloud',
+      hub: 'sync-hub',
+      worker: 'CF Worker',
+    };
+    const preset = String(storeConfig?.preset || '').trim();
+    if (preset && presetLabels[preset]) return presetLabels[preset];
+    return String(storeConfig?.type || 'remote').toUpperCase();
+  }
+
+  function sanitizeProfileName(raw, storeConfig) {
+    const cleaned = String(raw || '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim()
+      .slice(0, 40);
+    return cleaned || defaultProfileName(storeConfig);
+  }
+
+  async function testStoreConfig(storeConfig, storeAuth = null, { useSavedAuth = true, profileId = '' } = {}) {
     const creds = loadSyncCredentials(dataDir);
     let effectiveAuth = storeAuth && Object.keys(storeAuth).length > 0 ? storeAuth : {};
     if (Object.keys(effectiveAuth).length === 0 && useSavedAuth) {
       const targetBinding = computeDestinationBinding(storeConfig);
-      if (creds.destinationBinding === targetBinding) {
+      if (profileId && creds.profileAuthById?.[profileId]?.destinationBinding === targetBinding) {
+        effectiveAuth = creds.profileAuthById[profileId].storeAuth || {};
+      } else if (creds.destinationBinding === targetBinding) {
         effectiveAuth = creds.storeAuth || {};
       }
     }
@@ -1641,6 +1696,8 @@ export function createSyncEngine({
     defaultAnalyticsDeviceScope = undefined,
     probeRole = undefined,
     rememberMasterKey = undefined,
+    profileId = '',
+    profileName = '',
   } = {}) {
     assertWritable();
     return withMutex(async () => {
@@ -1662,7 +1719,7 @@ export function createSyncEngine({
         return getStatus();
       }
 
-      const nextStore = storeConfig || cfg.store;
+      const nextStore = storeConfig ? { ...storeConfig } : cfg.store ? { ...cfg.store } : null;
       if (!nextStore || !nextStore.type) {
         throw new SyncStoreError('Storage backend configuration is required', { code: 'INVALID_CONFIG' });
       }
@@ -1675,6 +1732,8 @@ export function createSyncEngine({
       let nextAuth;
       if (storeAuth && Object.keys(storeAuth).length > 0) {
         nextAuth = { ...storeAuth };
+      } else if (profileId && creds.profileAuthById?.[profileId]?.destinationBinding === nextBinding) {
+        nextAuth = { ...(creds.profileAuthById[profileId].storeAuth || {}) };
       } else if (!bindingChanged) {
         nextAuth = { ...(creds.storeAuth || {}) };
       } else {
@@ -1748,6 +1807,26 @@ export function createSyncEngine({
       sessionMasterKey = masterKey;
       const keyCheckHmacB64 = computeKeyCheckHmac(masterKey, kdfSaltB64);
 
+      const existingProfiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
+      let matchedIdx = profileId ? existingProfiles.findIndex((p) => p.id === profileId) : -1;
+      if (matchedIdx < 0) {
+        matchedIdx = existingProfiles.findIndex((p) => computeDestinationBinding(p.store || {}) === nextBinding);
+      }
+      const activeProfileId =
+        matchedIdx >= 0 ? existingProfiles[matchedIdx].id : profileId || `prof_${randomBytes(6).toString('hex')}`;
+      const resolvedProfileName = sanitizeProfileName(
+        profileName || (matchedIdx >= 0 ? existingProfiles[matchedIdx].name : ''),
+        nextStore
+      );
+      const profileEntry = {
+        id: activeProfileId,
+        name: resolvedProfileName,
+        store: nextStore,
+        updatedAt: Date.now(),
+      };
+      if (matchedIdx >= 0) existingProfiles[matchedIdx] = profileEntry;
+      else existingProfiles.push(profileEntry);
+
       const nextCfg = {
         ...cfg,
         enabled: Boolean(enabled),
@@ -1756,6 +1835,8 @@ export function createSyncEngine({
         kdfParams,
         kdfSaltB64,
         store: nextStore,
+        activeProfileId,
+        profiles: existingProfiles,
         autoSyncMinutes:
           autoSyncMinutes !== undefined ? Math.max(0, Number(autoSyncMinutes) || 0) : cfg.autoSyncMinutes,
         defaultAnalyticsDeviceScope:
@@ -1777,12 +1858,18 @@ export function createSyncEngine({
         nextCfg.prevManifestBlobs = [];
       }
 
+      const nextProfileAuthById = { ...(creds.profileAuthById || {}) };
+      nextProfileAuthById[activeProfileId] = {
+        destinationBinding: nextBinding,
+        storeAuth: nextAuth,
+      };
       const nextCreds = {
         schemaVersion: 2,
         destinationBinding: nextBinding,
         keyCheckHmacB64,
         masterKeyB64: nextRemember ? masterKey.toString('base64') : '',
         storeAuth: nextAuth,
+        profileAuthById: nextProfileAuthById,
       };
 
       saveSyncCredentials(dataDir, nextCreds);
@@ -1790,6 +1877,157 @@ export function createSyncEngine({
       rescheduleBackground();
       return { ...getStatus(), connection: conn };
     });
+  }
+
+  /**
+   * Save or update a named remote backend profile WITHOUT necessarily activating it.
+   * Credentials remain strictly destination-bound per profile.
+   */
+  async function saveProfile({ id = '', name = '', store: storeConfig, storeAuth = null } = {}) {
+    assertWritable();
+    return withMutex(async () => {
+      if (!storeConfig || !storeConfig.type) {
+        throw new SyncStoreError('Storage backend configuration is required', { code: 'INVALID_CONFIG' });
+      }
+      const nextStore = { ...storeConfig };
+      if (nextStore.prefix) nextStore.prefix = normalizePrefix(nextStore.prefix);
+      const nextBinding = computeDestinationBinding(nextStore);
+
+      const cfg = loadSyncConfig(dataDir);
+      const creds = loadSyncCredentials(dataDir);
+      const profiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
+      let idx = id ? profiles.findIndex((p) => p.id === id) : -1;
+      const profileId = idx >= 0 ? profiles[idx].id : `prof_${randomBytes(6).toString('hex')}`;
+      const prevAuthEntry = creds.profileAuthById?.[profileId];
+      const nextAuth =
+        storeAuth && Object.keys(storeAuth).length > 0
+          ? { ...storeAuth }
+          : prevAuthEntry && prevAuthEntry.destinationBinding === nextBinding
+            ? { ...(prevAuthEntry.storeAuth || {}) }
+            : {};
+
+      // Validate store config structure cleanly (allow pre-saving remote config without credentials yet)
+      const validationAuth =
+        Object.keys(nextAuth).length > 0
+          ? nextAuth
+          : {
+              username: '__validate__',
+              password: '__validate__',
+              token: '__validate__',
+              accessKeyId: '__validate__',
+              secretAccessKey: '__validate__',
+            };
+      createBlobStore(nextStore, validationAuth);
+
+      const entry = {
+        id: profileId,
+        name: sanitizeProfileName(name || (idx >= 0 ? profiles[idx].name : ''), nextStore),
+        store: nextStore,
+        updatedAt: Date.now(),
+      };
+      if (idx >= 0) profiles[idx] = entry;
+      else profiles.push(entry);
+
+      cfg.profiles = profiles;
+      creds.profileAuthById = {
+        ...(creds.profileAuthById || {}),
+        [profileId]: { destinationBinding: nextBinding, storeAuth: nextAuth },
+      };
+      saveSyncCredentials(dataDir, creds);
+      saveSyncConfig(dataDir, cfg);
+      return { ok: true, profileId, status: getStatus() };
+    });
+  }
+
+  /**
+   * Delete a saved inactive remote profile and its destination-bound credentials.
+   */
+  async function deleteProfile(id) {
+    assertWritable();
+    const pid = String(id || '').trim();
+    if (!pid) throw new SyncStoreError('profile id is required', { code: 'INVALID_CONFIG' });
+    return withMutex(async () => {
+      const cfg = loadSyncConfig(dataDir);
+      if (cfg.enabled && cfg.activeProfileId === pid) {
+        throw new SyncStoreError('Cannot delete the currently active remote; disable sync or switch remotes first', {
+          code: 'ACTIVE_PROFILE',
+        });
+      }
+      const creds = loadSyncCredentials(dataDir);
+      cfg.profiles = (cfg.profiles || []).filter((p) => p.id !== pid);
+      if (cfg.activeProfileId === pid) cfg.activeProfileId = '';
+      if (creds.profileAuthById && Object.prototype.hasOwnProperty.call(creds.profileAuthById, pid)) {
+        delete creds.profileAuthById[pid];
+      }
+      saveSyncCredentials(dataDir, creds);
+      saveSyncConfig(dataDir, cfg);
+      return { ok: true, status: getStatus() };
+    });
+  }
+
+  /**
+   * Activate a saved remote profile, optionally migrating data from the current active remote
+   * (best-effort pull current peers -> switch & initialize/join target -> push full merged state).
+   */
+  async function activateProfile(
+    id,
+    { passphrase = '', rememberMasterKey = undefined, migrateFromCurrent = false } = {}
+  ) {
+    assertWritable();
+    const pid = String(id || '').trim();
+    const cfgBefore = loadSyncConfig(dataDir);
+    const credsBefore = loadSyncCredentials(dataDir);
+    const target = (cfgBefore.profiles || []).find((p) => p.id === pid);
+    if (!target) {
+      throw new SyncNotFoundError(`Saved remote profile not found: ${pid}`);
+    }
+    const fromProfileId = cfgBefore.activeProfileId || '';
+    let pulledPeersBeforeMigrate = 0;
+
+    if (migrateFromCurrent && cfgBefore.enabled && cfgBefore.store && fromProfileId !== pid) {
+      const mk = getEffectiveMasterKey(cfgBefore, credsBefore);
+      if (mk) {
+        try {
+          const pullRes = await pull({ passphrase });
+          pulledPeersBeforeMigrate = Number(pullRes?.peersProcessed || 0);
+        } catch {
+          // Best-effort pre-migration pull: local DB still holds all synced state even if old remote is unreachable
+        }
+      }
+    }
+
+    const targetBinding = computeDestinationBinding(target.store || {});
+    const authEntry = credsBefore.profileAuthById?.[pid];
+    const boundAuth =
+      authEntry && authEntry.destinationBinding === targetBinding && authEntry.storeAuth
+        ? { ...authEntry.storeAuth }
+        : null;
+
+    await configure({
+      enabled: true,
+      store: target.store,
+      storeAuth: boundAuth,
+      passphrase,
+      rememberMasterKey,
+      profileId: target.id,
+      profileName: target.name,
+    });
+
+    let pushedSeq = null;
+    if (migrateFromCurrent) {
+      const pushRes = await push({ passphrase });
+      pushedSeq = pushRes?.seq ?? null;
+    }
+
+    return {
+      ok: true,
+      migrated: Boolean(migrateFromCurrent),
+      fromProfileId,
+      toProfileId: pid,
+      pulledPeersBeforeMigrate,
+      pushedSeq,
+      status: getStatus(),
+    };
   }
 
   /**
@@ -2614,6 +2852,9 @@ export function createSyncEngine({
     unlock,
     testStoreConfig,
     configure,
+    saveProfile,
+    deleteProfile,
+    activateProfile,
     rotateKey,
     push,
     pull,

@@ -465,6 +465,116 @@ await test('6. Portable exports (SSH/offline): idempotent repeat pulls, strict m
   }
 });
 
+await test('7. Multi-remote profiles: save multiple, destination-bound creds isolation, active delete guard, switch & cross-remote migrate', async () => {
+  const dirA = mkTmp('profA');
+  const dirB = mkTmp('profB');
+  const dirC = mkTmp('profC');
+  const remote1 = mkTmp('prof-r1');
+  const remote2 = mkTmp('prof-r2');
+  const now = Date.now();
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+  const { db: dbC } = openTelemetryCacheDb(dirC);
+
+  try {
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB });
+    const engC = createSyncEngine({ dataDir: dirC, cacheDb: dbC });
+
+    // Seed accounts/anchors on A and B on Remote 1
+    const accA = createAccount(dbA, { name: 'Primary', externalEmail: 'primary@example.com' }, now - 4000_000).account;
+    addAccountSwitch(dbA, { accountId: accA.id, source: 'all', effectiveFromMs: now - 3500_000 }, now - 3500_000);
+    insertTurn(dbA, { convId: '55555555-5555-5555-5555-555555555555', stepIdx: 1, ts: now - 1000_000 });
+    addQuotaAnchor(dbA, {
+      accountId: accA.id,
+      pool: 'gemini',
+      windowType: '7d',
+      remainingPct: 72,
+      capturedAt: now - 500_000,
+      originMachineId: engA.identity.machineId,
+    }, now - 500_000);
+
+    await engA.configure({
+      enabled: true,
+      store: { type: 'fs', preset: 'custom', rootPath: remote1 },
+      passphrase: 'migrate-pass-123',
+      rememberMasterKey: true,
+      profileName: 'Remote One',
+    });
+    await engB.configure({
+      enabled: true,
+      store: { type: 'fs', preset: 'custom', rootPath: remote1 },
+      passphrase: 'migrate-pass-123',
+      rememberMasterKey: true,
+    });
+    await engA.push();
+    await engB.pull();
+    insertTurn(dbB, { convId: '66666666-6666-6666-6666-666666666666', stepIdx: 1, ts: now - 300_000 });
+    await engB.push();
+
+    // Save Remote 2 + dummy Remote 3 without changing active Remote 1
+    const saved2 = await engA.saveProfile({
+      name: 'Remote Two',
+      store: { type: 'fs', preset: 'custom', rootPath: remote2 },
+    });
+    const saved3 = await engA.saveProfile({
+      name: 'Dummy WebDAV',
+      store: { type: 'webdav', preset: 'jianguoyun', url: 'https://dav.jianguoyun.com/dav/a/', prefix: 'agy' },
+      storeAuth: { username: 'u@example.com', password: 'secret' },
+    });
+    const st1 = engA.getStatus();
+    assert.equal(st1.profiles.length, 3, 'Should store 3 saved remotes');
+    assert.equal(st1.profiles.filter((p) => p.isActive).length, 1, 'Only 1 remote may be active');
+    const p3 = st1.profiles.find((p) => p.id === saved3.profileId);
+    assert.equal(p3.hasCredentials, true, 'WebDAV profile should track saved credentials');
+
+    // Destination change on profile 3 clears its stored credentials without touching other profiles
+    await engA.saveProfile({
+      id: saved3.profileId,
+      name: 'Dummy WebDAV Changed',
+      store: { type: 'webdav', preset: 'jianguoyun', url: 'https://dav.jianguoyun.com/dav/other/', prefix: 'agy' },
+    });
+    const p3Changed = engA.getStatus().profiles.find((p) => p.id === saved3.profileId);
+    assert.equal(p3Changed.hasCredentials, false, 'Changing profile destination must clear stale credentials');
+
+    // Cannot delete currently active profile
+    const activeId = st1.config.activeProfileId;
+    await assert.rejects(() => engA.deleteProfile(activeId), /active/i);
+
+    // Can delete inactive profile 3
+    await engA.deleteProfile(saved3.profileId);
+    assert.equal(engA.getStatus().profiles.length, 2);
+
+    // Migrate from Remote 1 -> Remote 2 (pulls B first, switches active, pushes to Remote 2)
+    const mig = await engA.activateProfile(saved2.profileId, {
+      passphrase: 'migrate-pass-123',
+      rememberMasterKey: true,
+      migrateFromCurrent: true,
+    });
+    assert.equal(mig.ok, true);
+    assert.equal(mig.migrated, true);
+    assert.equal(mig.pulledPeersBeforeMigrate, 1, 'Migration must pull Remote 1 peer before switching');
+    assert.ok(mig.pushedSeq >= 1, 'Migration must push snapshot to Remote 2');
+    assert.equal(engA.getStatus().config.activeProfileId, saved2.profileId);
+
+    // Machine C connecting to Remote 2 receives A's migrated account & anchor cleanly!
+    await engC.configure({
+      enabled: true,
+      store: { type: 'fs', preset: 'custom', rootPath: remote2 },
+      passphrase: 'migrate-pass-123',
+      rememberMasterKey: true,
+    });
+    const pullC = await engC.pull();
+    assert.equal(pullC.peersProcessed, 1);
+    assert.equal(dbC.prepare("SELECT COUNT(*) AS c FROM accounts WHERE external_email = 'primary@example.com'").get().c, 1);
+    assert.equal(dbC.prepare('SELECT COUNT(*) AS c FROM quota_anchors').get().c, 1);
+  } finally {
+    dbA.close();
+    dbB.close();
+    dbC.close();
+  }
+});
+
 // Cleanup
 for (const d of tempDirs) {
   try {
