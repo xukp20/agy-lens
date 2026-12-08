@@ -30,6 +30,7 @@ import {
 } from '../sidecars/lens_panel/lib/accounts.mjs';
 import { getRunningVersion } from '../sidecars/lens_panel/lib/updater.mjs';
 import { runSyncCli, runSyncHubCli } from '../sidecars/lens_panel/lib/sync_cli.mjs';
+import { runAccountCli, runConfigCli } from '../sidecars/lens_panel/lib/account_cli.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..');
@@ -40,15 +41,15 @@ function printTopHelp() {
 Usage:
   agy-lens [serve] [options]          Start standalone local web UI (SSH / reverse-proxy ready)
   agy-lens status [options]           Print Today/7d API-eq. cost & 7d quota summary in terminal
+  agy-lens account <subcmd> [options] Manage accounts (list, create, update, archive, merge, switch)
   agy-lens switch <account> [options] Log a manual account switch (e.g. --scope cli --at -30m)
-  agy-lens sync <subcmd> [options]    Multi-device E2EE sync (fs, github, s3/r2, webdav, http, ssh, offline)
+  agy-lens config <get|set> [options] Read or update panel & auto-quota/sync preferences (--json)
+  agy-lens sync <subcmd> [options]    Multi-device E2EE sync (profiles, migrate, github, webdav, s3, fs, ssh)
   agy-lens sync-hub [options]         Run built-in zero-dep self-hosted sync blob server
   agy-lens --version                  Print version
   agy-lens --help                     Show this help
 
-Run \`agy-lens serve --help\` for server flags (--port, --host, --base-path, --token, --trust-proxy, --read-only).
-Run \`agy-lens status [--json] [--account <id|name|all>] [--sources cli,desktop] [--data-dir <path>]\` for CLI summary.
-Run \`agy-lens switch --help\` for manual switch logging options.
+Run \`agy-lens <subcommand> --help\` for detailed options (every command supports \`--json\` for AI Agent automation).
 `);
 }
 
@@ -388,6 +389,14 @@ async function main() {
   }
   if (first === 'switch') {
     await runSwitch(args.slice(1));
+    return;
+  }
+  if (first === 'account') {
+    await runAccountCli(args.slice(1), { pluginRoot: PLUGIN_ROOT, runSwitch });
+    return;
+  }
+  if (first === 'config') {
+    await runConfigCli(args.slice(1), { pluginRoot: PLUGIN_ROOT });
     return;
   }
   if (first === 'sync') {

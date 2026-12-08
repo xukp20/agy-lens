@@ -15,6 +15,26 @@ import { writeJsonAtomic } from './pricing.mjs';
 
 export const DEFAULT_ACCOUNT_ID = 'default';
 export const UNATTRIBUTED_ACCOUNT_ID = 'unattributed';
+
+export function isDefaultPlaceholderName(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return !s || s === 'default' || s === '默认账号' || s === '默认';
+}
+
+export function suggestAccountNameFromEmail(email, existingNames = []) {
+  const localRaw = String(email || '').split('@')[0] || '';
+  const withoutPlus = localRaw.split('+')[0] || localRaw;
+  const cleaned = withoutPlus.replace(/[^a-zA-Z0-9._-]+/g, ' ').trim();
+  if (!cleaned) return '';
+  const base = (cleaned.charAt(0).toUpperCase() + cleaned.slice(1)).slice(0, 32);
+  const taken = new Set(Array.from(existingNames || [], (n) => String(n || '').trim().toLowerCase()).filter(Boolean));
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let i = 2; i < 100; i++) {
+    const candidate = `${base.slice(0, 29)} ${i}`;
+    if (!taken.has(candidate.toLowerCase())) return candidate;
+  }
+  return base;
+}
 export const VALID_SWITCH_SOURCES = ['all', 'cli', 'desktop'];
 export const VALID_ACCOUNT_TIERS = ['unknown', 'free', 'pro_trial', 'pro', 'ultra_5x', 'ultra_20x', 'custom'];
 export const VALID_TIER_SOURCES = ['manual', 'auto_plan_tier'];
@@ -808,18 +828,33 @@ export function updateAccount(db, payload = {}, nowMs = Date.now()) {
     const existing = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
     if (!existing) throw new Error(`Account "${id}" not found`);
 
-    const nextName =
+    const nextEmail = hasEmailPatch
+      ? normalizeExternalEmail(payload.externalEmail ?? payload.external_email)
+      : normalizeExternalEmail(existing.external_email);
+
+    let nextName =
       payload.name !== undefined ? String(payload.name || '').trim().slice(0, 48) : existing.name;
+    // Plan A: when the built-in default account still holds its initial placeholder name ("Default"/"默认账号")
+    // and an external email is bound without an explicit custom rename, auto-upgrade to the email prefix.
+    if (
+      id === DEFAULT_ACCOUNT_ID &&
+      nextEmail &&
+      isDefaultPlaceholderName(existing.name) &&
+      (payload.name === undefined || isDefaultPlaceholderName(payload.name))
+    ) {
+      const otherNames = db
+        .prepare('SELECT name FROM accounts WHERE id != ?')
+        .all(id)
+        .map((r) => r.name);
+      const suggested = suggestAccountNameFromEmail(nextEmail, otherNames);
+      if (suggested) nextName = suggested;
+    }
     if (!nextName) throw new Error('Account name cannot be empty');
 
     const nextColor =
       payload.color !== undefined ? normalizeAccountColor(payload.color, 0) : existing.color;
     const nextNote =
       payload.note !== undefined ? String(payload.note || '').trim().slice(0, 160) : existing.note;
-
-    const nextEmail = hasEmailPatch
-      ? normalizeExternalEmail(payload.externalEmail ?? payload.external_email)
-      : normalizeExternalEmail(existing.external_email);
 
     const existingTier = normalizeAccountTier(existing.tier);
     const nextTier = payload.tier !== undefined ? normalizeAccountTier(payload.tier) : existingTier;
@@ -869,7 +904,7 @@ export function updateAccount(db, payload = {}, nowMs = Date.now()) {
     const hasSyncCols = accCols.some((c) => c.name === 'field_versions_json');
     if (hasSyncCols) {
       const patchFv = {};
-      if (payload.name !== undefined && nextName !== existing.name) patchFv.name = nextName;
+      if (nextName !== existing.name) patchFv.name = nextName;
       if (payload.color !== undefined && nextColor !== existing.color) patchFv.color = nextColor;
       if (payload.note !== undefined && nextNote !== existing.note) patchFv.note = nextNote;
       if (hasEmailPatch && nextEmail !== normalizeExternalEmail(existing.external_email)) {

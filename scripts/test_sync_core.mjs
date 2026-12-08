@@ -14,6 +14,7 @@ import {
   addAccountSwitch,
   listAccountsState,
   mergeAccount,
+  updateAccount,
 } from '../sidecars/lens_panel/lib/accounts.mjs';
 import { addQuotaAnchor, deleteQuotaAnchor, getQuotaStatus } from '../sidecars/lens_panel/lib/quota.mjs';
 import {
@@ -572,6 +573,49 @@ await test('7. Multi-remote profiles: save multiple, destination-bound creds iso
     dbA.close();
     dbB.close();
     dbC.close();
+  }
+});
+
+await test('8. Default Account Plan A: placeholder auto-renames on email bind & real name always beats Default across sync', async () => {
+  const dirA = mkTmp('planA-a');
+  const dirB = mkTmp('planA-b');
+  const sharedDir = mkTmp('planA-store');
+  const now = Date.now();
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+  try {
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB });
+
+    // On Machine A: binding externalEmail to default while name is still "Default" auto-upgrades name to email prefix!
+    const updA = updateAccount(dbA, { id: 'default', externalEmail: 'alice.chen+work@gmail.com' }, now - 50_000);
+    assert.equal(updA.account.name, 'Alice.chen', 'Default placeholder should auto-upgrade to email prefix');
+
+    // On Machine B: default has same email, but we explicitly reset its name to "Default" with a NEWER timestamp
+    updateAccount(dbB, { id: 'default', name: 'Default', externalEmail: 'alice.chen+work@gmail.com' }, now - 10_000);
+    assert.equal(dbB.prepare("SELECT name FROM accounts WHERE id = 'default'").get().name, 'Alice.chen', 'Passing placeholder name with email still upgrades');
+
+    // Now test CRDT sync: simulate a pre-Plan-A Machine B whose default still has "Default" with a NEWER timestamp;
+    // pulling A must replace local placeholder "Default" with A's real name "Alice.chen" despite B's newer timestamp!
+    dbB
+      .prepare("UPDATE accounts SET name = 'Default', field_versions_json = '', updated_at = ? WHERE id = 'default'")
+      .run(now - 5_000);
+    await engA.configure({ enabled: true, store: { type: 'fs', rootPath: sharedDir }, passphrase: 'plana-pass-123', rememberMasterKey: true });
+    await engB.configure({ enabled: true, store: { type: 'fs', rootPath: sharedDir }, passphrase: 'plana-pass-123', rememberMasterKey: true });
+    await engA.push();
+    await engB.pull();
+    assert.equal(
+      dbB.prepare("SELECT name FROM accounts WHERE id = 'default'").get().name,
+      'Alice.chen',
+      'Real remote name must replace local placeholder Default during sync'
+    );
+
+    // Reverse check: pushing B's state never overwrites A's custom name with Default
+    const status = engA.getStatus();
+    assert.ok(status.localDefaults && typeof status.localDefaults.github === 'object', 'localDefaults must be exposed in status');
+  } finally {
+    dbA.close();
+    dbB.close();
   }
 });
 

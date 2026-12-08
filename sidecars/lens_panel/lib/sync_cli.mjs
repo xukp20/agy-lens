@@ -21,12 +21,20 @@ function printSyncHelp() {
 
 Usage:
   agy-lens sync status [--json] [--data-dir <dir>]
+  agy-lens sync defaults [--json]
   agy-lens sync machine rename <name> [--data-dir <dir>]
   agy-lens sync machine reset-id [--data-dir <dir>]
   agy-lens sync peer list | ignore <id> | unignore <id> | reset <id> | remove <id> [--remote]
-  agy-lens sync configure --type <fs|github|s3|webdav|http> [backend flags] --passphrase-env <VAR>
-  agy-lens sync folder-init <dir> --passphrase-env <VAR> [--prefix <p>] [--remember-key]
-  agy-lens sync test [--data-dir <dir>]
+  agy-lens sync profiles list [--json]
+  agy-lens sync profiles save --name <label> --type <fs|github|s3|webdav|http> [backend flags] [--id <id>] [--json]
+  agy-lens sync profiles activate <id|name> [--migrate] [--passphrase-env <VAR>] [--remember-key] [--json]
+  agy-lens sync profiles delete <id|name> [--json]
+  agy-lens sync configure --type <fs|github|s3|webdav|http> [backend flags] [--name <label>] --passphrase-env <VAR>
+  agy-lens sync enable [--passphrase-env <VAR>] [--remember-key] [--json]
+  agy-lens sync disable [--json]
+  agy-lens sync set [--auto-sync-min <n>] [--default-scope local_only|all_devices] [--probe-role auto|primary|passive] [--json]
+  agy-lens sync folder-init <dir> --passphrase-env <VAR> [--name <label>] [--prefix <p>] [--remember-key]
+  agy-lens sync test [--profile <id|name>] [--data-dir <dir>]
   agy-lens sync push | pull | now [--dry-run] [--json] [--passphrase-env <VAR>]
   agy-lens sync rotate-key --passphrase-env <VAR>
   agy-lens sync export [--out <file> | --stdout] [--plaintext] [--passphrase-env <VAR>]
@@ -66,6 +74,7 @@ function parseFlags(argv) {
           'path-style',
           'virtual-host',
           'disable',
+          'migrate',
         ]);
         if (boolFlags.has(key) || i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
           flags[key] = true;
@@ -113,7 +122,13 @@ export async function runSyncCli(argv, { pluginRoot }) {
     return;
   }
 
-  const readOnlyCmd = sub === 'status' || sub === 'test' || (sub === 'export' && Boolean(flags.stdout)) || Boolean(flags['dry-run']);
+  const readOnlyCmd =
+    sub === 'status' ||
+    sub === 'defaults' ||
+    sub === 'test' ||
+    (sub === 'profiles' && (pos[0] || 'list') === 'list') ||
+    (sub === 'export' && Boolean(flags.stdout)) ||
+    Boolean(flags['dry-run']);
   const runtime = createLensRuntime({
     pluginRoot,
     dataDir: flags['data-dir'] || null,
@@ -124,6 +139,175 @@ export async function runSyncCli(argv, { pluginRoot }) {
   try {
     const engine = runtime.syncEngine;
     const asJson = Boolean(flags.json);
+
+    function parseStoreAndAuthFromFlags(typeRaw, dirPosArg = '') {
+      const type = String(typeRaw || '').toLowerCase();
+      const store = { type, preset: flags.preset || type, prefix: flags.prefix || '' };
+      const storeAuth = {};
+      if (type === 'fs') {
+        const rawDir = dirPosArg || flags.dir || flags['root-path'] || '';
+        if (!rawDir) throw new Error('Missing sync folder path (--dir or --root-path)');
+        store.rootPath = resolve(rawDir);
+      } else if (type === 'github') {
+        store.owner = flags.owner || '';
+        store.repo = flags.repo || '';
+        store.branch = flags.branch || 'agy-lens-sync';
+        const tok = readSecretFlag(flags, 'token', 'token-env');
+        if (tok) storeAuth.token = tok;
+      } else if (type === 's3') {
+        store.endpoint = flags.endpoint || '';
+        store.bucket = flags.bucket || '';
+        store.region = flags.region || 'auto';
+        store.forcePathStyle = !flags['virtual-host'];
+        const ak = readSecretFlag(flags, 'access-key', 'access-key-env');
+        const sk = readSecretFlag(flags, 'secret-key', 'secret-key-env');
+        if (ak) storeAuth.accessKeyId = ak;
+        if (sk) storeAuth.secretAccessKey = sk;
+        const sess = readSecretFlag(flags, 'session-token', 'session-token-env');
+        if (sess) storeAuth.sessionToken = sess;
+      } else if (type === 'webdav') {
+        store.url = flags.url || '';
+        const tok = readSecretFlag(flags, 'token', 'token-env');
+        if (tok) {
+          storeAuth.token = tok;
+        } else {
+          if (flags.username) storeAuth.username = flags.username;
+          const pw = readSecretFlag(flags, 'password', 'password-env');
+          if (pw) storeAuth.password = pw;
+        }
+      } else if (type === 'http') {
+        store.url = flags.url || '';
+        const tok = readSecretFlag(flags, 'token', 'token-env');
+        if (tok) storeAuth.token = tok;
+      } else {
+        throw new Error('Specify --type fs|github|s3|webdav|http');
+      }
+      return { type, store, storeAuth: Object.keys(storeAuth).length > 0 ? storeAuth : null };
+    }
+
+    function resolveProfileByRef(ref) {
+      const q = String(ref || '').trim();
+      const profiles = engine.getStatus().profiles || [];
+      return (
+        profiles.find((p) => p.id === q) ||
+        profiles.find((p) => p.name.toLowerCase() === q.toLowerCase()) ||
+        null
+      );
+    }
+
+    if (sub === 'defaults') {
+      const st = engine.getStatus();
+      const ld = st.localDefaults || {};
+      outResult(ld, asJson, [
+        `GitHub   : owner=${ld.github?.owner || '(not detected)'} repo=${ld.github?.repo || 'agy-lens-sync'} branch=${ld.github?.branch || 'agy-lens-sync'}${ld.github?.source ? ` (from ${ld.github.source})` : ''}`,
+        `GDrive   : ${ld.fs?.gdrive || '(not detected)'}`,
+        `OneDrive : ${ld.fs?.onedrive || '(not detected)'}`,
+        `iCloud   : ${ld.fs?.icloud || '(not detected)'}`,
+        `Dropbox  : ${ld.fs?.dropbox || '(not detected)'}`,
+      ]);
+      return;
+    }
+
+    if (sub === 'profiles') {
+      const action = pos[0] || 'list';
+      if (action === 'list') {
+        const profiles = engine.getStatus().profiles || [];
+        outResult(
+          profiles,
+          asJson,
+          profiles.length === 0
+            ? ['No saved remote profiles yet.']
+            : profiles.map(
+                (p) =>
+                  `${p.isActive ? '*' : ' '} ${p.id}  ${p.name.padEnd(20)}  ${String(p.store?.type || '').toUpperCase().padEnd(7)}  creds=${p.hasCredentials ? 'saved' : 'none'}`
+              )
+        );
+        return;
+      }
+      if (action === 'save') {
+        const { store, storeAuth } = parseStoreAndAuthFromFlags(flags.type);
+        const res = await engine.saveProfile({
+          id: flags.id || '',
+          name: flags.name || '',
+          store,
+          storeAuth,
+        });
+        outResult(res, asJson, [`Saved remote profile "${flags.name || store.type}" (${res.profileId})`]);
+        return;
+      }
+      if (action === 'activate') {
+        const ref = pos[1] || flags.id || '';
+        const prof = resolveProfileByRef(ref);
+        if (!prof) throw new Error(`Saved remote profile not found: "${ref}"`);
+        const passphrase = readSecretFlag(flags, 'passphrase', 'passphrase-env');
+        const res = await engine.activateProfile(prof.id, {
+          passphrase,
+          rememberMasterKey: flags['remember-key'] !== undefined ? Boolean(flags['remember-key']) : undefined,
+          migrateFromCurrent: Boolean(flags.migrate),
+        });
+        outResult(res, asJson, [
+          res.migrated
+            ? `Migrated to "${prof.name}" (${prof.id}): pulled=${res.pulledPeersBeforeMigrate}, pushed seq=${res.pushedSeq}`
+            : `Activated remote "${prof.name}" (${prof.id})`,
+        ]);
+        return;
+      }
+      if (action === 'delete') {
+        const ref = pos[1] || flags.id || '';
+        const prof = resolveProfileByRef(ref);
+        if (!prof) throw new Error(`Saved remote profile not found: "${ref}"`);
+        const res = await engine.deleteProfile(prof.id);
+        outResult(res, asJson, [`Deleted remote profile "${prof.name}" (${prof.id})`]);
+        return;
+      }
+      throw new Error('Usage: agy-lens sync profiles list | save | activate <id|name> [--migrate] | delete <id|name>');
+    }
+
+    if (sub === 'enable') {
+      const st = engine.getStatus();
+      const passphrase = readSecretFlag(flags, 'passphrase', 'passphrase-env');
+      const targetProf =
+        (st.profiles || []).find((p) => p.id === st.config.activeProfileId) || (st.profiles || [])[0] || null;
+      if (targetProf) {
+        const res = await engine.activateProfile(targetProf.id, {
+          passphrase,
+          rememberMasterKey: flags['remember-key'] !== undefined ? Boolean(flags['remember-key']) : undefined,
+          migrateFromCurrent: false,
+        });
+        outResult(res, asJson, [`Enabled sync on "${targetProf.name}" (${targetProf.id})`]);
+      } else if (st.config.store) {
+        const res = await engine.configure({
+          enabled: true,
+          store: st.config.store,
+          passphrase,
+          rememberMasterKey: flags['remember-key'] !== undefined ? Boolean(flags['remember-key']) : undefined,
+        });
+        outResult(res, asJson, [`Enabled sync (${st.config.store.type})`]);
+      } else {
+        throw new Error('No remote configured yet. Run "agy-lens sync configure ..." or "agy-lens sync profiles save ..." first.');
+      }
+      return;
+    }
+
+    if (sub === 'disable') {
+      const st = await engine.configure({ enabled: false });
+      outResult(st, asJson, ['Sync disabled.']);
+      return;
+    }
+
+    if (sub === 'set') {
+      const st0 = engine.getStatus();
+      const res = await engine.configure({
+        enabled: Boolean(st0.config.enabled),
+        autoSyncMinutes: flags['auto-sync-min'] !== undefined ? Number(flags['auto-sync-min']) : undefined,
+        defaultAnalyticsDeviceScope: flags['default-scope'] !== undefined ? String(flags['default-scope']) : undefined,
+        probeRole: flags['probe-role'] !== undefined ? String(flags['probe-role']) : undefined,
+      });
+      outResult(res, asJson, [
+        `Updated sync preferences: autoSync=${res.config.autoSyncMinutes}m scope=${res.config.defaultAnalyticsDeviceScope} probeRole=${res.config.probeRole}`,
+      ]);
+      return;
+    }
 
     if (sub === 'status') {
       const st = engine.getStatus();
@@ -196,63 +380,43 @@ export async function runSyncCli(argv, { pluginRoot }) {
         outResult(st, asJson, ['Sync disabled.']);
         return;
       }
-      const type = sub === 'folder-init' ? 'fs' : String(flags.type || '').toLowerCase();
-      const store = { type, prefix: flags.prefix || '' };
-      const storeAuth = {};
-
-      if (type === 'fs') {
-        store.rootPath = resolve(sub === 'folder-init' ? pos[0] || flags.dir || '' : flags.dir || flags['root-path'] || '');
-        if (!store.rootPath) throw new Error('Missing sync folder path');
-      } else if (type === 'github') {
-        store.owner = flags.owner || '';
-        store.repo = flags.repo || '';
-        store.branch = flags.branch || 'agy-lens-sync';
-        storeAuth.token = readSecretFlag(flags, 'token', 'token-env');
-      } else if (type === 's3') {
-        store.endpoint = flags.endpoint || '';
-        store.bucket = flags.bucket || '';
-        store.region = flags.region || 'auto';
-        store.forcePathStyle = !flags['virtual-host'];
-        storeAuth.accessKeyId = readSecretFlag(flags, 'access-key', 'access-key-env');
-        storeAuth.secretAccessKey = readSecretFlag(flags, 'secret-key', 'secret-key-env');
-        const sess = readSecretFlag(flags, 'session-token', 'session-token-env');
-        if (sess) storeAuth.sessionToken = sess;
-      } else if (type === 'webdav') {
-        store.url = flags.url || '';
-        const tok = readSecretFlag(flags, 'token', 'token-env');
-        if (tok) {
-          storeAuth.token = tok;
-        } else {
-          storeAuth.username = flags.username || '';
-          storeAuth.password = readSecretFlag(flags, 'password', 'password-env');
-        }
-      } else if (type === 'http') {
-        store.url = flags.url || '';
-        const tok = readSecretFlag(flags, 'token', 'token-env');
-        if (tok) storeAuth.token = tok;
-      } else {
-        throw new Error('Specify --type fs|github|s3|webdav|http');
-      }
-
+      const { type, store, storeAuth } = parseStoreAndAuthFromFlags(
+        sub === 'folder-init' ? 'fs' : flags.type,
+        sub === 'folder-init' ? pos[0] || '' : ''
+      );
       const passphrase = readSecretFlag(flags, 'passphrase', 'passphrase-env');
       const res = await engine.configure({
         enabled: true,
         store,
         storeAuth,
         passphrase,
+        profileId: flags['profile-id'] || '',
+        profileName: flags.name || '',
         autoSyncMinutes: flags['auto-sync-min'] != null ? Number(flags['auto-sync-min']) : undefined,
         rememberMasterKey: Boolean(flags['remember-key']),
       });
       outResult(res, asJson, [
-        `Configured ${type} sync (group=${res.config.syncGroupId}, latency=${res.connection?.latencyMs || 0}ms, existingObjects=${res.connection?.objectCount || 0})`,
+        `Configured ${type} sync (group=${res.config.syncGroupId}, profile=${res.config.activeProfileId}, latency=${res.connection?.latencyMs || 0}ms, existingObjects=${res.connection?.objectCount || 0})`,
       ]);
       return;
     }
 
     if (sub === 'test') {
       const st = engine.getStatus();
+      if (flags.profile) {
+        const prof = resolveProfileByRef(flags.profile);
+        if (!prof) throw new Error(`Saved remote profile not found: "${flags.profile}"`);
+        const res = await engine.testStoreConfig(prof.store, null, { useSavedAuth: true, profileId: prof.id });
+        outResult(res, asJson, [
+          `Connection OK (${prof.name} / ${prof.store.type}): ${res.latencyMs}ms · ${res.objectCount} objects · meta=${res.hasMeta}`,
+        ]);
+        return;
+      }
       if (!st.config.store) throw new Error('No sync store configured yet');
-      const res = await engine.testStoreConfig(st.config.store, null, { useSavedAuth: true });
+      const res = await engine.testStoreConfig(st.config.store, null, {
+        useSavedAuth: true,
+        profileId: st.config.activeProfileId || '',
+      });
       outResult(res, asJson, [
         `Connection OK (${st.config.store.type}): ${res.latencyMs}ms · ${res.objectCount} objects · meta=${res.hasMeta}`,
       ]);

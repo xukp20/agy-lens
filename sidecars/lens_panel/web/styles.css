@@ -2647,6 +2647,8 @@ button { cursor: pointer; }
 }
 .switch input:checked + .switch-track { background: var(--accent); }
 .switch input:checked + .switch-track::after { transform: translateX(12px); }
+.switch input:disabled + .switch-track { opacity: 0.42; cursor: not-allowed; }
+.switch:has(input:disabled) { cursor: not-allowed; }
 
 .path-box {
   padding: 6px 8px; border-radius: var(--r-md);
@@ -6530,14 +6532,16 @@ button { cursor: pointer; }
   cursor: pointer;
 }
 .sync-sticky-actions {
-  position: sticky;
-  bottom: 0;
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
   padding: 6px 0 2px;
-  background: var(--surface);
   border-top: 1px solid var(--line);
+}
+.sync-autodetect-note {
+  font-size: 10px;
+  color: var(--accent);
+  line-height: 1.35;
 }
 .sync-sub-block {
   display: flex;

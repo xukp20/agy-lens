@@ -25,16 +25,18 @@ import {
   unlinkSync,
   writeSync,
 } from 'node:fs';
-import { hostname } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { join } from 'node:path';
 import {
   DEFAULT_ACCOUNT_ID,
   ACCOUNT_COLORS,
+  isDefaultPlaceholderName,
   normalizeAccountColor,
   normalizeAccountTier,
   normalizeExternalEmail,
   normalizeTierSource,
   resolveActiveAccountAt,
+  suggestAccountNameFromEmail,
 } from './accounts.mjs';
 import { writeJsonAtomic, loadPricingState, calculateTurnCost } from './pricing.mjs';
 import { withReadSnapshot, loadAccountQueryContext, queryRawTurnsInRange } from './turn_query.mjs';
@@ -119,6 +121,156 @@ function readJsonSafe(filePath) {
 /**
  * Load or atomically initialize per-machine identity (`sync_identity.json`).
  */
+export function detectLocalSyncDefaults() {
+  const home = homedir();
+  const res = {
+    github: { owner: '', repo: 'agy-lens-sync', branch: 'agy-lens-sync', source: '' },
+    fs: { gdrive: '', onedrive: '', icloud: '', dropbox: '' },
+  };
+
+  // 1. GitHub owner (read-only public handle from gh CLI hosts.yml or ~/.gitconfig; NEVER reads tokens)
+  const ghUsernameRe = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+  const ghHostsCandidates = [
+    join(home, '.config', 'gh', 'hosts.yml'),
+    process.env.APPDATA ? join(process.env.APPDATA, 'GitHub CLI', 'hosts.yml') : '',
+  ].filter(Boolean);
+  for (const hp of ghHostsCandidates) {
+    try {
+      if (!existsSync(hp)) continue;
+      const txt = readFileSync(hp, 'utf-8');
+      const m = txt.match(/^\s+user:\s*([^\s#]+)/m);
+      if (m && ghUsernameRe.test(m[1])) {
+        res.github.owner = m[1];
+        res.github.source = 'gh';
+        break;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (!res.github.owner) {
+    try {
+      const gcPath = join(home, '.gitconfig');
+      if (existsSync(gcPath)) {
+        const txt = readFileSync(gcPath, 'utf-8');
+        const ghSec = txt.match(/\[github\][\s\S]*?(?=\n\[|$)/i);
+        const mGh = ghSec?.[0]?.match(/^\s*user\s*=\s*([^\r\n#]+)/m);
+        const ghUser = mGh ? mGh[1].trim() : '';
+        if (ghUser && ghUsernameRe.test(ghUser)) {
+          res.github.owner = ghUser;
+          res.github.source = 'gitconfig';
+        } else {
+          const uSec = txt.match(/\[user\][\s\S]*?(?=\n\[|$)/i);
+          const mU = uSec?.[0]?.match(/^\s*name\s*=\s*([^\r\n#]+)/m);
+          const uName = mU ? mU[1].trim() : '';
+          if (uName && ghUsernameRe.test(uName)) {
+            res.github.owner = uName;
+            res.github.source = 'gitconfig';
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 2. Local cloud sync folder roots (appending dedicated `agy-lens` subfolder)
+  const firstExistingDir = (candidates) => {
+    for (const c of candidates) {
+      if (!c) continue;
+      try {
+        if (existsSync(c) && statSync(c).isDirectory()) return c;
+      } catch {
+        // ignore
+      }
+    }
+    return '';
+  };
+
+  // Google Drive
+  const gdriveCandidates = [];
+  if (process.platform === 'win32') {
+    for (const letter of ['G', 'D', 'E', 'F', 'H', 'I']) {
+      gdriveCandidates.push(`${letter}:\\My Drive`, `${letter}:\\我的云端硬盘`);
+    }
+    gdriveCandidates.push(
+      join(home, 'Google Drive'),
+      join(home, 'My Drive'),
+      'D:\\Files\\GoogleDrive'
+    );
+  } else if (process.platform === 'darwin') {
+    try {
+      const cs = join(home, 'Library', 'CloudStorage');
+      if (existsSync(cs)) {
+        for (const ent of readdirSync(cs)) {
+          if (ent.startsWith('GoogleDrive-')) {
+            gdriveCandidates.push(join(cs, ent, 'My Drive'), join(cs, ent));
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    gdriveCandidates.push(join(home, 'Google Drive'));
+  } else {
+    gdriveCandidates.push(join(home, 'Google Drive'), join(home, 'google-drive'));
+  }
+  const gdRoot = firstExistingDir(gdriveCandidates);
+  if (gdRoot) res.fs.gdrive = join(gdRoot, 'agy-lens');
+
+  // OneDrive
+  const odCandidates = [
+    process.env.OneDrive,
+    process.env.OneDriveConsumer,
+    process.env.OneDriveCommercial,
+    join(home, 'OneDrive'),
+  ];
+  if (process.platform === 'darwin') {
+    try {
+      const cs = join(home, 'Library', 'CloudStorage');
+      if (existsSync(cs)) {
+        for (const ent of readdirSync(cs)) {
+          if (ent.startsWith('OneDrive-')) odCandidates.push(join(cs, ent));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const odRoot = firstExistingDir(odCandidates);
+  if (odRoot) res.fs.onedrive = join(odRoot, 'agy-lens');
+
+  // iCloud Drive
+  const icloudCandidates =
+    process.platform === 'darwin'
+      ? [join(home, 'Library', 'Mobile Documents', 'com~apple~CloudDocs')]
+      : process.platform === 'win32'
+        ? [join(home, 'iCloudDrive')]
+        : [];
+  const icRoot = firstExistingDir(icloudCandidates);
+  if (icRoot) res.fs.icloud = join(icRoot, 'agy-lens');
+
+  // Dropbox
+  const dbInfoPaths = [
+    join(home, '.dropbox', 'info.json'),
+    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Dropbox', 'info.json') : '',
+    process.env.APPDATA ? join(process.env.APPDATA, 'Dropbox', 'info.json') : '',
+  ].filter(Boolean);
+  let dbRoot = '';
+  for (const ip of dbInfoPaths) {
+    const info = readJsonSafe(ip);
+    const p = info?.personal?.path || info?.business?.path || '';
+    if (p && existsSync(p)) {
+      dbRoot = p;
+      break;
+    }
+  }
+  if (!dbRoot) dbRoot = firstExistingDir([join(home, 'Dropbox')]);
+  if (dbRoot) res.fs.dropbox = join(dbRoot, 'agy-lens');
+
+  return res;
+}
+
 export function loadOrCreateIdentity(dataDir, { readOnly = false } = {}) {
   const filePath = join(dataDir, SYNC_IDENTITY_FILE);
   const existing = readJsonSafe(filePath);
@@ -1089,16 +1241,26 @@ export function applyPeerGeneration(
           peerId
         );
         if (!dryRun) {
+          let insertName = String(fvMap.name.value || ra.name || newId);
+          const insertEmail = normalizeExternalEmail(fvMap.external_email.value || remoteEmail);
+          if (insertEmail && isDefaultPlaceholderName(insertName)) {
+            const taken = Array.from(localById.values()).map((r) => r.name);
+            const sug = suggestAccountNameFromEmail(insertEmail, taken);
+            if (sug) {
+              insertName = sug;
+              fvMap.name = { ...fvMap.name, value: sug };
+            }
+          }
           db.prepare(
             `INSERT OR IGNORE INTO accounts
              (id, name, color, note, external_email, tier, tier_source, tier_changed_at, sort_order, created_at, archived_at, updated_at, field_versions_json, origin_machine_id)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).run(
             newId,
-            String(fvMap.name.value || ra.name || newId),
+            insertName,
             normalizeAccountColor(fvMap.color.value || color, localById.size),
             String(fvMap.note.value || ''),
-            normalizeExternalEmail(fvMap.external_email.value || remoteEmail),
+            insertEmail,
             fvMap.tier.value,
             fvMap.tier.source,
             fvMap.tier.versionTs || null,
@@ -1128,9 +1290,38 @@ export function applyPeerGeneration(
         for (const fname of ['name', 'color', 'note', 'external_email', 'sort_order', 'archived_at']) {
           const rfv = cleanFv[fname];
           if (!rfv) continue;
+          if (fname === 'name') {
+            const localIsPlaceholder = isDefaultPlaceholderName(localFv.name?.value);
+            const remoteIsPlaceholder = isDefaultPlaceholderName(rfv.value);
+            if (!localIsPlaceholder && remoteIsPlaceholder) {
+              // Plan A: never let a remote placeholder "Default" overwrite a real local account name
+              continue;
+            }
+            if (localIsPlaceholder && !remoteIsPlaceholder) {
+              // Plan A: a real remote name always replaces a local placeholder "Default"
+              mergedFv.name = rfv;
+              changed = true;
+              continue;
+            }
+          }
           if (compareFieldVersion(rfv, localFv[fname]) > 0) {
             mergedFv[fname] = rfv;
             // Always persist winning version metadata even when values are equal (commutativity!)
+            changed = true;
+          }
+        }
+        const mergedEmail = normalizeExternalEmail(mergedFv.external_email?.value);
+        if (targetLocal.id === DEFAULT_ACCOUNT_ID && mergedEmail && isDefaultPlaceholderName(mergedFv.name?.value)) {
+          const taken = Array.from(localById.values())
+            .filter((r) => r.id !== targetLocal.id)
+            .map((r) => r.name);
+          const sug = suggestAccountNameFromEmail(mergedEmail, taken);
+          if (sug) {
+            mergedFv.name = {
+              value: sug,
+              versionTs: Math.max(Number(mergedFv.name?.versionTs || 0) + 1, nowMs),
+              originMachineId: localIdentity.machineId,
+            };
             changed = true;
           }
         }
@@ -1591,6 +1782,7 @@ export function createSyncEngine({
       needsUnlock: Boolean(cfg.enabled && creds.keyCheckHmacB64 && !unlocked),
       backupCount,
       backupsDir: join(dataDir, SYNC_BACKUPS_DIR),
+      localDefaults: detectLocalSyncDefaults(),
       peers,
       syncMeta,
     };

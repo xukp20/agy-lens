@@ -69,6 +69,8 @@
       typeWebdav: 'WebDAV',
       typeHttp: 'HTTP Hub',
       masterToggleTip: '开启或暂停多设备云端同步。关闭后将停止后台自动同步，但会保留所有已保存的远端配置。',
+      masterToggleNeedRemoteTip: '尚未配置远端存储：请先在下方「远端存储配置」填写并保存至少一个远端后，再开启同步开关。',
+      autoDetectedHint: '已从本机配置自动填充默认值（{detail}），可按需修改。',
       autoSyncPausedNote: '当前云端同步未启用，定时同步暂不运行；开启上方同步开关后自动生效。',
       needEnableHint: '请先在设置中启用并解锁云端同步',
       msgNeedRemoteFirst: '尚未配置远端存储，请先在下方填写并启用一个远端。',
@@ -340,6 +342,8 @@
       typeWebdav: 'WebDAV',
       typeHttp: 'HTTP Hub',
       masterToggleTip: 'Enable or pause multi-device cloud sync. Turning off stops background auto-sync while keeping all saved remote profiles.',
+      masterToggleNeedRemoteTip: 'No remote saved yet: configure and save at least one remote below before enabling sync.',
+      autoDetectedHint: 'Auto-filled from local environment ({detail}); edit freely if needed.',
       autoSyncPausedNote: 'Cloud sync is currently off, so background auto-sync is paused until sync is enabled above.',
       needEnableHint: 'Enable and unlock cloud sync in Settings first',
       msgNeedRemoteFirst: 'No remote configured yet. Set up and save a remote below first.',
@@ -805,6 +809,7 @@
       draftType: 'github',
       draftPreset: 'github',
       draftFields: {},
+      draftAutoFillNote: '',
       draftPassphrase: '',
       draftRememberKey: true,
       draftUnlockPass: '',
@@ -843,14 +848,109 @@
     function localizeSyncError(err) {
       const raw = String(err?.message || err || '').trim();
       const stripped = raw.replace(/^\/api\/sync\/[a-z0-9/_-]+:\s*/i, '').trim() || raw;
-      if (/not configured or enabled/i.test(stripped)) return L('errNotConfigured');
-      if (/encrypted \.agylens export/i.test(stripped)) return L('errExportPassMin');
-      if (/at least 8 characters/i.test(stripped)) return L('errPassMin');
-      if (/Incorrect sync passphrase|HMAC mismatch/i.test(stripped)) return L('errPassWrong');
-      if (/passphrase is required/i.test(stripped)) return L('errPassRequired');
-      if (/Storage backend configuration is required/i.test(stripped)) return L('errStoreRequired');
-      if (/Cannot delete the currently active remote/i.test(stripped)) return L('errDeleteActive');
-      if (/read-only mode/i.test(stripped)) return L('errReadOnly');
+      if (getLang() === 'en') return stripped;
+
+      // Exhaustive zh-CN error translation covering all sync_*.mjs & server_core.mjs errors
+      const rules = [
+        // GitHub
+        [/Valid GitHub owner and repo are required/i, '请填写有效的 GitHub 仓库所有者 (Owner) 与仓库名。'],
+        [/Invalid GitHub branch name/i, 'GitHub 同步分支名格式无效。'],
+        [/GitHub Personal Access Token \(PAT\) is required/i, '请填写 GitHub 细粒度访问令牌 (PAT)。'],
+        [/GitHub token lacks write/i, 'GitHub 令牌缺少写入权限，请确保已授予该私有仓库的 Contents: Read & Write。'],
+        [/GitHub authentication failed/i, 'GitHub 认证失败，请检查 PAT 是否正确或已过期。'],
+        [/GitHub permission denied/i, 'GitHub 权限不足，请检查令牌是否已授权目标仓库。'],
+        [/GitHub resource not found/i, '未找到指定的 GitHub 仓库或分支，请核对 Owner、仓库名与分支名。'],
+        [/GitHub rate limit/i, '已触发 GitHub API 速率限制，请稍后重试。'],
+        [/GitHub conflict|Object already exists on GitHub/i, 'GitHub 远端写入冲突，请稍后重试。'],
+        [/GitHub API error HTTP (\d+)/i, (_, s) => `GitHub 接口请求失败（HTTP ${s}），请检查仓库名、分支与网络。`],
+        // S3 / R2
+        [/Valid S3 bucket name is required/i, '请填写有效的 S3 / R2 存储桶名称 (Bucket)。'],
+        [/S3 Access Key ID and Secret Access Key are required/i, '请填写 S3 / R2 的 Access Key ID 与 Secret Access Key。'],
+        [/S3 authentication\/permission failed/i, 'S3 / R2 认证或权限校验失败，请检查密钥与存储桶权限。'],
+        [/S3 object\/bucket not found/i, '未找到目标 S3 / R2 存储桶或对象，请检查 Bucket 与 Endpoint。'],
+        [/S3 rate limited/i, 'S3 / R2 请求频率受限，请稍后重试。'],
+        [/S3 precondition conflict|S3 conditional write failed/i, 'S3 / R2 远端写入冲突，请稍后重试。'],
+        [/Malformed S3 ListObjectsV2/i, 'S3 / R2 返回了无效的 XML 响应，请检查 Endpoint 地址是否正确。'],
+        [/S3 HTTP (\d+)/i, (_, s) => `S3 / R2 服务请求失败（HTTP ${s}）。`],
+        // WebDAV
+        [/WebDAV username \+ password/i, '请填写 WebDAV 用户名与应用专用密码。'],
+        [/WebDAV authentication\/permission failed/i, 'WebDAV 认证失败，请检查账号与应用专用密码（坚果云需使用第三方应用密码）。'],
+        [/WebDAV resource not found/i, 'WebDAV 目录不存在，请检查服务地址（坚果云需包含已有顶层同步目录）。'],
+        [/WebDAV rate limited/i, 'WebDAV 请求过于频繁，请稍后重试。'],
+        [/exists as a file, not a directory \(MKCOL 405\)/i, 'WebDAV 目标路径已被同名文件占用，无法创建目录，请更换子目录前缀。'],
+        [/WebDAV conflict|WebDAV object already exists/i, 'WebDAV 远端写入冲突，请稍后重试。'],
+        [/Malformed WebDAV 207/i, 'WebDAV 服务返回了无效响应，请确认地址为标准 WebDAV 端点。'],
+        [/WebDAV HTTP (\d+)/i, (_, s) => `WebDAV 服务请求失败（HTTP ${s}）。`],
+        // Local sync folder (fs)
+        [/Local sync folder path \(rootPath\) is required/i, '请填写本地同步文件夹的绝对路径。'],
+        [/Sync folder does not exist:\s*(.+)/i, (_, p) => `同步文件夹不存在，请先创建目录或核对路径：${p}`],
+        [/Sync folder path is not a directory:\s*(.+)/i, (_, p) => `该路径不是文件夹：${p}`],
+        [/Sync folder is not writable/i, '当前用户对该同步文件夹没有写入权限。'],
+        [/Refusing to follow symlink\/junction/i, '安全限制：不支持指向符号链接或目录联接（symlink/junction）。'],
+        [/Target path escapes configured sync folder root/i, '安全限制：目标路径超出同步文件夹根目录。'],
+        [/Path segment is a file, not a directory/i, '同步目录中存在与子目录同名的文件，请更换子目录前缀。'],
+        [/Failed (?:exclusive create|atomic write)/i, '写入同步文件夹失败，请检查磁盘空间与目录权限。'],
+        // HTTP Hub
+        [/HTTP sync store authentication failed/i, 'HTTP Hub 认证失败，请检查 Bearer Token 是否正确。'],
+        [/HTTP sync object not found/i, 'HTTP Hub 未找到目标对象。'],
+        [/HTTP sync rate limited/i, 'HTTP Hub 请求频率受限，请稍后重试。'],
+        [/HTTP sync conflict|HTTP sync precondition failed|If-Match/i, 'HTTP Hub 远端写入冲突，请稍后重试。'],
+        [/Malformed HTTP sync list response/i, 'HTTP Hub 返回了无效响应，请确认服务地址正确。'],
+        [/HTTP sync error (\d+)/i, (_, s) => `HTTP Hub 服务请求失败（HTTP ${s}）。`],
+        // URL / Network / Key / Size
+        [/Invalid remote URL/i, '远端服务地址 URL 格式无效，请填写完整的 https:// 地址。'],
+        [/Embedded credentials in URL are not allowed/i, '安全限制：不允许在 URL 中嵌入用户名或密码，请填在下方凭据输入框中。'],
+        [/must use HTTPS|HTTPS is required|Plain HTTP is only allowed/i, '安全限制：远端地址必须使用 HTTPS（仅本机回环地址允许 HTTP）。'],
+        [/Redirect.*blocked|Redirects are not allowed/i, '安全限制：远端地址发生跨站重定向已被拦截，请填写最终直连地址。'],
+        [/Network request failed|fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|timed out/i, '网络连接失败或超时，请检查网络、代理设置与远端地址。'],
+        [/Invalid sync object key|Unsafe sync object key|Invalid prefix/i, '子目录前缀格式无效（仅支持英文字母、数字、点、下划线、连字符和斜杠）。'],
+        [/exceeds .* byte|exceeds 5 MiB|exceeds 16 MiB|BLOB_TOO_LARGE/i, '同步数据体积超过单对象安全上限。'],
+        [/Unsupported sync store type/i, '不支持的远端存储类型。'],
+        // Crypto / Passphrase / Pairing / Offline Bundle
+        [/encrypted \.agylens export/i, '导出加密包（.agylens）需要填写至少 8 位加密口令。'],
+        [/Passphrase must be at least 8 characters|E2EE sync passphrase must be at least 8 characters|New passphrase must be at least 8 characters/i, '端到端加密口令至少需要 8 位字符。'],
+        [/Passphrase is required to join existing sync group/i, '接入已有同步组必须填写对应的端到端加密口令。'],
+        [/Passphrase is required to decrypt this \.agylens bundle/i, '该 .agylens 备份包已加密，请输入解密口令。'],
+        [/Sync is not configured with a passphrase yet/i, '尚未配置同步加密口令，请先在「远端存储配置」中设置。'],
+        [/passphrase is required/i, '请输入端到端加密口令（至少 8 位）。'],
+        [/Incorrect sync passphrase|HMAC mismatch|Sync blob authentication failed/i, '同步口令不正确（或与远端 keyEpoch 不一致），请核对后重试。'],
+        [/Pairing profile has expired/i, '该配对文件已超过 15 分钟有效期，请重新生成。'],
+        [/Pairing code is required|Pairing code must contain at least 4 words/i, '请填写完整的 6 词配对码。'],
+        [/Failed to decrypt pairing profile/i, '配对文件解密失败（配对码不正确或文件已损坏）。'],
+        [/Invalid pairing profile|Malformed pairing profile/i, '配对文件格式无效或已损坏。'],
+        [/Pairing profile group\/epoch does not match|Failed to verify group key/i, '配对文件的同步组或密钥版本与远端不一致，请重新生成配对文件。'],
+        [/Failed to decrypt offline bundle/i, '离线备份包解密失败（口令错误或文件损坏）。'],
+        [/Invalid offline bundle|Unrecognized offline bundle|Malformed encrypted offline bundle/i, '无法识别的离线备份文件格式。'],
+        [/Unsupported or corrupted remote meta\.json/i, '远端同步组元数据（meta.json）已损坏或版本不兼容。'],
+        [/Remote store has not been initialized yet/i, '远端存储尚未初始化（缺少 meta.json）。'],
+        // Engine / Profiles / Peers / SSH / Export save
+        [/not configured or enabled/i, '多设备云端同步尚未配置或未启用，请先在「远端存储配置」中配置并开启。'],
+        [/Sync key is locked/i, '同步密钥尚未解锁，请先在上方输入口令解锁。'],
+        [/Storage backend configuration is required|Sync store is not configured/i, '请先填写完整的远端存储配置。'],
+        [/Cannot delete the currently active remote/i, '当前正在启用的远端无法删除，请先关闭同步或切换到其他远端。'],
+        [/Saved remote profile not found/i, '未找到对应的已保存远端配置。'],
+        [/Configure and enable a sync backend before generating a pairing profile/i, '请先启用云端同步，再生成限时配对文件。'],
+        [/Unlock sync passphrase first/i, '请先解锁同步口令，再执行此操作。'],
+        [/Another AGY Lens process is currently publishing|Could not acquire sync writer lock/i, '另一个 AGY Lens 进程正在执行同步写入，请稍后重试。'],
+        [/keyEpoch.*changed|epoch.*mismatch/i, '远端同步组口令已轮换（keyEpoch 变更），请使用最新口令重新解锁或配置。'],
+        [/Invalid SSH target/i, 'SSH 目标主机格式无效（请填写 ~/.ssh/config 主机别名或 user@host）。'],
+        [/SSH bootstrap timed out/i, 'SSH 拉取超时，请检查网络连通性及远端 SSH 服务。'],
+        [/Failed to spawn ssh/i, '无法启动本机 ssh 命令，请确认系统已安装 OpenSSH 客户端。'],
+        [/SSH bootstrap failed/i, 'SSH 拉取失败，请检查主机别名、SSH 密钥认证及远端是否已安装 agy-lens。'],
+        [/SSH remote output/i, '远端未返回有效的 AGY Lens 同步快照，请确认远端已升级到最新版。'],
+        [/Invalid export filename|Invalid export path|Export content must be/i, '导出文件名或内容无效。'],
+        [/Invalid peer machineId|Unknown peer action/i, '对端设备 ID 或操作类型无效。'],
+        [/read-only mode/i, '当前为只读模式，无法执行同步写入操作。'],
+        [/Object already exists/i, '远端对象已存在（并发写入冲突），请重试。'],
+        [/Not found/i, '未找到指定的远端同步对象。'],
+      ];
+
+      for (const [re, out] of rules) {
+        const m = stripped.match(re);
+        if (m) {
+          return typeof out === 'function' ? out(...m) : out;
+        }
+      }
       return stripped;
     }
 
@@ -1223,10 +1323,19 @@
       st.draftPreset = preset;
       st.guideCopied = false;
       const cur = { ...(st.draftFields || {}), type, preset };
+      const ld = st.status?.localDefaults || {};
+      st.draftAutoFillNote = '';
       if (!st.editingProfileId) {
         st.draftProfileName = presetDefaultLabel(type, preset);
       }
-      if (type === 'webdav') {
+      if (type === 'fs') {
+        const autoPath = ld.fs?.[preset] || '';
+        if (autoPath && (!cur.rootPath || cur._autoRootPath)) {
+          cur.rootPath = autoPath;
+          cur._autoRootPath = true;
+          st.draftAutoFillNote = L('autoDetectedHint', { detail: presetDefaultLabel(type, preset) });
+        }
+      } else if (type === 'webdav') {
         if (preset === 'jianguoyun') {
           cur.url = 'https://dav.jianguoyun.com/dav/我的坚果云/';
           cur.prefix = cur.prefix || 'agy-lens';
@@ -1250,7 +1359,14 @@
           cur.endpoint = cur.endpoint || 'https://s3.us-west-004.backblazeb2.com';
         }
       } else if (type === 'github') {
-        cur.branch = cur.branch || 'agy-lens-sync';
+        cur.branch = cur.branch || ld.github?.branch || 'agy-lens-sync';
+        cur.repo = cur.repo || ld.github?.repo || 'agy-lens-sync';
+        if (!cur.owner && ld.github?.owner) {
+          cur.owner = ld.github.owner;
+          st.draftAutoFillNote = L('autoDetectedHint', {
+            detail: `${ld.github.source || 'git'}: ${ld.github.owner}`,
+          });
+        }
       } else if (type === 'http') {
         cur.url = cur.url || 'http://127.0.0.1:4329';
       }
@@ -1569,6 +1685,7 @@
           }
 
           ${guideHtml}
+          ${st.draftAutoFillNote ? `<div class="sync-autodetect-note">${esc(st.draftAutoFillNote)}</div>` : ''}
           ${fieldsHtml}
           <div class="muted-note" style="font-size:10.5px;line-height:1.4">${esc(L('destBoundNote'))}</div>
 
@@ -1883,6 +2000,8 @@
       const activeCount = peers.filter((p) => !p.ignored).length;
       const statusDot = !cfg.enabled ? 'muted' : s?.needsUnlock ? 'warn' : cfg.lastError ? 'err' : 'ok';
       const activeProf = (s?.profiles || []).find((p) => p.isActive);
+      const hasRemoteProfile = Boolean(cfg.store || cfg.activeProfileId || (s?.profiles || []).length > 0);
+      const masterToggleDisabled = ro || isAnyBusy() || (!cfg.enabled && !hasRemoteProfile);
       const statusLabel = !cfg.enabled
         ? L('disabled')
         : s?.needsUnlock
@@ -1956,8 +2075,8 @@
               <div class="sync-status-btns">
                 <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="quick-sync-now" ${ro || isAnyBusy() || !cfg.enabled || s?.needsUnlock ? 'disabled' : ''} title="${ro ? esc(L('readOnlyHint')) : !cfg.enabled || s?.needsUnlock ? esc(L('needEnableHint')) : ''}">${btnContent('quick-sync-now', L('syncNow'), L('syncing'))}</button>
                 <button type="button" class="btn-xs" data-sync-action="open-devices-modal">${esc(L('viewDevices'))}</button>
-                <label class="switch sync-master-switch" data-tip="${esc(L('masterToggleTip'))}">
-                  <input type="checkbox" data-sync-input="masterEnabled" ${cfg.enabled ? 'checked' : ''} ${ro || isAnyBusy() ? 'disabled' : ''}>
+                <label class="switch sync-master-switch" data-tip="${esc(!cfg.enabled && !hasRemoteProfile ? L('masterToggleNeedRemoteTip') : L('masterToggleTip'))}">
+                  <input type="checkbox" data-sync-input="masterEnabled" ${cfg.enabled ? 'checked' : ''} ${masterToggleDisabled ? 'disabled' : ''}>
                   <span class="switch-track"></span>
                 </label>
               </div>
@@ -2030,6 +2149,12 @@
           </div>
         </section>
       `;
+    }
+
+    function buildCleanStoreDraft() {
+      const copy = { ...(st.draftFields || {}), type: st.draftType, preset: st.draftPreset };
+      delete copy._autoRootPath;
+      return copy;
     }
 
     function readStoreAuthInputs(root) {
@@ -2344,7 +2469,7 @@
             st.busyAction = 'test-store';
             setSectionMsg('store', '');
             renderSettings();
-            const store = { ...st.draftFields, type: st.draftType, preset: st.draftPreset };
+            const store = buildCleanStoreDraft();
             const storeAuth = readStoreAuthInputs(section);
             const res = await postJson('/api/sync/test', {
               store,
@@ -2368,7 +2493,7 @@
             st.busyAction = 'save-profile';
             setSectionMsg('store', '');
             renderSettings();
-            const store = { ...st.draftFields, type: st.draftType, preset: st.draftPreset };
+            const store = buildCleanStoreDraft();
             const storeAuth = readStoreAuthInputs(section);
             const profName = st.draftProfileName || presetDefaultLabel(st.draftType, st.draftPreset);
             const res = await postJson('/api/sync/profiles/save', {
@@ -2387,7 +2512,7 @@
             st.busyAction = 'save-store';
             setSectionMsg('store', '');
             renderSettings();
-            const store = { ...st.draftFields, type: st.draftType, preset: st.draftPreset };
+            const store = buildCleanStoreDraft();
             const storeAuth = readStoreAuthInputs(section);
             const profName = st.draftProfileName || presetDefaultLabel(st.draftType, st.draftPreset);
             await postJson('/api/sync/config', {
@@ -2681,6 +2806,7 @@
         const field = el.getAttribute?.('data-sync-field');
         if (field) {
           st.draftFields[field] = el.value;
+          if (field === 'rootPath') delete st.draftFields._autoRootPath;
           return;
         }
         const inp = el.getAttribute?.('data-sync-input');
