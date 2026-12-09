@@ -668,6 +668,50 @@ await test('8. Active-remote migration notice: publish on old hub, show banner o
     assert.equal((pullAAfterFollow.results || []).filter((r) => r.error).length, 0, 'Same-group migration must NOT trigger false fork on follower seq=1');
     assert.equal(engA.getStatus().peers.some((p) => p.forkDetected), false, 'Zero forkDetected after same-group migration');
 
+    // Verify autoFollowMigration opt-in: Machine C with autoFollowMigration=true auto-verifies HMAC & follows on next syncNow()!
+    const dirC = mkTmp('mig-c');
+    const dirD = mkTmp('mig-d');
+    const { db: dbC } = openTelemetryCacheDb(dirC);
+    const { db: dbD } = openTelemetryCacheDb(dirD);
+    try {
+      const engC = createSyncEngine({ dataDir: dirC, cacheDb: dbC, allowPrivateImportForTest: true });
+      const engD = createSyncEngine({ dataDir: dirD, cacheDb: dbD, allowPrivateImportForTest: true });
+      await engC.configure({
+        enabled: true,
+        store: hub1Store,
+        storeAuth: { token: 'hub1-token-1234567890' },
+        passphrase: 'mig-notice-pass',
+        rememberMasterKey: true,
+        shareRemoteCredentials: true,
+        autoFollowMigration: true,
+      });
+      // D has autoFollowMigration=true but shareRemoteCredentials=false (so D lacks Hub 2 token -> must gracefully fall back to banner!)
+      await engD.configure({
+        enabled: true,
+        store: hub1Store,
+        storeAuth: { token: 'hub1-token-1234567890' },
+        passphrase: 'mig-notice-pass',
+        rememberMasterKey: true,
+        shareRemoteCredentials: false,
+        autoFollowMigration: true,
+      });
+
+      const syncC = await engC.syncNow();
+      assert.ok(syncC.pull?.autoFollowedMigration, 'Machine C with autoFollowMigration=true + E2EE creds must auto-follow on syncNow');
+      assert.equal(engC.getStatus().config.store.url, hub2.url, 'Machine C must now be on Hub 2');
+      assert.equal(engC.getStatus().pendingMigrationNotice, null, 'Notice must clear after auto-follow');
+      assert.equal(syncC.push?.seq, 1, 'Auto-followed syncNow must immediately push seq=1 to Hub 2');
+
+      const syncD = await engD.syncNow();
+      assert.equal(syncD.pull?.autoFollowedMigration, undefined, 'Machine D without Hub 2 creds must NOT switch');
+      assert.ok(syncD.pull?.autoFollowError, 'Machine D must surface non-fatal autoFollowError');
+      assert.equal(engD.getStatus().config.store.url, hub1.url, 'Machine D must stay safely on Hub 1');
+      assert.ok(engD.getStatus().pendingMigrationNotice?.noticeId, 'Machine D must keep pendingMigrationNotice for manual fallback');
+    } finally {
+      dbC.close();
+      dbD.close();
+    }
+
     // Verify resetRemoteGroup with cleanRemote: false (--keep-old-blobs) succeeds on conditional HTTP store!
     const resetRes = await engA.resetRemoteGroup({
       newPassphrase: 'reset-keep-blobs-pass',

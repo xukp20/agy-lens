@@ -82,6 +82,10 @@
       shareCredsTip: '开启后，各云端远端的 Access Key / 应用密码 / Token 会随同远端清单一起用同步组 E2EE 主密钥加密同步，免去在每台新机器重复填密钥。',
       shareCredsExplainTitle: '实现方式与开启须知',
       shareCredsExplainBody: '• 凭据仅在云端同步时随 remote_profiles 分片使用同步组 E2EE 主密钥（per-blob HKDF + AES-256-GCM + AAD）端到端加密传输，云端看不到明文。\n• 绝不写入离线备份包、本地同步文件夹或 SSH 引导快照。\n• 严格按目标地址绑定（防跨域名复用），强制拦截内网/非 HTTPS 地址。\n• 须知：E2EE 仅防云端服务商窃听，无法防范同组内已被攻破的设备；建议仅在全部为本人信任的自有设备时开启，若任一设备丢失请同时吊销各云端密钥并轮换同步口令。',
+      autoFollowLabel: '发现同组迁移时自动跟随（默认关闭）',
+      autoFollowTip: '开启后，当本机下次手动或自动同步检测到同组其他设备发布了远端迁移通知时，自动校验目标同步组 HMAC 并静默切换，无需手动点击确认横幅。',
+      autoFollowExplainTitle: '自动跟随说明与须知',
+      autoFollowExplainBody: '• 仅在本机下次手动同步或后台自动同步拉取到同组 migration_notice.enc 时触发。\n• 切换前仍强制校验公网 HTTPS（防 SSRF）、目标地址绑定与目标远端 meta.json 的同步组 HMAC 签名。\n• 若目标缺少本机凭据或校验失败，自动回退为保留手动确认横幅，不中断当前同步。\n• 须知：建议仅在无头服务器（如 Linux GPU 节点）或全为本人信任的自有设备开启。',
       profileLocalTag: '路径仅本机',
       profileLocalTagTip: '本地网盘挂载路径因操作系统不同不会跨机同步配置；各设备分别填好本机网盘目录后，仍可通过网盘客户端跨机同步加密数据。',
       profileSharedLocalAuthTag: '云端共享 · 本机认证',
@@ -95,7 +99,15 @@
       migBannerDismissBtn: '忽略',
       msgSharePrefsSaved: '远端配置共享设置已更新。',
       msgMigrationFollowed: '已验证目标同步组并跟随切换至「{name}」。',
+      msgAutoFollowed: '已自动校验并跟随迁移至「{name}」（已推送 seq={seq}）。',
+      msgAutoFollowFallback: '发现迁移至「{name}」，但自动跟随未完成（{err}），请确认凭据后手动点击跟随。',
       msgMigrationDismissed: '已忽略本次远端迁移提示。',
+      saveAsPathPrompt: '当前环境无图形保存窗口，请输入本机目标保存路径（支持 ~/ 或目录路径），或直接下载到当前客户端浏览器：',
+      saveAsPathPlaceholder: '例如：~/agy-lens-backup.agylens 或 /tmp/backup.agylens',
+      saveAsPathBtn: '保存到此路径',
+      saveAsBrowserBtn: '下载到当前浏览器',
+      saveAsCancelBtn: '取消',
+      msgBrowserDownloadHint: '已触发当前客户端浏览器下载（通常位于浏览器的「下载 / Downloads」目录）；服务器原件仍在：{path}',
       needEnableHint: '请先在设置中启用并解锁云端同步',
       msgNeedRemoteFirst: '尚未配置远端存储，请先在下方填写并启用一个远端。',
       msgSavedToPath: '已保存至：{path}',
@@ -431,6 +443,10 @@
       shareCredsTip: 'Encrypts remote Access Keys / App Passwords / Tokens with the group E2EE master key so other trusted devices can switch remotes without re-entering secrets.',
       shareCredsExplainTitle: 'How it works & security notice',
       shareCredsExplainBody: '• Credentials are only transmitted during live cloud sync inside an E2EE per-blob HKDF + AES-256-GCM remote_profiles shard (cloud providers never see plaintext).\n• Never written to offline bundles, local sync folders, or SSH bootstrap exports.\n• Strictly bound to exact public HTTPS destination bindings (blocking private/loopback SSRF).\n• Notice: E2EE protects against storage providers, not compromised peer devices. Enable only on your own trusted machines; if a device is lost, revoke cloud keys and rotate your sync passphrase.',
+      autoFollowLabel: 'Auto-follow group remote migrations (Off by default)',
+      autoFollowTip: 'When enabled, the next manual or scheduled sync automatically verifies the target group HMAC and switches without prompting when a peer migrates the group.',
+      autoFollowExplainTitle: 'Auto-follow behavior & notice',
+      autoFollowExplainBody: '• Evaluated during this device’s next manual or scheduled sync upon reading a peer migration_notice.enc.\n• Still enforces public HTTPS SSRF checks, exact destination binding, and target meta.json HMAC verification before switching.\n• Automatically falls back to the manual confirmation banner if target credentials are missing or verification fails.\n• Notice: Best for headless servers or when every device in the sync group is your own trusted machine.',
       profileLocalTag: 'Local path',
       profileLocalTagTip: 'Local sync-folder paths are OS-specific and never synced across machines. Configure each machine’s own folder path to sync encrypted data via your drive client.',
       profileSharedLocalAuthTag: 'Shared · Local auth',
@@ -444,7 +460,15 @@
       migBannerDismissBtn: 'Dismiss',
       msgSharePrefsSaved: 'Remote profile sharing preferences updated.',
       msgMigrationFollowed: 'Verified target group and switched to "{name}".',
+      msgAutoFollowed: 'Auto-verified and followed migration to "{name}" (pushed seq={seq}).',
+      msgAutoFollowFallback: 'Migration to "{name}" detected, but auto-follow did not complete ({err}); please follow manually.',
       msgMigrationDismissed: 'Migration notice dismissed.',
+      saveAsPathPrompt: 'No native GUI save dialog on this host. Enter a destination path on this host (supports ~/ or directory), or download to your local browser:',
+      saveAsPathPlaceholder: 'e.g. ~/agy-lens-backup.agylens or /tmp/backup.agylens',
+      saveAsPathBtn: 'Save to Path',
+      saveAsBrowserBtn: 'Download in Browser',
+      saveAsCancelBtn: 'Cancel',
+      msgBrowserDownloadHint: 'Triggered download in your client browser (check your browser Downloads folder); host copy remains at: {path}',
       needEnableHint: 'Enable and unlock cloud sync in Settings first',
       msgNeedRemoteFirst: 'No remote configured yet. Set up and save a remote below first.',
       msgSavedToPath: 'Saved to: {path}',
@@ -991,6 +1015,7 @@
       resetGroupConfirm: false,
       resetGroupPassphrase: '',
       lastSavedFile: {}, // { export?: { fileName, filePath }, pair?: { fileName, filePath } }
+      headlessSaveAs: {}, // { [scope]: { targetPath, currentPath } }
       devicesModalMsg: null, // { text, tone }
       fallbackNotice: '',
     };
@@ -1149,6 +1174,7 @@
     function renderSectionMsg(scope) {
       const m = st.sectionMsg[scope];
       const saved = st.lastSavedFile[scope];
+      const hl = st.headlessSaveAs[scope];
       const msgHtml =
         m && m.text ? `<div class="sync-msg ${esc(m.tone || 'ok')}">${esc(m.text)}</div>` : '';
       const savedHtml =
@@ -1162,7 +1188,20 @@
                </div>
              </div>`
           : '';
-      return `${msgHtml}${savedHtml}`;
+      const headlessHtml = hl
+        ? `<div class="sync-save-path-box">
+             <div class="muted-note" style="font-size:10.5px;line-height:1.45">${esc(L('saveAsPathPrompt'))}</div>
+             <div class="sync-save-path-row">
+               <input type="text" class="mono" data-sync-save-path-input="${esc(scope)}" value="${esc(hl.targetPath || '')}" placeholder="${esc(L('saveAsPathPlaceholder'))}">
+               <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="save-export-path-confirm" data-scope="${esc(scope)}">${esc(L('saveAsPathBtn'))}</button>
+             </div>
+             <div style="display:flex;gap:6px;flex-wrap:wrap">
+               <button type="button" class="btn-xs" data-sync-action="save-export-browser" data-scope="${esc(scope)}">${esc(L('saveAsBrowserBtn'))}</button>
+               <button type="button" class="btn-xs" data-sync-action="save-export-path-cancel" data-scope="${esc(scope)}">${esc(L('saveAsCancelBtn'))}</button>
+             </div>
+           </div>`
+        : '';
+      return `${msgHtml}${savedHtml}${headlessHtml}`;
     }
 
     function tipBadge(tipText, { inlineSpan = false } = {}) {
@@ -1234,6 +1273,7 @@
           state.deviceScope = hasPeers ? data.config.defaultAnalyticsDeviceScope : 'local_only';
         }
         renderDeviceScopePill();
+        renderMainMigrationBanner();
         if (!silent && state.settingsOpen) renderSettings();
         return data;
       } catch {
@@ -1286,6 +1326,29 @@
         return { ch: '▲', cls: 'warn', label: 'Stale (>2h)' };
       }
       return { ch: '●', cls: 'ok', label: 'Fresh' };
+    }
+
+    function renderMainMigrationBanner() {
+      const el = document.getElementById('sync-migration-banner');
+      if (!el) return;
+      const notice = st.status?.pendingMigrationNotice;
+      if (!notice) {
+        el.classList.add('hidden');
+        el.innerHTML = '';
+        return;
+      }
+      const ro = isReadOnlyMode();
+      el.classList.remove('hidden');
+      el.innerHTML = `
+        <div class="sync-migration-banner-main">
+          <strong>▲ ${esc(L('migBannerTitle', { name: notice.toName || notice.toBinding }))}</strong>
+          <span class="muted-note mono truncate" style="font-size:10px" title="${esc(notice.toBinding)}">${esc(notice.toBinding)}</span>
+        </div>
+        <div class="sync-migration-banner-ops">
+          <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="follow-migration" data-notice-id="${esc(notice.noticeId || '')}" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('follow-migration', L('migBannerFollowBtn'), L('migBannerFollowingBtn'))}</button>
+          <button type="button" class="btn-xs" data-sync-action="dismiss-migration" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('migBannerDismissBtn'))}</button>
+        </div>
+      `;
     }
 
     function renderDeviceScopePill() {
@@ -1349,6 +1412,13 @@
           </button>`;
         }),
         `<div class="ds-menu-divider"></div>`,
+        ...(st.status?.pendingMigrationNotice
+          ? [
+              `<button type="button" class="ds-menu-item" data-sync-action="follow-migration" data-notice-id="${esc(st.status.pendingMigrationNotice.noticeId || '')}" ${ro || isAnyBusy() ? 'disabled' : ''}>
+                 <span class="ds-menu-main"><span class="ds-dot warn" aria-hidden="true">▲</span><span class="truncate">${esc(L('migBannerFollowBtn'))} → ${esc(st.status.pendingMigrationNotice.toName || '')}</span></span>
+               </button>`,
+            ]
+          : []),
         `<button type="button" class="ds-menu-item" data-sync-action="open-devices-modal">
            <span class="ds-menu-main"><span class="ds-dot muted" aria-hidden="true">◫</span><span class="truncate">${esc(L('compareAllLink'))}</span></span>
          </button>`,
@@ -2519,6 +2589,26 @@
                         .join('')}
                     </div>
                   </div>
+                  <div class="set-mod-row">
+                    <span class="sync-label-row">
+                      <span>${esc(L('autoFollowLabel'))}</span>
+                      ${tipBadge(L('autoFollowTip'))}
+                    </span>
+                    <label class="switch">
+                      <input type="checkbox" data-sync-input="autoFollowMigration" ${cfg.autoFollowMigration ? 'checked' : ''} ${ro || isAnyBusy() || cfg.shareRemoteProfiles === false ? 'disabled' : ''}>
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="aq-provider-hint">
+                    <div class="aq-provider-hint-text">
+                      <strong style="color:var(--text);display:block;margin-bottom:3px">${esc(L('autoFollowExplainTitle'))}</strong>
+                      ${String(L('autoFollowExplainBody') || '')
+                        .split('\n')
+                        .filter(Boolean)
+                        .map((line) => `<div style="margin-top:2px">${esc(line)}</div>`)
+                        .join('')}
+                    </div>
+                  </div>
                   ${renderSectionMsg('share-prefs')}
 
                   ${accItem('store', L('accStore'), L('accStoreTip'), activeProf?.name || (cfg.store?.type ? presetDefaultLabel(cfg.store.type, cfg.store.preset) : ''), renderStoreForm(ro))}
@@ -3071,8 +3161,8 @@
             const sc = actEl.getAttribute('data-scope') || 'export';
             const saved = st.lastSavedFile[sc];
             if (saved?.obj || saved?.fileName) {
-              // Prefer native OS Save File Dialog via local sidecar (reliable inside Antigravity WebView iframes),
-              // falling back to browser download only if unsupported (e.g. headless Linux / remote browser).
+              // Prefer native OS Save File Dialog via local sidecar (reliable inside Antigravity WebView iframes).
+              // On headless hosts (e.g. Linux GPU server without GUI), reveal inline target-path input + authenticated browser download.
               let nativeDone = false;
               try {
                 const res = await postJson('/api/sync/exports/save-as', {
@@ -3080,36 +3170,86 @@
                   suggestedName: saved.fileName || 'agy-lens-backup.json',
                   content: saved.obj,
                 });
-                if (res && !res.unsupported) {
+                if (res?.headless) {
                   nativeDone = true;
+                  st.headlessSaveAs[sc] = {
+                    targetPath: res.suggestedPath || '',
+                    currentPath: res.currentPath || saved.filePath || '',
+                  };
+                  setSectionMsg(sc, '');
+                } else if (res && !res.unsupported) {
+                  nativeDone = true;
+                  delete st.headlessSaveAs[sc];
                   if (!res.cancelled && res.filePath) {
                     setSectionMsg(sc, L('msgSavedAsPath', { path: res.filePath }), 'ok');
                   }
                 }
               } catch {
-                // fall back to browser save dialog
+                // fall back to authenticated browser save dialog
               }
               if (!nativeDone) {
-                if (saved.fileName) {
-                  const a = document.createElement('a');
-                  a.href = `/api/sync/exports/download?fileName=${encodeURIComponent(saved.fileName)}`;
-                  a.download = saved.fileName;
-                  document.body.appendChild(a);
-                  a.click();
-                  a.remove();
-                  setSectionMsg(sc, L('msgExported'), 'ok');
-                } else if (saved.obj) {
+                if (saved.obj) {
                   const out = await saveExportViaBrowser(saved.obj, saved.fileName || 'agy-lens-backup.json');
                   if (!out?.cancelled) {
                     setSectionMsg(
                       sc,
-                      out.mode === 'picker' ? L('msgSavedPicker', { name: out.fileName }) : L('msgExported'),
+                      out.mode === 'picker'
+                        ? L('msgSavedPicker', { name: out.fileName })
+                        : L('msgBrowserDownloadHint', { path: saved.filePath || saved.fileName || '' }),
                       'ok'
                     );
                   }
                 }
               }
             }
+            return;
+          }
+          if (action === 'save-export-path-confirm') {
+            handled = true;
+            const sc = actEl.getAttribute('data-scope') || 'export';
+            const saved = st.lastSavedFile[sc];
+            const hl = st.headlessSaveAs[sc];
+            const targetPath = String(hl?.targetPath || '').trim();
+            if (!targetPath) {
+              setSectionMsg(sc, L('errFilePathRequired'), 'err');
+              return;
+            }
+            const res = await postJson('/api/sync/exports/save-as', {
+              sourceFileName: saved?.fileName || '',
+              suggestedName: saved?.fileName || 'agy-lens-backup.json',
+              content: saved?.obj,
+              targetPath,
+            });
+            if (res?.filePath) {
+              delete st.headlessSaveAs[sc];
+              setSectionMsg(sc, L('msgSavedAsPath', { path: res.filePath }), 'ok');
+            }
+            return;
+          }
+          if (action === 'save-export-browser') {
+            handled = true;
+            const sc = actEl.getAttribute('data-scope') || 'export';
+            const saved = st.lastSavedFile[sc];
+            const hl = st.headlessSaveAs[sc];
+            if (saved?.obj) {
+              const out = await saveExportViaBrowser(saved.obj, saved.fileName || 'agy-lens-backup.json');
+              if (!out?.cancelled) {
+                delete st.headlessSaveAs[sc];
+                setSectionMsg(
+                  sc,
+                  out.mode === 'picker'
+                    ? L('msgSavedPicker', { name: out.fileName })
+                    : L('msgBrowserDownloadHint', { path: hl?.currentPath || saved.filePath || saved.fileName || '' }),
+                  'ok'
+                );
+              }
+            }
+            return;
+          }
+          if (action === 'save-export-path-cancel') {
+            handled = true;
+            const sc = actEl.getAttribute('data-scope') || 'export';
+            delete st.headlessSaveAs[sc];
             return;
           }
           if (action === 'gen-export-pass') {
@@ -3147,13 +3287,22 @@
             const noticeId = actEl.getAttribute('data-notice-id') || st.status?.pendingMigrationNotice?.noticeId || '';
             st.busyAction = 'follow-migration';
             setSectionMsg('top', '');
-            renderSettings();
+            renderMainMigrationBanner();
+            if (state.settingsOpen) renderSettings();
             const res = await postJson('/api/sync/migration/follow', {
               noticeId,
               passphrase: st.draftPassphrase || '',
             });
             setSectionMsg('top', L('msgMigrationFollowed', { name: res.followedTo || '' }), 'ok');
-            await fetchSyncStatus({ silent: true });
+            const freshStatus = await fetchSyncStatus({ silent: true });
+            const newActiveProf = (freshStatus?.profiles || []).find((p) => p.isActive);
+            if (newActiveProf) {
+              st.editingProfileId = newActiveProf.id;
+              st.draftProfileName = newActiveProf.name || '';
+              st.draftType = newActiveProf.store?.type || st.draftType;
+              st.draftPreset = newActiveProf.store?.preset || st.draftType;
+              st.draftFields = { ...(newActiveProf.store || {}) };
+            }
             await refreshAll();
             return;
           }
@@ -3176,14 +3325,38 @@
             try {
               const res = await postJson('/api/sync/now', {});
               const issueCount = (res.pull?.results || []).filter((r) => r && (r.forkDetected || r.error)).length;
-              const okText =
-                issueCount > 0
-                  ? L('msgSyncedWarn', { seq: res.push?.seq || '-', issues: issueCount })
-                  : L('msgSyncedOk', { seq: res.push?.seq || '-', peers: res.pull?.peersProcessed ?? 0 });
-              const tone = issueCount > 0 ? 'err' : 'ok';
+              let okText;
+              let tone = 'ok';
+              if (res.pull?.autoFollowedMigration) {
+                okText = L('msgAutoFollowed', {
+                  name: res.pull.autoFollowedMigration.toName || res.pull.autoFollowedMigration.toBinding || '',
+                  seq: res.push?.seq || res.pull.autoFollowedMigration.push?.seq || '-',
+                });
+              } else if (res.pull?.autoFollowError) {
+                okText = L('msgAutoFollowFallback', {
+                  name: st.status?.pendingMigrationNotice?.toName || '',
+                  err: localizeSyncError(res.pull.autoFollowError),
+                });
+                tone = 'warn';
+              } else if (issueCount > 0) {
+                okText = L('msgSyncedWarn', { seq: res.push?.seq || '-', issues: issueCount });
+                tone = 'err';
+              } else {
+                okText = L('msgSyncedOk', { seq: res.push?.seq || '-', peers: res.pull?.peersProcessed ?? 0 });
+              }
               if (fromModal) st.devicesModalMsg = { text: okText, tone };
               else setSectionMsg('top', okText, tone);
-              await fetchSyncStatus({ silent: true });
+              const freshAfterSync = await fetchSyncStatus({ silent: true });
+              if (res.pull?.autoFollowedMigration) {
+                const newAct = (freshAfterSync?.profiles || []).find((p) => p.isActive);
+                if (newAct) {
+                  st.editingProfileId = newAct.id;
+                  st.draftProfileName = newAct.name || '';
+                  st.draftType = newAct.store?.type || st.draftType;
+                  st.draftPreset = newAct.store?.preset || st.draftType;
+                  st.draftFields = { ...(newAct.store || {}) };
+                }
+              }
               if (st.devicesModalOpen) await loadDevicesData();
               await refreshAll();
             } catch (syncErr) {
@@ -3518,6 +3691,7 @@
           if (handled) {
             st.busyAction = '';
             renderDeviceScopePill();
+            renderMainMigrationBanner();
             if (state.settingsOpen) renderSettings();
             if (st.devicesModalOpen) renderDevicesModal();
           }
@@ -3526,6 +3700,12 @@
 
       document.addEventListener('input', (ev) => {
         const el = ev.target;
+        const savePathScope = el.getAttribute?.('data-sync-save-path-input');
+        if (savePathScope) {
+          if (!st.headlessSaveAs[savePathScope]) st.headlessSaveAs[savePathScope] = { targetPath: '', currentPath: '' };
+          st.headlessSaveAs[savePathScope].targetPath = el.value;
+          return;
+        }
         const field = el.getAttribute?.('data-sync-field');
         if (field) {
           st.draftFields[field] = el.value;
@@ -3609,12 +3789,14 @@
       document.addEventListener('change', async (ev) => {
         const el = ev.target;
         const inp = el.getAttribute?.('data-sync-input');
-        if (inp === 'shareRemoteProfiles' || inp === 'shareRemoteCredentials') {
+        if (inp === 'shareRemoteProfiles' || inp === 'shareRemoteCredentials' || inp === 'autoFollowMigration') {
           if (isReadOnlyMode()) return;
           const payload =
             inp === 'shareRemoteProfiles'
               ? { shareRemoteProfiles: Boolean(el.checked) }
-              : { shareRemoteCredentials: Boolean(el.checked) };
+              : inp === 'shareRemoteCredentials'
+                ? { shareRemoteCredentials: Boolean(el.checked) }
+                : { autoFollowMigration: Boolean(el.checked) };
           setSectionMsg('share-prefs', '');
           try {
             await postJson('/api/sync/config', payload);
@@ -3728,6 +3910,13 @@
 
       document.addEventListener('keydown', (ev) => {
         if (ev.key !== 'Enter') return;
+        const savePathScope = ev.target?.getAttribute?.('data-sync-save-path-input');
+        if (savePathScope) {
+          ev.preventDefault();
+          const btn = ev.target.closest?.('.sync-save-path-row')?.querySelector('[data-sync-action="save-export-path-confirm"]');
+          if (btn && !btn.disabled) btn.click();
+          return;
+        }
         const kind = ev.target?.getAttribute?.('data-sync-path-kind');
         if (!kind) return;
         ev.preventDefault();

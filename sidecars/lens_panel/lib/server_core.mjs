@@ -2690,7 +2690,30 @@ export function createLensRuntime({
           }
 
           let chosenPath = '';
-          if (process.platform === 'win32') {
+          const explicitTarget = String(data?.targetPath || '').trim().replace(/^["']+|["']+$/g, '').trim();
+          if (explicitTarget) {
+            const expanded = explicitTarget.startsWith('~/') || explicitTarget.startsWith('~\\')
+              ? join(homedir(), explicitTarget.slice(2))
+              : explicitTarget === '~'
+                ? homedir()
+                : explicitTarget;
+            let resolvedExplicit = resolve(expanded);
+            if (existsSync(resolvedExplicit)) {
+              const stDest = lstatSync(resolvedExplicit);
+              if (stDest.isSymbolicLink()) {
+                return jsonError(400, 'Refusing to overwrite symbolic link');
+              }
+              if (stDest.isDirectory()) {
+                resolvedExplicit = join(resolvedExplicit, safeName);
+              }
+            } else if (!/\.(agylens-profile|agylens|json|txt)$/i.test(resolvedExplicit)) {
+              resolvedExplicit = `${resolvedExplicit}${ext}`;
+            }
+            if (!/\.(agylens-profile|agylens|json|txt)$/i.test(resolvedExplicit)) {
+              return jsonError(400, 'Target file extension must be .agylens-profile, .agylens, .json, or .txt');
+            }
+            chosenPath = resolvedExplicit;
+          } else if (process.platform === 'win32') {
             const filter = `AGY Lens (*${ext})|*${ext}|All Files (*.*)|*.*`;
             // Enable Per-Monitor V2 DPI awareness before opening WinForms SaveFileDialog so it renders
             // razor-sharp on 150%/200% HiDPI displays instead of blurry 96-DPI bitmap scaling!
@@ -2759,7 +2782,37 @@ export function createLensRuntime({
               child.on('close', (code) => resolveP(code === 0 ? out.trim() : ''));
             });
           } else {
-            return { ok: false, unsupported: true };
+            const hasGui = Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+            if (hasGui) {
+              chosenPath = await new Promise((resolveP) => {
+                const child = spawn(
+                  'zenity',
+                  ['--file-selection', '--save', '--confirm-overwrite', `--filename=${join(homedir(), safeName)}`],
+                  { stdio: ['ignore', 'pipe', 'pipe'] }
+                );
+                let out = '';
+                child.stdout.on('data', (d) => { out += d.toString('utf-8'); });
+                child.on('error', () => resolveP('__NO_GUI__'));
+                child.on('close', (code) => resolveP(code === 0 ? out.trim() : ''));
+              });
+              if (chosenPath === '__NO_GUI__') {
+                return {
+                  ok: false,
+                  headless: true,
+                  suggestedPath: join(homedir(), safeName),
+                  currentPath: existsSync(join(exportsDir, safeName)) ? join(exportsDir, safeName) : exportsDir,
+                  fileName: safeName,
+                };
+              }
+            } else {
+              return {
+                ok: false,
+                headless: true,
+                suggestedPath: join(homedir(), safeName),
+                currentPath: existsSync(join(exportsDir, safeName)) ? join(exportsDir, safeName) : exportsDir,
+                fileName: safeName,
+              };
+            }
           }
 
           if (!chosenPath) {

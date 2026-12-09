@@ -349,6 +349,7 @@ export function defaultSyncConfig() {
     rememberMasterKey: false,
     shareRemoteProfiles: true,
     shareRemoteCredentials: false, // Claude P0-1: strict opt-in for E2EE credential sharing across peers
+    autoFollowMigration: false, // Opt-in: automatically verify HMAC & follow peer migration notices on next sync
     profileTombstones: {}, // destinationBinding -> { deletedAt, originMachineId }
     pendingMigrationNotice: null,
     dismissedMigrationNoticeIds: [],
@@ -374,6 +375,7 @@ export function loadSyncConfig(dataDir) {
     profiles: Array.isArray(raw.profiles) ? raw.profiles.filter((p) => p && typeof p === 'object' && p.id && p.store?.type) : [],
     shareRemoteProfiles: raw.shareRemoteProfiles !== false,
     shareRemoteCredentials: Boolean(raw.shareRemoteCredentials),
+    autoFollowMigration: Boolean(raw.autoFollowMigration),
     profileTombstones: raw.profileTombstones && typeof raw.profileTombstones === 'object' ? raw.profileTombstones : {},
     pendingMigrationNotice:
       raw.pendingMigrationNotice && typeof raw.pendingMigrationNotice === 'object' ? raw.pendingMigrationNotice : null,
@@ -2134,6 +2136,7 @@ export function createSyncEngine({
         rememberMasterKey: Boolean(cfg.rememberMasterKey),
         shareRemoteProfiles: cfg.shareRemoteProfiles !== false,
         shareRemoteCredentials: Boolean(cfg.shareRemoteCredentials),
+        autoFollowMigration: Boolean(cfg.autoFollowMigration),
         localSeq: Number(cfg.localSeq || 0),
         lastPushAt: Number(cfg.lastPushAt || 0),
         lastPullAt: Number(cfg.lastPullAt || 0),
@@ -2320,6 +2323,7 @@ export function createSyncEngine({
     rememberMasterKey = undefined,
     shareRemoteProfiles = undefined,
     shareRemoteCredentials = undefined,
+    autoFollowMigration = undefined,
     profileId = '',
     profileName = '',
     expectedGroupId = '',
@@ -2350,10 +2354,16 @@ export function createSyncEngine({
         }
         if (shareRemoteProfiles !== undefined) {
           cfg.shareRemoteProfiles = Boolean(shareRemoteProfiles);
-          if (!cfg.shareRemoteProfiles) cfg.shareRemoteCredentials = false;
+          if (!cfg.shareRemoteProfiles) {
+            cfg.shareRemoteCredentials = false;
+            cfg.autoFollowMigration = false;
+          }
         }
         if (shareRemoteCredentials !== undefined) {
           cfg.shareRemoteCredentials = Boolean(shareRemoteCredentials) && cfg.shareRemoteProfiles !== false;
+        }
+        if (autoFollowMigration !== undefined) {
+          cfg.autoFollowMigration = Boolean(autoFollowMigration) && cfg.shareRemoteProfiles !== false;
         }
         saveSyncConfig(dataDir, cfg);
         rescheduleBackground();
@@ -2552,6 +2562,10 @@ export function createSyncEngine({
           shareRemoteCredentials !== undefined
             ? Boolean(shareRemoteCredentials)
             : Boolean(cfg.shareRemoteCredentials),
+        autoFollowMigration:
+          autoFollowMigration !== undefined
+            ? Boolean(autoFollowMigration)
+            : Boolean(cfg.autoFollowMigration),
         lastError: '',
       };
       if (bindingChanged || cfg.syncGroupId !== syncGroupId) {
@@ -3006,7 +3020,7 @@ export function createSyncEngine({
       fresh.pendingMigrationNotice = null;
     });
 
-    const pullRes = await pull({ passphrase });
+    const pullRes = await pull({ passphrase, _skipAutoFollow: true });
     const pushRes = await push({ passphrase });
     return {
       ok: true,
@@ -4004,7 +4018,7 @@ export function createSyncEngine({
    * Pull all peer generations atomically.
    * Verifies 100% of referenced blobs BEFORE applying each peer inside `BEGIN IMMEDIATE`.
    */
-  async function pull({ passphrase = '', dryRun = false, forcePeerId = null } = {}) {
+  async function pullCore({ passphrase = '', dryRun = false, forcePeerId = null } = {}) {
     if (!dryRun) assertWritable();
     return withMutex(async () => {
       const cfg = loadSyncConfig(dataDir);
@@ -4277,6 +4291,7 @@ export function createSyncEngine({
       }
 
       // Check for peer-published active-remote migration notices (`machines/<peer>/migration_notice.enc`)
+      let discoveredMigrationNotice = null;
       if (!dryRun && cfg.shareRemoteProfiles !== false) {
         const noticeRe = /^machines\/(m_[a-f0-9]+)\/migration_notice\.enc$/;
         const activeBindingNow = cfg.store ? computeDestinationBinding(cfg.store) : '';
@@ -4336,6 +4351,7 @@ export function createSyncEngine({
               fresh.pendingMigrationNotice = newestNotice;
             }
           });
+          discoveredMigrationNotice = newestNotice;
         }
       }
 
@@ -4356,6 +4372,7 @@ export function createSyncEngine({
         peersProcessed: results.length,
         warnings: listed.warnings || [],
         results,
+        _autoFollowNotice: discoveredMigrationNotice,
       };
       } catch (err) {
         if (!dryRun && !(err instanceof SyncNotFoundError)) {
@@ -4372,6 +4389,40 @@ export function createSyncEngine({
     });
   }
 
+  async function pull(opts = {}) {
+    const res = await pullCore(opts);
+    const candidate = res?._autoFollowNotice || null;
+    if (res && Object.prototype.hasOwnProperty.call(res, '_autoFollowNotice')) {
+      delete res._autoFollowNotice;
+    }
+    if (!opts?.dryRun && candidate && !opts?._skipAutoFollow) {
+      const latestCfg = loadSyncConfig(dataDir);
+      if (
+        latestCfg.autoFollowMigration &&
+        latestCfg.shareRemoteProfiles !== false &&
+        latestCfg.pendingMigrationNotice?.noticeId === candidate.noticeId
+      ) {
+        try {
+          const fol = await followMigration({
+            noticeId: candidate.noticeId,
+            passphrase: opts?.passphrase || '',
+          });
+          res.autoFollowedMigration = {
+            noticeId: candidate.noticeId,
+            toName: fol.followedTo,
+            toBinding: candidate.toBinding,
+            push: fol.push,
+            pull: fol.pull,
+          };
+        } catch (err) {
+          // Graceful fallback: keep pendingMigrationNotice intact so user can follow manually or supply missing credentials
+          res.autoFollowError = redactSecrets(err?.message || err);
+        }
+      }
+    }
+    return res;
+  }
+
   async function syncNow({ passphrase = '', dryRun = false } = {}) {
     if (!dryRun) assertWritable();
     const pullRes = await pull({ passphrase, dryRun }).catch((err) => {
@@ -4381,6 +4432,9 @@ export function createSyncEngine({
       }
       throw err;
     });
+    if (pullRes?.autoFollowedMigration?.push) {
+      return { ok: true, dryRun, pull: pullRes, push: pullRes.autoFollowedMigration.push };
+    }
     const pushRes = await push({ passphrase, dryRun });
     return { ok: true, dryRun, pull: pullRes, push: pushRes };
   }
