@@ -1,7 +1,7 @@
 /**
  * CLI handlers for `agy-lens sync ...` and `agy-lens sync-hub ...`.
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createLensRuntime } from './server_core.mjs';
 import { runIncrementalIndex } from './indexer.mjs';
@@ -515,12 +515,16 @@ export async function runSyncCli(argv, { pluginRoot }) {
       const res = engine.exportRecoveryKey();
       if (flags.out) {
         const outPath = resolve(String(flags.out));
+        if (existsSync(outPath) && lstatSync(outPath).isSymbolicLink()) {
+          throw new Error('Refusing to overwrite symlink for --out path');
+        }
         writeFileSync(outPath, res.cardText, { encoding: 'utf-8', mode: 0o600 });
         enforcePrivatePermissions(outPath);
-        outResult({ ...res, outPath }, asJson, [
-          `Saved Emergency Recovery Card to ${outPath}`,
-          `Recovery Key: ${res.recoveryKey}`,
-        ]);
+        outResult(
+          { ok: true, outPath, syncGroupId: res.syncGroupId, keyEpoch: res.keyEpoch, fileName: res.fileName },
+          asJson,
+          [`Saved Emergency Recovery Card to ${outPath} (syncGroupId=${res.syncGroupId}, keyEpoch=${res.keyEpoch})`]
+        );
       } else {
         outResult(res, asJson, [res.cardText.trimEnd()]);
       }
@@ -534,11 +538,13 @@ export async function runSyncCli(argv, { pluginRoot }) {
       const newPassphrase =
         readSecretFlag(flags, 'new-passphrase', 'new-passphrase-env') ||
         readSecretFlag(flags, 'passphrase', 'passphrase-env');
+      const confirmed =
+        flags.confirm === true && !pos.some((p) => String(p).toLowerCase() === 'false');
       const res = await engine.resetRemoteGroup({
         newPassphrase,
-        rememberMasterKey: flags['remember-key'] !== false,
+        rememberMasterKey: flags['remember-key'] === undefined ? undefined : flags['remember-key'] !== false && String(flags['remember-key']).toLowerCase() !== 'false',
         cleanRemote: !flags['keep-old-blobs'],
-        confirm: Boolean(flags.confirm),
+        confirm: confirmed,
       });
       outResult(res, asJson, [
         `Reset remote sync group OK: new syncGroupId=${res.status?.config?.syncGroupId} (cleaned ${res.cleanedObjects} old remote objects, pushed seq=${res.push?.seq}).`,

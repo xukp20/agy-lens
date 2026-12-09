@@ -5,7 +5,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -2261,7 +2261,10 @@ export function createLensRuntime({
       '/api/sync/reset-group',
       guardWrite(async (data) => {
         try {
-          return await syncEngine.resetRemoteGroup(data || {});
+          return await syncEngine.resetRemoteGroup({
+            ...(data && typeof data === 'object' ? data : {}),
+            confirm: data?.confirm === true,
+          });
         } catch (err) {
           return jsonError(err?.status || 400, err.message);
         }
@@ -2428,6 +2431,9 @@ export function createLensRuntime({
           mkdirSync(exportsDir, { recursive: true });
           const targetPath = resolve(exportsDir, safeName);
           if (!targetPath.startsWith(resolve(exportsDir))) {
+            return jsonError(400, 'Invalid export path');
+          }
+          if (existsSync(targetPath) && lstatSync(targetPath).isSymbolicLink()) {
             return jsonError(400, 'Invalid export path');
           }
           if (isText) {

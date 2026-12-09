@@ -247,6 +247,23 @@ export async function joinWithPairingProfile(
     lastError: '',
   };
   const nextProfileAuthById = { ...(prevCreds.profileAuthById || {}) };
+  // Preserve previous active profile's top-level auth if it wasn't yet copied into profileAuthById
+  if (
+    cfg.activeProfileId &&
+    cfg.activeProfileId !== activeProfileId &&
+    cfg.store &&
+    prevCreds.storeAuth &&
+    Object.keys(prevCreds.storeAuth).length > 0 &&
+    !nextProfileAuthById[cfg.activeProfileId]
+  ) {
+    const prevBinding = computeDestinationBinding(cfg.store);
+    if (prevCreds.destinationBinding === prevBinding) {
+      nextProfileAuthById[cfg.activeProfileId] = {
+        destinationBinding: prevBinding,
+        storeAuth: { ...prevCreds.storeAuth },
+      };
+    }
+  }
   nextProfileAuthById[activeProfileId] = {
     destinationBinding: nextBinding,
     storeAuth: payload.storeAuth || {},

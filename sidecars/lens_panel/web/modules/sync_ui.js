@@ -1149,6 +1149,14 @@
       try {
         const data = await getJson('/api/sync/status');
         st.status = data;
+        if (
+          st.recoveryCard &&
+          (String(data?.config?.syncGroupId || '') !== String(st.recoveryCard.syncGroupId || '') ||
+            Number(data?.config?.keyEpoch || 0) !== Number(st.recoveryCard.keyEpoch || 0))
+        ) {
+          st.recoveryCard = null;
+          st.recoveryCopied = false;
+        }
         initDraftFromStatus(data);
         if (state.deviceScope && state.deviceScope.startsWith('peer:')) {
           const pid = state.deviceScope.slice(5);
@@ -2318,7 +2326,7 @@
                      <strong style="font-size:11px">${esc(L('migBannerTitle', { name: s.pendingMigrationNotice.toName || s.pendingMigrationNotice.toBinding }))}</strong>
                      <div class="muted-note mono" style="font-size:10px;word-break:break-all">${esc(s.pendingMigrationNotice.toBinding)}</div>
                      <div style="display:flex;gap:6px;flex-wrap:wrap">
-                       <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="follow-migration" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('follow-migration', L('migBannerFollowBtn'), L('migBannerFollowingBtn'))}</button>
+                       <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="follow-migration" data-notice-id="${esc(s.pendingMigrationNotice.noticeId || '')}" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('follow-migration', L('migBannerFollowBtn'), L('migBannerFollowingBtn'))}</button>
                        <button type="button" class="btn-xs" data-sync-action="dismiss-migration" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('migBannerDismissBtn'))}</button>
                      </div>
                    </div>`
@@ -2917,10 +2925,12 @@
           }
           if (action === 'follow-migration') {
             handled = true;
+            const noticeId = actEl.getAttribute('data-notice-id') || st.status?.pendingMigrationNotice?.noticeId || '';
             st.busyAction = 'follow-migration';
             setSectionMsg('top', '');
             renderSettings();
             const res = await postJson('/api/sync/migration/follow', {
+              noticeId,
               passphrase: st.draftPassphrase || '',
             });
             setSectionMsg('top', L('msgMigrationFollowed', { name: res.followedTo || '' }), 'ok');

@@ -331,8 +331,8 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
     return false;
   }
 
-  async function getFileMeta(path) {
-    const url = `${apiBase}/repos/${owner}/${repo}/contents/${encodeGitHubPath(path)}?ref=${encodeURIComponent(branch)}`;
+  async function getFileMeta(path, ref = branch) {
+    const url = `${apiBase}/repos/${owner}/${repo}/contents/${encodeGitHubPath(path)}?ref=${encodeURIComponent(ref)}`;
     const res = await safeSyncFetch(url, { headers: baseHeaders(), extraSecrets: [getToken()] });
     if (res.status === 404) return null;
     if (res.status !== 200) await classifyError(res, `stat ${path}`);
@@ -578,7 +578,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
               if (existingByPath) {
                 existingSha = existingByPath.get(item.path) || '';
               } else {
-                const meta = await getFileMeta(item.path);
+                const meta = await getFileMeta(item.path, headCommitSha);
                 existingSha = meta?.sha || '';
               }
               if (item.ifMatch && existingSha !== item.ifMatch) {
@@ -681,12 +681,29 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
           if (commitGetRes.status !== 200) await classifyError(commitGetRes, 'read head commit for deleteBatch');
           const baseTreeSha = JSON.parse((await readResponseBufferBounded(commitGetRes, 256 * 1024)).toString('utf-8'))?.tree?.sha;
 
+          // Filter requested paths against the captured tree so already-absent keys never fail GitHub tree creation
+          let presentPaths = uniquePaths;
+          const treeRes = await safeSyncFetch(
+            `${apiBase}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(baseTreeSha)}?recursive=1`,
+            { headers: baseHeaders(), extraSecrets: [getToken()] }
+          );
+          if (treeRes.status === 200) {
+            const treeJson = JSON.parse((await readResponseBufferBounded(treeRes, 4 * 1024 * 1024)).toString('utf-8'));
+            if (!treeJson.truncated) {
+              const existingSet = new Set(
+                (treeJson.tree || []).filter((e) => e.type === 'blob' && e.path).map((e) => e.path)
+              );
+              presentPaths = uniquePaths.filter((p) => existingSet.has(p));
+            }
+          }
+          if (presentPaths.length === 0) return { deletedCount: 0 };
+
           const newTreeRes = await safeSyncFetch(`${apiBase}/repos/${owner}/${repo}/git/trees`, {
             method: 'POST',
             headers: { ...baseHeaders(), 'Content-Type': 'application/json' },
             body: JSON.stringify({
               base_tree: baseTreeSha,
-              tree: uniquePaths.map((p) => ({ path: p, mode: '100644', type: 'blob', sha: null })),
+              tree: presentPaths.map((p) => ({ path: p, mode: '100644', type: 'blob', sha: null })),
             }),
             idempotent: true,
             extraSecrets: [getToken()],
@@ -716,7 +733,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
               extraSecrets: [getToken()],
             }
           );
-          if (patchRefRes.status === 200) return { deletedCount: uniquePaths.length };
+          if (patchRefRes.status === 200) return { deletedCount: presentPaths.length };
           if ((patchRefRes.status === 422 || patchRefRes.status === 409) && attempt < 2) continue;
           await classifyError(patchRefRes, 'update sync ref after deleteBatch');
         }

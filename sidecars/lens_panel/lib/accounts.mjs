@@ -980,19 +980,20 @@ export function mergeAccount(db, { fromId, toId, anchorAction = 'reassign' } = {
   if (srcId === DEFAULT_ACCOUNT_ID) throw new Error('Default account cannot be merged away');
   if (srcId === dstId) throw new Error('Source and target accounts must differ');
 
-  const src = db.prepare('SELECT * FROM accounts WHERE id = ?').get(srcId);
-  const dst = db.prepare('SELECT * FROM accounts WHERE id = ?').get(dstId);
-  if (!src) throw new Error(`Account "${srcId}" not found`);
-  if (!dst) throw new Error(`Target account "${dstId}" not found`);
-
   const action = anchorAction === 'delete' ? 'delete' : 'reassign';
-  const srcEmail = normalizeExternalEmail(src.external_email);
-  const dstEmail = normalizeExternalEmail(dst.external_email);
-  const dstIsUnboundPlaceholderDefault =
-    dstId === DEFAULT_ACCOUNT_ID && !dstEmail && isDefaultPlaceholderName(dst.name);
 
   db.exec('BEGIN IMMEDIATE');
   try {
+    const src = db.prepare('SELECT * FROM accounts WHERE id = ?').get(srcId);
+    const dst = db.prepare('SELECT * FROM accounts WHERE id = ?').get(dstId);
+    if (!src) throw new Error(`Account "${srcId}" not found`);
+    if (!dst) throw new Error(`Target account "${dstId}" not found`);
+
+    const srcEmail = normalizeExternalEmail(src.external_email);
+    const dstEmail = normalizeExternalEmail(dst.external_email);
+    const dstIsUnboundPlaceholderDefault =
+      dstId === DEFAULT_ACCOUNT_ID && !dstEmail && isDefaultPlaceholderName(dst.name);
+
     const hasTombTable = Boolean(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sync_tombstones'").get()
     );
@@ -1002,6 +1003,7 @@ export function mergeAccount(db, { fromId, toId, anchorAction = 'reassign' } = {
     const hasRemoteRollups = Boolean(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'remote_usage_rollups'").get()
     );
+    let adoptionAliasPersisted = false;
 
     if (action === 'delete') {
       if (hasTombTable) {
@@ -1035,6 +1037,7 @@ export function mergeAccount(db, { fromId, toId, anchorAction = 'reassign' } = {
           `INSERT OR REPLACE INTO sync_account_aliases (source_machine_id, remote_account_id, local_account_id, reason, updated_at)
            VALUES (?, ?, ?, 'merge_adopt', ?)`
         ).run(String(src.origin_machine_id || '*'), srcId, dstId, nowMs);
+        adoptionAliasPersisted = true;
       }
     }
     if (hasRemoteRollups) {
@@ -1135,8 +1138,8 @@ export function mergeAccount(db, { fromId, toId, anchorAction = 'reassign' } = {
     }
 
     // Only emit a cross-device retirement tombstone when merging two distinct accounts
-    // (NOT when adopting a synced account into this machine's local unbound `Default` slot).
-    if (hasTombTable && !(dstIsUnboundPlaceholderDefault && srcEmail)) {
+    // (NOT when adopting a synced account into this machine's local unbound `Default` slot with persisted alias).
+    if (hasTombTable && !adoptionAliasPersisted) {
       db.prepare(
         `INSERT OR REPLACE INTO sync_tombstones (kind, entity_id, merged_into, deleted_at, origin_machine_id)
          VALUES ('account_merge', ?, ?, ?, '')`

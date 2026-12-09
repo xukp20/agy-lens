@@ -906,13 +906,13 @@ await test('12. Shared cloud remote profiles: SSRF rejection, opt-in E2EE creds,
     assert.ok(bGh1 && bGh1.store.authMode === 'gh_cli' && !bGh1.hasCredentials, 'B receives gh_cli repo template without tokens');
     assert.equal(bFs1, undefined, 'Local fs sync folders must NEVER sync to peers');
 
-    // Now opt-in shareRemoteCredentials=true on BOTH A and B -> B receives E2EE credentials cleanly!
+    // Even with shareRemoteCredentials=true on BOTH A and B, an active `fs` sync folder MUST NOT transmit cloud credentials!
     await engA.configure({ shareRemoteCredentials: true });
     await engB.configure({ shareRemoteCredentials: true });
     await engA.push();
     await engB.pull();
     const bJg2 = engB.getStatus().profiles.find((p) => p.name === '坚果云');
-    assert.equal(bJg2.hasCredentials, true, 'With opt-in shareRemoteCredentials=true on both peers, B receives bound credentials');
+    assert.equal(bJg2.hasCredentials, false, 'Active local fs sync folder must never emit cloud credentials');
 
     // Deleting a cloud profile on A propagates deletion tombstone to B!
     await engA.deleteProfile(ghSaved.profileId);
@@ -934,6 +934,64 @@ await test('12. Shared cloud remote profiles: SSRF rejection, opt-in E2EE creds,
   } finally {
     dbA.close();
     dbB.close();
+  }
+});
+
+await test('13. Codex audit regressions: destination binding paths/%2F, gh_cli custom apiBase, recovery aliases/redaction, strict resetRemoteGroup confirm/profileId', async () => {
+  // 13a. Distinct destination bindings for GitHub proxy paths and WebDAV/HTTP %2F vs /
+  const bGh1 = computeDestinationBinding({ type: 'github', apiBase: 'https://proxy.example.com/gh-a', owner: 'o', repo: 'r', branch: 'b' });
+  const bGh2 = computeDestinationBinding({ type: 'github', apiBase: 'https://proxy.example.com/gh-b', owner: 'o', repo: 'r', branch: 'b' });
+  assert.notEqual(bGh1, bGh2, 'GitHub apiBase paths on same origin must have distinct bindings');
+
+  const bDav1 = computeDestinationBinding({ type: 'webdav', url: 'https://dav.example.com/tenant%2Farchive/' });
+  const bDav2 = computeDestinationBinding({ type: 'webdav', url: 'https://dav.example.com/tenant/archive/' });
+  assert.notEqual(bDav1, bDav2, 'Encoded %2F and literal / must not collapse to same WebDAV binding');
+
+  // 13b. Imported gh_cli with custom apiBase must be rejected
+  assert.throws(
+    () =>
+      validateImportedRemoteStore({
+        type: 'github',
+        owner: 'xukp20',
+        repo: 'sync',
+        branch: 'main',
+        authMode: 'gh_cli',
+        apiBase: 'https://evil.example.com/api',
+      }),
+    /gh_cli.*custom apiBase|SSRF_BLOCKED/i
+  );
+
+  // 13c. Crockford alias detection & multi-line wrapped recovery key redaction
+  const salt = generateSaltB64(16);
+  const mk = await deriveMasterKey('alias-test-passphrase', salt, DEFAULT_KDF_PARAMS);
+  const rk = encodeRecoveryKey({ masterKey: mk, saltB64: salt, syncGroupId: 'grp_alias01', keyEpoch: 1 });
+  const aliased = rk.replace(/0/g, 'O').replace(/1/g, 'L').replace(/^AGYRK-L-/, 'AGYRK-1-');
+  assert.equal(isRecoveryKeyString(aliased), true, 'isRecoveryKeyString must accept Crockford O/I/L aliases');
+  const parsedAlias = parseRecoveryKey(aliased);
+  assert.equal(parsedAlias.syncGroupId, 'grp_alias01');
+  const wrapped = rk.slice(0, 28) + '\n' + rk.slice(28);
+  const redacted = redactSecrets(`Leak check: ${wrapped} end`);
+  assert.equal(redacted.includes(rk.slice(12, 24)), false, 'redactSecrets must scrub wrapped recovery keys');
+
+  // 13d. resetRemoteGroup strict confirm === true & explicit unknown profileId rejection
+  const dirR = mkTmp('reset-strict');
+  const remoteR = mkTmp('reset-strict-rem');
+  const { db: dbR } = openTelemetryCacheDb(dirR);
+  try {
+    const engR = createSyncEngine({ dataDir: dirR, cacheDb: dbR });
+    await engR.configure({ enabled: true, store: { type: 'fs', rootPath: remoteR }, passphrase: 'old-reset-pass', rememberMasterKey: true });
+    await assert.rejects(
+      () => engR.resetRemoteGroup({ newPassphrase: 'new-reset-pass', confirm: 'false' }),
+      /Confirmation is required/i,
+      'String "false" must NOT satisfy resetRemoteGroup confirm'
+    );
+    await assert.rejects(
+      () => engR.resetRemoteGroup({ newPassphrase: 'new-reset-pass', confirm: true, profileId: 'prof_does_not_exist' }),
+      /Saved remote profile not found/i,
+      'Explicit unknown profileId must NOT fall back to active store'
+    );
+  } finally {
+    dbR.close();
   }
 });
 

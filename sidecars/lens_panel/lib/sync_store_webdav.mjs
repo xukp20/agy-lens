@@ -231,6 +231,7 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
       extraSecrets,
       maxRetries: 2,
       idempotent: opts.idempotent !== undefined ? opts.idempotent : true,
+      allowRedirectStatus: Boolean(opts.allowRedirectStatus),
     });
   }
 
@@ -285,7 +286,7 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
     if (inflight) return inflight;
     const p = (async () => {
       const url = buildUrlForRelPath(cur, { trailingSlash: true });
-      const res = await davFetch(url, { method: 'MKCOL', idempotent: true });
+      const res = await davFetch(url, { method: 'MKCOL', idempotent: true, allowRedirectStatus: true });
       if (res.status === 201 || res.status === 200 || res.status === 204) {
         knownDirs.add(cur);
         return;

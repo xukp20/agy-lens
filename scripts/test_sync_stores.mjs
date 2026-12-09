@@ -629,8 +629,12 @@ await test('8. Active-remote migration notice: publish on old hub, show banner o
     await engA.push();
     await engB.pull(); // B now also has Hub 2 saved with E2EE creds
 
-    // A migrates from Hub 1 -> Hub 2 (leaves signed migration_notice.enc on Hub 1!)
-    const migRes = await engA.activateProfile(prof2.profileId, { migrateFromCurrent: true, rememberMasterKey: true });
+    // A migrates from Hub 1 -> Hub 2 WITH explicit passphrase (must preserve same syncGroupId so old peers can decrypt & follow!)
+    const migRes = await engA.activateProfile(prof2.profileId, {
+      migrateFromCurrent: true,
+      passphrase: 'mig-notice-pass',
+      rememberMasterKey: true,
+    });
     assert.equal(migRes.migrationNoticePublished, true, 'Migration from old remote must publish migration_notice.enc');
 
     // B pulls Hub 1 -> sees pendingMigrationNotice, does NOT auto-switch!
@@ -639,12 +643,28 @@ await test('8. Active-remote migration notice: publish on old hub, show banner o
     assert.equal(stB.config.store.url, hub1.url, 'Peer must NEVER auto-switch without explicit user action');
     assert.ok(stB.pendingMigrationNotice && stB.pendingMigrationNotice.toName === 'Hub 2', 'Peer must surface pendingMigrationNotice');
 
-    // B explicitly follows migration -> verifies Hub 2 meta.json HMAC and switches cleanly!
-    const followRes = await engB.followMigration();
+    // Stale/mismatched noticeId must be rejected!
+    await assert.rejects(
+      () => engB.followMigration({ noticeId: 'mig_wrong_id' }),
+      /stale|changed/i,
+      'followMigration must reject mismatched noticeId'
+    );
+
+    // B explicitly follows migration with exact noticeId -> verifies Hub 2 meta.json HMAC and switches cleanly!
+    const followRes = await engB.followMigration({ noticeId: stB.pendingMigrationNotice.noticeId });
     assert.equal(followRes.ok, true);
     const stBAfter = engB.getStatus();
     assert.equal(stBAfter.config.store.url, hub2.url, 'followMigration must switch peer to target remote');
     assert.equal(stBAfter.pendingMigrationNotice, null, 'Notice must clear after following');
+
+    // Verify resetRemoteGroup with cleanRemote: false (--keep-old-blobs) succeeds on conditional HTTP store!
+    const resetRes = await engA.resetRemoteGroup({
+      newPassphrase: 'reset-keep-blobs-pass',
+      cleanRemote: false,
+      confirm: true,
+    });
+    assert.equal(resetRes.ok, true);
+    assert.equal(resetRes.push.seq, 1, 'resetRemoteGroup(--keep-old-blobs) must cleanly publish seq=1 without 412');
   } finally {
     dbA.close();
     dbB.close();

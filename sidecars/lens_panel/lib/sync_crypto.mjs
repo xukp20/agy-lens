@@ -483,6 +483,7 @@ function decodeCrockfordBase32(str) {
 }
 
 const RECOVERY_KEY_PREFIX = 'AGYRK-1-';
+const RECOVERY_KEY_MAX_BODY_CHARS = 274;
 
 export function normalizeRecoveryKeyInput(input) {
   if (typeof input !== 'string') return '';
@@ -496,7 +497,7 @@ export function isRecoveryKeyString(input) {
   const norm = normalizeRecoveryKeyInput(input);
   if (!norm) return false;
   const body = norm.slice(RECOVERY_KEY_PREFIX.length);
-  return body.length >= 64 && /^[0-9A-HJKMNP-TV-Z]+$/.test(body);
+  return body.length >= 64 && body.length <= RECOVERY_KEY_MAX_BODY_CHARS && /^[0-9A-TV-Z]+$/.test(body);
 }
 
 /**
@@ -537,7 +538,11 @@ export function parseRecoveryKey(input) {
   if (!norm) {
     throw new Error('Invalid recovery key format (expected AGYRK-1-...)');
   }
-  const raw = decodeCrockfordBase32(norm.slice(RECOVERY_KEY_PREFIX.length));
+  const bodyStr = norm.slice(RECOVERY_KEY_PREFIX.length);
+  if (bodyStr.length > RECOVERY_KEY_MAX_BODY_CHARS) {
+    throw new Error('Recovery key exceeds maximum length');
+  }
+  const raw = decodeCrockfordBase32(bodyStr);
   if (raw.length < 6 + 16 + 32 + 1 + 1 + 4) {
     throw new Error('Recovery key is truncated or malformed');
   }
@@ -622,8 +627,9 @@ export function redactSecrets(input, extraSecrets = []) {
   text = text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi, '$1***@');
   // Scrub Authorization headers
   text = text.replace(/(authorization\s*[:=]\s*(?:bearer|basic|aws4-hmac-sha256)\s+)([^\s"',;]+)/gi, '$1[REDACTED]');
-  // Scrub common token prefixes (GitHub PAT, Cloudflare tokens, AWS keys, AGY Lens Recovery Keys, etc.)
-  text = text.replace(/\b(ghp_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9_]{16,}|cfat_[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AGYRK-1-[0-9A-Za-z-]{16,})\b/gi, '[REDACTED]');
+  // Scrub common token prefixes (GitHub PAT, Cloudflare tokens, AWS keys, AGY Lens Recovery Keys including wrapped/spaced forms)
+  text = text.replace(/\bAGYRK-1-(?:[0-9A-Za-z-][\s-]*){16,}/gi, '[REDACTED]');
+  text = text.replace(/\b(ghp_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9_]{16,}|cfat_[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b/gi, '[REDACTED]');
   // Scrub key=value query params carrying secrets
   text = text.replace(/([?&](?:token|key|secret|password|pass|sig|signature|x-amz-signature|x-amz-security-token)=)([^&\s]+)/gi, '$1[REDACTED]');
   // Scrub explicit caller-provided secret literals

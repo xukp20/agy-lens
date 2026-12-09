@@ -2,6 +2,7 @@
  * Unified SyncBlobStore contract, typed errors, explicit backend capabilities,
  * destination-binding fingerprint, redirect-rejecting fetch helper, and store factory.
  */
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { MAX_ENCRYPTED_BLOB_BYTES, redactSecrets } from './sync_crypto.mjs';
 
 export const MAX_STORE_BLOB_BYTES = MAX_ENCRYPTED_BLOB_BYTES; // 4 MiB
@@ -177,6 +178,35 @@ export function isPrivateOrMetadataHostname(hostname) {
   return false;
 }
 
+/**
+ * Runtime DNS verification for untrusted/peer-imported endpoints:
+ * rejects any hostname whose DNS resolution returns a private, loopback, link-local, or metadata IP.
+ */
+export async function assertPublicRoutableHost(hostname) {
+  const host = String(hostname || '').trim();
+  if (isPrivateOrMetadataHostname(host)) {
+    throw new SyncStoreError(`Remote host "${host}" is not publicly routable`, { code: 'SSRF_BLOCKED' });
+  }
+  let records;
+  try {
+    records = await dnsLookup(host, { all: true, verbatim: true });
+  } catch (err) {
+    throw new SyncStoreError(`DNS resolution failed for "${host}": ${redactSecrets(err?.message || err)}`, {
+      code: 'SYNC_NETWORK_ERROR',
+      retryable: true,
+      cause: err,
+    });
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new SyncStoreError(`DNS resolution returned no addresses for "${host}"`, { code: 'SSRF_BLOCKED' });
+  }
+  for (const rec of records) {
+    if (!rec?.address || isPrivateOrMetadataHostname(rec.address)) {
+      throw new SyncStoreError(`Remote host "${host}" resolved to non-public address`, { code: 'SSRF_BLOCKED' });
+    }
+  }
+}
+
 const IMPORTABLE_STORE_TYPES = new Set(['s3', 'webdav', 'http', 'github']);
 const SAFE_IMPORT_BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 const SAFE_IMPORT_GH_PART_RE = /^[A-Za-z0-9._-]+$/;
@@ -251,8 +281,13 @@ export function validateImportedRemoteStore(rawStore, { allowPrivateForTest = fa
     }
     const out = { type: 'github', preset: 'github', owner, repo, branch, prefix, authMode };
     if (rawStore.apiBase) {
-      const apiBase = String(rawStore.apiBase).trim();
-      checkPublicHttpsUrl(apiBase);
+      const apiBase = String(rawStore.apiBase).trim().replace(/\/+$/, '');
+      const u = checkPublicHttpsUrl(apiBase);
+      if (authMode === 'gh_cli' && u.origin.toLowerCase() !== 'https://api.github.com') {
+        throw new SyncStoreError('Imported GitHub gh_cli profile cannot specify a custom apiBase', {
+          code: 'SSRF_BLOCKED',
+        });
+      }
       out.apiBase = apiBase;
     }
     return out;
@@ -279,6 +314,29 @@ export function sanitizeImportedStoreAuth(store, rawAuth) {
   return clean;
 }
 
+function normalizeUrlPathPreservingEncodedSlashes(pathname) {
+  const trimmed = String(pathname || '').replace(/\/+$/, '');
+  if (!trimmed) return '';
+  return trimmed
+    .split('/')
+    .map((seg) => {
+      if (!seg) return '';
+      // Preserve %2F / %2f distinctly so `/a%2Fb` and `/a/b` never collide in destination bindings
+      return seg
+        .split(/(%2f)/i)
+        .map((part) => {
+          if (/^%2f$/i.test(part)) return '%2F';
+          try {
+            return encodeURIComponent(decodeURIComponent(part));
+          } catch {
+            return part;
+          }
+        })
+        .join('');
+    })
+    .join('/');
+}
+
 /**
  * Compute normalized destination binding key for storeAuth credentials.
  * Changing backend type, origin, bucket, repo, or root path produces a different key,
@@ -292,17 +350,17 @@ export function computeDestinationBinding(storeConfig) {
     return `fs:${String(cfg.rootPath || '').trim()}|${pref}`;
   }
   if (type === 'github') {
-    let apiOrigin = 'https://api.github.com';
+    let apiBaseNorm = 'https://api.github.com';
     if (cfg.apiBase) {
       try {
         const u = new URL(String(cfg.apiBase).trim());
-        apiOrigin = u.origin.toLowerCase();
+        apiBaseNorm = `${u.origin.toLowerCase()}${normalizeUrlPathPreservingEncodedSlashes(u.pathname)}`;
       } catch {
-        apiOrigin = String(cfg.apiBase).trim().toLowerCase();
+        apiBaseNorm = String(cfg.apiBase).trim().replace(/\/+$/, '').toLowerCase();
       }
     }
     const branch = String(cfg.branch || 'agy-lens-sync').trim();
-    return `github:${apiOrigin}/${String(cfg.owner || '').trim().toLowerCase()}/${String(cfg.repo || '').trim().toLowerCase()}@${branch}|${pref}`;
+    return `github:${apiBaseNorm}/${String(cfg.owner || '').trim().toLowerCase()}/${String(cfg.repo || '').trim().toLowerCase()}@${branch}|${pref}`;
   }
   if (type === 's3') {
     let origin = '';
@@ -317,8 +375,7 @@ export function computeDestinationBinding(storeConfig) {
     let base = '';
     try {
       const u = new URL(String(cfg.url || '').trim());
-      const normPath = decodeURIComponent(u.pathname).replace(/\/+$/, '');
-      base = `${u.origin.toLowerCase()}${encodeURI(normPath)}`;
+      base = `${u.origin.toLowerCase()}${normalizeUrlPathPreservingEncodedSlashes(u.pathname)}`;
     } catch {
       base = String(cfg.url || '').trim().toLowerCase();
     }
@@ -328,8 +385,7 @@ export function computeDestinationBinding(storeConfig) {
     let base = '';
     try {
       const u = new URL(String(cfg.url || '').trim());
-      const normPath = decodeURIComponent(u.pathname).replace(/\/+$/, '');
-      base = `${u.origin.toLowerCase()}${encodeURI(normPath)}`;
+      base = `${u.origin.toLowerCase()}${normalizeUrlPathPreservingEncodedSlashes(u.pathname)}`;
     } catch {
       base = String(cfg.url || '').trim().toLowerCase();
     }
@@ -408,6 +464,8 @@ export async function safeSyncFetch(
     maxRetries = 2,
     idempotent = undefined,
     retryOnServerErrors = true,
+    rejectPrivateIp = false,
+    allowRedirectStatus = false,
   } = {}
 ) {
   const upperMethod = String(method || 'GET').toUpperCase();
@@ -421,6 +479,10 @@ export async function safeSyncFetch(
   }
 
   for (let attempt = 0; attempt < attempts; attempt++) {
+    if (rejectPrivateIp) {
+      const parsed = new URL(String(url));
+      await assertPublicRoutableHost(parsed.hostname);
+    }
     let res;
     try {
       res = await fetch(url, {
@@ -444,6 +506,9 @@ export async function safeSyncFetch(
     }
 
     if (res.status >= 300 && res.status < 400) {
+      if (allowRedirectStatus) {
+        return res;
+      }
       const loc = res.headers.get('location') || '';
       drainResponseBody(res);
       throw new SyncStoreError(
