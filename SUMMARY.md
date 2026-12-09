@@ -1,41 +1,44 @@
 # xukp20/agy-lens — Traffic & Download Archive
 
-Last updated: `2026-12-08T12:06:27.968Z`
+Last updated: `2026-12-09T13:16:09.197Z`
 
 ## Overview
 
 | Metric | All-Time Archived | Rolling 14d |
 | :--- | ---: | ---: |
-| Git Clones | 944 | 760 (372 unique) |
-| Repo Views | 897 | 735 (212 unique) |
-| Release Asset Downloads | 77 | — |
+| Git Clones | 980 | 774 (373 unique) |
+| Repo Views | 921 | 739 (214 unique) |
+| Release Asset Downloads | 89 | — |
 | Stars / Forks | 22 / 1 | — |
 
 ## Top Referrers (Last 14d)
 
 | Referrer | Views | Unique Visitors |
 | :--- | ---: | ---: |
-| linux.do | 52 | 45 |
+| linux.do | 56 | 49 |
 | t.co | 29 | 26 |
 | Google | 38 | 21 |
-| github.com | 59 | 19 |
+| github.com | 59 | 18 |
 | Bing | 11 | 4 |
+| bitq-m.github.io | 2 | 2 |
 | mjjcp.com | 2 | 2 |
 | reddit.com | 2 | 1 |
-| bitq-m.github.io | 1 | 1 |
+| DuckDuckGo | 1 | 1 |
 
 ## Release Asset Downloads
 
 | Tag | Asset | Downloads |
 | :--- | :--- | ---: |
-| v1.15.6 | `agy-lens-1.15.6.tgz` | 2 |
-| v1.15.6 | `SHA256SUMS.txt` | 2 |
-| v1.15.5 | `agy-lens-1.15.5.tgz` | 2 |
-| v1.15.5 | `SHA256SUMS.txt` | 2 |
-| v1.15.4 | `agy-lens-1.15.4.tgz` | 2 |
-| v1.15.4 | `SHA256SUMS.txt` | 1 |
-| v1.15.3 | `agy-lens-1.15.3.tgz` | 1 |
-| v1.15.3 | `SHA256SUMS.txt` | 1 |
+| v1.16.0 | `agy-lens-1.16.0.tgz` | 2 |
+| v1.16.0 | `SHA256SUMS.txt` | 2 |
+| v1.15.6 | `agy-lens-1.15.6.tgz` | 3 |
+| v1.15.6 | `SHA256SUMS.txt` | 3 |
+| v1.15.5 | `agy-lens-1.15.5.tgz` | 3 |
+| v1.15.5 | `SHA256SUMS.txt` | 3 |
+| v1.15.4 | `agy-lens-1.15.4.tgz` | 3 |
+| v1.15.4 | `SHA256SUMS.txt` | 2 |
+| v1.15.3 | `agy-lens-1.15.3.tgz` | 2 |
+| v1.15.3 | `SHA256SUMS.txt` | 2 |
 | v1.15.2 | `agy-lens-1.15.2.tgz` | 1 |
 | v1.15.2 | `SHA256SUMS.txt` | 1 |
 | v1.15.1 | `agy-lens-1.15.1.tgz` | 1 |
@@ -56,13 +59,12 @@ Last updated: `2026-12-08T12:06:27.968Z`
 | v1.12.4 | `SHA256SUMS.txt` | 2 |
 | v1.12.3 | `agy-lens-1.12.3.tgz` | 1 |
 | v1.12.3 | `SHA256SUMS.txt` | 1 |
-| v1.12.2 | `agy-lens-1.12.2.tgz` | 3 |
-| v1.12.2 | `SHA256SUMS.txt` | 1 |
 
 ## Recent 30 Days (UTC)
 
 | Date (UTC) | Clones (Unique) | Views (Unique) |
 | :--- | ---: | ---: |
+| 2026-12-08 | 36 (19) | 24 (14) |
 | 2026-12-07 | 14 (11) | 38 (21) |
 | 2026-12-06 | 91 (48) | 34 (14) |
 | 2026-12-05 | 77 (40) | 74 (25) |
@@ -92,4 +94,3 @@ Last updated: `2026-12-08T12:06:27.968Z`
 | 2026-11-11 | 0 (0) | 0 (0) |
 | 2026-11-10 | 0 (0) | 0 (0) |
 | 2026-11-09 | 0 (0) | 0 (0) |
-| 2026-11-08 | 0 (0) | 0 (0) |
