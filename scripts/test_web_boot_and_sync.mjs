@@ -1701,9 +1701,11 @@ test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite rev
     addQuotaAnchor(rt.cacheDb, { accountId: 'default', pool: 'gemini', windowType: '5h', remainingPct: 100, capturedAt: now - 10_000, resetAt: now + 5 * 3600_000 }, now);
     await r.get('POST /api/config')({ quota5hRatioByPool: { gemini: 0.05 } });
     const bothRes = await r.get('GET /api/quota/anchors')({ account: 'default' });
+    const s7Pre = bothRes.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
     const s5Both = bothRes.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
-    assert.equal(s5Both.coupling.derived5hPoolUsd, 5);
-    assert.equal(s5Both.coupling.limitingWindow, '5h', 'manual ratio 0.05 ($5 vs $10) must mark 5h as limitingWindow');
+    const expected5hPoolUsd = Math.round(Number(s7Pre.estimation.estimatedPoolUsd) * 0.05 * 100) / 100;
+    assert.equal(s5Both.coupling.derived5hPoolUsd, expected5hPoolUsd);
+    assert.equal(s5Both.coupling.limitingWindow, '5h', 'manual ratio 0.05 (5% vs 10% remaining) must mark 5h as limitingWindow');
     const only5Res = await r.get('GET /api/quota/anchors')({ account: 'default', window: '5h' });
     assert.equal(only5Res.summaries.every((s) => s.windowType === '5h'), true);
     const s5Only = only5Res.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
@@ -1722,7 +1724,7 @@ test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite rev
     const s7Both = bothRes2.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
     const s7Only = only7Res.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
     assert.equal(s7Only.estimation.estimatedPoolUsd, s7Both.estimation.estimatedPoolUsd, 'window=7d filter must preserve 5h->7d cross-window estimation');
-    assert.notEqual(s7Only.estimation.estimatedPoolUsd, 100, '5h evidence must actually influence 7d estimate in this test');
+    assert.notEqual(s7Only.estimation.estimatedPoolUsd, s7Pre.estimation.estimatedPoolUsd, '5h evidence must actually influence 7d estimate in this test');
 
     // NULL completed_at_ms row must NOT trigger full-table SCAN t
     rt.cacheDb.prepare(

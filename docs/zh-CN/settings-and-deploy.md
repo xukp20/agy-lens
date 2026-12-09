@@ -42,6 +42,11 @@ npx agy-lens serve --read-only
 # 无界面 CLI 汇总状态（支持 JSON）
 npx agy-lens status --json
 
+# 多设备同步与账号管理 Agent CLI（完整 --json 输出）
+npx agy-lens sync status --json
+npx agy-lens sync now --json
+npx agy-lens accounts list --json
+
 # 反向代理子路径 + Token 鉴权部署
 npx agy-lens serve --base-path /lens --trust-proxy --token "$AGY_LENS_TOKEN"
 ```
@@ -69,7 +74,7 @@ AGY Lens 独立本地数据目录（~/.gemini/antigravity/sidecar_data/agy-lens/
 ```
 
 - 插件代码目录与用户数据目录物理隔离，升级或重装插件绝不触碰本地索引、多账号记录与额度锚点。
-- 可选的 **自动额度对齐** 默认关闭，常规同步默认调用官方 `agy usage --json`（旧版回退 `-p "/usage"`），按需辅以 Linux/macOS 临时 PTY `statusLine` 身份与额度探针及严格只读被动 `cli_identity.json` 桥接（绝不自动改写用户 `~/.gemini/antigravity-cli/settings.json`）。
+- 可选的 **自动额度对齐** 默认关闭，常规同步默认调用官方 `agy usage --json`（旧版回退 `-p "/usage"`），按需辅以 **Windows (ConPTY) / Linux / macOS 临时 PTY `statusLine` 身份与额度探针**及严格只读被动 `cli_identity.json` 桥接（绝不自动改写用户 `~/.gemini/antigravity-cli/settings.json`）。
 
 ## 5. 极简模式、独立主题切换、UI 偏好持久化与 127.0.0.1 伴随小窗（`v1.15.0`）
 

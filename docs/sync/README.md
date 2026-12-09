@@ -4,6 +4,14 @@
 
 AGY Lens multi-device sync is **local-first, zero-dependency, and end-to-end encrypted (E2EE)** (`scrypt` + per-blob `HKDF-SHA256` + `AES-256-GCM` with domain-bound AAD). Every machine writes exclusively under its own `machines/<machine_id>/` prefix using immutable content-addressed blobs (`<= 512 KiB`) and merges peers atomically on read.
 
+<p align="center">
+  <img src="../../assets/screenshots/sync-architecture.png" alt="Zero-Knowledge Multi-Device Sync Architecture and Privacy Boundary" width="100%" />
+</p>
+
+<p align="center">
+  <img src="../../assets/screenshots/sync-providers.png" alt="Bring Your Own Storage (BYOS) Full Cloud, Local Drive, and Self-Hosted Backends" width="100%" />
+</p>
+
 ---
 
 ## 1. Storage Categories & Real-World Provider Comparison
@@ -64,7 +72,7 @@ AGY Lens multi-device sync is **local-first, zero-dependency, and end-to-end enc
 - **Peer Device Threat**: E2EE does **not** protect against a compromised device that already belongs to the same sync group (since every unlocked peer holds the group `masterKey`). Therefore:
   - **Shared cloud credentials (`shareRemoteCredentials`) are OFF by default** and require explicit opt-in only for groups consisting solely of your own trusted devices.
   - Imported peer configs undergo **strict static-only anti-SSRF validation** (rejecting `fs`, non-HTTPS, URL userinfo, loopback, RFC1918 private ranges, and cloud metadata IPs like `169.254.169.254`) and are never auto-connected.
-  - Active-remote migration notices (`migratedTo`) **never auto-switch** — peers show an explicit confirmation banner with the full canonical destination and verify target `meta.json` HMAC before switching.
+  - Active-remote migration notices (`migratedTo`) **never auto-switch by default** — peers surface an explicit confirmation banner on the **main dashboard**, **device scope dropdown**, and **Settings → Multi-Device Sync**, verifying target `meta.json` HMAC before switching and immediately running `pull + push`. For headless servers or groups where all peers are your own trusted machines, you may opt into **Auto-follow group remote migrations** (`autoFollowMigration`, off by default), which enforces the exact same SSRF + HMAC checks and falls back safely to the manual banner if credentials are missing or verification fails.
   - If any device is lost or compromised: **revoke its cloud storage access/tokens AND rotate the sync group passphrase** (`agy-lens sync rotate-key`).
 
 ---
@@ -85,9 +93,33 @@ Forgetting a zero-knowledge passphrase does **not** have to mean losing your syn
 
 ---
 
-## 4. Quick Onboarding for Additional Machines
+## 4. Onboarding, Migration & Transfer Workflows
+
+<p align="center">
+  <img src="../../assets/screenshots/sync-workflows.png" alt="Four Ways to Connect, Migrate and Transfer Across Machines" width="100%" />
+</p>
+
+### 4.1 Multi-Remote Switching: "Migrate Here" vs. "Standalone"
+- **Migrate Here (Default Primary Action)**: Moves the entire sync group from the old cloud to a new one — pulls latest peers from the old remote, preserves `syncGroupId` and master key on the new remote, pushes state, and posts a signed `migration_notice.enc` on the old remote so peers can follow with one click (or auto-follow if enabled).
+- **Standalone (Secondary Action)**: Switches only this machine without notifying peers on the old remote. Initializes a fresh independent `syncGroupId` if the target is empty and pushes immediately; multiple machines activating the same remote with the same passphrase form that new group while others stay on the old remote.
+- **Share Mode Badges**: `Local path` (FS sync folders — paths stay local while desktop drive clients sync encrypted files), `Shared · Local auth` (GitHub `gh_cli` — repo template syncs while auth stays local), `Shared` (S3/R2, WebDAV, HTTP, GitHub PAT).
+
+### 4.2 Quick Onboarding for Additional Machines (10-Second Pairing)
 
 1. On **Machine A** (already configured), open **Settings → Multi-Device Sync → New Device Onboarding** (or run `agy-lens sync pairing-export --out pair.agylens-profile`).
 2. Transfer `pair.agylens-profile` to **Machine B** and share the **6-word pairing code** separately (expires in 15 minutes).
-3. On **Machine B**, import the file in Settings (or run `agy-lens sync join pair.agylens-profile --code <words>` to preview destination, then re-run with `--approve --remember-key`). Delete the pairing file afterward.
-4. For one-shot pull without cloud storage: `agy-lens sync bootstrap --from-ssh <ssh-host> --dry-run`.
+3. On **Machine B**, either pick the file via OS dialog or **paste the local file path directly** (press Enter), enter the 6-word code, preview the target destination, and approve (CLI: `agy-lens sync join pair.agylens-profile --code <words> --approve --remember-key`). Delete the pairing file afterward.
+
+### 4.3 Cloudless SSH Pull, Offline Backups & Agent CLI
+
+- **One-Shot SSH Pull**: Pull directly over `~/.ssh/config` aliases without setting up cloud storage (`agy-lens sync bootstrap --from-ssh <ssh-host> --dry-run`).
+- **Offline Encrypted Export & Import**: Includes a 1-click 16-char one-time passphrase generator, native OS Save As / Reveal Folder on Windows & macOS, inline **Save to Path** + **Copy Content** on headless Linux, dual file/path import picker, anti-rollback protection, and idempotent self-import skip.
+- **Agent CLI (`--json`)**:
+  ```bash
+  agy-lens sync status --json
+  agy-lens sync now --json
+  agy-lens sync profile list --json
+  agy-lens sync profile activate <name-or-id> --migrate --json
+  agy-lens sync pairing-export --out pair.agylens-profile --json
+  agy-lens sync recovery-key --out recovery.txt
+  ```

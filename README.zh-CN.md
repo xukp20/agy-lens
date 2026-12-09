@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>本地优先、严格只读的 Antigravity Desktop &amp; CLI 遥测观察面板（Sidecar 插件）。</strong><br />
-  聚焦实时上下文构成、40 轮 Prompt Cache 诊断、跨会话缓存观测台、7d/5h 双窗口额度对齐与官方重置、全历史 API 等价成本统计与请求测速，零外部运行时依赖。
+  聚焦实时上下文构成、40 轮 Prompt Cache 诊断、跨会话缓存观测台、7d/5h 双窗口额度对齐与官方重置、全历史 API 等价成本统计与请求测速、以及零知识多设备端到端加密同步，零外部运行时依赖。
 </p>
 
 <p align="center">
@@ -60,7 +60,7 @@
 </p>
 
 - **紧凑 `7d` + `5h` 双轨卡片与分层智能融合**：**Gemini**（含 Argon）与 **Third-Party** 各自同卡展示 `7d` 主轨与 `5h` 副轨进度条、行内 `5h/7d` 容量比、`i` 详情预测气泡与 `模型 / 缓存 / 输出` 三因子权重校准；默认启用 **折叠方差分层对数空间融合引擎**，自动融合当前周期实测（`L0`）、时间衰减的同账号近期历史（`L1`）、无回环单向 `7d ↔ 5h` 边际协同、默认关闭的同档位跨账号池化（`L2`）以及可本地编辑与只读同步的档位弱先验（`L3`），并展示近似来源权重分解条。
-- **自适应只读自动对齐与三步智能切号**：常规背景同步默认升级为官方 `agy usage --json`（`0` 模型消耗、干净退出、双条件 1970 空闲重置哨兵，旧版自动回退 `-p "/usage"`），按需触发 **Linux/macOS 临时 PTY `statusLine` 身份与额度探针**（同时捕获邮箱与 4 路额度桶并自动绑定未绑账号）与严格只读被动桥接（`cli_identity.json`，绝不自动改写用户 `settings.json`）；内置 **三步切号状态机**（`IDLE_UNCERTAIN` 免疫官方全局重置、本地时钟 `5h/7d` 首轮反推且回溯封顶 30 分钟、A 级仅写 CLI 且支持无损撤销与桌面端一键同步、B/C 级单例提案确认队列）。
+- **自适应只读自动对齐与三步智能切号**：常规背景同步默认升级为官方 `agy usage --json`（`0` 模型消耗、干净退出、双条件 1970 空闲重置哨兵，旧版自动回退 `-p "/usage"`），按需触发 **Windows (ConPTY) / Linux / macOS 临时 PTY `statusLine` 身份与额度探针**（同时捕获邮箱与 4 路额度桶并自动绑定未绑账号）与严格只读被动桥接（`cli_identity.json`，绝不自动改写用户 `settings.json`）；内置 **三步切号状态机**（`IDLE_UNCERTAIN` 免疫官方全局重置、本地时钟 `5h/7d` 首轮反推且回溯封顶 30 分钟、A 级仅写 CLI 且支持无损撤销与桌面端一键同步、B/C 级单例提案确认队列）。
 - 详细说明：[额度对齐与周期校准说明](docs/zh-CN/quota-alignment.md)
 
 ### 4. 全历史累计日历、Top Sessions 与请求测速
@@ -83,14 +83,29 @@
 - **8 项可自由勾选的高密度组件**：包含 36px 顺时针实时上下文圆环、与完整版 Prompt Cache 配色一致的 **68px SVG 堆叠缓存诊断柱状图**（缓存读/未缓存/回落/冷启动 + `max` 与均值）、等高颜色区分的 `Gemini` / `第三方` 双轨 `7d`/`5h` 额度条，以及支持 **`会话 / 5h / 今日`** 持久切换的统一 **用量统计** 卡片（`缓存 | 截断 | 请求 | 花费`、三色 Token 条与 `TTFT | TPS` + 互补时段汇总）。
 - **127.0.0.1 独立伴随小窗与极速切会话**：内置仅监听本机回环的伴随小窗服务（默认只读、零数据复制共享 Sidecar SQLite 实例、远程 Linux 一键复制 `ssh -N -L` 隧道命令）；同步完成并行启动、SQL CTE 索引加速、短 TTL 读缓存与 SIGTERM 无缝自动拉起优化。
 
-### 6. 设置、多账号迷你额度条与防变砖更新
+### 6. 多设备端到端加密同步与自带存储（BYOS）
+
+<p align="center">
+  <img src="assets/screenshots/zh-CN/sync-architecture.png" alt="多设备零知识同步全景架构与隐私边界" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/zh-CN/sync-providers.png" alt="自带存储（BYOS）全栈云端、本地网盘与自建同步后端生态" width="100%" />
+</p>
+
+- **零知识端到端加密与全端聚合**：每台设备仅向专属 `machines/<id>/` 前缀写入不可变加密分片（`scrypt` + 分片级 `HKDF-SHA256` + `AES-256-GCM` + AAD），同步账号目录与合并墓碑、7d/5h 额度锚点、官方全局重置与按模型/池聚合的匿名用量；**额度预算卡自动跨设备合并校准**，分析图表支持顶部 **仅本机 / 全部设备 / 单台设备** 自由切换。对话正文、会话标题与 ID、代码路径和 OAuth 凭据永不离开本机。
+- **自带存储（BYOS）与丰富后端预设**：零中心服务器、零订阅费，原生支持 **对象存储（Cloudflare R2、AWS S3、Backblaze B2、MinIO）**、**WebDAV（坚果云、InfiniCLOUD、Nextcloud / Alist）**、**本地同步盘（Google Drive、OneDrive、iCloud、Dropbox）**、**GitHub 私有仓库（支持本机 `gh` CLI 免填 PAT 或细粒度 PAT）**、**自建 `agy-lens sync-hub` / CF Worker**，所有预设均内置面板分步教程、一键复制给 Agent 辅助配置与全功能 `agy-lens sync` CLI。
+- **多远端搬家、10 秒配对与 3 层密钥容错**：支持预存多个远端并同步组内共享云端配置清单；切换时默认 **「迁移至此」**（全组搬家并在主页面与设置同步展示一键校验跟随横幅，亦支持按需开启自动跟随），**「独立启用」** 可拆分独立同步组；提供 **10 秒 `.agylens-profile` + 6 词码配对**、**无云端 SSH 直拉（`--from-ssh`）**、**离线 `.agylens` 加密导入导出**（支持文件弹窗、直贴路径及无头 Linux 路径另存与内容复制），以及 **3 层防呆密钥恢复**（`AGYRK-1` 恢复密钥 / 已解锁设备免旧口令轮换 / 保历史云端重置）。
+- 详细说明、三端实网测速对比与各后端独立配置教程：[多设备同步架构、选型与实测对比](docs/zh-CN/sync/README.md)
+
+### 7. 设置、多账号迷你额度条、Agent CLI 与防变砖更新
 
 <p align="center">
   <img src="assets/screenshots/zh-CN/settings-drawer.png" alt="设置抽屉、多账号与部署说明图" width="100%" />
 </p>
 
-- **多账号档位与静默分账**：账号支持档位标记（`Pro`、`Ultra 5×`、`Ultra 20×`、`Trial`、`Free`、`Custom`）、规范化邮箱绑定、新建自动预填以及设置页单行内联迷你 `7d` 进度条；服务端 UI 视图偏好持久化（`ui_state.json`）毫秒还原偏好且绝不锁死 `conversationId`。
-- **面板内自动更新与独立部署**：`boot.mjs` 冷启动预下载与烟雾测试，启动异常自动回滚；同时支持 `agy-lens serve --read-only` 与 SSH 端口转发独立访问。
+- **多账号档位与静默分账**：账号支持档位标记（`Pro`、`Ultra 5×`、`Ultra 20×`、`Trial`、`Free`、`Custom`）、规范化邮箱绑定（绑定邮箱跨机自动收敛、合并占位 Default 自动继承属性）、新建自动预填以及设置页单行内联迷你 `7d` 进度条；服务端 UI 视图偏好持久化（`ui_state.json`）毫秒还原偏好且绝不锁死 `conversationId`。
+- **面板内自动更新、独立部署与 Agent CLI**：`boot.mjs` 冷启动预下载与烟雾测试，启动异常自动回滚；支持 `agy-lens serve --read-only` 与 SSH 端口转发独立访问，并提供完整 `--json` CLI（`agy-lens sync ...` / `accounts ...`）便于脚本或 Coding Agent 自动化配置。
 - 详细说明：[设置、多账号与部署说明](docs/zh-CN/settings-and-deploy.md)
 
 ---
@@ -104,6 +119,17 @@
 | **可选联网行为** | 面板内自动更新仅通过严格 HTTPS 白名单 `GET` 公开 GitHub Releases（可在设置中关闭实现 100% 离线）；远程定价同步、档位基线先验同步（固定 raw HTTPS 白名单、禁重定向、`< 32 KB`）与自动额度对齐（`agy usage --json`）均默认关闭/按需触发。 |
 | **本地数据隔离** | 索引库、配置、定价覆写与额度锚点均存在 `~/.gemini/antigravity/sidecar_data/agy-lens/lens_panel/data/`，与插件代码目录物理隔离。 |
 | **Issue 导出脱敏** | `复制脱敏 Issue 报告` 自动剥离工作区路径、文件名与会话标题。 |
+
+### 默认关闭的可选增强能力（按需开启）
+
+以下能力因涉及本地子进程交互、本机派生密钥缓存或同组设备间的信任边界，**出厂均默认关闭**；若全部设备均为本人信任的自有主机，可在 **设置** 中按需开启以获得更高自动化体验：
+
+| 可选能力 | 默认状态 | 开启后的便利 | 安全边界与建议 |
+| :--- | :---: | :--- | :--- |
+| **PTY 自动额度与邮箱探测**（Win ConPTY / Linux / macOS） | 关闭 | 自动通过临时 PTY 探测官方 `agy` 状态栏，无感捕获邮箱与 4 路额度并绑定账号 | 仅在开启后按需触发，绝不改写用户 `settings.json` |
+| **同时加密同步云端凭据**（`shareRemoteCredentials`） | 关闭 | 多台设备自动共享已配置备用云端的 API Key / 应用密码，免重复填写 | 仅在活云端 E2EE 分片中传输，不入离线包与 SSH；仅限全自有可信设备开启 |
+| **发现同组迁移时自动跟随**（`autoFollowMigration`） | 关闭 | 某台设备「迁移至此」后，其余设备下次同步自动校验并切往新云端，免逐台手动确认 | 切换前强制公网 HTTPS 防 SSRF 与目标 `meta.json` HMAC 校验；适合无头服务器与全自有设备 |
+| **本机记住派生密钥**（`rememberMasterKey`） | 关闭 | 重启后免重复输入同步口令，支持后台自动同步与免旧口令轮换 | 本地文件 `0600` 权限存储派生密钥（不存明文口令），公共/共享主机请保持关闭 |
 
 ---
 
@@ -143,6 +169,7 @@ npx agy-lens status --json
 | 全局缓存观测台 | [docs/zh-CN/cache-observatory.md](docs/zh-CN/cache-observatory.md) | [docs/cache-observatory.md](docs/cache-observatory.md) |
 | 额度对齐与周期校准 | [docs/zh-CN/quota-alignment.md](docs/zh-CN/quota-alignment.md) | [docs/quota-alignment.md](docs/quota-alignment.md) |
 | 成本、热力图与请求速度 | [docs/zh-CN/cost-and-speed.md](docs/zh-CN/cost-and-speed.md) | [docs/cost-and-speed.md](docs/cost-and-speed.md) |
+| 多设备 E2EE 同步、实测对比与后端教程 | [docs/zh-CN/sync/README.md](docs/zh-CN/sync/README.md) | [docs/sync/README.md](docs/sync/README.md) |
 | 设置、多账号与部署 | [docs/zh-CN/settings-and-deploy.md](docs/zh-CN/settings-and-deploy.md) | [docs/settings-and-deploy.md](docs/settings-and-deploy.md) |
 | 参与贡献与反馈 | [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md) | [CONTRIBUTING.md](CONTRIBUTING.md) |
 

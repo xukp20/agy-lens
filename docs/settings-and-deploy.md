@@ -42,6 +42,11 @@ npx agy-lens serve --read-only
 # Headless CLI status summary (JSON supported)
 npx agy-lens status --json
 
+# Multi-device sync & account management Agent CLI (full --json output)
+npx agy-lens sync status --json
+npx agy-lens sync now --json
+npx agy-lens accounts list --json
+
 # Reverse-proxy subpath deployment with token auth
 npx agy-lens serve --base-path /lens --trust-proxy --token "$AGY_LENS_TOKEN"
 ```
@@ -69,7 +74,7 @@ Local AGY Lens Data Dir (~/.gemini/antigravity/sidecar_data/agy-lens/lens_panel/
 ```
 
 - Plugin code and user data are physically separated; updating or reinstalling the plugin never touches your telemetry cache, account timeline, or quota anchors.
-- Optional **Auto Quota Alignment** (`enabled: false` by default) defaults routine polling to `agy usage --json` (with `-p "/usage"` fallback), pairs with an on-demand Linux/macOS PTY `statusLine` identity & quota probe and a strictly read-only passive `cli_identity.json` bridge (never auto-modifies `~/.gemini/antigravity-cli/settings.json`).
+- Optional **Auto Quota Alignment** (`enabled: false` by default) defaults routine polling to `agy usage --json` (with `-p "/usage"` fallback), pairs with an on-demand **Windows (ConPTY) / Linux / macOS PTY `statusLine` identity & quota probe** and a strictly read-only passive `cli_identity.json` bridge (never auto-modifies `~/.gemini/antigravity-cli/settings.json`).
 
 ## 5. Mini Mode, Manual Theme Toggle, UI Persistence & 127.0.0.1 Companion Pop-Out (`v1.15.0`)
 

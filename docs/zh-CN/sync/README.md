@@ -4,6 +4,14 @@
 
 AGY Lens 多设备同步采用 **本地优先、零外部依赖、端到端加密（E2EE）** 设计（`scrypt` + 分片级 `HKDF-SHA256` + 带 AAD 域绑定的 `AES-256-GCM`）。每台机器仅向自己专属的 `machines/<machine_id>/` 前缀写入不可变内容寻址分片（`<= 512 KiB`），读取时原子合并多端数据。
 
+<p align="center">
+  <img src="../../../assets/screenshots/zh-CN/sync-architecture.png" alt="多设备零知识同步全景架构与隐私边界" width="100%" />
+</p>
+
+<p align="center">
+  <img src="../../../assets/screenshots/zh-CN/sync-providers.png" alt="自带存储（BYOS）全栈云端、本地网盘与自建同步后端生态" width="100%" />
+</p>
+
 ---
 
 ## 1. 存储分类与常用服务商横向对比
@@ -63,7 +71,7 @@ AGY Lens 多设备同步采用 **本地优先、零外部依赖、端到端加�
 - **同组设备信任边界**：端到端加密**无法防范同组内已被攻破的设备**（因为已解锁设备都持有同步组主密钥）。因此：
   - **「同时加密同步云端凭据」默认关闭**，仅建议在全部为本人信任的自有设备时手动开启。
   - 从对端导入的任何云端配置都会经过**纯静态防 SSRF 校验**（拒绝 `fs`、非 HTTPS、URL 内嵌账密、loopback、内网私网段及 `169.254.169.254` 云元数据 IP），且永不自动发起连接。
-  - 主力远端迁移通告（`migratedTo`）**绝不静默切换**，仅在面板展示完整目标地址并经你点击「一键跟随切换」、通过目标 `meta.json` 同步组与 HMAC 校验后才会切换。
+  - 主力远端迁移通告（`migratedTo`）**默认绝不静默切换**：面板会在**主页面顶部**、**顶部设备下拉菜单**及**设置 → 多设备同步**同步显示迁移横幅，展示完整目标地址并经你点击「一键跟随切换」、校验目标 `meta.json` 同步组与 HMAC 后才会切换并自动完成 `pull + push`。若全部设备均为本人信任的自有主机或无头服务器，可在设置中按需开启 **「发现同组迁移时自动跟随」（默认关闭）**，开启后仍强制执行全套公网 HTTPS 防 SSRF 与 HMAC 校验，若缺凭据或校验失败会自动安全回退为手动确认横幅。
   - 若有设备丢失或疑似泄露：请**同时吊销各云端存储的 API 密钥/应用密码 + 在可信设备上轮换同步口令**。
 
 ---
@@ -84,8 +92,33 @@ AGY Lens 多设备同步采用 **本地优先、零外部依赖、端到端加�
 
 ---
 
-## 4. 新设备快速接入（10 秒配对）
+## 4. 四种接入、迁移与流转工作流
+
+<p align="center">
+  <img src="../../../assets/screenshots/zh-CN/sync-workflows.png" alt="四种跨设备同步、迁移与冷启动方式对比" width="100%" />
+</p>
+
+### 4.1 多远端切换：「迁移至此」vs「独立启用」
+- **迁移至此（默认主操作）**：适合将整个同步组从旧云端搬迁到新云端。会先从旧远端尽力 `pull()` 兜底、保留原 `syncGroupId` 与主密钥推送到新远端，并在旧远端写入签名加密的 `migration_notice.enc`，让其他机器下次同步时一键校验跟随（或按需开启自动跟随）。
+- **独立启用（次操作）**：仅切换本机到目标远端，不通知旧远端设备。若目标为空会初始化独立 `syncGroupId` 并立刻推送本机数据；若多台机器都用同口令独立启用同一目标，则自动组成该新组，未切换的设备仍留在旧远端。
+- **共享模式徽章**：`路径仅本机`（FS 本地同步盘，各机独立填挂载目录，仍通过网盘客户端跨机同步加密文件）、`云端共享 · 本机认证`（GitHub `gh_cli`，仓库配置跨机共享，认证复用本机 `gh` 登录态）、`云端共享`（S3/R2、WebDAV、HTTP、GitHub PAT）。
+
+### 4.2 新设备快速接入（10 秒配对）
 
 1. 在已配置好的 **设备 A** 打开 **设置 → 多设备同步 → 新设备快速接入**（或运行 `agy-lens sync pairing-export --out pair.agylens-profile`）。
 2. 把 `.agylens-profile` 文件发给 **设备 B**，并分渠道告知 **6 词配对码**（15 分钟自动过期）。
-3. 在 **设备 B** 导入该文件与 6 词码，先预览核对目标云端地址再点击确认加入（CLI：`agy-lens sync join pair.agylens-profile --code <6词> --approve --remember-key`），用后删除配对文件即可。
+3. 在 **设备 B** 支持**点击选择文件**或**直接粘贴本机路径回车读取**，输入 6 词码先预览核对目标云端地址再点击确认加入（CLI：`agy-lens sync join pair.agylens-profile --code <6词> --approve --remember-key`），用后删除配对文件即可。
+
+### 4.3 无云端 SSH 直拉、离线备份与 Agent CLI
+
+- **SSH 一次性拉取**：在面板「SSH 拉取」填写 `~/.ssh/config` 主机别名即可预览并流式拉取（CLI：`agy-lens sync bootstrap --from-ssh <host> --dry-run`）。
+- **离线加密备份导出与导入**：导出支持一键生成 16 位单次加密口令；Windows/macOS 走原生保存弹窗与「打开所在目录」，无头 Linux 自动展开**内联路径另存为**与**一键复制文件内容**；导入同样支持文件选择或直贴路径，且对本机自导幂等跳过。
+- **Agent CLI（完整 `--json` 接口）**：
+  ```bash
+  agy-lens sync status --json
+  agy-lens sync now --json
+  agy-lens sync profile list --json
+  agy-lens sync profile activate <name-or-id> --migrate --json
+  agy-lens sync pairing-export --out pair.agylens-profile --json
+  agy-lens sync recovery-key --out recovery.txt
+  ```

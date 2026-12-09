@@ -85,7 +85,7 @@ function createSettingsUi(ctx) {
     return '';
   }
 
-  if (dom.settingsBody && !dom.settingsBody._agyScrollAnchorBound) {
+  if (dom.settingsBody && typeof dom.settingsBody.addEventListener === 'function' && !dom.settingsBody._agyScrollAnchorBound) {
     dom.settingsBody._agyScrollAnchorBound = true;
     dom.settingsBody.addEventListener(
       'click',

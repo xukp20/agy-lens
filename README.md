@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Local-first, strictly read-only telemetry sidecar for Antigravity Desktop &amp; CLI.</strong><br />
-  Live context breakdown, 40-turn prompt cache diagnostics, cross-session cache observatory, 7d/5h dual-window quota alignment &amp; official resets, all-time API-equivalent cost analytics, and request speed — built with zero npm dependencies.
+  Live context breakdown, 40-turn prompt cache diagnostics, cross-session cache observatory, 7d/5h dual-window quota alignment &amp; official resets, all-time API-equivalent cost analytics, request speed, and zero-knowledge E2EE multi-device sync — built with zero npm dependencies.
 </p>
 
 <p align="center">
@@ -60,7 +60,7 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
 </p>
 
 - **Compact `7d` + `5h` Dual-Track Cards & Hierarchical Smart Fusion**: Tracks **Gemini** (including Argon) and **Third-Party** pools independently with embedded `7d` + `5h` progress bars, inline `5h/7d` capacity ratio, rich forecast popovers (`i`), orthogonal `Model / Cache / Output` weight calibration, and **Hierarchical Log-Space Fusion** (enabled by default) combining single-cycle measurements (`L0`), time-decayed same-account history (`L1`), one-way `7d ↔ 5h` marginal linking, opt-in same-tier cross-account pooling (`L2`, off by default), and editable/syncable tier benchmark weak priors (`L3`) with approximate source attribution bars.
-- **Adaptive Read-Only Auto Quota & Smart Switch Detection**: Defaults background polling to official `agy usage --json` (`0` model tokens, clean exit, dual-condition 1970 idle-reset guard, `-p "/usage"` fallback), pairs with an **on-demand Linux/macOS PTY `statusLine` identity & quota probe** (capturing email + 4 quota buckets reliably to auto-bind accounts) + strictly read-only passive bridge (`cli_identity.json`, never mutates user `settings.json`), and drives a **3-step account switch detector** (`IDLE_UNCERTAIN` global-reset immunity, local-clock `5h/7d` first-turn inference with 30m cap, CLI-only A-level auto-apply with lossless undo, and B/C confirmation proposals).
+- **Adaptive Read-Only Auto Quota & Smart Switch Detection**: Defaults background polling to official `agy usage --json` (`0` model tokens, clean exit, dual-condition 1970 idle-reset guard, `-p "/usage"` fallback), pairs with an **on-demand Windows (ConPTY) / Linux / macOS PTY `statusLine` identity & quota probe** (capturing email + 4 quota buckets reliably to auto-bind accounts) + strictly read-only passive bridge (`cli_identity.json`, never mutates user `settings.json`), and drives a **3-step account switch detector** (`IDLE_UNCERTAIN` global-reset immunity, local-clock `5h/7d` first-turn inference with 30m cap, CLI-only A-level auto-apply with lossless undo, and B/C confirmation proposals).
 - Deep dive: [Quota Alignment Guide](docs/quota-alignment.md)
 
 ### 4. All-Time Cost Calendar, Top Sessions & Request Speed
@@ -83,14 +83,29 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
 - **8 Toggleable High-Density Widgets**: Includes a 36px clockwise Live Context ring, a **68px stacked SVG Prompt Cache Diagnostics chart** matching Standard Prompt Cache colors (`Cache Read` / `Uncached` / `Drop` / `Cold`), equal-height `7d`/`5h` dual quota bars (`Gemini` & `3P`), and a unified **Usage Stats** card with a persistent **`Session / 5h / Today`** scope switcher (`Cache | Cuts | Reqs | Spend`, 3-token trio, and `TTFT | TPS` + complementary window).
 - **127.0.0.1 Companion Pop-Out & Fast Session Switching**: Built-in loopback pop-out server (`readOnly: true` by default, sharing the active Sidecar SQLite instance with zero copy and one-click `ssh -N -L` tunnel helper), plus parallelized boot, indexed SQL CTE queries, short-TTL read caches, and clean SIGTERM auto-respawn.
 
-### 6. Settings, Stealth Multi-Account & Crash-Safe Updates
+### 6. Zero-Knowledge E2EE Multi-Device Sync & BYOS Backends
+
+<p align="center">
+  <img src="assets/screenshots/sync-architecture.png" alt="Zero-Knowledge Multi-Device Sync Architecture and Privacy Boundary" width="100%" />
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/sync-providers.png" alt="Bring Your Own Storage (BYOS) Full Cloud, Local Drive, and Self-Hosted Backends" width="100%" />
+</p>
+
+- **Zero-Knowledge E2EE & Cross-Device Aggregation**: Each device writes immutable encrypted shards exclusively under its own `machines/<id>/` prefix (`scrypt` + per-blob `HKDF-SHA256` + `AES-256-GCM` + AAD), syncing account catalogs & merge tombstones, 7d/5h quota anchors, official global resets, and anonymized model/pool rollups. The **Quota Budget card automatically aggregates across all active synced devices**, while analytics charts switch cleanly between **Local Only / All Devices / Single Device**. Prompts, titles, session IDs, workspace paths, filenames, and OAuth tokens never leave your machine.
+- **Bring Your Own Storage (BYOS) & Built-In Presets**: Zero hosted server or subscription fees — natively supports **Object Storage (Cloudflare R2, AWS S3, Backblaze B2, MinIO)**, **WebDAV (Jianguoyun, InfiniCLOUD, Nextcloud / Alist)**, **Local Sync Folders (Google Drive, OneDrive, iCloud, Dropbox)**, **GitHub Private Repo (`gh` CLI zero-PAT mode or Fine-Grained PAT)**, and **Self-Hosted `agy-lens sync-hub` / CF Worker**. Every preset ships with in-panel step-by-step setup guides, 1-click "Copy for Agent", and full `agy-lens sync` CLI coverage.
+- **Multi-Remote Migration, 10-Second Pairing & 3-Layer Recovery**: Pre-save multiple remotes and sync cloud profile definitions across the group; switch with **Migrate Here** by default (moves the group and surfaces a 1-click HMAC-verified follow banner on both the main page and Settings, or opt-in Auto-Follow), or **Standalone** to split an independent group. Includes **10-second `.agylens-profile` + 6-word pairing**, **cloudless SSH pull (`--from-ssh`)**, **offline `.agylens` encrypted export/import** (native save dialogs, dual file/path picker, and headless Linux inline target-path save + Copy Content), and **3-layer key-loss recovery** (`AGYRK-1` recovery key / rotation from any unlocked device / local-history-preserving cloud group reset).
+- Deep dive, 3-OS live benchmarks & per-backend setup guides: [Multi-Device Sync Architecture, Comparison & Guides](docs/sync/README.md)
+
+### 7. Settings, Stealth Multi-Account, Agent CLI & Crash-Safe Updates
 
 <p align="center">
   <img src="assets/screenshots/settings-drawer.png" alt="Settings Drawer, Safety Boundaries, and Deployment" width="100%" />
 </p>
 
-- **Multi-Account Tiers & Zero-Clutter Attribution**: Accounts support plan tiers (`Pro`, `Ultra 5×`, `Ultra 20×`, `Trial`, `Free`, `Custom`), unique lowercase email binding, auto-prefill on creation, and compact single-row inline `7d` quota bars in Settings. Server-side UI preference persistence (`ui_state.json`) restores view preferences without locking `conversationId`.
-- **In-Panel Auto-Update & Standalone Web**: `boot.mjs` stages & smoke-tests releases with automatic rollback after startup failures; also runs headless via `agy-lens serve --read-only` or SSH port forwarding.
+- **Multi-Account Tiers & Zero-Clutter Attribution**: Accounts support plan tiers (`Pro`, `Ultra 5×`, `Ultra 20×`, `Trial`, `Free`, `Custom`), unique lowercase email binding (deterministic cross-device convergence & auto-inheritance when merging into placeholder Default), auto-prefill on creation, and compact single-row inline `7d` quota bars in Settings. Server-side UI preference persistence (`ui_state.json`) restores view preferences without locking `conversationId`.
+- **In-Panel Auto-Update, Standalone Web & Agent CLI**: `boot.mjs` stages & smoke-tests releases with automatic rollback after startup failures; runs headless via `agy-lens serve --read-only` or SSH port forwarding, and exposes full `--json` CLI subcommands (`agy-lens sync ...` / `accounts ...`) for scripts and Coding Agents.
 - Deep dive: [Settings, Multi-Account & Deployment Guide](docs/settings-and-deploy.md)
 
 ---
@@ -104,6 +119,17 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
 | **Optional Network** | In-panel auto-update only `GET`s public GitHub Releases over strict HTTPS allowlists (`Settings → Off` for 100% offline). Pricing sync, tier-prior baseline sync (pinned raw HTTPS URL, no redirects, `< 32 KB`), and Auto Quota Alignment (`agy usage --json`) are all disabled/manual by default. |
 | **Local Data Isolation** | Cache DB, settings, pricing overrides, and quota anchors live in `~/.gemini/antigravity/sidecar_data/agy-lens/lens_panel/data/`, physically isolated from plugin code. |
 | **Issue Export** | `Copy Issue Markdown` strips workspace paths, filenames, and conversation titles automatically. |
+
+### Optional Opt-In Power Features (Off by Default for Safety)
+
+The features below involve local subprocess probing, derived-key persistence, or peer-device trust boundaries and therefore **default to OFF**. On machines that are all your own trusted personal devices, enabling them in **Settings** removes repetitive manual steps:
+
+| Optional Feature | Default | Convenience When Enabled | Safety Boundary & Recommendation |
+| :--- | :---: | :--- | :--- |
+| **PTY Auto Quota & Email Probe** (Win ConPTY / Linux / macOS) | Off | Automatically probes the official `agy` status line in a temporary PTY to bind email & align all 4 quota buckets | Only runs when explicitly enabled; never modifies user `settings.json` |
+| **E2EE Shared Cloud Credentials** (`shareRemoteCredentials`) | Off | Automatically syncs saved remote API keys / app passwords across your devices so backup remotes work without re-entry | Live E2EE cloud sync only (never in offline bundles or SSH); enable only when all peers are your own trusted machines |
+| **Auto-Follow Group Migrations** (`autoFollowMigration`) | Off | Automatically verifies and switches to the new cloud remote on the next sync when a peer clicks **Migrate Here** | Still enforces public HTTPS SSRF checks & target `meta.json` HMAC verification; ideal for headless servers & personal devices |
+| **Remember Derived Key** (`rememberMasterKey`) | Off | Skips re-entering your sync passphrase across restarts and enables background auto-sync & passwordless key rotation | Persists derived key with `0600` permissions (never plaintext passphrase); keep off on shared hosts |
 
 ---
 
@@ -143,6 +169,7 @@ See [Settings, Multi-Account & Deployment Guide](docs/settings-and-deploy.md) fo
 | Global Cache Observatory | [docs/cache-observatory.md](docs/cache-observatory.md) | [docs/zh-CN/cache-observatory.md](docs/zh-CN/cache-observatory.md) |
 | Quota Alignment & Calibration | [docs/quota-alignment.md](docs/quota-alignment.md) | [docs/zh-CN/quota-alignment.md](docs/zh-CN/quota-alignment.md) |
 | Cost, Heatmap & Request Speed | [docs/cost-and-speed.md](docs/cost-and-speed.md) | [docs/zh-CN/cost-and-speed.md](docs/zh-CN/cost-and-speed.md) |
+| Multi-Device E2EE Sync, Benchmarks & Guides | [docs/sync/README.md](docs/sync/README.md) | [docs/zh-CN/sync/README.md](docs/zh-CN/sync/README.md) |
 | Settings, Multi-Account & Deploy | [docs/settings-and-deploy.md](docs/settings-and-deploy.md) | [docs/zh-CN/settings-and-deploy.md](docs/zh-CN/settings-and-deploy.md) |
 | Contributing & Feedback | [CONTRIBUTING.md](CONTRIBUTING.md) | [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md) |
 
