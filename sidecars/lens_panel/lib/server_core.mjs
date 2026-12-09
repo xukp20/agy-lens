@@ -2547,62 +2547,20 @@ export function createLensRuntime({
             }
           }
           if (process.platform === 'win32') {
-            // Use official Win32 SHOpenFolderAndSelectItems (and ShellExecuteW SW_SHOWNORMAL fallback)
-            // inside an STA hidden PowerShell helper. Unlike `Start-Process explorer.exe`, this never
-            // inherits `SW_HIDE` from a hidden sidecar parent (which caused Explorer to open invisible
-            // windows with Visible=False), and brings the Explorer window cleanly to the foreground.
-            const psScript = [
-              'Add-Type -TypeDefinition @"',
-              'using System;',
-              'using System.Runtime.InteropServices;',
-              'public static class AgyReveal {',
-              '  [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint dwProcessId);',
-              '  [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);',
-              '  [DllImport("shell32.dll")] public static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr[] apidl, uint dwFlags);',
-              '  [DllImport("shell32.dll")] public static extern void ILFree(IntPtr pidl);',
-              '  [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr ShellExecuteW(IntPtr hwnd, string lpOperation, string lpFile, string lpParameters, string lpDirectory, int nShowCmd);',
-              '  public static int Open(string filePath, string dirPath) {',
-              '    try { AllowSetForegroundWindow(0xFFFFFFFFu); } catch {}',
-              '    if (!string.IsNullOrEmpty(filePath)) {',
-              '      IntPtr pidl = IntPtr.Zero;',
-              '      uint flags = 0;',
-              '      int hr = SHParseDisplayName(filePath, IntPtr.Zero, out pidl, 0, out flags);',
-              '      if (hr == 0 && pidl != IntPtr.Zero) {',
-              '        try {',
-              '          int r = SHOpenFolderAndSelectItems(pidl, 0, null, 0);',
-              '          if (r == 0) return 0;',
-              '        } finally { ILFree(pidl); }',
-              '      }',
-              '    }',
-              '    IntPtr res = ShellExecuteW(IntPtr.Zero, "open", dirPath, null, null, 1);',
-              '    return res.ToInt64() > 32 ? 0 : -1;',
-              '  }',
-              '}',
-              '"@',
-              '$rc = [AgyReveal]::Open($env:AGY_OPEN_FILE, $env:AGY_OPEN_DIR)',
-              'if ($rc -ne 0) { exit 1 }',
-            ].join('\r\n');
-            const enc = Buffer.from(psScript, 'utf16le').toString('base64');
-            await new Promise((resolveP) => {
-              let settled = false;
-              const done = () => {
-                if (settled) return;
-                settled = true;
-                resolveP();
-              };
-              const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-NonInteractive', '-EncodedCommand', enc], {
-                windowsHide: true,
-                stdio: 'ignore',
-                env: {
-                  ...process.env,
-                  AGY_OPEN_FILE: targetFile,
-                  AGY_OPEN_DIR: exportsDir,
-                },
-              });
-              const timer = setTimeout(done, 6000);
-              child.on('error', () => { clearTimeout(timer); done(); });
-              child.on('close', () => { clearTimeout(timer); done(); });
+            // Spawn explorer.exe directly with windowsHide: false and windowsVerbatimArguments: true.
+            // explorer.exe is a native GUI subsystem executable (never flashes a console window),
+            // runs in <300ms (unlike slow PowerShell Add-Type C# compilation), passes SW_SHOWNORMAL
+            // instead of inheriting SW_HIDE, and preserves exact `/select,"<path>"` quoting.
+            const arg = targetFile
+              ? `/select,"${targetFile.replace(/"/g, '')}"`
+              : `"${exportsDir.replace(/"/g, '')}"`;
+            const child = spawn('explorer.exe', [arg], {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: false,
+              windowsVerbatimArguments: true,
             });
+            child.unref();
           } else if (process.platform === 'darwin') {
             const args = targetFile ? ['-R', targetFile] : [exportsDir];
             const child = spawn('open', args, { detached: true, stdio: 'ignore' });

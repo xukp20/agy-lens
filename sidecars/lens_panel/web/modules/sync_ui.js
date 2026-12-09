@@ -105,9 +105,12 @@
       saveAsPathPrompt: '当前环境无图形保存窗口，请输入本机目标保存路径（支持 ~/ 或目录路径），或直接下载到当前客户端浏览器：',
       saveAsPathPlaceholder: '例如：~/agy-lens-backup.agylens 或 /tmp/backup.agylens',
       saveAsPathBtn: '保存到此路径',
-      saveAsBrowserBtn: '下载到当前浏览器',
+      saveAsCopyContentBtn: '复制文件内容',
+      saveAsBrowserBtn: '下载到外部浏览器',
       saveAsCancelBtn: '取消',
-      msgBrowserDownloadHint: '已触发当前客户端浏览器下载（通常位于浏览器的「下载 / Downloads」目录）；服务器原件仍在：{path}',
+      msgContentCopied: '已复制完整文件内容到剪贴板，可直接在本地粘贴保存。',
+      msgBrowserDownloadHint: '已触发浏览器下载（通常位于本机浏览器的「下载 / Downloads」目录）；服务器原件仍在：{path}',
+      msgWebviewDownloadHint: '已尝试触发下载，但 IDE 侧栏 WebView 沙箱通常会拦截文件下载。建议改用上方「保存到此路径」或「复制文件内容」，也可在外部浏览器打开后下载；服务器原件仍在：{path}',
       needEnableHint: '请先在设置中启用并解锁云端同步',
       msgNeedRemoteFirst: '尚未配置远端存储，请先在下方填写并启用一个远端。',
       msgSavedToPath: '已保存至：{path}',
@@ -466,9 +469,12 @@
       saveAsPathPrompt: 'No native GUI save dialog on this host. Enter a destination path on this host (supports ~/ or directory), or download to your local browser:',
       saveAsPathPlaceholder: 'e.g. ~/agy-lens-backup.agylens or /tmp/backup.agylens',
       saveAsPathBtn: 'Save to Path',
-      saveAsBrowserBtn: 'Download in Browser',
+      saveAsCopyContentBtn: 'Copy Content',
+      saveAsBrowserBtn: 'Browser Download',
       saveAsCancelBtn: 'Cancel',
-      msgBrowserDownloadHint: 'Triggered download in your client browser (check your browser Downloads folder); host copy remains at: {path}',
+      msgContentCopied: 'Full file content copied to clipboard.',
+      msgBrowserDownloadHint: 'Triggered browser download (check your browser Downloads folder); host copy remains at: {path}',
+      msgWebviewDownloadHint: 'Attempted browser download, but IDE sidebar WebViews usually block direct downloads. Use "Save to Path" or "Copy Content" above, or open in an external browser; host copy remains at: {path}',
       needEnableHint: 'Enable and unlock cloud sync in Settings first',
       msgNeedRemoteFirst: 'No remote configured yet. Set up and save a remote below first.',
       msgSavedToPath: 'Saved to: {path}',
@@ -1196,6 +1202,7 @@
                <button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="save-export-path-confirm" data-scope="${esc(scope)}">${esc(L('saveAsPathBtn'))}</button>
              </div>
              <div style="display:flex;gap:6px;flex-wrap:wrap">
+               <button type="button" class="btn-xs" data-sync-action="save-export-copy-content" data-scope="${esc(scope)}">${esc(L('saveAsCopyContentBtn'))}</button>
                <button type="button" class="btn-xs" data-sync-action="save-export-browser" data-scope="${esc(scope)}">${esc(L('saveAsBrowserBtn'))}</button>
                <button type="button" class="btn-xs" data-sync-action="save-export-path-cancel" data-scope="${esc(scope)}">${esc(L('saveAsCancelBtn'))}</button>
              </div>
@@ -2579,16 +2586,20 @@
                       <span class="switch-track"></span>
                     </label>
                   </div>
-                  <div class="aq-provider-hint">
-                    <div class="aq-provider-hint-text">
-                      <strong style="color:var(--text);display:block;margin-bottom:3px">${esc(L('shareCredsExplainTitle'))}</strong>
-                      ${String(L('shareCredsExplainBody') || '')
-                        .split('\n')
-                        .filter(Boolean)
-                        .map((line) => `<div style="margin-top:2px">${esc(line)}</div>`)
-                        .join('')}
-                    </div>
-                  </div>
+                  ${
+                    !cfg.shareRemoteCredentials
+                      ? `<div class="aq-provider-hint">
+                           <div class="aq-provider-hint-text">
+                             <strong style="color:var(--text);display:block;margin-bottom:3px">${esc(L('shareCredsExplainTitle'))}</strong>
+                             ${String(L('shareCredsExplainBody') || '')
+                               .split('\n')
+                               .filter(Boolean)
+                               .map((line) => `<div style="margin-top:2px">${esc(line)}</div>`)
+                               .join('')}
+                           </div>
+                         </div>`
+                      : ''
+                  }
                   <div class="set-mod-row">
                     <span class="sync-label-row">
                       <span>${esc(L('autoFollowLabel'))}</span>
@@ -2599,16 +2610,20 @@
                       <span class="switch-track"></span>
                     </label>
                   </div>
-                  <div class="aq-provider-hint">
-                    <div class="aq-provider-hint-text">
-                      <strong style="color:var(--text);display:block;margin-bottom:3px">${esc(L('autoFollowExplainTitle'))}</strong>
-                      ${String(L('autoFollowExplainBody') || '')
-                        .split('\n')
-                        .filter(Boolean)
-                        .map((line) => `<div style="margin-top:2px">${esc(line)}</div>`)
-                        .join('')}
-                    </div>
-                  </div>
+                  ${
+                    !cfg.autoFollowMigration
+                      ? `<div class="aq-provider-hint">
+                           <div class="aq-provider-hint-text">
+                             <strong style="color:var(--text);display:block;margin-bottom:3px">${esc(L('autoFollowExplainTitle'))}</strong>
+                             ${String(L('autoFollowExplainBody') || '')
+                               .split('\n')
+                               .filter(Boolean)
+                               .map((line) => `<div style="margin-top:2px">${esc(line)}</div>`)
+                               .join('')}
+                           </div>
+                         </div>`
+                      : ''
+                  }
                   ${renderSectionMsg('share-prefs')}
 
                   ${accItem('store', L('accStore'), L('accStoreTip'), activeProf?.name || (cfg.store?.type ? presetDefaultLabel(cfg.store.type, cfg.store.preset) : ''), renderStoreForm(ro))}
@@ -3226,22 +3241,42 @@
             }
             return;
           }
+          if (action === 'save-export-copy-content') {
+            handled = true;
+            const sc = actEl.getAttribute('data-scope') || 'export';
+            const saved = st.lastSavedFile[sc];
+            if (saved?.obj != null) {
+              const text = typeof saved.obj === 'string' ? saved.obj : JSON.stringify(saved.obj, null, 2);
+              await copyText(text).catch(() => {});
+              setSectionMsg(sc, L('msgContentCopied'), 'ok');
+            }
+            return;
+          }
           if (action === 'save-export-browser') {
             handled = true;
             const sc = actEl.getAttribute('data-scope') || 'export';
             const saved = st.lastSavedFile[sc];
             const hl = st.headlessSaveAs[sc];
             if (saved?.obj) {
+              const inIframe = (() => {
+                try {
+                  return window.self !== window.top;
+                } catch {
+                  return true;
+                }
+              })();
               const out = await saveExportViaBrowser(saved.obj, saved.fileName || 'agy-lens-backup.json');
               if (!out?.cancelled) {
-                delete st.headlessSaveAs[sc];
-                setSectionMsg(
-                  sc,
-                  out.mode === 'picker'
-                    ? L('msgSavedPicker', { name: out.fileName })
-                    : L('msgBrowserDownloadHint', { path: hl?.currentPath || saved.filePath || saved.fileName || '' }),
-                  'ok'
-                );
+                const hostPath = hl?.currentPath || saved.filePath || saved.fileName || '';
+                if (out.mode === 'picker') {
+                  delete st.headlessSaveAs[sc];
+                  setSectionMsg(sc, L('msgSavedPicker', { name: out.fileName }), 'ok');
+                } else if (inIframe) {
+                  setSectionMsg(sc, L('msgWebviewDownloadHint', { path: hostPath }), 'warn');
+                } else {
+                  delete st.headlessSaveAs[sc];
+                  setSectionMsg(sc, L('msgBrowserDownloadHint', { path: hostPath }), 'ok');
+                }
               }
             }
             return;
