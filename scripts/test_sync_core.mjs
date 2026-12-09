@@ -619,6 +619,16 @@ await test('8. Default Account Plan A: placeholder auto-renames on email bind & 
       'Real remote name must replace local placeholder Default during sync'
     );
 
+    // Peer activeAccounts exported as canonical `acc_e_<sha256>` must resolve to local account ID in getDevicesOverview()!
+    const devsOnB = engB.getDevicesOverview({ fromMs: now - 3600_000, toMs: now + 60_000 });
+    const peerAOnB = devsOnB.devices.find((d) => !d.isLocal);
+    assert.ok(peerAOnB, 'B should see peer A in getDevicesOverview');
+    assert.equal(
+      peerAOnB.activeAccounts.desktop,
+      'default',
+      'Canonical acc_e_ activeAccount from peer must resolve to local account ID (not raw acc_e_ hash)'
+    );
+
     // Reverse check: pushing B's state never overwrites A's custom name with Default
     const status = engA.getStatus();
     assert.ok(status.localDefaults && typeof status.localDefaults.github === 'object', 'localDefaults must be exposed in status');

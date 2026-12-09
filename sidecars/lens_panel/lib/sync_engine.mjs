@@ -4436,6 +4436,28 @@ export function createSyncEngine({
     const activeDesktop = resolveActiveAccountAt(cacheDb, { source: 'desktop', atMs: nowMs }).accountId;
     const activeCli = resolveActiveAccountAt(cacheDb, { source: 'cli', atMs: nowMs }).accountId;
 
+    // Build fallback map from canonical email-hashed ID (`acc_e_<sha256[:12]>`) to local account ID
+    // so peer `activeAccounts` exported in canonical form always display local friendly names (e.g. "24").
+    const canonicalEmailIdToLocal = new Map();
+    for (const accRow of cacheDb.prepare("SELECT id, external_email FROM accounts WHERE external_email != ''").all()) {
+      const cid = canonicalEmailAccountId(accRow.external_email);
+      if (cid && !canonicalEmailIdToLocal.has(cid)) {
+        canonicalEmailIdToLocal.set(cid, accRow.id);
+      }
+    }
+    const resolvePeerActiveId = (machineId, rawId) => {
+      const id = String(rawId || '').trim();
+      if (!id) return '';
+      const mapped = resolver.resolveAccountId(machineId, id);
+      if (mapped && canonicalEmailIdToLocal.has(mapped)) {
+        return canonicalEmailIdToLocal.get(mapped);
+      }
+      if (canonicalEmailIdToLocal.has(id)) {
+        return canonicalEmailIdToLocal.get(id);
+      }
+      return mapped || id;
+    };
+
     const devices = [
       {
         machineId: identity.machineId,
@@ -4500,7 +4522,10 @@ export function createSyncEngine({
         lastContactAt: p.lastContactAt,
         lastCoverageAt: p.lastCoverageAt,
         lastError: p.lastError,
-        activeAccounts: p.activeAccounts,
+        activeAccounts: {
+          desktop: resolvePeerActiveId(p.machineId, p.activeAccounts?.desktop),
+          cli: resolvePeerActiveId(p.machineId, p.activeAccounts?.cli),
+        },
         kpi: {
           turns: kpi.turns,
           totalTokens: kpi.totalTokens,

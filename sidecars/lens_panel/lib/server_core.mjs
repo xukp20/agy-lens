@@ -2467,8 +2467,17 @@ export function createLensRuntime({
             }
           }
           if (process.platform === 'win32') {
-            const args = targetFile ? [`/select,${targetFile}`] : [exportsDir];
-            const child = spawn('explorer.exe', args, { detached: true, stdio: 'ignore', windowsHide: true });
+            // Launch Explorer visibly via hidden PowerShell helper (direct spawn of explorer.exe with
+            // windowsHide: true passes SW_HIDE, and passing path via env avoids any quote/escaping bugs).
+            const psCmd = targetFile
+              ? "Start-Process explorer.exe -ArgumentList ('/select,\"' + $env:AGY_OPEN_TARGET + '\"')"
+              : "Start-Process explorer.exe -ArgumentList ('\"' + $env:AGY_OPEN_TARGET + '\"')";
+            const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: true,
+              env: { ...process.env, AGY_OPEN_TARGET: targetFile || exportsDir },
+            });
             child.unref();
           } else if (process.platform === 'darwin') {
             const args = targetFile ? ['-R', targetFile] : [exportsDir];
@@ -2483,6 +2492,120 @@ export function createLensRuntime({
           return jsonError(400, err.message);
         }
       }
+    );
+
+    register(
+      'POST',
+      '/api/sync/exports/save-as',
+      guardWrite(async (data) => {
+        try {
+          const rawName = String(data?.suggestedName || data?.fileName || 'agy-lens-export.json').trim();
+          const safeName = basename(rawName).replace(/[^A-Za-z0-9._-]/g, '_') || 'agy-lens-export.json';
+          const extMatch = safeName.match(/(\.[a-z0-9-]+)$/i);
+          const ext = extMatch ? extMatch[1].toLowerCase() : '.json';
+          const isText = ext === '.txt';
+
+          // Resolve payload either from already-saved export file or inline content
+          const exportsDir = resolve(join(resolvedDataDir, 'exports'));
+          let payloadBuf = null;
+          const srcName = String(data?.sourceFileName || '').trim();
+          if (srcName) {
+            const safeSrc = basename(srcName).replace(/[^A-Za-z0-9._-]/g, '_');
+            const srcPath = resolve(exportsDir, safeSrc);
+            if (srcPath.startsWith(exportsDir) && existsSync(srcPath) && !lstatSync(srcPath).isSymbolicLink()) {
+              payloadBuf = readFileSync(srcPath);
+            }
+          }
+          if (!payloadBuf) {
+            if (isText) {
+              if (typeof data?.content !== 'string' || !data.content.trim()) {
+                return jsonError(400, 'Text export content must be a non-empty string');
+              }
+              payloadBuf = Buffer.from(data.content, 'utf-8');
+            } else if (data?.content && typeof data.content === 'object') {
+              payloadBuf = Buffer.from(JSON.stringify(data.content, null, 2), 'utf-8');
+            } else {
+              return jsonError(400, 'Export content is missing');
+            }
+          }
+
+          let chosenPath = '';
+          if (process.platform === 'win32') {
+            const filter = `AGY Lens (*${ext})|*${ext}|All Files (*.*)|*.*`;
+            const psScript = [
+              'Add-Type -AssemblyName System.Windows.Forms',
+              '$owner = New-Object System.Windows.Forms.Form',
+              '$owner.TopMost = $true',
+              '$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual',
+              '$owner.Location = New-Object System.Drawing.Point(-32000, -32000)',
+              '$owner.Size = New-Object System.Drawing.Size(1, 1)',
+              '$owner.ShowInTaskbar = $false',
+              '$dlg = New-Object System.Windows.Forms.SaveFileDialog',
+              '$dlg.FileName = $env:AGY_SAVE_NAME',
+              '$dlg.Filter = $env:AGY_SAVE_FILTER',
+              '$dlg.InitialDirectory = [Environment]::GetFolderPath("Desktop")',
+              '$dlg.OverwritePrompt = $true',
+              '$owner.Show()',
+              '$res = $dlg.ShowDialog($owner)',
+              '$owner.Close()',
+              'if ($res -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $dlg.FileName }',
+            ].join('; ');
+            chosenPath = await new Promise((resolveP, rejectP) => {
+              const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-NonInteractive', '-Command', psScript], {
+                windowsHide: true,
+                stdio: ['ignore', 'pipe', 'pipe'],
+                env: { ...process.env, AGY_SAVE_NAME: safeName, AGY_SAVE_FILTER: filter },
+              });
+              let out = '';
+              let errOut = '';
+              child.stdout.on('data', (d) => { out += d.toString('utf-8'); });
+              child.stderr.on('data', (d) => { errOut += d.toString('utf-8'); });
+              child.on('error', rejectP);
+              child.on('close', (code) => {
+                if (code !== 0 && !out.trim()) {
+                  rejectP(new Error(errOut.trim() || `Save dialog exited with code ${code}`));
+                } else {
+                  resolveP(out.trim());
+                }
+              });
+            });
+          } else if (process.platform === 'darwin') {
+            const script = 'POSIX path of (choose file name with prompt "Save AGY Lens Export" default name (system attribute "AGY_SAVE_NAME"))';
+            chosenPath = await new Promise((resolveP) => {
+              const child = spawn('osascript', ['-e', script], {
+                stdio: ['ignore', 'pipe', 'pipe'],
+                env: { ...process.env, AGY_SAVE_NAME: safeName },
+              });
+              let out = '';
+              child.stdout.on('data', (d) => { out += d.toString('utf-8'); });
+              child.on('error', () => resolveP(''));
+              child.on('close', (code) => resolveP(code === 0 ? out.trim() : ''));
+            });
+          } else {
+            return { ok: false, unsupported: true };
+          }
+
+          if (!chosenPath) {
+            return { ok: true, cancelled: true };
+          }
+          const resolvedDest = resolve(chosenPath);
+          if (existsSync(resolvedDest) && lstatSync(resolvedDest).isSymbolicLink()) {
+            return jsonError(400, 'Refusing to overwrite symbolic link');
+          }
+          mkdirSync(dirname(resolvedDest), { recursive: true });
+          writeFileSync(resolvedDest, payloadBuf, { mode: 0o600 });
+          enforcePrivatePermissions(resolvedDest);
+          return {
+            ok: true,
+            cancelled: false,
+            filePath: resolvedDest,
+            fileName: basename(resolvedDest),
+            dirPath: dirname(resolvedDest),
+          };
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
     );
 
     register(

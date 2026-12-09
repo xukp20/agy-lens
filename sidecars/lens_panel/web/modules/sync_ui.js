@@ -77,7 +77,7 @@
       shareCredsLabel: '同时加密同步云端凭据（默认关闭）',
       shareCredsTip: '开启后，各云端远端的 Access Key / 应用密码 / Token 会随同远端清单一起用同步组 E2EE 主密钥加密同步，免去在每台新机器重复填密钥。',
       shareCredsExplainTitle: '实现方式与开启须知',
-      shareCredsExplainBody: '凭据仅在活云端同步时随 remote_profiles 分片使用同步组 E2EE 主密钥（per-blob HKDF + AES-256-GCM + AAD）端到端加密传输，云端看不到明文；绝不写入离线备份或 SSH 引导；严格按目标地址绑定（防跨域名复用），且强制拦截内网/非 HTTPS 地址。须知：E2EE 仅防云端服务商窃听，无法防范同组内已被攻破的设备；建议仅在全部为本人信任的自有设备时开启，若任一设备丢失请同时吊销各云端密钥并轮换同步口令。',
+      shareCredsExplainBody: '• 凭据仅在云端同步时随 remote_profiles 分片使用同步组 E2EE 主密钥（per-blob HKDF + AES-256-GCM + AAD）端到端加密传输，云端看不到明文。\n• 绝不写入离线备份包、本地同步文件夹或 SSH 引导快照。\n• 严格按目标地址绑定（防跨域名复用），强制拦截内网/非 HTTPS 地址。\n• 须知：E2EE 仅防云端服务商窃听，无法防范同组内已被攻破的设备；建议仅在全部为本人信任的自有设备时开启，若任一设备丢失请同时吊销各云端密钥并轮换同步口令。',
       profileLocalTag: '仅本机',
       profileSharedTag: '云端共享',
       profilePendingDelTag: '对端已删',
@@ -92,6 +92,8 @@
       msgNeedRemoteFirst: '尚未配置远端存储，请先在下方填写并启用一个远端。',
       msgSavedToPath: '已保存至：{path}',
       msgSavedPicker: '已保存文件：{name}',
+      msgSavedAsPath: '已另存为：{path}',
+      msgFolderOpened: '已打开所在目录。',
       openFolderBtn: '打开所在目录',
       copyPathBtn: '复制路径',
       saveAsBtn: '另存为…',
@@ -228,8 +230,13 @@
       exportTitle: '导出本机离线同步包',
       exportTip: '将本机的账号目录、额度锚点与聚合用量打包导出。加密包（.agylens）使用下方口令做 AES-256-GCM 加密，适合跨机器安全拷贝；明文 JSON 便于人工核对或归档。',
       exportPassLabel: '导出加密口令 (.agylens)',
-      exportPassTip: '导出加密 .agylens 离线包时必填（至少 8 位），导入时需输入相同口令解密；导出明文 JSON 无需填写。',
-      exportPassPlaceholder: '至少 8 位（仅加密导出必填）',
+      exportPassTip: '仅用于加密本次导出的单个 .agylens 离线文件（与云端同步组口令相互独立，互不影响）。至少 8 位，支持一键随机生成并复制；导入该文件时输入同一口令即可解密。导出明文 JSON 无需填写。',
+      exportPassPlaceholder: '至少 8 位（仅对本次导出有效，可自动生成）',
+      exportPassGenBtn: '随机生成',
+      exportPassCopyBtn: '复制',
+      exportPassCopiedBtn: '已复制 ✓',
+      msgExportPassGen: '已生成单次加密口令（仅用于本次导出文件），建议先复制留存再点击导出。',
+      msgExportPassCopied: '导出加密口令已复制到剪贴板。',
       exportEnc: '导出加密包 (.agylens)',
       exportEncBusy: '加密导出中…',
       exportPlain: '导出明文 JSON',
@@ -400,7 +407,7 @@
       shareCredsLabel: 'Also sync encrypted cloud credentials (Off by default)',
       shareCredsTip: 'Encrypts remote Access Keys / App Passwords / Tokens with the group E2EE master key so other trusted devices can switch remotes without re-entering secrets.',
       shareCredsExplainTitle: 'How it works & security notice',
-      shareCredsExplainBody: 'Credentials are only transmitted during live cloud sync inside an E2EE per-blob HKDF + AES-256-GCM remote_profiles shard (never written to offline bundles or SSH exports), strictly bound to exact public HTTPS destination bindings (blocking private/loopback SSRF). Notice: E2EE protects against storage providers, not compromised peer devices. Enable only when all devices in the group are your own trusted machines; if a device is lost, revoke cloud keys and rotate your sync passphrase.',
+      shareCredsExplainBody: '• Credentials are only transmitted during live cloud sync inside an E2EE per-blob HKDF + AES-256-GCM remote_profiles shard (cloud providers never see plaintext).\n• Never written to offline bundles, local sync folders, or SSH bootstrap exports.\n• Strictly bound to exact public HTTPS destination bindings (blocking private/loopback SSRF).\n• Notice: E2EE protects against storage providers, not compromised peer devices. Enable only on your own trusted machines; if a device is lost, revoke cloud keys and rotate your sync passphrase.',
       profileLocalTag: 'Local only',
       profileSharedTag: 'Shared',
       profilePendingDelTag: 'Deleted on peer',
@@ -415,6 +422,8 @@
       msgNeedRemoteFirst: 'No remote configured yet. Set up and save a remote below first.',
       msgSavedToPath: 'Saved to: {path}',
       msgSavedPicker: 'Saved file: {name}',
+      msgSavedAsPath: 'Saved as: {path}',
+      msgFolderOpened: 'Opened export folder.',
       openFolderBtn: 'Open Folder',
       copyPathBtn: 'Copy Path',
       saveAsBtn: 'Save As…',
@@ -547,8 +556,13 @@
       exportTitle: 'Export Offline Bundle',
       exportTip: 'Package local accounts, quota anchors, and usage aggregates. Encrypted (.agylens) bundles use AES-256-GCM; plaintext JSON is human-readable.',
       exportPassLabel: 'Export Passphrase (.agylens)',
-      exportPassTip: 'Required (min 8 chars) for encrypted .agylens export. Not needed for plaintext JSON.',
-      exportPassPlaceholder: 'Min 8 chars (required for encrypted export)',
+      exportPassTip: 'Applies ONLY to this single exported .agylens file (independent of your cloud sync passphrase). Min 8 chars; you can auto-generate and copy one. Not needed for plaintext JSON.',
+      exportPassPlaceholder: 'Min 8 chars (single-export only; or auto-generate)',
+      exportPassGenBtn: 'Generate',
+      exportPassCopyBtn: 'Copy',
+      exportPassCopiedBtn: 'Copied ✓',
+      msgExportPassGen: 'Generated one-time export passphrase — copy it before exporting.',
+      msgExportPassCopied: 'Export passphrase copied to clipboard.',
       exportEnc: 'Export Encrypted (.agylens)',
       exportEncBusy: 'Exporting…',
       exportPlain: 'Export Plaintext JSON',
@@ -928,6 +942,8 @@
       importPassphrase: '',
       importPreview: null,
       exportPassphrase: '',
+      exportPassVisible: false,
+      exportPassCopied: false,
       rotatePassphrase: '',
       recoveryCard: null, // { recoveryKey, syncGroupId, keyEpoch, fileName, cardText, origin }
       recoveryCopied: false,
@@ -1092,7 +1108,7 @@
           ? `<div class="sync-saved-bar">
                <span class="mono truncate" title="${esc(saved.filePath)}">${esc(saved.filePath)}</span>
                <div class="sync-saved-ops">
-                 <button type="button" class="btn-xs" data-sync-action="open-export-dir" data-file="${esc(saved.fileName || '')}">${esc(L('openFolderBtn'))}</button>
+                 <button type="button" class="btn-xs" data-sync-action="open-export-dir" data-file="${esc(saved.fileName || '')}" data-scope="${esc(scope)}">${esc(L('openFolderBtn'))}</button>
                  <button type="button" class="btn-xs" data-sync-action="copy-export-path" data-scope="${esc(scope)}">${esc(L('copyPathBtn'))}</button>
                  <button type="button" class="btn-xs" data-sync-action="save-export-as" data-scope="${esc(scope)}">${esc(L('saveAsBtn'))}</button>
                </div>
@@ -1905,7 +1921,7 @@
             st.pairingExport
               ? `<div class="sync-pair-box">
                    <div class="muted-note" style="font-size:10.5px">${esc(L('pairCodeLabel'))}</div>
-                   <div class="sync-code-display mono">${esc(st.pairingExport.pairingCode)}</div>
+                   <div class="sync-code-display is-pair mono">${esc(st.pairingExport.pairingCode)}</div>
                    <div style="display:flex;gap:6px;flex-wrap:wrap">
                      <button type="button" class="btn-xs" data-sync-action="download-pairing">${esc(L('pairDownloadBtn'))}</button>
                      <button type="button" class="btn-xs sync-btn-inline" data-sync-action="copy-pairing-code">${SVG_COPY}<span>${esc(L('pairCopyBtn'))}</span></button>
@@ -2018,7 +2034,11 @@
             ${renderField(
               'exportPassLabel',
               'exportPassTip',
-              `<input type="password" data-sync-input="exportPassphrase" value="${esc(st.exportPassphrase)}" placeholder="${esc(L('exportPassPlaceholder'))}" ${ro ? 'disabled' : ''}>`
+              `<div class="sync-inline-row">
+                 <input type="${st.exportPassVisible ? 'text' : 'password'}" class="${st.exportPassVisible ? 'mono' : ''}" data-sync-input="exportPassphrase" value="${esc(st.exportPassphrase)}" placeholder="${esc(L('exportPassPlaceholder'))}" ${ro ? 'disabled' : ''}>
+                 <button type="button" class="btn-xs" data-sync-action="gen-export-pass" ${ro ? 'disabled' : ''}>${esc(L('exportPassGenBtn'))}</button>
+                 <button type="button" class="btn-xs ${st.exportPassCopied ? 'ok' : ''}" data-sync-action="copy-export-pass" ${ro || !st.exportPassphrase ? 'disabled' : ''}>${esc(st.exportPassCopied ? L('exportPassCopiedBtn') : L('exportPassCopyBtn'))}</button>
+               </div>`
             )}
             <div style="display:flex;gap:6px;flex-wrap:wrap">
               <button type="button" class="btn-sm primary sync-btn-inline" data-sync-action="export-enc" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('export-enc', L('exportEnc'), L('exportEncBusy'))}</button>
@@ -2395,7 +2415,14 @@
                     </label>
                   </div>
                   <div class="aq-provider-hint">
-                    <div class="aq-provider-hint-text"><strong style="color:var(--text)">${esc(L('shareCredsExplainTitle'))}</strong>：${esc(L('shareCredsExplainBody'))}</div>
+                    <div class="aq-provider-hint-text">
+                      <strong style="color:var(--text);display:block;margin-bottom:3px">${esc(L('shareCredsExplainTitle'))}</strong>
+                      ${String(L('shareCredsExplainBody') || '')
+                        .split('\n')
+                        .filter(Boolean)
+                        .map((line) => `<div style="margin-top:2px">${esc(line)}</div>`)
+                        .join('')}
+                    </div>
                   </div>
                   ${renderSectionMsg('share-prefs')}
 
@@ -2564,7 +2591,7 @@
         if (!actEl) return;
         const action = actEl.getAttribute('data-sync-action');
         const section = document.getElementById('set-section-sync');
-        const msgScope = scopeForAction(action);
+        const msgScope = actEl.getAttribute('data-scope') || scopeForAction(action);
 
         let handled = false;
         try {
@@ -2894,7 +2921,9 @@
           if (action === 'open-export-dir') {
             handled = true;
             const fname = actEl.getAttribute('data-file') || '';
+            const sc = actEl.getAttribute('data-scope') || 'export';
             await postJson('/api/sync/exports/open', { fileName: fname });
+            setSectionMsg(sc, L('msgFolderOpened'), 'ok');
             return;
           }
           if (action === 'copy-export-path') {
@@ -2911,15 +2940,65 @@
             handled = true;
             const sc = actEl.getAttribute('data-scope') || 'export';
             const saved = st.lastSavedFile[sc];
-            if (saved?.obj) {
-              const out = await saveExportViaBrowser(saved.obj, saved.fileName || 'agy-lens-backup.json');
-              if (!out?.cancelled) {
-                setSectionMsg(
-                  sc,
-                  out.mode === 'picker' ? L('msgSavedPicker', { name: out.fileName }) : L('msgExported'),
-                  'ok'
-                );
+            if (saved?.obj || saved?.fileName) {
+              // Prefer native OS Save File Dialog via local sidecar (reliable inside Antigravity WebView iframes),
+              // falling back to browser download only if unsupported (e.g. headless Linux / remote browser).
+              let nativeDone = false;
+              try {
+                const res = await postJson('/api/sync/exports/save-as', {
+                  sourceFileName: saved.fileName || '',
+                  suggestedName: saved.fileName || 'agy-lens-backup.json',
+                  content: saved.obj,
+                });
+                if (res && !res.unsupported) {
+                  nativeDone = true;
+                  if (!res.cancelled && res.filePath) {
+                    setSectionMsg(sc, L('msgSavedAsPath', { path: res.filePath }), 'ok');
+                  }
+                }
+              } catch {
+                // fall back to browser save dialog
               }
+              if (!nativeDone && saved.obj) {
+                const out = await saveExportViaBrowser(saved.obj, saved.fileName || 'agy-lens-backup.json');
+                if (!out?.cancelled) {
+                  setSectionMsg(
+                    sc,
+                    out.mode === 'picker' ? L('msgSavedPicker', { name: out.fileName }) : L('msgExported'),
+                    'ok'
+                  );
+                }
+              }
+            }
+            return;
+          }
+          if (action === 'gen-export-pass') {
+            handled = true;
+            const alphabet = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789';
+            const bytes = new Uint8Array(16);
+            if (window.crypto?.getRandomValues) {
+              window.crypto.getRandomValues(bytes);
+            } else {
+              for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+            }
+            let raw = '';
+            for (let i = 0; i < bytes.length; i++) raw += alphabet[bytes[i] % alphabet.length];
+            st.exportPassphrase = `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}`;
+            st.exportPassVisible = true;
+            st.exportPassCopied = false;
+            setSectionMsg('export', L('msgExportPassGen'), 'ok');
+            return;
+          }
+          if (action === 'copy-export-pass') {
+            handled = true;
+            if (st.exportPassphrase) {
+              await copyText(st.exportPassphrase).catch(() => {});
+              st.exportPassCopied = true;
+              setSectionMsg('export', L('msgExportPassCopied'), 'ok');
+              setTimeout(() => {
+                st.exportPassCopied = false;
+                if (state.settingsOpen) renderSettings();
+              }, 2000);
             }
             return;
           }
@@ -3289,7 +3368,12 @@
               b.disabled = dis;
             });
           }
-          else if (inp === 'exportPassphrase') st.exportPassphrase = el.value;
+          else if (inp === 'exportPassphrase') {
+            st.exportPassphrase = el.value;
+            st.exportPassCopied = false;
+            const copyBtn = el.closest('.sync-inline-row')?.querySelector('[data-sync-action="copy-export-pass"]');
+            if (copyBtn) copyBtn.disabled = isReadOnlyMode() || !st.exportPassphrase;
+          }
           else if (inp === 'importPassphrase') st.importPassphrase = el.value;
           else if (inp === 'rotatePassphrase') st.rotatePassphrase = el.value;
           else if (inp === 'resetGroupPassphrase') st.resetGroupPassphrase = el.value;
@@ -3300,8 +3384,22 @@
           const idx = Number(wIdx);
           const parts = String(el.value || '').trim().split(/[\s,-]+/).filter(Boolean);
           if (parts.length > 1) {
-            for (let i = 0; i < 6 && i < parts.length; i++) st.pairingWords[i] = parts[i];
-            renderSettings();
+            for (let i = 0; i < 6; i++) {
+              st.pairingWords[i] = parts[i] || '';
+            }
+            // Update all 6 word boxes in-place without tearing down Settings DOM (zero scroll jump!)
+            const grid = el.closest('.sync-word-grid');
+            if (grid) {
+              grid.querySelectorAll('[data-sync-word]').forEach((box) => {
+                const bi = Number(box.getAttribute('data-sync-word'));
+                if (Number.isInteger(bi) && bi >= 0 && bi < 6) {
+                  box.value = st.pairingWords[bi] || '';
+                }
+              });
+              const lastIdx = Math.min(5, parts.length - 1);
+              const lastBox = grid.querySelector(`[data-sync-word="${lastIdx}"]`);
+              if (lastBox) lastBox.focus({ preventScroll: true });
+            }
           } else {
             st.pairingWords[idx] = el.value;
           }
