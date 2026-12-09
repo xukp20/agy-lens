@@ -157,7 +157,7 @@ export async function joinWithPairingProfile(
   dataDir,
   sealedProfile,
   pairingCode,
-  { passphrase = '', rememberMasterKey = false, autoSyncMinutes = 15, approvedDestination = '' } = {}
+  { passphrase = '', rememberMasterKey = false, autoSyncMinutes = null, approvedDestination = '' } = {}
 ) {
   if (syncEngine.readOnly) throw new SyncReadOnlyError();
   const payload = await openPairingProfile(sealedProfile, pairingCode);
@@ -276,7 +276,12 @@ export async function joinWithPairingProfile(
     store: payload.store,
     activeProfileId,
     profiles: existingProfiles,
-    autoSyncMinutes: Math.max(0, Number(autoSyncMinutes) || 0),
+    autoSyncMinutes:
+      autoSyncMinutes != null
+        ? Math.max(0, Number(autoSyncMinutes) || 0)
+        : sameGroupAndDest
+          ? Math.max(0, Number(cfg.autoSyncMinutes ?? 15) || 0)
+          : 15,
     rememberMasterKey: Boolean(rememberMasterKey),
     localSeq: nextLocalSeq,
     lastManifestSha256: nextManifestSha,

@@ -1079,8 +1079,9 @@ export function applyPeerGeneration(
     throw new SyncStoreError('Invalid generation metadata: missing machineId', { code: 'INVALID_GENERATION' });
   }
   const peerId = m.machineId;
+  const displayName = sanitizeMachineName(m.displayName, peerId);
   if (peerId === localIdentity.machineId && !forceReset) {
-    return { skipped: true, reason: 'self', machineId: peerId };
+    return { skipped: true, reason: 'self', machineId: peerId, displayName };
   }
 
   const seq = Number(m.seq || 0);
@@ -1156,7 +1157,7 @@ export function applyPeerGeneration(
           "UPDATE sync_peers SET last_contact_at = ?, last_generated_at = ?, last_error = '' WHERE machine_id = ?"
         ).run(nowMs, nextGenAt, peerId);
       }
-      return { ok: false, result: { skipped: true, upToDate: true, machineId: peerId, seq } };
+      return { ok: false, result: { skipped: true, upToDate: true, machineId: peerId, displayName, seq } };
     }
     if (seq === prevSeq && prevDigest && digest !== prevDigest) {
       if (isPortableImport) {

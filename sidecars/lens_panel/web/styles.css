@@ -6490,7 +6490,17 @@ button { cursor: pointer; }
   text-align: center;
   white-space: nowrap;
 }
-/* AGY Lens Styled Custom File Picker */
+/* AGY Lens Styled Custom File Picker (Dual File Dialog + Local Path Input) */
+.sync-file-dual {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.sync-file-dual.is-disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
 .sync-file-picker {
   display: flex;
   align-items: center;
@@ -6501,9 +6511,12 @@ button { cursor: pointer; }
   border: 1px solid var(--border-c);
   background: var(--field);
 }
-.sync-file-picker.is-disabled {
-  opacity: 0.55;
-  pointer-events: none;
+.sync-file-path-row > input {
+  font-size: 10.5px;
+  height: 26px;
+}
+.sync-file-path-row > button {
+  height: 26px;
 }
 .sync-file-native {
   position: absolute;

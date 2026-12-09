@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -2398,7 +2399,7 @@ export function createLensRuntime({
             {
               passphrase: String(data?.passphrase || ''),
               rememberMasterKey: Boolean(data?.rememberMasterKey),
-              autoSyncMinutes: Number(data?.autoSyncMinutes ?? 15),
+              autoSyncMinutes: data?.autoSyncMinutes != null ? Number(data.autoSyncMinutes) : null,
               approvedDestination: String(data?.approvedDestination || ''),
             }
           );
@@ -2452,8 +2453,87 @@ export function createLensRuntime({
 
     register(
       'POST',
+      '/api/sync/files/read-local',
+      guardWrite((data) => {
+        try {
+          const kind = data?.kind === 'import' ? 'import' : 'pairing';
+          let rawPath = String(data?.filePath || '').trim();
+          if (
+            (rawPath.startsWith('"') && rawPath.endsWith('"') && rawPath.length >= 2) ||
+            (rawPath.startsWith("'") && rawPath.endsWith("'") && rawPath.length >= 2)
+          ) {
+            rawPath = rawPath.slice(1, -1).trim();
+          }
+          if (!rawPath) {
+            return jsonError(400, 'File path is required');
+          }
+          if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+            rawPath = join(homedir(), rawPath.slice(2));
+          }
+          const resolvedPath = resolve(rawPath);
+          const allowedRe = kind === 'pairing' ? /\.(agylens-profile|json)$/i : /\.(agylens|json)$/i;
+          if (!allowedRe.test(resolvedPath)) {
+            return jsonError(
+              400,
+              kind === 'pairing'
+                ? 'Pairing file must end with .agylens-profile or .json'
+                : 'Backup file must end with .agylens or .json'
+            );
+          }
+          if (!existsSync(resolvedPath)) {
+            return jsonError(404, `File not found: ${resolvedPath}`);
+          }
+          const lst = lstatSync(resolvedPath);
+          if (lst.isSymbolicLink()) {
+            return jsonError(400, 'Refusing to follow symlink/junction');
+          }
+          if (!lst.isFile()) {
+            return jsonError(400, 'Path is not a regular file');
+          }
+          const MAX_LOCAL_SYNC_FILE_BYTES = 16 * 1024 * 1024;
+          if (lst.size > MAX_LOCAL_SYNC_FILE_BYTES) {
+            return jsonError(400, 'File exceeds 16 MiB safety cap');
+          }
+          const text = readFileSync(resolvedPath, 'utf-8').replace(/^\uFEFF/, '');
+          let parsed;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            return jsonError(400, 'Selected file is not valid JSON');
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return jsonError(400, 'Selected file is not a valid AGY Lens sync file');
+          }
+          if (kind === 'pairing') {
+            if (parsed.format !== 'agy-lens-pairing') {
+              return jsonError(400, 'Invalid pairing profile format');
+            }
+          } else {
+            const isBundle = parsed.format === 'agy-lens-bundle';
+            const isRawGen =
+              parsed.machine &&
+              typeof parsed.machine.machineId === 'string' &&
+              parsed.machine.machineId.startsWith('m_');
+            if (!isBundle && !isRawGen) {
+              return jsonError(400, 'Invalid offline bundle format');
+            }
+          }
+          return {
+            ok: true,
+            fileName: basename(resolvedPath),
+            filePath: resolvedPath,
+            data: parsed,
+          };
+        } catch (err) {
+          return jsonError(err?.status || 400, err.message);
+        }
+      }, { domain: 'config', invalidateCache: false })
+    );
+
+    register(
+      'POST',
       '/api/sync/exports/open',
-      (data) => {
+      async (data) => {
         try {
           const exportsDir = resolve(join(resolvedDataDir, 'exports'));
           mkdirSync(exportsDir, { recursive: true });
@@ -2467,19 +2547,62 @@ export function createLensRuntime({
             }
           }
           if (process.platform === 'win32') {
-            // Use UTF-16LE -EncodedCommand so Windows command-line quote stripping can never break
-            // `/select,"<path>"` while keeping the PowerShell helper itself hidden (`windowsHide: true`).
-            const psScript = targetFile
-              ? 'Start-Process explorer.exe -ArgumentList ("/select,`"" + $env:AGY_OPEN_TARGET + "`"")'
-              : 'Start-Process explorer.exe -ArgumentList ("`"" + $env:AGY_OPEN_TARGET + "`"")';
+            // Use official Win32 SHOpenFolderAndSelectItems (and ShellExecuteW SW_SHOWNORMAL fallback)
+            // inside an STA hidden PowerShell helper. Unlike `Start-Process explorer.exe`, this never
+            // inherits `SW_HIDE` from a hidden sidecar parent (which caused Explorer to open invisible
+            // windows with Visible=False), and brings the Explorer window cleanly to the foreground.
+            const psScript = [
+              'Add-Type -TypeDefinition @"',
+              'using System;',
+              'using System.Runtime.InteropServices;',
+              'public static class AgyReveal {',
+              '  [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint dwProcessId);',
+              '  [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);',
+              '  [DllImport("shell32.dll")] public static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr[] apidl, uint dwFlags);',
+              '  [DllImport("shell32.dll")] public static extern void ILFree(IntPtr pidl);',
+              '  [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr ShellExecuteW(IntPtr hwnd, string lpOperation, string lpFile, string lpParameters, string lpDirectory, int nShowCmd);',
+              '  public static int Open(string filePath, string dirPath) {',
+              '    try { AllowSetForegroundWindow(0xFFFFFFFFu); } catch {}',
+              '    if (!string.IsNullOrEmpty(filePath)) {',
+              '      IntPtr pidl = IntPtr.Zero;',
+              '      uint flags = 0;',
+              '      int hr = SHParseDisplayName(filePath, IntPtr.Zero, out pidl, 0, out flags);',
+              '      if (hr == 0 && pidl != IntPtr.Zero) {',
+              '        try {',
+              '          int r = SHOpenFolderAndSelectItems(pidl, 0, null, 0);',
+              '          if (r == 0) return 0;',
+              '        } finally { ILFree(pidl); }',
+              '      }',
+              '    }',
+              '    IntPtr res = ShellExecuteW(IntPtr.Zero, "open", dirPath, null, null, 1);',
+              '    return res.ToInt64() > 32 ? 0 : -1;',
+              '  }',
+              '}',
+              '"@',
+              '$rc = [AgyReveal]::Open($env:AGY_OPEN_FILE, $env:AGY_OPEN_DIR)',
+              'if ($rc -ne 0) { exit 1 }',
+            ].join('\r\n');
             const enc = Buffer.from(psScript, 'utf16le').toString('base64');
-            const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
-              detached: true,
-              stdio: 'ignore',
-              windowsHide: true,
-              env: { ...process.env, AGY_OPEN_TARGET: targetFile || exportsDir },
+            await new Promise((resolveP) => {
+              let settled = false;
+              const done = () => {
+                if (settled) return;
+                settled = true;
+                resolveP();
+              };
+              const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-NonInteractive', '-EncodedCommand', enc], {
+                windowsHide: true,
+                stdio: 'ignore',
+                env: {
+                  ...process.env,
+                  AGY_OPEN_FILE: targetFile,
+                  AGY_OPEN_DIR: exportsDir,
+                },
+              });
+              const timer = setTimeout(done, 6000);
+              child.on('error', () => { clearTimeout(timer); done(); });
+              child.on('close', () => { clearTimeout(timer); done(); });
             });
-            child.unref();
           } else if (process.platform === 'darwin') {
             const args = targetFile ? ['-R', targetFile] : [exportsDir];
             const child = spawn('open', args, { detached: true, stdio: 'ignore' });

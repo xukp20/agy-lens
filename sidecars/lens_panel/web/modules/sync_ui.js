@@ -227,6 +227,11 @@
       chooseFileBtn: '选择文件',
       noFileChosen: '未选择文件',
       clearFileBtn: '清除',
+      loadPathBtn: '读取',
+      loadingPathBtn: '读取中…',
+      pairPathPlaceholder: '或直接输入/粘贴本地路径（如 C:\\...\\agy-lens.agylens-profile）',
+      importPathPlaceholder: '或直接输入/粘贴本地路径（如 C:\\...\\agy-lens-backup.agylens）',
+      msgFilePathLoaded: '已从本地路径读取：{name}',
       // Offline transfer
       exportTitle: '导出本机离线同步包',
       exportTip: '将本机的账号目录、额度锚点与聚合用量打包导出。加密包（.agylens）使用下方口令做 AES-256-GCM 加密，适合跨机器安全拷贝；明文 JSON 便于人工核对或归档。',
@@ -252,6 +257,11 @@
       importApply: '确认导入',
       importApplyBusy: '导入合并中…',
       previewSummary: '{name} · 新增 {acc} 个账号 · 新增 {anc} 条锚点 · 写入 {rol} 条聚合记录',
+      previewSelfSkipped: '「{name}」为本机导出包 · 已幂等跳过（本机数据无变更）',
+      previewUpToDate: '「{name}」快照已是最新（seq={seq}）· 已幂等跳过（无变更）',
+      previewRollbackSkipped: '「{name}」快照已跳过：{reason}',
+      msgImportSelfSkipped: '该离线包来自本机（{name}），已幂等跳过，本机数据无变更。',
+      msgImportUpToDate: '来自「{name}」的离线快照已是最新，已幂等跳过，无变更。',
       // Peers & Rotate & Privacy
       peersSubTitle: '已同步对端设备',
       rotateKeyTitle: '轮换同步组加密口令',
@@ -555,6 +565,11 @@
       chooseFileBtn: 'Choose File',
       noFileChosen: 'No file selected',
       clearFileBtn: 'Clear',
+      loadPathBtn: 'Load',
+      loadingPathBtn: 'Loading…',
+      pairPathPlaceholder: 'Or enter/paste local file path (e.g. C:\\...\\agy-lens.agylens-profile)',
+      importPathPlaceholder: 'Or enter/paste local file path (e.g. C:\\...\\agy-lens-backup.agylens)',
+      msgFilePathLoaded: 'Loaded from local path: {name}',
       exportTitle: 'Export Offline Bundle',
       exportTip: 'Package local accounts, quota anchors, and usage aggregates. Encrypted (.agylens) bundles use AES-256-GCM; plaintext JSON is human-readable.',
       exportPassLabel: 'Export Passphrase (.agylens)',
@@ -579,6 +594,11 @@
       importApply: 'Confirm Import',
       importApplyBusy: 'Importing…',
       previewSummary: '{name} · +{acc} accounts · +{anc} anchors · {rol} rollups',
+      previewSelfSkipped: '"{name}" is this machine\'s own export · idempotently skipped (no changes)',
+      previewUpToDate: '"{name}" snapshot is already up to date (seq={seq}) · idempotently skipped',
+      previewRollbackSkipped: '"{name}" snapshot skipped: {reason}',
+      msgImportSelfSkipped: 'This backup is from this machine ({name}); idempotently skipped with no changes.',
+      msgImportUpToDate: 'Snapshot from "{name}" is already up to date; idempotently skipped.',
       peersSubTitle: 'Synced Peer Devices',
       rotateKeyTitle: 'Rotate Group Passphrase',
       rotateKeyTip: 'Upgrades keyEpoch on the remote store and re-encrypts future snapshots. Update the passphrase on other trusted devices afterward.',
@@ -934,6 +954,7 @@
       pairingExport: null,
       pairingFileObj: null,
       pairingFileName: '',
+      pairingPathInput: '',
       pairingWords: ['', '', '', '', '', ''],
       pairingPreview: null,
       sshTarget: '',
@@ -941,6 +962,7 @@
       sshPreview: null,
       importBundleObj: null,
       importFileName: '',
+      importPathInput: '',
       importPassphrase: '',
       importPreview: null,
       exportPassphrase: '',
@@ -1077,6 +1099,14 @@
         [/SSH bootstrap failed/i, 'SSH 拉取失败，请检查主机别名、SSH 密钥认证及远端是否已安装 agy-lens。'],
         [/SSH remote output/i, '远端未返回有效的 AGY Lens 同步快照，请确认远端已升级到最新版。'],
         [/Invalid export filename|Invalid export path|Export content must be/i, '导出文件名或内容无效。'],
+        [/File path is required/i, '请输入本地文件路径。'],
+        [/Pairing file must end with/i, '配对文件路径必须以 .agylens-profile 或 .json 结尾。'],
+        [/Backup file must end with/i, '备份文件路径必须以 .agylens 或 .json 结尾。'],
+        [/File not found:\s*(.+)/i, (_, p) => `未找到指定文件：${p}`],
+        [/Path is not a regular file/i, '指定路径不是普通文件（可能是文件夹）。'],
+        [/Selected file is not valid JSON|Selected file is not a valid AGY Lens sync file/i, '所选文件不是有效的 JSON / AGY Lens 同步文件。'],
+        [/Cannot overwrite authoritative cloud manifest/i, '无法用同代次离线包覆盖已有云端同步记录（已安全跳过）。'],
+        [/Rejected rollback generation|Rejected stale or invalid portable snapshot/i, '已拒绝旧版快照（防止数据回滚）。'],
         [/Invalid peer machineId|Unknown peer action/i, '对端设备 ID 或操作类型无效。'],
         [/read-only mode/i, '当前为只读模式，无法执行同步写入操作。'],
         [/Object already exists/i, '远端对象已存在（并发写入冲突），请重试。'],
@@ -1540,16 +1570,44 @@
       `;
     }
 
-    function renderFilePicker({ kind, fileName, accept, ro }) {
+    function renderFilePicker({ kind, fileName, pathInput, accept, placeholder, ro }) {
       const id = `sync-file-${kind}`;
+      const pathInpKey = kind === 'pairing' ? 'pairingPathInput' : 'importPathInput';
+      const hasAny = Boolean(fileName || (pathInput && pathInput.trim()));
       return `
-        <div class="sync-file-picker ${ro ? 'is-disabled' : ''}">
-          <input id="${id}" type="file" class="sync-file-native" accept="${esc(accept)}" data-sync-file="${esc(kind)}" ${ro ? 'disabled' : ''}>
-          <label for="${id}" class="btn-xs sync-file-btn">${SVG_UPLOAD}<span>${esc(L('chooseFileBtn'))}</span></label>
-          <span class="sync-file-name truncate ${fileName ? 'has-file' : ''}" title="${esc(fileName || L('noFileChosen'))}">${esc(fileName || L('noFileChosen'))}</span>
-          ${fileName && !ro ? `<button type="button" class="btn-link sync-file-clear" data-sync-action="clear-file" data-kind="${esc(kind)}">${esc(L('clearFileBtn'))}</button>` : ''}
+        <div class="sync-file-dual ${ro ? 'is-disabled' : ''}">
+          <div class="sync-file-picker">
+            <input id="${id}" type="file" class="sync-file-native" accept="${esc(accept)}" data-sync-file="${esc(kind)}" ${ro ? 'disabled' : ''}>
+            <label for="${id}" class="btn-xs sync-file-btn">${SVG_UPLOAD}<span>${esc(L('chooseFileBtn'))}</span></label>
+            <span class="sync-file-name truncate ${fileName ? 'has-file' : ''}" title="${esc(fileName || L('noFileChosen'))}">${esc(fileName || L('noFileChosen'))}</span>
+            ${hasAny && !ro ? `<button type="button" class="btn-link sync-file-clear" data-sync-action="clear-file" data-kind="${esc(kind)}">${esc(L('clearFileBtn'))}</button>` : ''}
+          </div>
+          <div class="sync-inline-row sync-file-path-row">
+            <input type="text" class="mono" data-sync-input="${pathInpKey}" data-sync-path-kind="${esc(kind)}" value="${esc(pathInput || '')}" placeholder="${esc(placeholder || '')}" ${ro ? 'disabled' : ''}>
+            <button type="button" class="btn-xs sync-btn-inline" data-sync-action="load-file-path" data-kind="${esc(kind)}" ${ro || isAnyBusy() || !(pathInput || '').trim() ? 'disabled' : ''}>${btnContent(`load-file-path:${kind}`, L('loadPathBtn'), L('loadingPathBtn'))}</button>
+          </div>
         </div>
       `;
+    }
+
+    function formatImportSummary(res) {
+      if (!res) return '';
+      const name = res.displayName || res.machineId || '?';
+      if (res.skipped && res.reason === 'self') {
+        return L('previewSelfSkipped', { name });
+      }
+      if (res.skipped && res.upToDate) {
+        return L('previewUpToDate', { name, seq: res.seq ?? '-' });
+      }
+      if (res.skipped && res.rollbackRejected) {
+        return L('previewRollbackSkipped', { name, reason: localizeSyncError(res.reason || '') });
+      }
+      return L('previewSummary', {
+        name,
+        acc: res.accountsAdded || 0,
+        anc: res.anchorsAdded || 0,
+        rol: res.rollupsWritten || 0,
+      });
     }
 
     function renderStoreForm(ro) {
@@ -1940,7 +1998,14 @@
           </div>
           <div class="sync-field">
             <label>${esc(L('pairFileLabel'))}</label>
-            ${renderFilePicker({ kind: 'pairing', fileName: st.pairingFileName, accept: '.agylens-profile,.json', ro })}
+            ${renderFilePicker({
+              kind: 'pairing',
+              fileName: st.pairingFileName,
+              pathInput: st.pairingPathInput,
+              accept: '.agylens-profile,.json',
+              placeholder: L('pairPathPlaceholder'),
+              ro,
+            })}
           </div>
           <div class="sync-field">
             <label>${esc(L('pairCodeInput'))}</label>
@@ -1954,7 +2019,7 @@
             </div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" class="btn-sm sync-btn-inline" data-sync-action="pairing-preview" ${ro || isAnyBusy() || !st.pairingFileObj ? 'disabled' : ''}>${btnContent('pairing-preview', L('pairPreviewBtn'), L('pairPreviewBusy'))}</button>
+            <button type="button" class="btn-sm sync-btn-inline" data-sync-action="pairing-preview" ${ro || isAnyBusy() || (!st.pairingFileObj && !st.pairingPathInput.trim()) ? 'disabled' : ''}>${btnContent('pairing-preview', L('pairPreviewBtn'), L('pairPreviewBusy'))}</button>
             ${
               st.pairingPreview
                 ? `<button type="button" class="btn-sm primary sync-btn-inline" data-sync-action="pairing-join" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent('pairing-join', L('pairConfirmBtn'), L('pairConfirmBusy'))}</button>`
@@ -2000,14 +2065,7 @@
           </div>
           ${
             st.sshPreview
-              ? `<div class="sync-preview-box mono">${esc(
-                  L('previewSummary', {
-                    name: st.sshPreview.displayName || st.sshPreview.machineId || '?',
-                    acc: st.sshPreview.accountsAdded || 0,
-                    anc: st.sshPreview.anchorsAdded || 0,
-                    rol: st.sshPreview.rollupsWritten || 0,
-                  })
-                )}</div>`
+              ? `<div class="sync-preview-box mono">${esc(formatImportSummary(st.sshPreview))}</div>`
               : ''
           }
           ${renderSectionMsg('ssh')}
@@ -2056,26 +2114,26 @@
             </div>
             <div class="sync-field">
               <label>${esc(L('importFileLabel'))}</label>
-              ${renderFilePicker({ kind: 'import', fileName: st.importFileName, accept: '.agylens,.json', ro })}
+              ${renderFilePicker({
+                kind: 'import',
+                fileName: st.importFileName,
+                pathInput: st.importPathInput,
+                accept: '.agylens,.json',
+                placeholder: L('importPathPlaceholder'),
+                ro,
+              })}
             </div>
             <div class="sync-field">
               <label>${esc(L('importPassLabel'))}</label>
               <input type="password" data-sync-input="importPassphrase" value="${esc(st.importPassphrase)}" placeholder="${esc(L('importPassPlaceholder'))}" ${ro ? 'disabled' : ''}>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button type="button" class="btn-sm sync-btn-inline" data-sync-action="import-dry" ${ro || isAnyBusy() || !st.importBundleObj ? 'disabled' : ''}>${btnContent('import-dry', L('importDryRun'), L('importDryBusy'))}</button>
-              <button type="button" class="btn-sm primary sync-btn-inline" data-sync-action="import-apply" ${ro || isAnyBusy() || !st.importBundleObj ? 'disabled' : ''}>${btnContent('import-apply', L('importApply'), L('importApplyBusy'))}</button>
+              <button type="button" class="btn-sm sync-btn-inline" data-sync-action="import-dry" ${ro || isAnyBusy() || (!st.importBundleObj && !st.importPathInput.trim()) ? 'disabled' : ''}>${btnContent('import-dry', L('importDryRun'), L('importDryBusy'))}</button>
+              <button type="button" class="btn-sm primary sync-btn-inline" data-sync-action="import-apply" ${ro || isAnyBusy() || (!st.importBundleObj && !st.importPathInput.trim()) ? 'disabled' : ''}>${btnContent('import-apply', L('importApply'), L('importApplyBusy'))}</button>
             </div>
             ${
               st.importPreview
-                ? `<div class="sync-preview-box mono">${esc(
-                    L('previewSummary', {
-                      name: st.importPreview.displayName || st.importPreview.machineId || '?',
-                      acc: st.importPreview.accountsAdded || 0,
-                      anc: st.importPreview.anchorsAdded || 0,
-                      rol: st.importPreview.rollupsWritten || 0,
-                    })
-                  )}</div>`
+                ? `<div class="sync-preview-box mono">${esc(formatImportSummary(st.importPreview))}</div>`
                 : ''
             }
             ${renderSectionMsg('import')}
@@ -2640,11 +2698,42 @@
             if (kind === 'pairing') {
               st.pairingFileObj = null;
               st.pairingFileName = '';
+              st.pairingPathInput = '';
               st.pairingPreview = null;
+              setSectionMsg('pair-join', '');
             } else if (kind === 'import') {
               st.importBundleObj = null;
               st.importFileName = '';
+              st.importPathInput = '';
               st.importPreview = null;
+              setSectionMsg('import', '');
+            }
+            return;
+          }
+          if (action === 'load-file-path') {
+            handled = true;
+            const kind = actEl.getAttribute('data-kind') === 'import' ? 'import' : 'pairing';
+            const sc = kind === 'import' ? 'import' : 'pair-join';
+            const rawPath = (kind === 'import' ? st.importPathInput : st.pairingPathInput).trim();
+            st.busyAction = `load-file-path:${kind}`;
+            setSectionMsg(sc, '');
+            renderSettings();
+            try {
+              const res = await postJson('/api/sync/files/read-local', { filePath: rawPath, kind });
+              if (kind === 'pairing') {
+                st.pairingFileObj = res.data;
+                st.pairingFileName = res.fileName || rawPath;
+                st.pairingPathInput = res.filePath || rawPath;
+                st.pairingPreview = null;
+              } else {
+                st.importBundleObj = res.data;
+                st.importFileName = res.fileName || rawPath;
+                st.importPathInput = res.filePath || rawPath;
+                st.importPreview = null;
+              }
+              setSectionMsg(sc, L('msgFilePathLoaded', { name: res.fileName || rawPath }), 'ok');
+            } catch (loadErr) {
+              setSectionMsg(sc, localizeSyncError(loadErr), 'err');
             }
             return;
           }
@@ -3174,8 +3263,8 @@
           }
           if (action === 'jump-reset-group') {
             handled = true;
-            st.sectionExpanded = true;
-            st.openAcc = 'peers';
+            st.sectionCollapsed = false;
+            st.openAccordion = 'peers';
             st.resetGroupOpen = true;
             renderSettings();
             return;
@@ -3252,6 +3341,15 @@
             st.busyAction = 'pairing-preview';
             setSectionMsg('pair-join', '');
             renderSettings();
+            if (!st.pairingFileObj && st.pairingPathInput.trim()) {
+              const loaded = await postJson('/api/sync/files/read-local', {
+                filePath: st.pairingPathInput.trim(),
+                kind: 'pairing',
+              });
+              st.pairingFileObj = loaded.data;
+              st.pairingFileName = loaded.fileName || st.pairingPathInput.trim();
+              st.pairingPathInput = loaded.filePath || st.pairingPathInput.trim();
+            }
             const code = st.pairingWords.map((w) => w.trim()).filter(Boolean).join('-');
             st.pairingPreview = await postJson('/api/sync/pairing/preview', {
               profile: st.pairingFileObj,
@@ -3274,6 +3372,7 @@
             st.pairingPreview = null;
             st.pairingFileObj = null;
             st.pairingFileName = '';
+            st.pairingPathInput = '';
             st.pairingWords = ['', '', '', '', '', ''];
             setSectionMsg('pair-join', L('msgPairJoined'), 'ok');
             await fetchSyncStatus({ silent: true });
@@ -3292,7 +3391,16 @@
             });
             st.sshPreview = res;
             if (action === 'ssh-run') {
-              setSectionMsg('ssh', L('msgSshPulled', { name: res.displayName || res.machineId }), 'ok');
+              const nm = res.displayName || res.machineId;
+              if (res.skipped && res.reason === 'self') {
+                setSectionMsg('ssh', L('msgImportSelfSkipped', { name: nm }), 'ok');
+              } else if (res.skipped && res.upToDate) {
+                setSectionMsg('ssh', L('msgImportUpToDate', { name: nm }), 'ok');
+              } else if (res.skipped) {
+                setSectionMsg('ssh', localizeSyncError(res.reason || 'Skipped'), 'warn');
+              } else {
+                setSectionMsg('ssh', L('msgSshPulled', { name: nm }), 'ok');
+              }
               await fetchSyncStatus({ silent: true });
               await refreshAll();
             }
@@ -3332,6 +3440,15 @@
             st.busyAction = action;
             setSectionMsg('import', '');
             renderSettings();
+            if (!st.importBundleObj && st.importPathInput.trim()) {
+              const loaded = await postJson('/api/sync/files/read-local', {
+                filePath: st.importPathInput.trim(),
+                kind: 'import',
+              });
+              st.importBundleObj = loaded.data;
+              st.importFileName = loaded.fileName || st.importPathInput.trim();
+              st.importPathInput = loaded.filePath || st.importPathInput.trim();
+            }
             const res = await postJson('/api/sync/import', {
               bundle: st.importBundleObj,
               passphrase: st.importPassphrase,
@@ -3339,7 +3456,16 @@
             });
             st.importPreview = res;
             if (action === 'import-apply') {
-              setSectionMsg('import', L('msgImported', { name: res.displayName || res.machineId }), 'ok');
+              const nm = res.displayName || res.machineId;
+              if (res.skipped && res.reason === 'self') {
+                setSectionMsg('import', L('msgImportSelfSkipped', { name: nm }), 'ok');
+              } else if (res.skipped && res.upToDate) {
+                setSectionMsg('import', L('msgImportUpToDate', { name: nm }), 'ok');
+              } else if (res.skipped) {
+                setSectionMsg('import', localizeSyncError(res.reason || 'Skipped'), 'warn');
+              } else {
+                setSectionMsg('import', L('msgImported', { name: nm }), 'ok');
+              }
               await fetchSyncStatus({ silent: true });
               await refreshAll();
             }
@@ -3391,6 +3517,29 @@
             if (copyBtn) copyBtn.disabled = isReadOnlyMode() || !st.exportPassphrase;
           }
           else if (inp === 'importPassphrase') st.importPassphrase = el.value;
+          else if (inp === 'pairingPathInput') {
+            st.pairingPathInput = el.value;
+            st.pairingFileObj = null;
+            st.pairingPreview = null;
+            const hasPath = Boolean(st.pairingPathInput.trim());
+            const roNow = isReadOnlyMode() || isAnyBusy();
+            const loadBtn = el.closest('.sync-file-path-row')?.querySelector('[data-sync-action="load-file-path"]');
+            if (loadBtn) loadBtn.disabled = roNow || !hasPath;
+            const prevBtn = document.querySelector('[data-sync-action="pairing-preview"]');
+            if (prevBtn) prevBtn.disabled = roNow || (!st.pairingFileObj && !hasPath);
+          }
+          else if (inp === 'importPathInput') {
+            st.importPathInput = el.value;
+            st.importBundleObj = null;
+            st.importPreview = null;
+            const hasPath = Boolean(st.importPathInput.trim());
+            const roNow = isReadOnlyMode() || isAnyBusy();
+            const loadBtn = el.closest('.sync-file-path-row')?.querySelector('[data-sync-action="load-file-path"]');
+            if (loadBtn) loadBtn.disabled = roNow || !hasPath;
+            document.querySelectorAll('[data-sync-action="import-dry"], [data-sync-action="import-apply"]').forEach((b) => {
+              b.disabled = roNow || (!st.importBundleObj && !hasPath);
+            });
+          }
           else if (inp === 'rotatePassphrase') st.rotatePassphrase = el.value;
           else if (inp === 'resetGroupPassphrase') st.resetGroupPassphrase = el.value;
           return;
@@ -3524,11 +3673,13 @@
             if (fileKind === 'pairing') {
               st.pairingFileObj = parsed;
               st.pairingFileName = file.name;
+              st.pairingPathInput = '';
               st.pairingPreview = null;
               setSectionMsg('pair-join', '');
             } else if (fileKind === 'import') {
               st.importBundleObj = parsed;
               st.importFileName = file.name;
+              st.importPathInput = '';
               st.importPreview = null;
               setSectionMsg('import', '');
             }
@@ -3538,6 +3689,15 @@
             renderSettings();
           }
         }
+      });
+
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Enter') return;
+        const kind = ev.target?.getAttribute?.('data-sync-path-kind');
+        if (!kind) return;
+        ev.preventDefault();
+        const btn = ev.target.closest?.('.sync-file-path-row')?.querySelector('[data-sync-action="load-file-path"]');
+        if (btn && !btn.disabled) btn.click();
       });
     }
 

@@ -56,9 +56,65 @@ function createSettingsUi(ctx) {
     },
   } = ctx;
 
+  let pendingSettingsScrollAnchor = null;
+
+  function buildSettingsAnchorSelector(el) {
+    if (!el || !el.getAttribute) return '';
+    const cssEsc = (v) =>
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(String(v))
+        : String(v).replace(/["\\]/g, '\\$&');
+    const syncAct = el.getAttribute('data-sync-action');
+    if (syncAct) {
+      let sel = `[data-sync-action="${cssEsc(syncAct)}"]`;
+      for (const attr of ['data-acc', 'data-tab', 'data-id', 'data-type', 'data-preset', 'data-kind', 'data-scope']) {
+        const val = el.getAttribute(attr);
+        if (val != null && val !== '') sel += `[${attr}="${cssEsc(val)}"]`;
+      }
+      return sel;
+    }
+    const act = el.getAttribute('data-action');
+    if (act) {
+      let sel = `[data-action="${cssEsc(act)}"]`;
+      for (const attr of ['data-id', 'data-module', 'data-source', 'data-mode']) {
+        const val = el.getAttribute(attr);
+        if (val != null && val !== '') sel += `[${attr}="${cssEsc(val)}"]`;
+      }
+      return sel;
+    }
+    return '';
+  }
+
+  if (dom.settingsBody && !dom.settingsBody._agyScrollAnchorBound) {
+    dom.settingsBody._agyScrollAnchorBound = true;
+    dom.settingsBody.addEventListener(
+      'click',
+      (ev) => {
+        const btn = ev.target?.closest?.('[data-sync-action], [data-action]');
+        if (!btn || !dom.settingsBody.contains(btn)) return;
+        const selector = buildSettingsAnchorSelector(btn);
+        if (!selector) return;
+        const bodyRect = dom.settingsBody.getBoundingClientRect();
+        const btnRect = btn.getBoundingClientRect();
+        pendingSettingsScrollAnchor = {
+          selector,
+          relTop: btnRect.top - bodyRect.top,
+          ts: Date.now(),
+        };
+      },
+      true
+    );
+  }
+
   function renderSettings() {
     if (!state.settingsOpen) return;
     state.pendingSettingsRerender = false;
+
+    const scrollAnchor =
+      pendingSettingsScrollAnchor && Date.now() - pendingSettingsScrollAnchor.ts < 600
+        ? pendingSettingsScrollAnchor
+        : null;
+    pendingSettingsScrollAnchor = null;
 
     const prevBodyScrollTop = dom.settingsBody.scrollTop;
     const prevPricingScrollEl = dom.settingsBody.querySelector('[data-pricing-scroll]');
@@ -404,6 +460,25 @@ function createSettingsUi(ctx) {
     `;
 
     dom.settingsBody.scrollTop = prevBodyScrollTop;
+    if (scrollAnchor) {
+      try {
+        const nextAnchorEl = dom.settingsBody.querySelector(scrollAnchor.selector);
+        if (nextAnchorEl) {
+          const bodyRect = dom.settingsBody.getBoundingClientRect();
+          const nextRelTop = nextAnchorEl.getBoundingClientRect().top - bodyRect.top;
+          const targetRelTop = Math.max(
+            10,
+            Math.min(scrollAnchor.relTop, Math.max(10, bodyRect.height - 44))
+          );
+          const delta = nextRelTop - targetRelTop;
+          if (Math.abs(delta) > 1) {
+            dom.settingsBody.scrollTop = Math.max(0, dom.settingsBody.scrollTop + delta);
+          }
+        }
+      } catch {
+        // ignore invalid selector edge cases
+      }
+    }
     if (prevPricingScrollTop > 0) {
       const nextPricingScrollEl = dom.settingsBody.querySelector('[data-pricing-scroll]');
       if (nextPricingScrollEl) nextPricingScrollEl.scrollTop = prevPricingScrollTop;

@@ -1001,10 +1001,14 @@ await test('13. Codex audit regressions: destination binding paths/%2F, gh_cli c
       'Explicit unknown profileId must NOT fall back to active store'
     );
 
-    // 13e. Self-pairing idempotency: exporting a pairing profile and joining it on the SAME machine
-    // must preserve localSeq/manifest checkpoint so subsequent pushes succeed without fork!
+    // 13e. Self-pairing & self-bundle idempotency: exporting a pairing profile or offline bundle and
+    // importing it back on the SAME machine must preserve localSeq/autoSyncMinutes/profiles and skip self cleanly!
+    await engR.configure({ enabled: true, autoSyncMinutes: 5 });
     await engR.push();
-    const seqBeforeSelfPair = engR.getStatus().config.localSeq;
+    const statusBeforeSelf = engR.getStatus();
+    const seqBeforeSelfPair = statusBeforeSelf.config.localSeq;
+    const profilesBeforeSelf = statusBeforeSelf.profiles.length;
+    const backupsBeforeSelf = statusBeforeSelf.backupCount;
     assert.ok(seqBeforeSelfPair >= 1);
     const expPair = await exportPairingProfile(engR, dirR);
     const prevPair = await previewPairingProfile(expPair.profile, expPair.pairingCode);
@@ -1012,9 +1016,24 @@ await test('13. Codex audit regressions: destination binding paths/%2F, gh_cli c
       approvedDestination: prevPair.destination,
       rememberMasterKey: true,
     });
-    assert.equal(engR.getStatus().config.localSeq, seqBeforeSelfPair, 'Self-pairing must preserve localSeq');
+    const statusAfterSelfPair = engR.getStatus();
+    assert.equal(statusAfterSelfPair.config.localSeq, seqBeforeSelfPair, 'Self-pairing must preserve localSeq');
+    assert.equal(statusAfterSelfPair.config.autoSyncMinutes, 5, 'Self-pairing must preserve autoSyncMinutes');
+    assert.equal(statusAfterSelfPair.profiles.length, profilesBeforeSelf, 'Self-pairing must not duplicate profiles');
     const pushAfterSelfPair = await engR.push();
     assert.equal(pushAfterSelfPair.seq, seqBeforeSelfPair + 1, 'Push after self-pairing must increment seq cleanly');
+
+    // Self-export -> self-import offline encrypted bundle & plaintext JSON
+    const selfEncBundle = await exportOfflineBundle(engR, { plaintext: false, passphrase: 'one-time-self-pass' });
+    const selfEncRes = await importOfflineBundle(engR, selfEncBundle, { passphrase: 'one-time-self-pass' });
+    assert.equal(selfEncRes.skipped, true, 'Self encrypted bundle import must skip cleanly');
+    assert.equal(selfEncRes.reason, 'self');
+    assert.ok(selfEncRes.displayName, 'Self skip response must include displayName');
+    const selfPlainBundle = await exportOfflineBundle(engR, { plaintext: true });
+    const selfPlainRes = await importOfflineBundle(engR, selfPlainBundle);
+    assert.equal(selfPlainRes.skipped, true, 'Self plaintext bundle import must skip cleanly');
+    assert.equal(selfPlainRes.reason, 'self');
+    assert.equal(engR.getStatus().backupCount, backupsBeforeSelf, 'Self-import must not create redundant backups');
   } finally {
     dbR.close();
   }
