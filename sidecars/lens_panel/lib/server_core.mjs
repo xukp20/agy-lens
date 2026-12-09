@@ -2467,12 +2467,13 @@ export function createLensRuntime({
             }
           }
           if (process.platform === 'win32') {
-            // Launch Explorer visibly via hidden PowerShell helper (direct spawn of explorer.exe with
-            // windowsHide: true passes SW_HIDE, and passing path via env avoids any quote/escaping bugs).
-            const psCmd = targetFile
-              ? "Start-Process explorer.exe -ArgumentList ('/select,\"' + $env:AGY_OPEN_TARGET + '\"')"
-              : "Start-Process explorer.exe -ArgumentList ('\"' + $env:AGY_OPEN_TARGET + '\"')";
-            const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+            // Use UTF-16LE -EncodedCommand so Windows command-line quote stripping can never break
+            // `/select,"<path>"` while keeping the PowerShell helper itself hidden (`windowsHide: true`).
+            const psScript = targetFile
+              ? 'Start-Process explorer.exe -ArgumentList ("/select,`"" + $env:AGY_OPEN_TARGET + "`"")'
+              : 'Start-Process explorer.exe -ArgumentList ("`"" + $env:AGY_OPEN_TARGET + "`"")';
+            const enc = Buffer.from(psScript, 'utf16le').toString('base64');
+            const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], {
               detached: true,
               stdio: 'ignore',
               windowsHide: true,
@@ -2484,10 +2485,46 @@ export function createLensRuntime({
             const child = spawn('open', args, { detached: true, stdio: 'ignore' });
             child.unref();
           } else {
+            if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+              return { ok: false, headless: true, dirPath: exportsDir, filePath: targetFile || exportsDir };
+            }
             const child = spawn('xdg-open', [exportsDir], { detached: true, stdio: 'ignore' });
             child.unref();
           }
           return { ok: true, dirPath: exportsDir, filePath: targetFile || exportsDir };
+        } catch (err) {
+          return jsonError(400, err.message);
+        }
+      }
+    );
+
+    register(
+      'GET',
+      '/api/sync/exports/download',
+      (query) => {
+        try {
+          const rawName = String(query?.fileName || '').trim();
+          const safeName = basename(rawName).replace(/[^A-Za-z0-9._-]/g, '_');
+          if (!safeName || !/\.(agylens|agylens-profile|json|txt)$/i.test(safeName)) {
+            return jsonError(400, 'Invalid export filename');
+          }
+          const exportsDir = resolve(join(resolvedDataDir, 'exports'));
+          const targetPath = resolve(exportsDir, safeName);
+          if (!targetPath.startsWith(exportsDir) || !existsSync(targetPath) || lstatSync(targetPath).isSymbolicLink()) {
+            return jsonError(404, 'Export file not found');
+          }
+          const body = readFileSync(targetPath, 'utf-8');
+          const contentType = /\.txt$/i.test(safeName)
+            ? 'text/plain; charset=utf-8'
+            : 'application/json; charset=utf-8';
+          return httpResponse(body, {
+            status: 200,
+            contentType,
+            headers: {
+              'Content-Disposition': `attachment; filename="${safeName}"`,
+              'Cache-Control': 'no-store',
+            },
+          });
         } catch (err) {
           return jsonError(400, err.message);
         }
@@ -2532,8 +2569,24 @@ export function createLensRuntime({
           let chosenPath = '';
           if (process.platform === 'win32') {
             const filter = `AGY Lens (*${ext})|*${ext}|All Files (*.*)|*.*`;
+            // Enable Per-Monitor V2 DPI awareness before opening WinForms SaveFileDialog so it renders
+            // razor-sharp on 150%/200% HiDPI displays instead of blurry 96-DPI bitmap scaling!
             const psScript = [
+              'Add-Type -TypeDefinition @"',
+              'using System;',
+              'using System.Runtime.InteropServices;',
+              'public static class AgyDpi {',
+              '  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiFlag);',
+              '  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();',
+              '  public static void Enable() {',
+              '    try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }',
+              '    catch { try { SetProcessDPIAware(); } catch {} }',
+              '  }',
+              '}',
+              '"@',
+              '[AgyDpi]::Enable()',
               'Add-Type -AssemblyName System.Windows.Forms',
+              '[System.Windows.Forms.Application]::EnableVisualStyles()',
               '$owner = New-Object System.Windows.Forms.Form',
               '$owner.TopMost = $true',
               '$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual',
@@ -2549,9 +2602,10 @@ export function createLensRuntime({
               '$res = $dlg.ShowDialog($owner)',
               '$owner.Close()',
               'if ($res -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $dlg.FileName }',
-            ].join('; ');
+            ].join('\r\n');
+            const enc = Buffer.from(psScript, 'utf16le').toString('base64');
             chosenPath = await new Promise((resolveP, rejectP) => {
-              const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-NonInteractive', '-Command', psScript], {
+              const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-NonInteractive', '-EncodedCommand', enc], {
                 windowsHide: true,
                 stdio: ['ignore', 'pipe', 'pipe'],
                 env: { ...process.env, AGY_SAVE_NAME: safeName, AGY_SAVE_FILTER: filter },

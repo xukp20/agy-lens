@@ -94,6 +94,7 @@
       msgSavedPicker: '已保存文件：{name}',
       msgSavedAsPath: '已另存为：{path}',
       msgFolderOpened: '已打开所在目录。',
+      msgFolderHeadless: '当前为无桌面/远端服务器环境，无法弹出本地目录窗口；文件已保存至 {path}，请点击「复制路径」或「另存为」下载。',
       openFolderBtn: '打开所在目录',
       copyPathBtn: '复制路径',
       saveAsBtn: '另存为…',
@@ -424,6 +425,7 @@
       msgSavedPicker: 'Saved file: {name}',
       msgSavedAsPath: 'Saved as: {path}',
       msgFolderOpened: 'Opened export folder.',
+      msgFolderHeadless: 'Headless/remote Linux environment has no desktop file manager; file is saved at {path}. Use Copy Path or Save As to download.',
       openFolderBtn: 'Open Folder',
       copyPathBtn: 'Copy Path',
       saveAsBtn: 'Save As…',
@@ -2922,8 +2924,12 @@
             handled = true;
             const fname = actEl.getAttribute('data-file') || '';
             const sc = actEl.getAttribute('data-scope') || 'export';
-            await postJson('/api/sync/exports/open', { fileName: fname });
-            setSectionMsg(sc, L('msgFolderOpened'), 'ok');
+            const res = await postJson('/api/sync/exports/open', { fileName: fname });
+            if (res?.headless) {
+              setSectionMsg(sc, L('msgFolderHeadless', { path: res.filePath || res.dirPath || '' }), 'warn');
+            } else {
+              setSectionMsg(sc, L('msgFolderOpened'), 'ok');
+            }
             return;
           }
           if (action === 'copy-export-path') {
@@ -2959,14 +2965,24 @@
               } catch {
                 // fall back to browser save dialog
               }
-              if (!nativeDone && saved.obj) {
-                const out = await saveExportViaBrowser(saved.obj, saved.fileName || 'agy-lens-backup.json');
-                if (!out?.cancelled) {
-                  setSectionMsg(
-                    sc,
-                    out.mode === 'picker' ? L('msgSavedPicker', { name: out.fileName }) : L('msgExported'),
-                    'ok'
-                  );
+              if (!nativeDone) {
+                if (saved.fileName) {
+                  const a = document.createElement('a');
+                  a.href = `/api/sync/exports/download?fileName=${encodeURIComponent(saved.fileName)}`;
+                  a.download = saved.fileName;
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
+                  setSectionMsg(sc, L('msgExported'), 'ok');
+                } else if (saved.obj) {
+                  const out = await saveExportViaBrowser(saved.obj, saved.fileName || 'agy-lens-backup.json');
+                  if (!out?.cancelled) {
+                    setSectionMsg(
+                      sc,
+                      out.mode === 'picker' ? L('msgSavedPicker', { name: out.fileName }) : L('msgExported'),
+                      'ok'
+                    );
+                  }
                 }
               }
             }

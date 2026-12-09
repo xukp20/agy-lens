@@ -1000,6 +1000,21 @@ await test('13. Codex audit regressions: destination binding paths/%2F, gh_cli c
       /Saved remote profile not found/i,
       'Explicit unknown profileId must NOT fall back to active store'
     );
+
+    // 13e. Self-pairing idempotency: exporting a pairing profile and joining it on the SAME machine
+    // must preserve localSeq/manifest checkpoint so subsequent pushes succeed without fork!
+    await engR.push();
+    const seqBeforeSelfPair = engR.getStatus().config.localSeq;
+    assert.ok(seqBeforeSelfPair >= 1);
+    const expPair = await exportPairingProfile(engR, dirR);
+    const prevPair = await previewPairingProfile(expPair.profile, expPair.pairingCode);
+    await joinWithPairingProfile(engR, dirR, expPair.profile, expPair.pairingCode, {
+      approvedDestination: prevPair.destination,
+      rememberMasterKey: true,
+    });
+    assert.equal(engR.getStatus().config.localSeq, seqBeforeSelfPair, 'Self-pairing must preserve localSeq');
+    const pushAfterSelfPair = await engR.push();
+    assert.equal(pushAfterSelfPair.seq, seqBeforeSelfPair + 1, 'Push after self-pairing must increment seq cleanly');
   } finally {
     dbR.close();
   }

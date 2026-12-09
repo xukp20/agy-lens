@@ -13,12 +13,14 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   computeKeyCheckHmac,
+  decryptBlob,
   generatePairingCode,
   openOfflineBundle,
   openPairingProfile,
   redactSecrets,
   sealOfflineBundle,
   sealPairingProfile,
+  sha256Hex,
   verifyMetaHeaderMac,
 } from './sync_crypto.mjs';
 import {
@@ -227,6 +229,43 @@ export async function joinWithPairingProfile(
   if (matchedIdx >= 0) existingProfiles[matchedIdx] = profileEntry;
   else existingProfiles.push(profileEntry);
 
+  const sameGroupAndDest = Boolean(
+    cfg.store &&
+      computeDestinationBinding(cfg.store) === nextBinding &&
+      cfg.syncGroupId === meta.syncGroupId &&
+      Number(cfg.keyEpoch || 1) === Number(meta.keyEpoch || 1)
+  );
+
+  // Preserve existing sequence/manifest checkpoint when idempotently re-joining the exact same
+  // sync group & destination (e.g. testing a pairing file on the same machine!). If localSeq is 0
+  // on a mutable store, probe remote manifest.enc for this machineId to self-heal cleanly.
+  let nextLocalSeq = sameGroupAndDest ? Number(cfg.localSeq || 0) : 0;
+  let nextManifestSha = sameGroupAndDest ? String(cfg.lastManifestSha256 || '') : '';
+  let nextManifestEtag = sameGroupAndDest ? String(cfg.lastManifestEtag || '') : '';
+  const nextUploadedBlobs = sameGroupAndDest && cfg.uploadedBlobs ? { ...cfg.uploadedBlobs } : {};
+  const nextPrevManifestBlobs = sameGroupAndDest && Array.isArray(cfg.prevManifestBlobs) ? [...cfg.prevManifestBlobs] : [];
+
+  if (nextLocalSeq === 0 && !store.capabilities?.useImmutableGens && syncEngine?.identity?.machineId) {
+    try {
+      const mKey = `machines/${syncEngine.identity.machineId}/manifest.enc`;
+      const headObj = await store.get(mKey);
+      const headManifest = decryptBlob(headObj.data, masterKey, meta.saltB64, {
+        syncGroupId: meta.syncGroupId,
+        keyEpoch: Number(meta.keyEpoch),
+        machineId: syncEngine.identity.machineId,
+        kind: 'manifest',
+        objectKey: mKey,
+      });
+      if (Number(headManifest?.seq) > 0) {
+        nextLocalSeq = Number(headManifest.seq);
+        nextManifestSha = sha256Hex(headObj.data);
+        nextManifestEtag = headObj.etag || '';
+      }
+    } catch {
+      // No prior manifest for this machine on remote (expected for brand-new devices)
+    }
+  }
+
   const nextCfg = {
     ...cfg,
     enabled: true,
@@ -239,11 +278,11 @@ export async function joinWithPairingProfile(
     profiles: existingProfiles,
     autoSyncMinutes: Math.max(0, Number(autoSyncMinutes) || 0),
     rememberMasterKey: Boolean(rememberMasterKey),
-    localSeq: 0,
-    lastManifestSha256: '',
-    lastManifestEtag: '',
-    uploadedBlobs: {},
-    prevManifestBlobs: [],
+    localSeq: nextLocalSeq,
+    lastManifestSha256: nextManifestSha,
+    lastManifestEtag: nextManifestEtag,
+    uploadedBlobs: nextUploadedBlobs,
+    prevManifestBlobs: nextPrevManifestBlobs,
     lastError: '',
   };
   const nextProfileAuthById = { ...(prevCreds.profileAuthById || {}) };
