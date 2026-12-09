@@ -2088,6 +2088,12 @@ export function createSyncEngine({
       const hasProfileCreds = Boolean(
         pa && pa.destinationBinding === binding && pa.storeAuth && Object.keys(pa.storeAuth).length > 0
       );
+      const shareMode =
+        p.store?.type === 'fs'
+          ? 'local_path'
+          : p.store?.type === 'github' && p.store?.authMode === 'gh_cli'
+            ? 'shared_local_auth'
+            : 'shared';
       return {
         id: p.id,
         name: p.name || defaultProfileName(p.store),
@@ -2095,7 +2101,8 @@ export function createSyncEngine({
         destinationBinding: binding,
         hasCredentials: hasProfileCreds,
         isActive: Boolean(cfg.activeProfileId && cfg.activeProfileId === p.id),
-        isLocalOnly: Boolean(p.store?.type === 'fs' || (p.store?.type === 'github' && p.store?.authMode === 'gh_cli')),
+        isLocalOnly: shareMode === 'local_path',
+        shareMode,
         pendingRemoteDelete: Boolean(p.pendingRemoteDelete),
         updatedAt: Number(p.updatedAt || 0),
       };
@@ -2461,8 +2468,9 @@ export function createSyncEngine({
           if (!masterKey || !kdfSaltB64) {
             throw new SyncAuthError('E2EE sync passphrase is required when setting up sync');
           }
-          if (!syncGroupId) {
+          if (!syncGroupId || bindingChanged) {
             syncGroupId = `grp_${randomBytes(8).toString('hex')}`;
+            keyEpoch = 1;
             coldInitialized = true;
           }
         }
@@ -2552,18 +2560,29 @@ export function createSyncEngine({
         nextCfg.lastManifestEtag = '';
         nextCfg.uploadedBlobs = {};
         nextCfg.prevManifestBlobs = [];
-        // P1-1: Reset peer checkpoints from the previous sync group/destination so migrating
-        // to a fresh remote (where peers restart at seq=1) does NOT trigger false forks!
+        // P1-1: Reset peer checkpoints whenever destination binding OR syncGroupId changes so migrating
+        // to a fresh remote (even when preserving the same syncGroupId!) does NOT trigger false forks
+        // when peers follow and restart at seq=1!
         if (cacheDb) {
           try {
-            cacheDb
-              .prepare(
-                `UPDATE sync_peers
-                 SET last_seq = 0, last_manifest_sha256 = '', rollup_hashes_json = '{}',
-                     fork_detected = 0, fork_info_json = '', last_error = '', sync_group_id = ?
-                 WHERE sync_group_id != ?`
-              )
-              .run(syncGroupId, syncGroupId);
+            if (bindingChanged) {
+              cacheDb
+                .prepare(
+                  `UPDATE sync_peers
+                   SET last_seq = 0, last_manifest_sha256 = '', rollup_hashes_json = '{}',
+                       fork_detected = 0, fork_info_json = '', last_error = '', sync_group_id = ?`
+                )
+                .run(syncGroupId);
+            } else {
+              cacheDb
+                .prepare(
+                  `UPDATE sync_peers
+                   SET last_seq = 0, last_manifest_sha256 = '', rollup_hashes_json = '{}',
+                       fork_detected = 0, fork_info_json = '', last_error = '', sync_group_id = ?
+                   WHERE sync_group_id != ?`
+                )
+                .run(syncGroupId, syncGroupId);
+            }
           } catch {
             // ignore if sync_peers unavailable
           }
@@ -2802,6 +2821,7 @@ export function createSyncEngine({
     });
 
     let pushedSeq = null;
+    let pulledPeersOnTarget = 0;
     let migrationNoticePublished = false;
     if (migrateFromCurrent) {
       const pushRes = await push({ passphrase });
@@ -2856,6 +2876,17 @@ export function createSyncEngine({
           // Best-effort notice only; never fail a completed migration if old remote is offline/read-only
         }
       }
+    } else {
+      // Independent activation / switch: immediately pull any peers already on the target remote,
+      // then push this machine's own data so peers joining the same remote see it right away.
+      try {
+        const pullTargetRes = await pull({ passphrase });
+        pulledPeersOnTarget = Number(pullTargetRes?.peersProcessed || 0);
+      } catch {
+        // Best-effort pull on target (e.g. empty target or transient read error)
+      }
+      const pushRes = await push({ passphrase });
+      pushedSeq = pushRes?.seq ?? null;
     }
 
     return {
@@ -2865,6 +2896,7 @@ export function createSyncEngine({
       fromProfileId,
       toProfileId: pid,
       pulledPeersBeforeMigrate,
+      pulledPeersOnTarget,
       pushedSeq,
       status: getStatus(),
     };
@@ -2975,7 +3007,14 @@ export function createSyncEngine({
     });
 
     const pullRes = await pull({ passphrase });
-    return { ok: true, followedTo: notice.toName || toBinding, pull: pullRes, status: getStatus() };
+    const pushRes = await push({ passphrase });
+    return {
+      ok: true,
+      followedTo: notice.toName || toBinding,
+      pull: pullRes,
+      push: pushRes,
+      status: getStatus(),
+    };
   }
 
   function dismissMigrationNotice() {

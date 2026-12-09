@@ -51,8 +51,12 @@
       credsEmptyTag: '无凭据',
       editBtn: '编辑',
       switchBtn: '启用',
+      switchBtnTip: '启用此远端作为本机同步目标：若目标已有同步组会校验口令后加入并拉取/推送数据；若为空则初始化新同步组。',
+      switchStandaloneBtn: '独立启用',
+      switchStandaloneBtnTip: '仅切换本机至此远端，不向旧远端发迁移通知。若目标为空将初始化独立同步组并推送本机数据；若多台设备都独立启用同一目标（同口令）则会自动组成该新组，未切换的设备继续留在旧远端。',
       switchingBtn: '切换中…',
       migrateBtn: '迁移至此',
+      migrateBtnTip: '推荐（全组搬家）：先从当前远端拉取最新状态，保留原同步组与密钥并推送至此处，同时在旧远端发出签名迁移通知，让其他设备下次同步时一键跟随切换。',
       migratingBtn: '迁移中…',
       deleteBtn: '删除',
       profileNameLabel: '配置名称',
@@ -78,8 +82,12 @@
       shareCredsTip: '开启后，各云端远端的 Access Key / 应用密码 / Token 会随同远端清单一起用同步组 E2EE 主密钥加密同步，免去在每台新机器重复填密钥。',
       shareCredsExplainTitle: '实现方式与开启须知',
       shareCredsExplainBody: '• 凭据仅在云端同步时随 remote_profiles 分片使用同步组 E2EE 主密钥（per-blob HKDF + AES-256-GCM + AAD）端到端加密传输，云端看不到明文。\n• 绝不写入离线备份包、本地同步文件夹或 SSH 引导快照。\n• 严格按目标地址绑定（防跨域名复用），强制拦截内网/非 HTTPS 地址。\n• 须知：E2EE 仅防云端服务商窃听，无法防范同组内已被攻破的设备；建议仅在全部为本人信任的自有设备时开启，若任一设备丢失请同时吊销各云端密钥并轮换同步口令。',
-      profileLocalTag: '仅本机',
+      profileLocalTag: '路径仅本机',
+      profileLocalTagTip: '本地网盘挂载路径因操作系统不同不会跨机同步配置；各设备分别填好本机网盘目录后，仍可通过网盘客户端跨机同步加密数据。',
+      profileSharedLocalAuthTag: '云端共享 · 本机认证',
+      profileSharedLocalAuthTagTip: '仓库与分支配置会随同步组共享给其他设备，认证复用各机本地 gh CLI 登录态，不同步 token。',
       profileSharedTag: '云端共享',
+      profileSharedTagTip: '配置会随同步组自动同步给其他设备；开启「同步云端凭据」时凭据也会端到端加密同步。',
       profilePendingDelTag: '对端已删',
       migBannerTitle: '同组设备已将主力远端迁移至「{name}」',
       migBannerFollowBtn: '一键跟随切换',
@@ -392,8 +400,12 @@
       credsEmptyTag: 'No creds',
       editBtn: 'Edit',
       switchBtn: 'Activate',
+      switchBtnTip: 'Activate this remote on this device: joins an existing sync group after verifying passphrase, or initializes a new group if empty.',
+      switchStandaloneBtn: 'Standalone',
+      switchStandaloneBtnTip: 'Switch only this device to this remote without sending a migration notice to peers on the old remote. Initializes an independent sync group if empty (other devices activating the same remote with the same passphrase will join it; others stay on the old remote).',
       switchingBtn: 'Switching…',
       migrateBtn: 'Migrate Here',
+      migrateBtnTip: 'Recommended (move whole group): pulls latest peers from current remote, preserves sync group & key on the new remote, pushes state, and posts a signed migration notice on the old remote so peers can follow with one click.',
       migratingBtn: 'Migrating…',
       deleteBtn: 'Delete',
       profileNameLabel: 'Profile Name',
@@ -419,8 +431,12 @@
       shareCredsTip: 'Encrypts remote Access Keys / App Passwords / Tokens with the group E2EE master key so other trusted devices can switch remotes without re-entering secrets.',
       shareCredsExplainTitle: 'How it works & security notice',
       shareCredsExplainBody: '• Credentials are only transmitted during live cloud sync inside an E2EE per-blob HKDF + AES-256-GCM remote_profiles shard (cloud providers never see plaintext).\n• Never written to offline bundles, local sync folders, or SSH bootstrap exports.\n• Strictly bound to exact public HTTPS destination bindings (blocking private/loopback SSRF).\n• Notice: E2EE protects against storage providers, not compromised peer devices. Enable only on your own trusted machines; if a device is lost, revoke cloud keys and rotate your sync passphrase.',
-      profileLocalTag: 'Local only',
+      profileLocalTag: 'Local path',
+      profileLocalTagTip: 'Local sync-folder paths are OS-specific and never synced across machines. Configure each machine’s own folder path to sync encrypted data via your drive client.',
+      profileSharedLocalAuthTag: 'Shared · Local auth',
+      profileSharedLocalAuthTagTip: 'Repo and branch config syncs across the group, while authentication uses each machine’s own gh CLI login (tokens never sync).',
       profileSharedTag: 'Shared',
+      profileSharedTagTip: 'Config syncs across devices in this group; credentials also sync end-to-end encrypted when credential sharing is enabled.',
       profilePendingDelTag: 'Deleted on peer',
       migBannerTitle: 'A peer migrated this sync group to "{name}"',
       migBannerFollowBtn: 'Verify & Follow',
@@ -1811,26 +1827,45 @@
                     const isEdit = p.id === st.editingProfileId;
                     const switchActKey = `profile-activate:${p.id}`;
                     const migrateActKey = `profile-migrate:${p.id}`;
+                    const shareMode =
+                      p.shareMode ||
+                      (p.store?.type === 'fs'
+                        ? 'local_path'
+                        : p.store?.type === 'github' && p.store?.authMode === 'gh_cli'
+                          ? 'shared_local_auth'
+                          : 'shared');
+                    const shareTagText =
+                      shareMode === 'local_path'
+                        ? L('profileLocalTag')
+                        : shareMode === 'shared_local_auth'
+                          ? L('profileSharedLocalAuthTag')
+                          : L('profileSharedTag');
+                    const shareTagTip =
+                      shareMode === 'local_path'
+                        ? L('profileLocalTagTip')
+                        : shareMode === 'shared_local_auth'
+                          ? L('profileSharedLocalAuthTagTip')
+                          : L('profileSharedTagTip');
                     return `
                       <div class="sync-profile-item ${isAct ? 'is-active' : ''} ${isEdit ? 'is-editing' : ''}">
                         <div class="sync-profile-main">
                           <span class="ds-dot ${isAct ? 'ok' : 'muted'}" aria-hidden="true">●</span>
                           <strong class="truncate">${esc(p.name)}</strong>
                           <span class="pill xs outline">${esc((p.store?.type || '').toUpperCase())}</span>
-                          <span class="pill xs outline">${esc(p.isLocalOnly ? L('profileLocalTag') : L('profileSharedTag'))}</span>
+                          <span class="pill xs outline" data-tip="${esc(shareTagTip)}">${esc(shareTagText)}</span>
                           ${isAct ? `<span class="pill xs accent">${esc(L('activeTag'))}</span>` : ''}
                           ${p.pendingRemoteDelete ? `<span class="pill xs outline" style="color:var(--amber, #d97706)">${esc(L('profilePendingDelTag'))}</span>` : ''}
                         </div>
                         <div class="sync-profile-ops">
                           <button type="button" class="btn-xs" data-sync-action="edit-profile" data-id="${esc(p.id)}" ${ro || isAnyBusy() ? 'disabled' : ''}>${esc(L('editBtn'))}</button>
                           ${
-                            !isAct
-                              ? `<button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="activate-profile" data-id="${esc(p.id)}" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent(switchActKey, L('switchBtn'), L('switchingBtn'))}</button>`
+                            !isAct && syncEnabled
+                              ? `<button type="button" class="btn-xs primary sync-btn-inline" data-sync-action="migrate-profile" data-id="${esc(p.id)}" data-tip="${esc(L('migrateBtnTip'))}" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent(migrateActKey, L('migrateBtn'), L('migratingBtn'))}</button>`
                               : ''
                           }
                           ${
-                            !isAct && syncEnabled
-                              ? `<button type="button" class="btn-xs sync-btn-inline" data-sync-action="migrate-profile" data-id="${esc(p.id)}" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent(migrateActKey, L('migrateBtn'), L('migratingBtn'))}</button>`
+                            !isAct
+                              ? `<button type="button" class="btn-xs ${syncEnabled ? '' : 'primary '}sync-btn-inline" data-sync-action="activate-profile" data-id="${esc(p.id)}" data-tip="${esc(syncEnabled ? L('switchStandaloneBtnTip') : L('switchBtnTip'))}" ${ro || isAnyBusy() ? 'disabled' : ''}>${btnContent(switchActKey, syncEnabled ? L('switchStandaloneBtn') : L('switchBtn'), L('switchingBtn'))}</button>`
                               : ''
                           }
                           ${

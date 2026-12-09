@@ -628,6 +628,10 @@ await test('8. Active-remote migration notice: publish on old hub, show banner o
     const prof2 = await engA.saveProfile({ name: 'Hub 2', store: hub2Store, storeAuth: { token: 'hub2-token-1234567890' } });
     await engA.push();
     await engB.pull(); // B now also has Hub 2 saved with E2EE creds
+    // Push twice on B on Hub 1 so A records B at last_seq=2 before same-group migration!
+    await engB.push();
+    await engB.push();
+    await engA.pull();
 
     // A migrates from Hub 1 -> Hub 2 WITH explicit passphrase (must preserve same syncGroupId so old peers can decrypt & follow!)
     const migRes = await engA.activateProfile(prof2.profileId, {
@@ -650,12 +654,19 @@ await test('8. Active-remote migration notice: publish on old hub, show banner o
       'followMigration must reject mismatched noticeId'
     );
 
-    // B explicitly follows migration with exact noticeId -> verifies Hub 2 meta.json HMAC and switches cleanly!
+    // B explicitly follows migration with exact noticeId -> verifies Hub 2 meta.json HMAC, switches, pulls A, and immediately pushes seq=1!
     const followRes = await engB.followMigration({ noticeId: stB.pendingMigrationNotice.noticeId });
     assert.equal(followRes.ok, true);
+    assert.equal(followRes.push?.seq, 1, 'followMigration must immediately push follower state (seq=1) onto new remote');
     const stBAfter = engB.getStatus();
     assert.equal(stBAfter.config.store.url, hub2.url, 'followMigration must switch peer to target remote');
     assert.equal(stBAfter.pendingMigrationNotice, null, 'Notice must clear after following');
+
+    // A pulls Hub 2 -> must see B's seq=1 with ZERO false fork even though B was at last_seq=2 on Hub 1 (same syncGroupId!)
+    const pullAAfterFollow = await engA.pull();
+    assert.equal(pullAAfterFollow.peersProcessed, 1, 'Migrator must pull follower on Hub 2');
+    assert.equal((pullAAfterFollow.results || []).filter((r) => r.error).length, 0, 'Same-group migration must NOT trigger false fork on follower seq=1');
+    assert.equal(engA.getStatus().peers.some((p) => p.forkDetected), false, 'Zero forkDetected after same-group migration');
 
     // Verify resetRemoteGroup with cleanRemote: false (--keep-old-blobs) succeeds on conditional HTTP store!
     const resetRes = await engA.resetRemoteGroup({

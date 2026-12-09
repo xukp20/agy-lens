@@ -1039,6 +1039,102 @@ await test('13. Codex audit regressions: destination binding paths/%2F, gh_cli c
   }
 });
 
+await test('14. Independent activation group split, shareMode labels & zero-fork same-group migration', async () => {
+  const dirA = mkTmp('split-a');
+  const dirB = mkTmp('split-b');
+  const dirC = mkTmp('split-c');
+  const rem1 = mkTmp('split-rem1');
+  const rem2 = mkTmp('split-rem2');
+  const now = Date.now();
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+  const { db: dbC } = openTelemetryCacheDb(dirC);
+  try {
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB });
+    const engC = createSyncEngine({ dataDir: dirC, cacheDb: dbC });
+
+    // All 3 machines start on Remote 1 (G1)
+    for (const [eng, db, cid] of [
+      [engA, dbA, 'aaaa1111-1111-1111-1111-111111111111'],
+      [engB, dbB, 'bbbb2222-2222-2222-2222-222222222222'],
+      [engC, dbC, 'cccc3333-3333-3333-3333-333333333333'],
+    ]) {
+      await eng.configure({
+        enabled: true,
+        store: { type: 'fs', preset: 'custom', rootPath: rem1 },
+        passphrase: 'split-group-pass',
+        rememberMasterKey: true,
+      });
+      insertTurn(db, { convId: cid, stepIdx: 1, ts: now - 600_000 });
+      await eng.push();
+    }
+    // B pushes a second generation on Remote 1 so A records B at last_seq=2
+    insertTurn(dbB, { convId: 'bbbb2222-2222-2222-2222-222222222222', stepIdx: 2, ts: now - 500_000 });
+    await engB.push();
+    await engA.pull();
+    await engB.pull();
+    await engC.pull();
+
+    const g1 = engA.getStatus().config.syncGroupId;
+    assert.equal(engB.getStatus().config.syncGroupId, g1);
+    assert.equal(engC.getStatus().config.syncGroupId, g1);
+
+    // Check shareMode accuracy across fs / github gh_cli / webdav
+    await engA.saveProfile({
+      name: 'GH Local Auth',
+      store: { type: 'github', preset: 'github', owner: 'octo', repo: 'lens-sync', branch: 'main', authMode: 'gh_cli' },
+    });
+    await engA.saveProfile({
+      name: 'Cloud DAV',
+      store: { type: 'webdav', preset: 'jianguoyun', url: 'https://dav.jianguoyun.com/dav/x/', prefix: 'agy' },
+    });
+    const stShare = engA.getStatus();
+    const pFs = stShare.profiles.find((p) => p.store.type === 'fs');
+    const pGh = stShare.profiles.find((p) => p.name === 'GH Local Auth');
+    const pDav = stShare.profiles.find((p) => p.name === 'Cloud DAV');
+    assert.equal(pFs.shareMode, 'local_path');
+    assert.equal(pFs.isLocalOnly, true);
+    assert.equal(pGh.shareMode, 'shared_local_auth');
+    assert.equal(pGh.isLocalOnly, false);
+    assert.equal(pDav.shareMode, 'shared');
+    assert.equal(pDav.isLocalOnly, false);
+
+    // Save Remote 2 on A and B, then BOTH independently activate Remote 2 (migrateFromCurrent: false, reusing remembered key!)
+    const prof2A = await engA.saveProfile({ name: 'Remote 2', store: { type: 'fs', preset: 'custom', rootPath: rem2 } });
+    const prof2B = await engB.saveProfile({ name: 'Remote 2', store: { type: 'fs', preset: 'custom', rootPath: rem2 } });
+
+    const actA = await engA.activateProfile(prof2A.profileId, { migrateFromCurrent: false });
+    assert.equal(actA.migrated, false);
+    assert.equal(actA.migrationNoticePublished, false);
+    assert.equal(actA.pushedSeq, 1, 'Independent activation must immediately push own data to new remote');
+    const g2 = engA.getStatus().config.syncGroupId;
+    assert.notEqual(g2, g1, 'Independent activation on empty destination must mint a fresh syncGroupId');
+
+    // B independently activates Remote 2 without re-entering passphrase -> joins A's G2, pulls A, pushes B (seq=1)
+    const actB = await engB.activateProfile(prof2B.profileId, { migrateFromCurrent: false });
+    assert.equal(engB.getStatus().config.syncGroupId, g2, 'Second machine activating same remote must join G2');
+    assert.equal(actB.pulledPeersOnTarget, 1, 'Second machine must pull first machine on new remote');
+    assert.equal(actB.pushedSeq, 1, 'Second machine must push its own seq=1 to new remote');
+
+    // A pulls B on Remote 2 -> must NOT trigger false fork even though B was at last_seq=2 on Remote 1!
+    const pullA2 = await engA.pull();
+    assert.equal(pullA2.peersProcessed, 1);
+    assert.equal((pullA2.results || []).filter((r) => r.error).length, 0, 'Pulling peer that restarted at seq=1 on new remote must have zero errors');
+    const peersA = engA.getStatus().peers;
+    assert.equal(peersA.some((p) => p.forkDetected), false, 'Must have zero false forks after switching remotes');
+
+    // C stays on Remote 1 (G1) untouched with no migration notice
+    await engC.pull();
+    assert.equal(engC.getStatus().config.syncGroupId, g1);
+    assert.equal(engC.getStatus().pendingMigrationNotice, null);
+  } finally {
+    dbA.close();
+    dbB.close();
+    dbC.close();
+  }
+});
+
 // Cleanup
 for (const d of tempDirs) {
   try {
