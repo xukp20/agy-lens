@@ -43,7 +43,12 @@ import {
   joinWithPairingProfile,
   previewPairingProfile,
 } from '../sidecars/lens_panel/lib/sync_bootstrap.mjs';
-import { queryRemoteQuotaSpend, FINE_BUCKET_MS, COARSE_BUCKET_MS } from '../sidecars/lens_panel/lib/sync_schema.mjs';
+import {
+  ensureSyncSchema,
+  queryRemoteQuotaSpend,
+  FINE_BUCKET_MS,
+  COARSE_BUCKET_MS,
+} from '../sidecars/lens_panel/lib/sync_schema.mjs';
 import {
   SyncReadOnlyError,
   computeDestinationBinding,
@@ -621,8 +626,16 @@ await test('8. Default Account Plan A: placeholder auto-renames on email bind & 
 
     // Peer activeAccounts exported as canonical `acc_e_<sha256>` must resolve to local account ID in getDevicesOverview()!
     const devsOnB = engB.getDevicesOverview({ fromMs: now - 3600_000, toMs: now + 60_000 });
+    const localOnB = devsOnB.devices.find((d) => d.isLocal);
     const peerAOnB = devsOnB.devices.find((d) => !d.isLocal);
-    assert.ok(peerAOnB, 'B should see peer A in getDevicesOverview');
+    assert.ok(localOnB && peerAOnB, 'B should see local and peer A in getDevicesOverview');
+    assert.ok(devsOnB.lastPullAt > 0 && localOnB.lastPullAt === devsOnB.lastPullAt, 'Local device should expose lastPullAt');
+    assert.ok(peerAOnB.lastGeneratedAt > 0, 'Peer device should expose its own upload timestamp (lastGeneratedAt)');
+    assert.equal(
+      engB.getStatus().syncMeta.peers.find((p) => p.machineId === peerAOnB.machineId)?.lastGeneratedAt,
+      peerAOnB.lastGeneratedAt,
+      'syncMeta.peers must include lastGeneratedAt matching getDevicesOverview'
+    );
     assert.equal(
       peerAOnB.activeAccounts.desktop,
       'default',
@@ -1132,6 +1145,187 @@ await test('14. Independent activation group split, shareMode labels & zero-fork
     dbA.close();
     dbB.close();
     dbC.close();
+  }
+});
+
+await test('15. Cross-device quota parity: tier_changed_at isolation, legacy self-heal & remote rollup spend/calibration alignment', async () => {
+  const remoteDir = mkTmp('rem15');
+  const dirA = mkTmp('node15A');
+  const dirB = mkTmp('node15B');
+  const { db: dbA } = openTelemetryCacheDb(dirA);
+  const { db: dbB } = openTelemetryCacheDb(dirB);
+  const pricing = loadPricingState(dirA);
+  try {
+    const engA = createSyncEngine({ dataDir: dirA, cacheDb: dbA, appVersion: '1.17.0' });
+    const engB = createSyncEngine({ dataDir: dirB, cacheDb: dbB, appVersion: '1.17.0' });
+    engA.renameMachine('Linux-Host');
+    engB.renameMachine('Win-Host');
+    const sharedPass = 'quota-parity-test-passphrase-2026';
+    await engA.configure({
+      enabled: true,
+      store: { type: 'fs', rootPath: remoteDir, prefix: 'agy-lens' },
+      passphrase: sharedPass,
+      rememberMasterKey: true,
+    });
+    await engB.configure({
+      enabled: true,
+      store: { type: 'fs', rootPath: remoteDir, prefix: 'agy-lens' },
+      passphrase: sharedPass,
+      rememberMasterKey: true,
+    });
+
+    const now = Date.now();
+    // Create shared account on A with initial unknown->pro auto_plan_tier classification
+    const accA = createAccount(
+      dbA,
+      {
+        name: 'GavorTest',
+        externalEmail: 'gavor.parity@example.com',
+        tier: 'unknown',
+      },
+      now - 24 * 3600_000
+    ).account;
+    addAccountSwitch(dbA, { accountId: accA.id, source: 'all', effectiveFromMs: now - 20 * 3600_000 }, now - 20 * 3600_000);
+
+    // Record two 7d anchors and local turns on A (segment spend + post-anchor tail spend)
+    const anc1At = now - 6 * 3600_000;
+    const anc2At = now - 2 * 3600_000;
+    const reset7d = now + 5 * 86_400_000;
+    addQuotaAnchor(dbA, {
+      accountId: accA.id,
+      pool: 'gemini',
+      windowType: '7d',
+      remainingPct: 90,
+      precisionStep: 0.01,
+      capturedAt: anc1At,
+      resetAt: reset7d,
+      anchorSource: 'auto_statusline',
+    });
+    // Turns strictly inside (anc1At, anc2At]
+    for (let i = 0; i < 4; i++) {
+      insertTurn(dbA, {
+        convId: '14141414-1111-1111-1111-111111111111',
+        stepIdx: i + 1,
+        ts: anc1At + (i + 1) * 30 * 60_000,
+        model: 'gemini-4-neon',
+        pool: 'gemini',
+        uncachedIn: 80_000,
+        cacheRead: 20_000,
+        totalOut: 15_000,
+      });
+    }
+    addQuotaAnchor(dbA, {
+      accountId: accA.id,
+      pool: 'gemini',
+      windowType: '7d',
+      remainingPct: 80,
+      precisionStep: 0.01,
+      capturedAt: anc2At,
+      resetAt: reset7d,
+      anchorSource: 'auto_statusline',
+    });
+    // Turns strictly after anc2At (in the same minute bucket, summing >200k input to also test long_ctx_override!)
+    const tailBucketBase = anc2At + 60 * 60_000;
+    for (let i = 0; i < 3; i++) {
+      insertTurn(dbA, {
+        convId: '14141414-2222-2222-2222-222222222222',
+        stepIdx: i + 1,
+        ts: tailBucketBase + i * 5_000,
+        model: 'gemini-4-neon',
+        pool: 'gemini',
+        uncachedIn: 80_000, // 3 * 80k = 240k > 200k threshold, but each turn is short-context (long_ctx=0)
+        cacheRead: 10_000,
+        totalOut: 10_000,
+      });
+    }
+
+    // Auto plan_tier classification happens AFTER anc2At (mimicking probe confirming 'pro' seconds later)
+    updateAccount(dbA, { id: accA.id, tier: 'pro', tierSource: 'auto_plan_tier' }, anc2At + 15_000);
+    const rowA = dbA.prepare('SELECT tier, tier_source, tier_changed_at FROM accounts WHERE id = ?').get(accA.id);
+    assert.equal(rowA.tier, 'pro');
+    assert.equal(rowA.tier_changed_at, null, 'Initial unknown->pro auto classification must keep tier_changed_at NULL');
+
+    // Sync A -> B
+    await engA.push();
+    await engB.pull();
+
+    const rowB = dbB.prepare('SELECT id, tier, tier_source, tier_changed_at FROM accounts WHERE external_email = ?').get('gavor.parity@example.com');
+    assert.ok(rowB, 'Synced account must exist on peer B');
+    assert.equal(rowB.tier, 'pro');
+    assert.equal(rowB.tier_changed_at, null, 'Syncing auto_plan_tier must NOT overwrite tier_changed_at with tier.versionTs');
+
+    // Compare quota calculations on A (local turns) vs B (remote rollups only, 0 local turns)
+    const qA = getQuotaStatus(dbA, pricing, { accountId: accA.id, dataDir: dirA, nowMs: now });
+    const qB = getQuotaStatus(dbB, pricing, { accountId: rowB.id, dataDir: dirB, nowMs: now });
+    const sA = qA.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    const sB = qB.summaries.find((s) => s.pool === 'gemini' && s.windowType === '7d');
+    assert.ok(sA && sB, 'Both devices must produce gemini 7d summaries');
+    assert.equal(Boolean(sB.hierarchical?.cutoffSuppressed), false, 'Peer B must NOT suppress synced anchor via false cutoff');
+    assert.ok(sB.spendSinceLastUsd > 0, `Peer B must include remote post-anchor spend (got ${sB.spendSinceLastUsd})`);
+    assert.ok(
+      Math.abs(sA.spendSinceLastUsd - sB.spendSinceLastUsd) < 0.01,
+      `Peer B spendSinceLastUsd (${sB.spendSinceLastUsd}) must match A (${sA.spendSinceLastUsd}) without false long-context surcharge`
+    );
+    assert.ok(
+      sB.projectedRemainingPct != null && Math.abs(sA.projectedRemainingPct - sB.projectedRemainingPct) < 0.5,
+      `Peer B projectedRemainingPct (${sB.projectedRemainingPct}) must align with A (${sA.projectedRemainingPct})`
+    );
+    assert.ok(
+      sA.estimation?.estimatedPoolUsd > 0 &&
+        sB.estimation?.estimatedPoolUsd > 0 &&
+        Math.abs(sA.estimation.estimatedPoolUsd - sB.estimation.estimatedPoolUsd) / sA.estimation.estimatedPoolUsd < 0.05,
+      `Peer B calibrated pool (${sB.estimation?.estimatedPoolUsd}) must match A (${sA.estimation?.estimatedPoolUsd})`
+    );
+
+    // Positive side: real manual tier upgrade (pro -> ultra_20x) MUST still propagate tier_changed_at!
+    const upgradeTs = now - 10_000;
+    updateAccount(dbA, { id: accA.id, tier: 'ultra_20x', tierSource: 'manual' }, upgradeTs);
+    await engA.push();
+    await engB.pull();
+    const rowBUpgraded = dbB.prepare('SELECT tier, tier_source, tier_changed_at FROM accounts WHERE id = ?').get(rowB.id);
+    assert.equal(rowBUpgraded.tier, 'ultra_20x');
+    assert.equal(rowBUpgraded.tier_changed_at, upgradeTs, 'Real tier upgrade must preserve tier_changed_at across sync');
+
+    // Authoritative legacy healing: simulate pre-fix poisoned row on B (tier_changed_at === versionTs, no explicit changedAt)
+    // while author A holds the authoritative tier_changed_at = NULL at the same versionTs.
+    const poisonTs = now - 5_000;
+    const authorIdA = dbA.prepare('SELECT origin_machine_id FROM accounts WHERE id = ?').get(accA.id)?.origin_machine_id || '';
+    const legacyAuthorFv = JSON.stringify({
+      tier: { value: 'pro', source: 'auto_plan_tier', versionTs: poisonTs, versionSeq: 3, authorMachineId: authorIdA },
+    });
+    dbA
+      .prepare("UPDATE accounts SET tier = 'pro', tier_source = 'auto_plan_tier', tier_changed_at = NULL, field_versions_json = ? WHERE id = ?")
+      .run(legacyAuthorFv, accA.id);
+    dbB
+      .prepare("UPDATE accounts SET tier = 'pro', tier_source = 'auto_plan_tier', tier_changed_at = ?, field_versions_json = ? WHERE id = ?")
+      .run(poisonTs, legacyAuthorFv, rowB.id);
+    // Startup schema check must NOT heuristically wipe ambiguous legacy cutoffs
+    ensureSyncSchema(dbB, { localMachineId: 'm_test_b' });
+    assert.equal(
+      dbB.prepare('SELECT tier_changed_at FROM accounts WHERE id = ?').get(rowB.id).tier_changed_at,
+      poisonTs,
+      'ensureSyncSchema must preserve ambiguous legacy tier_changed_at until author syncs'
+    );
+    // Author A pushes explicit changedAt: null -> peer B heals authoritatively on pull
+    await engA.push();
+    await engB.pull();
+    const rowBHealed = dbB.prepare('SELECT tier_changed_at FROM accounts WHERE id = ?').get(rowB.id);
+    assert.equal(rowBHealed.tier_changed_at, null, 'Authoritative sync from author machine must heal legacy poisoned tier_changed_at to NULL');
+
+    // Stale alias self-heal: remote_account_id that now exists directly as a local account must not stay aliased to 'default'
+    dbB
+      .prepare(
+        "INSERT OR REPLACE INTO sync_account_aliases (source_machine_id, remote_account_id, local_account_id, reason, updated_at) VALUES ('m_stale_peer', ?, 'default', 'email', ?)"
+      )
+      .run(rowB.id, now - 100_000);
+    ensureSyncSchema(dbB, { localMachineId: 'm_test_b' });
+    const staleLeft = dbB
+      .prepare("SELECT * FROM sync_account_aliases WHERE source_machine_id = 'm_stale_peer' AND remote_account_id = ?")
+      .get(rowB.id);
+    assert.equal(staleLeft, undefined, 'ensureSyncSchema must clear stale alias pointing a real local account ID to default');
+  } finally {
+    dbA.close();
+    dbB.close();
   }
 });
 

@@ -67,6 +67,7 @@ import {
   normalizeAccountIdFilter,
   normalizeExternalEmail,
   previewSwitchImpact,
+  recordSwitchUndoAnchors,
   resolveActiveAccountAt,
   saveAccountsSettings,
   setConversationAccountOverride,
@@ -97,7 +98,10 @@ import {
   listAutoQuotaProviders,
   sanitizeAutoQuotaConfig,
 } from './auto_quota.mjs';
+import { createAuthWatcher } from './auth_watcher.mjs';
+import { createCliLoginWizard } from './cli_login_wizard.mjs';
 import {
+  clearAutoSwitchNotice,
   getPendingProposal,
   loadDetectorState,
   resolvePendingProposal,
@@ -267,8 +271,35 @@ export const DEFAULT_CONFIG = {
   dismissedUpdateVersion: '',
   defaultRange: '7d',
   defaultAccountId: 'all',
+  seenOnboardingFeatures: [],
   autoQuota: { ...DEFAULT_AUTO_QUOTA_CONFIG },
 };
+
+export const VALID_ONBOARDING_FEATURE_IDS = [
+  'auto_quota_alignment',
+  'pty_identity_probe',
+  'login_switch_watcher',
+  'auto_apply_fingerprint_switch',
+  'cloud_sync',
+];
+const VALID_ONBOARDING_FEATURE_SET = new Set(VALID_ONBOARDING_FEATURE_IDS);
+
+function sanitizeSeenOnboardingFeatures(baseList, patchList) {
+  const out = new Set();
+  if (Array.isArray(baseList)) {
+    for (const id of baseList) {
+      const s = String(id || '').trim();
+      if (VALID_ONBOARDING_FEATURE_SET.has(s)) out.add(s);
+    }
+  }
+  if (Array.isArray(patchList)) {
+    for (const id of patchList) {
+      const s = String(id || '').trim();
+      if (VALID_ONBOARDING_FEATURE_SET.has(s)) out.add(s);
+    }
+  }
+  return [...out];
+}
 
 const POOL_ANCHOR_KEY_RE = /^(?:(?:default|acc_[0-9a-f]{4,16}):)?(?:gemini|3p)$/;
 
@@ -459,6 +490,10 @@ export function deepMergeConfig(base, patch) {
       typeof patch.defaultAccountId === 'string' && patch.defaultAccountId.trim()
         ? patch.defaultAccountId.trim().slice(0, 48)
         : base.defaultAccountId || 'all',
+    seenOnboardingFeatures: sanitizeSeenOnboardingFeatures(
+      base.seenOnboardingFeatures,
+      patch.seenOnboardingFeatures
+    ),
     autoQuota: sanitizeAutoQuotaConfig(base.autoQuota, patch.autoQuota),
   };
   for (const key of base.moduleOrder) {
@@ -576,6 +611,102 @@ export function createLensRuntime({
     readOnly,
     ...(autoQuotaOptions && typeof autoQuotaOptions === 'object' ? autoQuotaOptions : {}),
   });
+  const watcherPlatform = autoQuotaOptions?.platform || process.platform;
+  const watcherHomeDir = autoQuotaOptions?.homeDir || homedir();
+  const watcherEnv = autoQuotaOptions?.env || process.env;
+  const authWatcher = createAuthWatcher({
+    dataDir: resolvedDataDir,
+    platform: watcherPlatform,
+    homeDir: watcherHomeDir,
+    env: watcherEnv,
+    onAuthEvent: async (ev) => {
+      if (readOnly) return { changed: false };
+      const cfg = loadConfig();
+      if (!cfg.autoQuota?.enabled) return { changed: false };
+      const sources = enabledSourcesList(cfg, null);
+      runIncrementalIndex(cacheDb, { sources });
+      const pricingState = loadPricingState(resolvedDataDir);
+      const res = await autoQuotaMgr.syncNow(cacheDb, pricingState, cfg.autoQuota, {
+        trigger: 'watcher_event',
+        watcherEventAtMs: ev?.observedAtMs ?? null,
+        forceIdentityProbe: true,
+      });
+      if (
+        res?.inserted?.length > 0 ||
+        res?.detection?.level === 'A' ||
+        res?.detection?.proposal ||
+        res?.autoBoundIdentity
+      ) {
+        bumpStateRev('accounts');
+      }
+      return res;
+    },
+    onExternalSnapshot: () => {
+      if (readOnly) return;
+      const cfg = loadConfig();
+      if (!cfg.autoQuota?.externalSnapshotEnabled) return;
+      const pricingState = loadPricingState(resolvedDataDir);
+      const res = autoQuotaMgr.ingestExternalQuotaSnapshot(cacheDb, pricingState, cfg.autoQuota);
+      if (res?.inserted?.length > 0) {
+        bumpStateRev('data');
+      }
+    },
+  });
+  autoQuotaMgr.setOnSyncActivity((phase) => {
+    if (phase === 'sync_start' || phase === 'auth_op_start') {
+      authWatcher.beginSuppression();
+    } else if (phase === 'sync_end' || phase === 'auth_op_end') {
+      authWatcher.endSuppression();
+    }
+  });
+  const cliLoginWizard = createCliLoginWizard({
+    platform: watcherPlatform,
+    env: autoQuotaOptions?.env || process.env,
+    homeDir: watcherHomeDir,
+    acquireAuthOpLockFn: () => autoQuotaMgr.acquireAuthOpLock(),
+    getCurrentIdentityFn: () => {
+      try {
+        const snap = getLatestIdentitySnapshot(resolvedDataDir);
+        const acc = resolveActiveAccountAt(cacheDb, { source: 'cli', atMs: Date.now() });
+        const accRow = acc?.accountId
+          ? cacheDb.prepare('SELECT id, name, external_email, tier FROM accounts WHERE id = ?').get(acc.accountId)
+          : null;
+        return {
+          signedIn: true,
+          email: snap?.email || accRow?.external_email || '',
+          planTier: snap?.plan_tier || '',
+          accountName: accRow?.name || '',
+        };
+      } catch {
+        return { signedIn: true };
+      }
+    },
+    onPostLoginSync: async ({ wizardCompletedAtMs }) => {
+      if (readOnly) return null;
+      const cfg = loadConfig();
+      const sources = enabledSourcesList(cfg, null);
+      runIncrementalIndex(cacheDb, { sources });
+      const pricingState = loadPricingState(resolvedDataDir);
+      const res = await autoQuotaMgr.syncNow(cacheDb, pricingState, cfg.autoQuota, {
+        trigger: 'login_wizard',
+        wizardCompletedAtMs,
+        forceIdentityProbe: true,
+      });
+      bumpStateRev('accounts');
+      return res;
+    },
+  });
+  if (!readOnly) {
+    try {
+      const bootCfg = loadConfig();
+      authWatcher.configure({
+        loginWatcher: Boolean(bootCfg.autoQuota?.loginWatcherEnabled),
+        externalSnapshot: Boolean(bootCfg.autoQuota?.externalSnapshotEnabled),
+      });
+    } catch {
+      // ignore initial watcher boot errors
+    }
+  }
   const companionMgr = createCompanionWebManager({
     dataDir: resolvedDataDir,
     registerRoutes,
@@ -648,6 +779,13 @@ export function createLensRuntime({
   let lastSeenSettingsSig = statFileSig(settingsFile);
   let lastSeenUiStateSig = getUiStateDiskSig(resolvedDataDir);
   let lastSeenPricingOverridesSig = statFileSig(pricingOverridesFile);
+  const accountsAuxRevFiles = [
+    join(resolvedDataDir, 'switch_detector_state.json'),
+    join(resolvedDataDir, 'pending_switch_proposal.json'),
+    join(resolvedDataDir, 'accounts_settings.json'),
+  ];
+  const getAccountsAuxFilesSig = () => accountsAuxRevFiles.map((p) => statFileSig(p)).join('|');
+  let lastSeenAccountsAuxSig = getAccountsAuxFilesSig();
   let lastSeenDbDataVersion = getDbDataVersion();
   let lastSeenAccountsSig = getAccountsTableSig();
 
@@ -732,6 +870,11 @@ export function createLensRuntime({
       stateRevs.config += 1;
       stateRevs.data += 1;
       invalidateReadCache();
+    }
+    const curAccAuxSig = getAccountsAuxFilesSig();
+    if (curAccAuxSig !== lastSeenAccountsAuxSig) {
+      lastSeenAccountsAuxSig = curAccAuxSig;
+      stateRevs.accounts += 1;
     }
     const curDbVer = getDbDataVersion();
     if (curDbVer !== lastSeenDbDataVersion) {
@@ -1126,6 +1269,12 @@ export function createLensRuntime({
       guardWrite((data, ctx) => {
         touchActivity();
         const next = saveConfig(data);
+        if (!readOnly) {
+          authWatcher.configure({
+            loginWatcher: Boolean(next.autoQuota?.loginWatcherEnabled),
+            externalSnapshot: Boolean(next.autoQuota?.externalSnapshotEnabled),
+          });
+        }
         maybeBackgroundSideEffects(next, ctx);
         return buildConfigPayload(next);
       }, { domain: null, invalidateCache: true })
@@ -1257,10 +1406,13 @@ export function createLensRuntime({
 
     const handleUpdateSwitch = guardWrite((data) => {
       try {
-        return updateAccountSwitch(cacheDb, {
+        const swId = data?.id ?? data?.switchId;
+        const res = updateAccountSwitch(cacheDb, {
           ...(data && typeof data === 'object' ? data : {}),
-          id: data?.id ?? data?.switchId,
+          id: swId,
         });
+        clearAutoSwitchNotice(resolvedDataDir, { switchId: swId });
+        return res;
       } catch (err) {
         return jsonError(400, err.message);
       }
@@ -1273,7 +1425,9 @@ export function createLensRuntime({
       '/api/accounts/switch/delete',
       guardWrite((data) => {
         try {
-          return deleteAccountSwitch(cacheDb, data?.id);
+          const res = deleteAccountSwitch(cacheDb, data?.id);
+          clearAutoSwitchNotice(resolvedDataDir, { switchId: data?.id });
+          return res;
         } catch (err) {
           return jsonError(400, err.message);
         }
@@ -1282,7 +1436,10 @@ export function createLensRuntime({
 
     const handleUndoSwitch = guardWrite((data) => {
       try {
-        return undoAccountSwitch(cacheDb, data?.id ?? data?.switchId);
+        const swId = data?.id ?? data?.switchId;
+        const res = undoAccountSwitch(cacheDb, swId);
+        clearAutoSwitchNotice(resolvedDataDir, { switchId: swId });
+        return res;
       } catch (err) {
         return jsonError(400, err.message);
       }
@@ -1292,13 +1449,27 @@ export function createLensRuntime({
 
     const handleSyncSwitchDesktop = guardWrite((data) => {
       try {
-        return syncSwitchToDesktop(cacheDb, data?.id ?? data?.switchId);
+        const swId = data?.id ?? data?.switchId;
+        const res = syncSwitchToDesktop(cacheDb, swId);
+        clearAutoSwitchNotice(resolvedDataDir, { switchId: swId });
+        return res;
       } catch (err) {
         return jsonError(400, err.message);
       }
     }, { domain: 'accounts' });
     register('POST', '/api/accounts/switch/sync-desktop', handleSyncSwitchDesktop);
     register('POST', '/api/accounts/switches/:id/sync-desktop', handleSyncSwitchDesktop);
+
+    register(
+      'POST',
+      '/api/accounts/switch-notice/dismiss',
+      guardWrite((data) => {
+        touchActivity();
+        return clearAutoSwitchNotice(resolvedDataDir, {
+          switchId: data?.switchId ?? data?.id ?? null,
+        });
+      }, { domain: 'accounts' })
+    );
 
     register(
       'POST',
@@ -1316,9 +1487,16 @@ export function createLensRuntime({
     register('GET', '/api/accounts/switch-proposals', (_data, ctx) => {
       touchActivity();
       const detState = loadDetectorState(resolvedDataDir);
+      const accSettings = loadAccountsSettings(resolvedDataDir);
+      let notice = detState.lastAutoSwitchNotice ? { ...detState.lastAutoSwitchNotice } : null;
+      if (notice && accSettings.desktopSyncMode === 'off') {
+        // Hide stale desktop sync CTA when user switched desktopSyncMode to 'off', while preserving
+        // valid CLI-only prompts generated under both 'prompt' and 'auto' (separated desktop timeline).
+        notice.offerDesktopSync = false;
+      }
       return {
         proposal: getPendingProposal(resolvedDataDir, Date.now(), { readOnly: isReqReadOnly(ctx) }),
-        notice: detState.lastAutoSwitchNotice || null,
+        notice,
         latestIdentity: getLatestIdentitySnapshot(resolvedDataDir),
         detectorState: detState.state,
       };
@@ -1369,9 +1547,19 @@ export function createLensRuntime({
                     buckets: obsBuckets,
                     observedAtMs: sampleAt,
                     email: propSnap?.email || '',
+                    anchorSource: propSnap?.anchorSource || 'auto_agy_cli',
                   });
                   res.quotaSync = quotaSync;
                   if (quotaSync?.inserted?.length > 0) {
+                    const confirmedSwitchId = Number(res.switchEntry?.id || res.switchId || 0);
+                    if (Number.isInteger(confirmedSwitchId) && confirmedSwitchId > 0) {
+                      const createdIds = quotaSync.inserted
+                        .map((a) => Number(a?.id))
+                        .filter((n) => Number.isInteger(n) && n > 0);
+                      if (createdIds.length > 0) {
+                        recordSwitchUndoAnchors(cacheDb, confirmedSwitchId, createdIds);
+                      }
+                    }
                     bumpStateRev('data');
                   }
                 }
@@ -1643,11 +1831,78 @@ export function createLensRuntime({
       const pricingState = loadPricingState(resolvedDataDir);
       const reqRo = isReqReadOnly(ctx);
       const forceProbe = !reqRo && (data?.forceProbe === '1' || data?.forceProbe === 'true');
-      return autoQuotaMgr.getStatus(cacheDb, pricingState, config.autoQuota, {
+      const statusPayload = await autoQuotaMgr.getStatus(cacheDb, pricingState, config.autoQuota, {
         forceProbe,
         readOnly: reqRo,
       });
+      return {
+        ...statusPayload,
+        watcher: authWatcher.getStatus(),
+      };
     });
+
+    register(
+      'POST',
+      '/api/auto-quota/ingest-external',
+      guardWrite(() => {
+        touchActivity();
+        const config = loadConfig();
+        const pricingState = loadPricingState(resolvedDataDir);
+        const res = autoQuotaMgr.ingestExternalQuotaSnapshot(cacheDb, pricingState, config.autoQuota);
+        if (res?.inserted?.length > 0) bumpStateRev('data');
+        return res;
+      }, { domain: 'accounts' })
+    );
+
+    register('GET', '/api/cli-login/status', (_data, ctx) => {
+      touchActivity();
+      return cliLoginWizard.getStatus({ readOnly: isReqReadOnly(ctx) });
+    });
+
+    register(
+      'POST',
+      '/api/cli-login/start',
+      guardWrite(async (data) => {
+        touchActivity();
+        const config = loadConfig();
+        const mode = data?.mode === 'switch' ? 'switch' : data?.mode === 'login' ? 'login' : 'auto';
+        return cliLoginWizard.start({ mode, cliPath: config.autoQuota?.cliPath || '' });
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/cli-login/confirm-switch',
+      guardWrite((data) => {
+        touchActivity();
+        return cliLoginWizard.confirmSwitch({
+          sessionId: typeof data?.sessionId === 'string' ? data.sessionId : '',
+        });
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/cli-login/submit-code',
+      guardWrite((data) => {
+        touchActivity();
+        return cliLoginWizard.submitCode({
+          sessionId: typeof data?.sessionId === 'string' ? data.sessionId : '',
+          code: typeof data?.code === 'string' ? data.code : '',
+        });
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/cli-login/cancel',
+      guardWrite((data) => {
+        touchActivity();
+        return cliLoginWizard.cancel({
+          sessionId: typeof data?.sessionId === 'string' ? data.sessionId : '',
+        });
+      }, { domain: 'accounts' })
+    );
 
     register('GET', '/api/quota/auto/providers', () => {
       touchActivity();
@@ -1685,6 +1940,23 @@ export function createLensRuntime({
           forceProbe: Boolean(installResult?.ok),
         });
         return { installResult, autoQuota };
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/auto-quota/update-cli',
+      guardWrite(async () => {
+        touchActivity();
+        const config = loadConfig();
+        const sources = enabledSourcesList(config, null);
+        runIncrementalIndex(cacheDb, { sources });
+        const pricingState = loadPricingState(resolvedDataDir);
+        const updateResult = await autoQuotaMgr.updateCli(config.autoQuota);
+        const autoQuota = await autoQuotaMgr.getStatus(cacheDb, pricingState, config.autoQuota, {
+          forceProbe: Boolean(updateResult?.ok),
+        });
+        return { updateResult, autoQuota };
       }, { domain: 'accounts' })
     );
 
@@ -2814,6 +3086,16 @@ export function createLensRuntime({
   }
 
   function close() {
+    try {
+      cliLoginWizard.close();
+    } catch {
+      // ignore
+    }
+    try {
+      authWatcher.stop();
+    } catch {
+      // ignore
+    }
     try {
       syncEngine.stopScheduler();
     } catch {

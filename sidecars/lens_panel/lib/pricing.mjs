@@ -465,7 +465,10 @@ function resolveTurnEffectiveRates(turn, state) {
   const cacheCreate = Math.max(0, Number(turn.cache_create ?? turn.cacheCreate ?? 0));
   const promptTotal = uncachedIn + cacheRead + cacheCreate;
   const threshold = rate.long_context_threshold;
-  const longContext = Boolean(threshold && threshold > 0 && promptTotal > threshold);
+  const longContext =
+    turn.long_ctx_override !== undefined && turn.long_ctx_override !== null
+      ? Boolean(threshold && threshold > 0 && turn.long_ctx_override)
+      : Boolean(threshold && threshold > 0 && promptTotal > threshold);
 
   const inRate = longContext && rate.input_above_per_1m != null ? rate.input_above_per_1m : rate.input_per_1m;
   const outRate = longContext && rate.output_above_per_1m != null ? rate.output_above_per_1m : rate.output_per_1m;
@@ -559,7 +562,10 @@ export function computeTurnCostUsd(turn, state) {
   const cacheCreate = Math.max(0, Number(turn.cache_create ?? turn.cacheCreate ?? 0));
   const promptTotal = uncachedIn + cacheRead + cacheCreate;
   const threshold = rate.long_context_threshold;
-  const longContext = Boolean(threshold && threshold > 0 && promptTotal > threshold);
+  const longContext =
+    turn.long_ctx_override !== undefined && turn.long_ctx_override !== null
+      ? Boolean(threshold && threshold > 0 && turn.long_ctx_override)
+      : Boolean(threshold && threshold > 0 && promptTotal > threshold);
 
   const inRate = longContext && rate.input_above_per_1m != null ? rate.input_above_per_1m : rate.input_per_1m;
   const outRate = longContext && rate.output_above_per_1m != null ? rate.output_above_per_1m : rate.output_per_1m;

@@ -76,7 +76,7 @@ function createSettingsUi(ctx) {
     const act = el.getAttribute('data-action');
     if (act) {
       let sel = `[data-action="${cssEsc(act)}"]`;
-      for (const attr of ['data-id', 'data-module', 'data-source', 'data-mode']) {
+      for (const attr of ['data-dd', 'data-section', 'data-layer', 'data-id', 'data-module', 'data-source', 'data-mode', 'data-value']) {
         const val = el.getAttribute(attr);
         if (val != null && val !== '') sel += `[${attr}="${cssEsc(val)}"]`;
       }
@@ -85,13 +85,43 @@ function createSettingsUi(ctx) {
     return '';
   }
 
+  function isSettingsSectionExpanded(secKey) {
+    const map = state.uiState?.collapsedSections;
+    if (map && typeof map === 'object' && Object.prototype.hasOwnProperty.call(map, `settings:${secKey}`)) {
+      return !map[`settings:${secKey}`];
+    }
+    return true;
+  }
+
+  function renderCollapsibleTitleRow(secKey, titleInnerHtml, rightHtml = '', tipText = '') {
+    const expanded = isSettingsSectionExpanded(secKey);
+    return `
+      <div class="set-title-row">
+        <span class="set-title-left">
+          <button type="button" class="sync-section-toggle ${expanded ? 'open' : ''}" data-action="toggle-settings-section" data-section="${esc(secKey)}" aria-expanded="${expanded}">
+            <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+            <h3 class="set-title">${titleInnerHtml}</h3>
+          </button>
+          ${tipText ? helpTip(tipText) : ''}
+        </span>
+        ${rightHtml}
+      </div>
+    `;
+  }
+
   if (dom.settingsBody && typeof dom.settingsBody.addEventListener === 'function' && !dom.settingsBody._agyScrollAnchorBound) {
     dom.settingsBody._agyScrollAnchorBound = true;
     dom.settingsBody.addEventListener(
       'click',
       (ev) => {
-        const btn = ev.target?.closest?.('[data-sync-action], [data-action]');
+        let btn = ev.target?.closest?.('[data-sync-action], [data-action]');
         if (!btn || !dom.settingsBody.contains(btn)) return;
+        // When picking an option inside a custom dropdown menu, anchor to its trigger so scroll stays rock-steady after the menu closes
+        const ddMenu = btn.closest?.('.req-dd-menu');
+        if (ddMenu) {
+          const trig = ddMenu.closest?.('.req-dd-wrap')?.querySelector?.('[data-action="toggle-custom-dd"][data-dd]');
+          if (trig && dom.settingsBody.contains(trig)) btn = trig;
+        }
         const selector = buildSettingsAnchorSelector(btn);
         if (!selector) return;
         const bodyRect = dom.settingsBody.getBoundingClientRect();
@@ -223,12 +253,15 @@ function createSettingsUi(ctx) {
       }
     }
 
+    const langExpanded = isSettingsSectionExpanded('lang');
+    const modulesExpanded = isSettingsSectionExpanded('modules');
+    const sourcesExpanded = isSettingsSectionExpanded('sources');
+    const pricingExpanded = isSettingsSectionExpanded('pricing');
+
     dom.settingsBody.innerHTML = `
-      <section class="set-section">
-        <div class="set-title-row">
-          <h3 class="set-title">${esc(t('settings.langSection'))}</h3>
-        </div>
-        <div class="set-card">
+      <section class="set-section" id="set-section-lang">
+        ${renderCollapsibleTitleRow('lang', esc(t('settings.langSection')))}
+        ${langExpanded ? `<div class="set-card">
           <div class="set-mod-row">
             <div class="set-mod-meta">
               <span class="set-mod-name">中文 / English</span>
@@ -351,24 +384,22 @@ function createSettingsUi(ctx) {
                  </div>`
               : ''
           }
-        </div>
+        </div>` : ''}
       </section>
 
-      <section class="set-section">
-        <div class="set-title-row">
-          <h3 class="set-title">${esc(t('settings.modulesSection'))}</h3>
-        </div>
-        <div class="set-card">${modRows}</div>
+      <section class="set-section" id="set-section-modules">
+        ${renderCollapsibleTitleRow('modules', esc(t('settings.modulesSection')))}
+        ${modulesExpanded ? `<div class="set-card">${modRows}</div>` : ''}
       </section>
 
-      <section class="set-section">
-        <div class="set-title-row">
-          <h3 class="set-title">
-            <span>${esc(t('settings.sourcesSection'))}</span>
-            ${helpTip(t('settings.sourcesHelp'))}
-          </h3>
-        </div>
-        <div class="set-card">
+      <section class="set-section" id="set-section-sources">
+        ${renderCollapsibleTitleRow(
+          'sources',
+          esc(t('settings.sourcesSection')),
+          '',
+          t('settings.sourcesHelp')
+        )}
+        ${sourcesExpanded ? `<div class="set-card">
           <div class="set-mod-row">
             <div class="set-mod-meta">
               <span class="set-mod-name">${esc(t('settings.desktopName'))}</span>
@@ -398,7 +429,7 @@ function createSettingsUi(ctx) {
             <button type="button" class="btn-sm" data-action="rebuild-index" ${state.rebuilding || ro ? 'disabled' : ''}>${esc(state.rebuilding ? t('settings.rebuilding') : t('settings.rebuildBtn'))}</button>
           </div>
           ${state.rebuildMsg ? `<div class="muted-note" style="color:var(--ok)">${esc(state.rebuildMsg)}</div>` : ''}
-        </div>
+        </div>` : ''}
       </section>
 
       ${renderSettingsAccountsSection()}
@@ -409,11 +440,9 @@ function createSettingsUi(ctx) {
 
       ${renderSettingsQuotaEstimationSection()}
 
-      <section class="set-section">
-        <div class="set-title-row">
-          <h3 class="set-title">${esc(t('settings.pricingSection'))}</h3>
-        </div>
-        <div class="set-card">
+      <section class="set-section" id="set-section-pricing">
+        ${renderCollapsibleTitleRow('pricing', esc(t('settings.pricingSection')))}
+        ${pricingExpanded ? `<div class="set-card">
           ${defAnchorsNoteHtml}
           <div class="field">
             <label>${esc(t('settings.defaultsPath'))}</label>
@@ -451,7 +480,7 @@ function createSettingsUi(ctx) {
             </button>
             ${pricingModelsHtml}
           </div>
-        </div>
+        </div>` : ''}
       </section>
 
       ${renderSettingsCompanionSection()}
@@ -535,7 +564,10 @@ function createSettingsUi(ctx) {
     const as = state.accSettings;
     const accounts = Array.isArray(st.accounts) ? st.accounts : [];
     const switches = Array.isArray(st.switches) ? st.switches : [];
-    const syncDesktop = Boolean(st.settings?.syncDesktopAndCliTimeline);
+    const desktopSyncMode =
+      st.settings?.desktopSyncMode || (st.settings?.syncDesktopAndCliTimeline ? 'auto' : 'prompt');
+    const autoApplyEmail = st.settings?.autoApplyEmailSwitch !== false;
+    const autoApplyFp = Boolean(st.settings?.autoApplyFingerprintSwitch);
     const tierOptions = getAccountTierOptions();
     const recentIdentity = typeof getRecentUnboundIdentity === 'function' ? getRecentUnboundIdentity() : null;
     const showRenameDefaultHint =
@@ -829,15 +861,158 @@ function createSettingsUi(ctx) {
     const syncDesktopRowHtml = `
       <div class="set-mod-row acc-sync-desktop-row">
         <div class="set-mod-meta">
-          <span class="set-mod-name">${esc(t('accounts.syncDesktopLabel'))}</span>
-          <span class="set-mod-desc">${esc(t('accounts.syncDesktopDesc'))}</span>
+          <span class="set-mod-name">
+            <span>${esc(t('accounts.syncDesktopLabel'))}</span>
+            ${helpTip(t('accounts.syncDesktopDesc'))}
+          </span>
+        </div>
+        <div class="seg">
+          <button type="button" class="${desktopSyncMode === 'auto' ? 'active' : ''}" data-action="set-acc-desktop-sync-mode" data-mode="auto" ${ro || as.busy ? 'disabled' : ''}>${esc(t('accounts.desktopSyncAuto'))}</button>
+          <button type="button" class="${desktopSyncMode === 'prompt' ? 'active' : ''}" data-action="set-acc-desktop-sync-mode" data-mode="prompt" ${ro || as.busy ? 'disabled' : ''}>${esc(t('accounts.desktopSyncPrompt'))}</button>
+          <button type="button" class="${desktopSyncMode === 'off' ? 'active' : ''}" data-action="set-acc-desktop-sync-mode" data-mode="off" ${ro || as.busy ? 'disabled' : ''}>${esc(t('accounts.desktopSyncOff'))}</button>
+        </div>
+      </div>
+      <div class="set-mod-row">
+        <div class="set-mod-meta">
+          <span class="set-mod-name">
+            <span>${esc(t('accounts.autoApplyEmailLabel'))}</span>
+            ${helpTip(t('accounts.autoApplyEmailDesc'))}
+          </span>
         </div>
         <label class="switch">
-          <input type="checkbox" data-action="toggle-acc-sync-desktop" ${syncDesktop ? 'checked' : ''} ${ro || as.busy ? 'disabled' : ''}>
+          <input type="checkbox" data-action="toggle-acc-auto-email" ${autoApplyEmail ? 'checked' : ''} ${ro || as.busy ? 'disabled' : ''}>
+          <span class="switch-track"></span>
+        </label>
+      </div>
+      <div class="set-mod-row">
+        <div class="set-mod-meta">
+          <span class="set-mod-name">
+            <span>${esc(t('accounts.autoApplyFpLabel'))}</span>
+            ${helpTip(t('accounts.autoApplyFpDesc'))}
+          </span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" data-action="toggle-acc-auto-fp" ${autoApplyFp ? 'checked' : ''} ${ro || as.busy ? 'disabled' : ''}>
           <span class="switch-track"></span>
         </label>
       </div>
     `;
+
+    const wiz = state.cliWizard || { data: null, open: null, busy: false, copyStatus: '', msg: '', msgTone: '' };
+    const wizData = wiz.data || null;
+    const wizDefaultOpen = wizData ? Boolean(wizData.defaultExpanded) : false;
+    const wizOpen = wiz.open !== null && wiz.open !== undefined ? Boolean(wiz.open) : wizDefaultOpen;
+    const wizState = wizData?.state || 'idle';
+    const wizActive = ['checking', 'confirm_switch', 'logging_out', 'awaiting_url', 'awaiting_code', 'submitting_code', 'verifying'].includes(wizState);
+    const wizSupported = wizData ? Boolean(wizData.supported) : true;
+    const wizHint = wizDefaultOpen ? t('accounts.cliWizardExpandedHint') : t('accounts.cliWizardCollapsedHint');
+
+    let wizInnerHtml = '';
+    if (wizOpen) {
+      if (!wizSupported) {
+        wizInnerHtml = `
+          <div class="cli-wizard-box">
+            <div class="muted-note" style="font-size:11px;line-height:1.45">${esc(t('accounts.cliWizardUnsupported'))}</div>
+            <div class="aq-cmd-row">
+              <code class="aq-cmd-code">agy</code>
+              <button type="button" class="btn-xs" data-action="cli-wizard-copy-manual">${esc(wiz.copyStatus || t('accounts.cliWizardCopyManualBtn'))}</button>
+            </div>
+          </div>
+        `;
+      } else {
+        const spinnerHtml = '<span class="sync-spinner" aria-hidden="true"></span>';
+        let stateBodyHtml = '';
+        if (wizState === 'checking') {
+          stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateChecking'))}</span></div>`;
+        } else if (wizState === 'confirm_switch') {
+          const curAcc = wizData?.currentAccount || {};
+          const accBits = [curAcc.email, curAcc.accountName && curAcc.accountName !== curAcc.email ? curAcc.accountName : '', curAcc.planTier].filter(Boolean);
+          const confirmMsg =
+            accBits.length > 0
+              ? t('accounts.cliWizardConfirmSignedIn', { acc: accBits.join(' · ') })
+              : t('accounts.cliWizardConfirmSignedInUnknown');
+          stateBodyHtml = `
+            <div class="cli-wizard-confirm-box">
+              <div style="font-size:11px;line-height:1.45;color:var(--fg)">${esc(confirmMsg)}</div>
+              ${!wizDefaultOpen ? `<div class="muted-note" style="font-size:10.5px;line-height:1.45;color:var(--warn)">${esc(t('accounts.cliWizardSharedCredWarn'))}</div>` : ''}
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button type="button" class="btn-xs primary" data-action="cli-wizard-confirm-switch" ${ro || wiz.busy ? 'disabled' : ''}>${esc(t('accounts.cliWizardConfirmSwitchBtn'))}</button>
+                <button type="button" class="btn-xs" data-action="cli-wizard-cancel" ${ro || wiz.busy ? 'disabled' : ''}>${esc(t('accounts.cliWizardCancelBtn'))}</button>
+              </div>
+            </div>
+          `;
+        } else if (wizState === 'logging_out') {
+          stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateLoggingOut'))}</span></div>`;
+        } else if (wizState === 'awaiting_url') {
+          stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateAwaitingUrl'))}</span></div>`;
+        } else if (wizState === 'awaiting_code' && wizData?.authUrl) {
+          stateBodyHtml = `
+            <div class="muted-note" style="font-size:11px">${esc(t('accounts.cliWizardStateAwaitingCode'))}</div>
+            <div class="cli-wizard-url-row">
+              <input type="text" class="cli-wizard-url-input mono" readonly value="${esc(wizData.authUrl)}" aria-label="Google OAuth URL">
+              <button type="button" class="btn-xs primary" data-action="cli-wizard-copy-url">${esc(wiz.copyStatus || t('accounts.cliWizardCopyUrlBtn'))}</button>
+            </div>
+            <form class="cli-wizard-code-row" data-action="cli-wizard-submit-code">
+              <input id="cli-wizard-code-input" type="password" autocomplete="off" spellcheck="false" class="cli-wizard-code-input mono" placeholder="${esc(t('accounts.cliWizardCodePlaceholder'))}" required ${ro || wiz.busy ? 'disabled' : ''}>
+              <button type="submit" class="btn-xs primary" ${ro || wiz.busy ? 'disabled' : ''}>${esc(t('accounts.cliWizardSubmitBtn'))}</button>
+            </form>
+          `;
+        } else if (wizState === 'submitting_code') {
+          stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateSubmitting'))}</span></div>`;
+        } else if (wizState === 'verifying') {
+          stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateVerifying'))}</span></div>`;
+        } else if (wizState === 'done') {
+          const emailPart = wizData?.result?.email ? ` (${wizData.result.email})` : '';
+          const syncFailed = wizData?.result?.syncOk === false;
+          stateBodyHtml = syncFailed
+            ? `<div class="muted-note" style="font-size:11px;color:var(--warn)">${esc(t('accounts.cliWizardDoneSyncFailedMsg', { email: emailPart, err: wizData?.result?.syncError || '' }))}</div>`
+            : `<div class="muted-note" style="font-size:11px;color:var(--ok)">${esc(t('accounts.cliWizardDoneMsg', { email: emailPart }))}</div>`;
+        } else if (wizState === 'error' && wizData?.error) {
+          stateBodyHtml = `<div class="muted-note" style="font-size:11px;color:var(--bad)">${esc(wizData.error)}</div>`;
+        }
+
+        wizInnerHtml = `
+          <div class="cli-wizard-box">
+            <div class="muted-note" style="font-size:10.5px;line-height:1.45">${esc(wizHint)}</div>
+            <div class="cli-wizard-head">
+              <button type="button" class="btn-xs primary" data-action="cli-wizard-start" data-mode="auto" ${ro || wiz.busy || wizActive ? 'disabled' : ''}>${esc(t('accounts.cliWizardStartBtn'))}</button>
+              ${wizActive && wizState !== 'confirm_switch' ? `<button type="button" class="btn-xs" data-action="cli-wizard-cancel" ${ro ? 'disabled' : ''}>${esc(t('accounts.cliWizardCancelBtn'))}</button>` : ''}
+            </div>
+            ${stateBodyHtml}
+            ${wiz.msg ? `<div class="muted-note" style="font-size:10.5px;color:${wiz.msgTone === 'bad' ? 'var(--bad)' : 'var(--ok)'}">${esc(wiz.msg)}</div>` : ''}
+          </div>
+        `;
+      }
+    }
+
+    const wizBadgeKeyMap = {
+      checking: 'accounts.cliWizardBadgeChecking',
+      confirm_switch: 'accounts.cliWizardBadgeConfirm',
+      logging_out: 'accounts.cliWizardBadgeLoggingOut',
+      awaiting_url: 'accounts.cliWizardBadgeAwaitingUrl',
+      awaiting_code: 'accounts.cliWizardBadgeAwaitingCode',
+      submitting_code: 'accounts.cliWizardBadgeSubmitting',
+      verifying: 'accounts.cliWizardBadgeVerifying',
+    };
+    const wizBadgeLabel = wizBadgeKeyMap[wizState] ? t(wizBadgeKeyMap[wizState]) : '';
+
+    const cliWizardSectionHtml = !ro
+      ? `
+        <div class="set-fold-block">
+          <div class="set-fold-head">
+            <span class="set-fold-head-left">
+              <button type="button" class="set-fold-toggle ${wizOpen ? 'open' : ''}" data-action="toggle-cli-wizard" aria-expanded="${wizOpen}">
+                <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                <span>${esc(t('accounts.cliWizardTitle'))}</span>
+              </button>
+              ${helpTip(t('accounts.cliWizardPkceNote'))}
+            </span>
+            ${wizActive && wizBadgeLabel ? `<span class="pill xs accent">${esc(wizBadgeLabel)}</span>` : ''}
+          </div>
+          ${wizInnerHtml}
+        </div>
+      `
+      : '';
 
     const switchesSectionHtml =
       st.multiAccountActive || switches.length > 0
@@ -923,16 +1098,16 @@ function createSettingsUi(ctx) {
            </div>`
         : '';
 
+    const accSecExpanded = isSettingsSectionExpanded('accounts');
     return `
       <section class="set-section" id="set-section-accounts">
-        <div class="set-title-row">
-          <h3 class="set-title">
-            <span>${esc(t('accounts.sectionTitle'))}</span>
-            ${helpTip(t('accounts.sectionHelp'))}
-          </h3>
-          <span class="pill outline num">${accounts.length}</span>
-        </div>
-        <div class="set-card">
+        ${renderCollapsibleTitleRow(
+          'accounts',
+          esc(t('accounts.sectionTitle')),
+          `<span class="pill outline num">${accounts.length}</span>`,
+          t('accounts.sectionHelp')
+        )}
+        ${accSecExpanded ? `<div class="set-card">
           ${!st.multiAccountActive ? `<div class="muted-note" style="font-size:11px;line-height:1.45">${esc(t('accounts.singleHint'))}</div>` : ''}
           <div class="acc-list-scroll${as.editingId || as.mergingId ? ' is-editing' : ''}" data-acc-list-scroll>${accountRowsHtml}</div>
           ${
@@ -994,9 +1169,10 @@ function createSettingsUi(ctx) {
           ${as.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(as.error)}</div>` : ''}
           ${as.msg ? `<div class="muted-note" style="color:var(--ok);font-size:11px">${esc(as.msg)}</div>` : ''}
           ${syncDesktopRowHtml}
+          ${cliWizardSectionHtml}
           ${switchesSectionHtml}
           ${num(st.unattributedTurns, 0) > 0 ? `<div class="muted-note" style="font-size:10.5px;border-top:1px solid var(--line);padding-top:6px">${esc(t('accounts.unattributedNote', { n: num(st.unattributedTurns, 0) }))}</div>` : ''}
-        </div>
+        </div>` : ''}
       </section>
     `;
   }
@@ -1103,6 +1279,41 @@ function createSettingsUi(ctx) {
     }
   }
 
+  async function triggerAgyCliUpdate() {
+    if (isReadOnlyMode() || state.autoQuota.updating || state.autoQuota.installing) return;
+    const aq = state.autoQuota;
+    aq.updating = true;
+    aq.msg = '';
+    aq.msgTone = '';
+    if (state.settingsOpen) renderSettings();
+    renderGrid();
+    try {
+      const res = await postJson('/api/auto-quota/update-cli', {});
+      if (res.autoQuota) {
+        aq.data = res.autoQuota;
+        aq.lastFetchedAt = Date.now();
+      }
+      const ur = res.updateResult || {};
+      if (ur.ok) {
+        const verStr = ur.version ? `v${ur.version}` : ur.cli?.version ? `v${ur.cli.version}` : '';
+        aq.msg = ur.updated
+          ? t('autoQuota.updateOkMsg', { ver: verStr }).trim()
+          : t('autoQuota.updateAlreadyLatestMsg', { ver: verStr }).trim();
+        aq.msgTone = 'ok';
+      } else {
+        aq.msg = t('autoQuota.updateErrMsg', { err: ur.error || ur.code || t('common.readFailed') });
+        aq.msgTone = 'bad';
+      }
+    } catch (err) {
+      aq.msg = t('autoQuota.updateErrMsg', { err: err.message || t('common.readFailed') });
+      aq.msgTone = 'bad';
+    } finally {
+      aq.updating = false;
+      if (state.settingsOpen) renderSettings();
+      if (isModuleActiveForView('quota-budget')) renderGrid();
+    }
+  }
+
   async function triggerAutoQuotaSync() {
     if (isReadOnlyMode() || state.autoQuota.syncing) return;
     const aq = state.autoQuota;
@@ -1202,7 +1413,8 @@ function createSettingsUi(ctx) {
       `;
     }
 
-    const hrs = Math.round((num(cfg.intervalMinutes, 120) / 60) * 10) / 10;
+    const rawIntMins = num(cfg.intervalMinutes, 30);
+    const hrs = Math.round((rawIntMins / 60) * 10) / 10;
     const gate = st?.gate;
     const inactiveBlockCode = gate?.blockedByInactiveAccount || gate?.blockedByFixedAccount || '';
     const hasCliErr = Boolean(
@@ -1375,16 +1587,20 @@ function createSettingsUi(ctx) {
     const guide = st?.installGuidance || null;
 
     const intervalItems = [
+      { value: '5', label: '5m' },
+      { value: '15', label: '15m' },
+      { value: '30', label: '30m' },
       { value: '60', label: '1h' },
       { value: '120', label: '2h' },
       { value: '240', label: '4h' },
       { value: '360', label: '6h' },
       { value: '720', label: '12h' }
     ];
-    const curIntervalVal = String(num(cfg.intervalMinutes, 120));
+    const curIntNum = num(cfg.intervalMinutes, 30);
+    const curIntervalVal = String(curIntNum);
     const curIntervalItem = intervalItems.find((it) => it.value === curIntervalVal) || {
       value: curIntervalVal,
-      label: `${Math.round((num(cfg.intervalMinutes, 120) / 60) * 10) / 10}h`
+      label: curIntNum < 60 ? `${curIntNum}m` : `${Math.round((curIntNum / 60) * 10) / 10}h`
     };
 
     const providerList = Array.isArray(aq.providersData?.providers) ? aq.providersData.providers : [];
@@ -1429,9 +1645,13 @@ function createSettingsUi(ctx) {
           <div class="aq-install-box">
             <div class="aq-install-head">
               <span class="pill warn">${esc(t('autoQuota.cliMissing'))}</span>
-              <div style="display:flex;gap:6px;flex:none;flex-wrap:wrap">
+              <div class="aq-ready-actions">
+                <button type="button" class="icon-btn aq-icon-btn${aq.probing ? ' spinning' : ''}" data-action="probe-auto-quota" data-tip="${esc(aq.probing ? t('autoQuota.rechecking') : t('autoQuota.recheckBtn'))}" data-tip-anchor="1" aria-label="${esc(aq.probing ? t('autoQuota.rechecking') : t('autoQuota.recheckBtn'))}" ${aq.installing || aq.probing || ro ? 'disabled' : ''}>
+                  <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65M13.5 2.5v2.75h-2.75"/>
+                  </svg>
+                </button>
                 ${canOneClick ? `<button type="button" class="btn-sm primary" data-action="install-agy-cli" ${aq.installing || aq.probing || ro ? 'disabled' : ''}>${esc(aq.installing ? t('autoQuota.installingBtn') : t('autoQuota.installBtn'))}</button>` : ''}
-                <button type="button" class="btn-sm" data-action="probe-auto-quota" ${aq.installing || aq.probing || ro ? 'disabled' : ''}>${esc(aq.probing ? t('autoQuota.rechecking') : t('autoQuota.recheckBtn'))}</button>
               </div>
             </div>
             ${aq.msg ? `<div class="muted-note" style="font-size:11px;color:${aq.msgTone === 'bad' ? 'var(--bad)' : aq.msgTone === 'warn' ? 'var(--warn)' : 'var(--ok)'}">${esc(aq.msg)}</div>` : ''}
@@ -1441,6 +1661,7 @@ function createSettingsUi(ctx) {
               <button type="button" class="btn-sm" data-action="copy-aq-install-cmd" data-cmd="${esc(installCmd)}">${esc(aq.copyStatus || t('autoQuota.copyCmdBtn'))}</button>
             </div>
             <div class="muted-note" style="font-size:11px;line-height:1.45">${esc(t('autoQuota.installStep2'))}</div>
+            <div class="muted-note" style="font-size:10.5px;line-height:1.45;color:var(--fg-2)">${esc(t('autoQuota.unifiedAuthHint'))}</div>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
               <a class="aq-docs-link" href="${esc(docsUrl)}" target="_blank" rel="noopener noreferrer">${esc(t('autoQuota.docsLink'))}</a>
             </div>
@@ -1498,9 +1719,18 @@ function createSettingsUi(ctx) {
                 <strong>${esc(cliOk ? t('autoQuota.cliReady') : cliErrored ? t('autoQuota.quotaBarWarn') : t('autoQuota.rechecking'))}</strong>
                 ${verStr ? `<span class="muted-note mono">${esc(verStr)}</span>` : ''}
               </span>
-              <div style="display:flex;gap:6px;flex:none">
-                <button type="button" class="btn-sm" data-action="probe-auto-quota" ${aq.probing || ro ? 'disabled' : ''}>${esc(aq.probing ? t('autoQuota.rechecking') : t('autoQuota.recheckBtn'))}</button>
-                <button type="button" class="btn-sm primary" data-action="sync-auto-quota-now"${syncBtnTitle} ${aq.syncing || ro ? 'disabled' : ''}>${esc(aq.syncing ? t('autoQuota.syncingBtn') : t('autoQuota.syncNowBtn'))}</button>
+              <div class="aq-ready-actions">
+                <button type="button" class="icon-btn aq-icon-btn${aq.probing ? ' spinning' : ''}" data-action="probe-auto-quota" data-tip="${esc(aq.probing ? t('autoQuota.rechecking') : t('autoQuota.recheckBtn'))}" data-tip-anchor="1" aria-label="${esc(aq.probing ? t('autoQuota.rechecking') : t('autoQuota.recheckBtn'))}" ${aq.probing || aq.updating || ro ? 'disabled' : ''}>
+                  <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65M13.5 2.5v2.75h-2.75"/>
+                  </svg>
+                </button>
+                <button type="button" class="icon-btn aq-icon-btn${aq.updating ? ' updating' : ''}" data-action="update-agy-cli" data-tip="${esc(aq.updating ? t('autoQuota.updatingBtn') : t('autoQuota.updateBtnTip'))}" data-tip-anchor="1" aria-label="${esc(aq.updating ? t('autoQuota.updatingBtn') : t('autoQuota.updateBtn'))}" ${aq.updating || aq.probing || aq.syncing || ro ? 'disabled' : ''}>
+                  <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M8 11.5V3M4.75 6.25L8 3l3.25 3.25M3.5 13.5h9"/>
+                  </svg>
+                </button>
+                <button type="button" class="btn-sm primary" data-action="sync-auto-quota-now"${syncBtnTitle} ${aq.syncing || aq.updating || ro ? 'disabled' : ''}>${esc(aq.syncing ? t('autoQuota.syncingBtn') : t('autoQuota.syncNowBtn'))}</button>
               </div>
             </div>
             <div class="muted-note num" style="font-size:10.5px"${fullSummaryTip ? ` data-tip="${esc(fullSummaryTip)}" data-tip-anchor="1"` : ''}>
@@ -1595,7 +1825,7 @@ function createSettingsUi(ctx) {
       const advOpen = Boolean(aq.advancedOpen);
       const advSummary = t('autoQuota.advancedSummary', {
         h: curIntervalItem.label.replace(/h$/, ''),
-        turns: num(cfg.minTurns, 20),
+        turns: num(cfg.minTurns, 5),
         spend: num(cfg.minSpendUsd, 3),
         w5: cfg.include5h ? ' · 5h' : ''
       });
@@ -1680,26 +1910,49 @@ function createSettingsUi(ctx) {
               </div>
             </div>
 
-            <div class="aq-thresh-grid">
+            ${curIntNum < 15 ? `<div class="muted-note" style="font-size:10.5px;color:var(--warn)">${esc(t('autoQuota.intervalLowWarn'))}</div>` : ''}
+
+            <div class="aq-thresh-grid-3">
               <div class="field">
                 <label for="set-aq-min-turns">${esc(t('autoQuota.minTurnsLabel'))}</label>
-                <input id="set-aq-min-turns" type="number" min="0" max="10000" step="1" value="${esc(num(cfg.minTurns, 20))}" data-action="set-aq-min-turns" ${ro ? 'disabled' : ''}>
+                <input id="set-aq-min-turns" type="number" min="0" max="10000" step="1" value="${esc(num(cfg.minTurns, 5))}" data-action="set-aq-min-turns" ${ro ? 'disabled' : ''}>
               </div>
               <div class="field">
                 <label for="set-aq-min-spend">${esc(t('autoQuota.minSpendLabel'))}</label>
                 <input id="set-aq-min-spend" type="number" min="0" max="10000" step="0.5" value="${esc(num(cfg.minSpendUsd, 3))}" data-action="set-aq-min-spend" ${ro ? 'disabled' : ''}>
               </div>
+              <div class="field">
+                <label for="set-aq-min-spend-3p">${esc(t('autoQuota.minSpend3pLabel'))}</label>
+                <input id="set-aq-min-spend-3p" type="number" min="0" max="10000" step="0.1" value="${esc(num(cfg.minSpendUsd3p, 0.5))}" data-action="set-aq-min-spend-3p" ${ro ? 'disabled' : ''}>
+              </div>
             </div>
+            <div class="muted-note" style="font-size:10.5px;line-height:1.4">${esc(t('autoQuota.earlyWindowNote'))}</div>
 
             ${accountBindHtml}
 
             <div class="set-mod-row">
               <div class="set-mod-meta">
-                <span class="set-mod-name">${esc(t('autoQuota.include5hLabel'))}</span>
-                <span class="set-mod-desc">${esc(t('autoQuota.include5hDesc'))}</span>
+                <span class="set-mod-name">
+                  <span>${esc(t('autoQuota.include5hLabel'))}</span>
+                  ${helpTip(t('autoQuota.include5hDesc'))}
+                </span>
               </div>
               <label class="switch">
                 <input type="checkbox" data-action="toggle-aq-include-5h" ${cfg.include5h ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+                <span class="switch-track"></span>
+              </label>
+            </div>
+
+            <div class="set-mod-row">
+              <div class="set-mod-meta">
+                <span class="set-mod-name">
+                  <span>${esc(t('autoQuota.externalSnapshotLabel'))}</span>
+                  ${helpTip(t('autoQuota.externalSnapshotDesc'))}
+                </span>
+                <span class="set-mod-desc">${esc(t('autoQuota.externalSnapshotShortDesc'))}</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" data-action="toggle-aq-external-snapshot" ${cfg.externalSnapshotEnabled ? 'checked' : ''} ${ro ? 'disabled' : ''}>
                 <span class="switch-track"></span>
               </label>
             </div>
@@ -1728,12 +1981,36 @@ function createSettingsUi(ctx) {
       `;
     }
 
+    const aqSecExpanded = isSettingsSectionExpanded('auto-quota');
+    const loginWatcherRowHtml = `
+      <div class="set-mod-row">
+        <div class="set-mod-meta">
+          <span class="set-mod-name">
+            <span>${esc(t('autoQuota.loginWatcherLabel'))}</span>
+            ${helpTip(t('autoQuota.loginWatcherDesc'))}
+          </span>
+          <span class="set-mod-desc">${esc(t('autoQuota.loginWatcherShortDesc'))}</span>
+        </div>
+        <label class="switch">
+          <input type="checkbox" data-action="toggle-aq-login-watcher" ${cfg.loginWatcherEnabled ? 'checked' : ''} ${ro ? 'disabled' : ''}>
+          <span class="switch-track"></span>
+        </label>
+      </div>
+      ${
+        st?.watcher?.enabled
+          ? `<div class="muted-note" style="font-size:10.5px;color:var(--ok)">${esc(t('autoQuota.loginWatcherActive', { n: (st.watcher.watchedTargets || []).length }))}${
+              st.watcher.mutedSources?.length
+                ? ` · <span style="color:var(--warn)">${esc(t('autoQuota.loginWatcherMuted', { sources: st.watcher.mutedSources.map((m) => m.id).join(', ') }))}</span>`
+                : ''
+            }</div>`
+          : ''
+      }
+    `;
+
     return `
       <section class="set-section" id="set-section-auto-quota">
-        <div class="set-title-row">
-          <h3 class="set-title">${esc(t('autoQuota.sectionTitle'))}</h3>
-        </div>
-        <div class="set-card">
+        ${renderCollapsibleTitleRow('auto-quota', esc(t('autoQuota.sectionTitle')))}
+        ${aqSecExpanded ? `<div class="set-card">
           <div class="set-mod-row">
             <div class="set-mod-meta">
               <span class="set-mod-name">${esc(t('autoQuota.enableLabel'))}</span>
@@ -1743,9 +2020,13 @@ function createSettingsUi(ctx) {
               <span class="switch-track"></span>
             </label>
           </div>
+          ${loginWatcherRowHtml}
           ${bodyHtml}
+          <div class="aq-safety-link-row">
+            <a class="aq-docs-link" href="${esc(state.config.lang === 'zh-CN' ? 'https://github.com/xukp20/agy-lens/blob/main/docs/zh-CN/quota-safety-and-architecture.md' : 'https://github.com/xukp20/agy-lens/blob/main/docs/quota-safety-and-architecture.md')}" target="_blank" rel="noopener noreferrer">${esc(t('autoQuota.safetyDocLink'))}</a>
+          </div>
           ${renderSettingsGlobalResetsBlock()}
-        </div>
+        </div>` : ''}
       </section>
     `;
   }
@@ -2038,15 +2319,16 @@ function createSettingsUi(ctx) {
       }
     }
 
+    const estSecExpanded = isSettingsSectionExpanded('quota-estimation');
     return `
       <section class="set-section" id="set-section-quota-estimation">
-        <div class="set-title-row">
-          <h3 class="set-title">
-            <span>${esc(t('quotaEst.sectionTitle'))}</span>
-            ${helpTip(t('quotaEst.sectionHelp'))}
-          </h3>
-        </div>
-        <div class="set-card">
+        ${renderCollapsibleTitleRow(
+          'quota-estimation',
+          esc(t('quotaEst.sectionTitle')),
+          '',
+          t('quotaEst.sectionHelp')
+        )}
+        ${estSecExpanded ? `<div class="set-card">
           <div class="set-mod-row">
             <div class="set-mod-meta">
               <span class="set-mod-name">${esc(t('quotaEst.modeLabel'))}</span>
@@ -2070,7 +2352,7 @@ function createSettingsUi(ctx) {
             </button>
             ${priorsBodyHtml}
           </div>
-        </div>
+        </div>` : ''}
       </section>
     `;
   }
@@ -2090,16 +2372,16 @@ function createSettingsUi(ctx) {
       ? `<span class="pill xs ok">${esc(t('companion.statusRunning', { port }))}</span>`
       : `<span class="pill xs outline">${esc(t('companion.statusStopped'))}</span>`;
 
+    const compSecExpanded = isSettingsSectionExpanded('companion');
     return `
       <section class="set-section" id="set-section-companion">
-        <div class="set-title-row">
-          <h3 class="set-title">
-            <span>${esc(t('companion.sectionTitle'))}</span>
-            ${helpTip(t('companion.sectionHelp'))}
-          </h3>
-          ${statusPill}
-        </div>
-        <div class="set-card">
+        ${renderCollapsibleTitleRow(
+          'companion',
+          esc(t('companion.sectionTitle')),
+          statusPill,
+          t('companion.sectionHelp')
+        )}
+        ${compSecExpanded ? `<div class="set-card">
           <div class="set-mod-row">
             <div class="set-mod-meta">
               <span class="set-mod-name">${esc(t('companion.enableLabel'))}</span>
@@ -2150,7 +2432,7 @@ function createSettingsUi(ctx) {
               : ''
           }
           ${po.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(po.error)}</div>` : ''}
-        </div>
+        </div>` : ''}
       </section>
     `;
   }
@@ -2225,6 +2507,14 @@ function createSettingsUi(ctx) {
                 </div>`
               : ''
           }
+          ${
+            !ro
+              ? `<div class="reopen-onb-row">
+                  <span class="muted-note" style="font-size:10.5px" title="${esc(t('autoQuota.reopenOnboardingDesc'))}">${esc(t('autoQuota.reopenOnboardingDesc'))}</span>
+                  <button type="button" class="btn-xs" data-action="open-onboarding-all">${esc(t('autoQuota.reopenOnboardingBtn'))}</button>
+                </div>`
+              : ''
+          }
         </div>
       </section>
     `;
@@ -2274,6 +2564,7 @@ function createSettingsUi(ctx) {
     renderSettingsIfNotEditing,
     fetchAutoQuotaStatus,
     triggerAgyCliInstall,
+    triggerAgyCliUpdate,
     triggerAutoQuotaSync,
     renderQuotaAutoBar,
     renderAll,

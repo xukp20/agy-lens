@@ -21,6 +21,10 @@
       syncing: '同步中…',
       viewDevices: '查看设备',
       lastSync: '上次同步',
+      lastPushShort: '上传',
+      lastPullShort: '拉取',
+      localPushPullTip: '本机上次上传：{push} · 本机上次拉取：{pull}',
+      peerUploadPullTip: '该设备上次上传：{push} · 本机上次拉取：{pull}',
       never: '从未',
       devicesCount: '{n} 台设备',
       machineName: '本机名称',
@@ -385,6 +389,10 @@
       syncing: 'Syncing…',
       viewDevices: 'Devices',
       lastSync: 'Last sync',
+      lastPushShort: 'Pushed',
+      lastPullShort: 'Pulled',
+      localPushPullTip: 'Last pushed by this device: {push} · Last pulled: {pull}',
+      peerUploadPullTip: 'Last pushed by this peer: {push} · Last pulled locally: {pull}',
       never: 'Never',
       devicesCount: '{n} devices',
       machineName: 'Machine Name',
@@ -964,6 +972,7 @@
       copyTextWithFallback,
       renderSettings,
       refreshAll,
+      onPersistCollapsed,
       fmt: { esc, helpTip, fmtRelTime, fmtTokens, fmtUsd, getAccountDisplayName },
     } = ctx;
 
@@ -1325,6 +1334,15 @@
       return { primary: warnings[0] || null, extraCount: Math.max(0, warnings.length - 1) };
     }
 
+    function getPeerUploadTs(peer) {
+      return Number(peer?.lastGeneratedAt || 0) || Number(peer?.lastContactAt || 0);
+    }
+
+    function fmtSyncRel(ts) {
+      const n = Number(ts || 0);
+      return n > 0 ? fmtRelTime(n) : L('never');
+    }
+
     function freshnessGlyph(peer) {
       if (peer.forkDetected || peer.lastError) {
         return { ch: '✕', cls: 'err', label: peer.forkDetected ? L('forkTag') : 'Error' };
@@ -1398,9 +1416,19 @@
       const canCloudSync = Boolean(st.status?.config?.enabled) && !st.status?.needsUnlock;
       const syncDisabledTitle = ro ? L('readOnlyHint') : !canCloudSync ? L('needEnableHint') : '';
       const localName = st.status?.identity?.displayName || L('scopeLocal');
+      const cfgSync = st.status?.config || {};
+      const localPushTs = Number(cfgSync.lastPushAt || 0);
+      const localPullTs = Number(cfgSync.lastPullAt || 0);
+      const localSub = localPullTs
+        ? `${L('lastPullShort')} ${fmtRelTime(localPullTs)}`
+        : localPushTs
+          ? `${L('lastPushShort')} ${fmtRelTime(localPushTs)}`
+          : '';
+      const localTip = L('localPushPullTip', { push: fmtSyncRel(localPushTs), pull: fmtSyncRel(localPullTs) });
       const rows = [
-        `<button type="button" class="ds-menu-item ${scope === 'local_only' ? 'active' : ''}" data-sync-scope="local_only">
+        `<button type="button" class="ds-menu-item ${scope === 'local_only' ? 'active' : ''}" data-sync-scope="local_only" title="${esc(localTip)}">
            <span class="ds-menu-main"><span class="ds-dot ok" aria-hidden="true">●</span><span class="truncate">${esc(L('scopeLocal'))} · ${esc(localName)}</span></span>
+           ${localSub ? `<span class="ds-menu-sub">${esc(localSub)}</span>` : ''}
          </button>`,
         `<button type="button" class="ds-menu-item ${scope === 'all_devices' ? 'active' : ''}" data-sync-scope="all_devices">
            <span class="ds-menu-main"><span class="ds-dot accent" aria-hidden="true">◉</span><span class="truncate">${esc(L('scopeAll'))} (${peers.length + 1})</span></span>
@@ -1408,9 +1436,11 @@
         `<div class="ds-menu-sep">${esc(L('singleDevicesHdr'))}</div>`,
         ...peers.map((p) => {
           const g = freshnessGlyph(p);
-          const age = p.lastContactAt ? fmtRelTime(p.lastContactAt) : L('never');
+          const upTs = getPeerUploadTs(p);
+          const age = upTs ? `${L('lastPushShort')} ${fmtRelTime(upTs)}` : L('never');
+          const tip = L('peerUploadPullTip', { push: fmtSyncRel(upTs), pull: fmtSyncRel(p.lastContactAt) });
           const pScope = `peer:${p.machineId}`;
-          return `<button type="button" class="ds-menu-item ${scope === pScope ? 'active' : ''}" data-sync-scope="${esc(pScope)}">
+          return `<button type="button" class="ds-menu-item ${scope === pScope ? 'active' : ''}" data-sync-scope="${esc(pScope)}" title="${esc(tip)}">
             <span class="ds-menu-main">
               <span class="ds-dot ${g.cls}" aria-label="${esc(g.label)}">${g.ch}</span>
               <span class="truncate">${esc(p.displayName)}</span>
@@ -1495,7 +1525,21 @@
           : devices
               .map((d) => {
                 const g = d.isLocal ? { ch: '●', cls: 'ok', label: L('localBadge') } : freshnessGlyph(d);
-                const age = d.isLocal ? L('localBadge') : d.lastContactAt ? fmtRelTime(d.lastContactAt) : L('never');
+                const peerUpTs = getPeerUploadTs(d);
+                const localPushTs = Number(d.lastPushAt ?? st.devicesData?.lastPushAt ?? st.status?.config?.lastPushAt ?? 0);
+                const localPullTs = Number(d.lastPullAt ?? st.devicesData?.lastPullAt ?? st.status?.config?.lastPullAt ?? 0);
+                const age = d.isLocal
+                  ? localPushTs || localPullTs
+                    ? `${L('lastPushShort')} ${fmtSyncRel(localPushTs)} · ${L('lastPullShort')} ${fmtSyncRel(localPullTs)}`
+                    : L('localBadge')
+                  : peerUpTs
+                    ? `${L('lastPushShort')} ${fmtRelTime(peerUpTs)}`
+                    : L('never');
+                const ageTip = d.isLocal
+                  ? L('localPushPullTip', { push: fmtSyncRel(localPushTs), pull: fmtSyncRel(localPullTs) })
+                  : L('peerUploadPullTip', { push: fmtSyncRel(peerUpTs), pull: fmtSyncRel(d.lastContactAt) });
+                const ageStyle =
+                  !d.isLocal && d.stale && !d.ignored ? 'font-size:10.5px;color:var(--amber, #d97706)' : 'font-size:10.5px';
                 const k = d.kpi || {};
                 const totUsd = Number(k.costUsd || 0);
                 const relSharePct = totUsd > 0 ? Math.max(4, Math.round((totUsd / maxDeviceUsd) * 100)) : 0;
@@ -1519,7 +1563,7 @@
                         ${d.isLocal ? `<span class="pill xs accent">${esc(L('localBadge'))}</span>` : ''}
                         <span class="pill xs outline">${esc(d.platform || '?')}</span>
                       </div>
-                      <span class="muted-note num" style="font-size:10.5px">${esc(age)}</span>
+                      <span class="muted-note num" style="${ageStyle}" title="${esc(ageTip)}">${esc(age)}</span>
                     </div>
                     <div class="sync-dev-kpis num">
                       <span>${esc(L('turnsUnit', { n: Number(k.turns || 0) }))}</span>
@@ -2286,7 +2330,9 @@
           : peers
               .map((p) => {
                 const g = freshnessGlyph(p);
-                const age = p.lastContactAt ? fmtRelTime(p.lastContactAt) : L('never');
+                const upTs = getPeerUploadTs(p);
+                const age = upTs ? `${L('lastPushShort')} ${fmtRelTime(upTs)}` : L('never');
+                const ageTip = L('peerUploadPullTip', { push: fmtSyncRel(upTs), pull: fmtSyncRel(p.lastContactAt) });
                 const menuOpen = st.peerMenuOpenId === p.machineId;
                 const confirmingDel = st.confirmRemoteDeleteId === p.machineId;
                 return `
@@ -2298,7 +2344,7 @@
                         ${p.ignored ? `<span class="pill xs outline">${esc(L('ignoredTag'))}</span>` : ''}
                         ${p.forkDetected ? `<span class="pill xs err">${esc(L('forkTag'))}</span>` : ''}
                       </div>
-                      <div class="muted-note num" style="font-size:10px">${esc(p.platform || '?')} · seq ${p.lastSeq} · ${esc(age)}</div>
+                      <div class="muted-note num" style="font-size:10px" title="${esc(ageTip)}">${esc(p.platform || '?')} · seq ${p.lastSeq} · ${esc(age)}</div>
                     </div>
                     <div class="sync-peer-ops">
                       ${
@@ -2420,7 +2466,12 @@
         : s?.needsUnlock
           ? L('needsUnlock')
           : `${L('connected')} · ${activeProf?.name || presetDefaultLabel(cfg.store?.type, cfg.store?.preset)}`;
-      const lastSyncTs = Math.max(Number(cfg.lastPushAt || 0), Number(cfg.lastPullAt || 0));
+      const lastPushTs = Number(cfg.lastPushAt || 0);
+      const lastPullTs = Number(cfg.lastPullAt || 0);
+      const lastSyncText =
+        lastPushTs || lastPullTs
+          ? `${L('lastPushShort')} ${fmtSyncRel(lastPushTs)} · ${L('lastPullShort')} ${fmtSyncRel(lastPullTs)}`
+          : `${L('lastSync')}: ${L('never')}`;
       const { primary: warnPrimary, extraCount } = getPriorityWarning();
 
       const autoItems = [0, 5, 15, 30, 60].map((m) => ({
@@ -2463,18 +2514,32 @@
         `;
       };
 
+      const persistedSyncCollapsed = state.uiState?.collapsedSections?.['settings:sync'];
+      if (typeof persistedSyncCollapsed === 'boolean') {
+        st.sectionCollapsed = persistedSyncCollapsed;
+      }
       const expanded = !st.sectionCollapsed;
+      const collapsedStatusPill = !expanded
+        ? `<span class="pill xs ${statusDot === 'ok' ? 'ok' : statusDot === 'warn' ? 'warn' : statusDot === 'err' ? 'bad' : 'outline'}">${esc(statusLabel)}</span>`
+        : '';
       return `
         <section class="set-section" id="set-section-sync">
           <div class="set-title-row">
-            <button type="button" class="sync-section-toggle ${expanded ? 'open' : ''}" data-sync-action="toggle-section" aria-expanded="${expanded}">
-              <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-              <h3 class="set-title"><span>${esc(L('sectionTitle'))}</span></h3>
-              ${tipBadge(L('sectionTip'), { inlineSpan: true })}
-            </button>
-            <span class="pill outline num">${esc(L('devicesCount', { n: activeCount + 1 }))}</span>
+            <span class="set-title-left">
+              <button type="button" class="sync-section-toggle ${expanded ? 'open' : ''}" data-sync-action="toggle-section" aria-expanded="${expanded}">
+                <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+                <h3 class="set-title"><span>${esc(L('sectionTitle'))}</span></h3>
+              </button>
+              ${tipBadge(L('sectionTip'))}
+            </span>
+            <span style="display:inline-flex;align-items:center;gap:4px">
+              ${collapsedStatusPill}
+              <span class="pill outline num">${esc(L('devicesCount', { n: activeCount + 1 }))}</span>
+            </span>
           </div>
-          <div class="set-card">
+          ${
+            expanded
+              ? `<div class="set-card">
             <div class="sync-status-head">
               <div class="sync-status-meta">
                 <div class="sync-status-line">
@@ -2482,7 +2547,7 @@
                   <strong class="truncate">${esc(statusLabel)}</strong>
                 </div>
                 <div class="muted-note num" style="font-size:10.5px">
-                  ${esc(L('lastSync'))}: ${esc(lastSyncTs ? fmtRelTime(lastSyncTs) : L('never'))}
+                  ${esc(lastSyncText)}
                 </div>
               </div>
               <div class="sync-status-btns">
@@ -2527,10 +2592,7 @@
             ${renderSectionMsg('top')}
             ${cfg.lastError && !st.sectionMsg.top ? `<div class="sync-msg err">${esc(localizeSyncError(cfg.lastError))}</div>` : ''}
 
-            ${
-              expanded
-                ? `
-                  <hr class="sync-divider">
+            <hr class="sync-divider">
 
                   <div class="sync-field">
                     <label class="sync-label-row">
@@ -2630,10 +2692,9 @@
                   ${accItem('onboard', L('accOnboard'), L('accOnboardTip'), '', renderOnboardBody(ro))}
                   ${accItem('transfer', L('accTransfer'), L('accTransferTip'), '', renderTransferBody(ro))}
                   ${accItem('peers', L('accPeers'), L('accPeersTip'), String(peers.length), renderPeersBody(ro))}
-                `
+                </div>`
                 : ''
             }
-          </div>
         </section>
       `;
     }
@@ -2798,6 +2859,9 @@
           if (action === 'toggle-section') {
             handled = true;
             st.sectionCollapsed = !st.sectionCollapsed;
+            if (typeof onPersistCollapsed === 'function') {
+              onPersistCollapsed('settings:sync', st.sectionCollapsed);
+            }
             if (!st.sectionCollapsed && !st.openAccordion && !st.status?.config?.enabled) {
               st.openAccordion = 'store';
             }

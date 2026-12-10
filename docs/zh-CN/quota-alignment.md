@@ -4,6 +4,8 @@
 
 AGY Lens 为 **Gemini**（含 Argon）与 **Third-Party**（Claude & GPT）分别维护独立的 **`7d` 周周期**与 **`5h` 短周期**，结合本地 API 等价消耗与高精度剩余额度快照，估算隐含周期总额度、双窗口容量比与消耗节奏。
 
+> **为什么坚持仅走官方 CLI、绝不碰凭证？** 详见 [额度监控方案对比、社区风控证据与安全边界说明](quota-safety-and-architecture.md)，完整梳理了五种社区路线、代表开源项目、公开条款与风控实证。
+
 <p align="center">
   <img src="../../assets/screenshots/zh-CN/quota-budget.png" alt="额度对齐与周期校准分解说明图" width="100%" />
 </p>
@@ -22,10 +24,7 @@ AGY Lens 为 **Gemini**（含 Argon）与 **Third-Party**（Claude & GPT）分�
 
 - **仅调用本机官方 CLI**：常规同步默认通过安全的 `execFile` 执行 `agy usage --json`（旧版 CLI 自动回退 `agy -p "/usage" --output-format json`，无 shell 拼接、`windowsHide: true`、`cwd: os.tmpdir()`）。实测消耗 `0` 模型 Token、产生 `0` 个新会话库、不读取 OAuth 凭据文件、不探测未公开内部 RPC 接口。
 - **`num_turns === 0` 硬闸门与多层回退解析**：若未来版本导致 `/usage` 退化为模型轮次，解析器会直接拦截报错；优先解析官方 JSON 结构（`groups[].buckets[]`、平铺 `buckets`、`quota` 映射），并内置表格/TUI 文本回退解析。
-- **严格三条件 AND 活动门控**：后台自动同步必须**同时满足**以下三项才触发（均可在「对齐参数与路径设置」折叠块内自定义）：
-  1. 冷却间隔已满（默认 `≥ 2h`）
-  2. 自上次快照/同步以来的新增轮次（默认 `≥ 20` 轮）
-  3. 自上次快照/同步以来的新增 API 等价费用（默认 `≥ $3.00`）
+- **弹性分池活动门控（闲置零调用）**：后台自动同步采用温和默认冷却（默认 **`30m`**，可调至 `5m`）、新增轮次（默认 `≥ 5` 轮）与按池消费门槛（**Gemini `≥ $3.00` 或 第三方 3P `≥ $0.50`**，均支持调小至 `$0`）；跨过 `5h` / `7d` 重置后出现首轮活动且距上次 `≥ 10m` 时自动提前对齐一次；开启可选纯元数据登录/切号监听后，切号事件防抖直通。
   - 闲置期间零调用；网络异常按指数退避；多账号模式下距切号点不足 5 分钟自动暂缓。
 - **全平台兼容与安装引导**：自动兼容 macOS、Linux 与 Windows（自动解析 `PATH`、`.exe/.cmd/.bat` 及桌面端极简环境变量下的常见安装目录），自动处理 HTTP + SOCKS 代理冲突导致的 `EOF` 重试，未安装 CLI 时提供对应系统的安装命令复制与登录提示。
 - **与手动记录无缝共存**：
@@ -55,9 +54,10 @@ AGY Lens 为 **Gemini**（含 Argon）与 **Third-Party**（Claude & GPT）分�
   - **L3（档位基准弱先验）**：内置 `sidecars/lens_panel/data/quota_tier_priors.json`（带 `pricingVersion` 版本对齐标记；默认基线：`Pro` `$100/$25` & `$5/$2.5`、`Ultra 5×` `$600/$150` & `$25/$12.5`、`Ultra 20×` `$2400/$600` & `$50/$25`；未验证项如 `free`、`pro_trial`、`ultra_20x.3p` 严格留 `null` 绝不编造）。样本稀少时作为温和冷启动兜底，随实测积累自动退让；支持本地覆写及固定 GitHub raw URL 四重白名单只读同步（禁重定向、`< 32 KB`、强 Schema 与数值夹逼）。
 - **近似来源权重分解条**：在额度卡片与详情气泡中以 `≈` 标注各层近似贡献比例，纯先验估算时标注「冷启动参考」。
 
-## 6. 自适应采集源与三步智能切号（`v1.15.0`）
+## 6. 自适应采集源与三步智能切号（`v1.15.0`–`v1.17.0`）
 
-- **默认常规主源（`agy_cli_usage`）**：优先调用官方 `agy usage --json`（旧版 CLI 自动回退 `-p "/usage"`），支持双条件 1970 空闲重置哨兵（`resetAt ≤ 86_400_000 && remainingPct ≥ 99.995`）与基于 `reset_in_seconds` 的本地时钟参照对齐。
-- **按需 PTY 身份与额度探针（`agy_cli_statusline_probe`）**：Linux/macOS 临时 POSIX PTY 探针（`0700` 临时目录、行内 `--settings`、跨进程单飞锁、`60s` 缓存、`-pgid` 进程组强杀清理与失败退避自愈，绝不修改用户 `settings.json`；Windows 预留 ConPTY TODO）。探针会自动等待有效帧同时包含 `email` 与 4 路 `quota` 桶，稳定实现未绑定账号的邮箱自动回填。
-- **只读被动桥接（`agy_cli_statusline_bridge`）**：仅被动读取 `dataDir/cli_identity.json`，设置页提供可一键复制的手动包装脚本片段。
-- **三步切号状态机**：整合权威邮箱匹配（`S1`）、统一自适应容差指纹匹配（`S2`）、`IDLE_UNCERTAIN` 防全局重置误报、本地时钟 `5h/7d` 首轮反推（A 级自动落地回溯封顶 `≤ 30 分钟` 且仅写 `source='cli'` 并支持无损撤销与一键同步桌面端），以及 B/C 级单例待确认队列（pending 期间暂停写入 `quota_anchors` 防污染）。
+- **默认常规主源（`agy_cli_usage`）**：优先调用官方 `agy usage --json`（旧版 CLI 的 `-p "/usage"` 兼容回退仅在手动对齐且 CLI 不支持新子命令时触发），支持双条件 1970 空闲重置哨兵（`resetAt ≤ 86_400_000 && remainingPct ≥ 99.995`）与基于 `reset_in_seconds` 的本地时钟参照对齐。
+- **按需 PTY 身份与额度探针（`agy_cli_statusline_probe`）**：完整支持 **Windows（无窗 ConPTY + 原子 JobObject）**、**Linux** 与 **macOS** 临时 PTY 探针（`0700` 临时目录、行内 `--settings`、跨进程单飞锁、`60s` 缓存、进程组/JobObject 强杀清理与失败退避自愈，绝不修改用户 `settings.json`）。探针会自动等待有效帧同时包含 `email` 与 4 路 `quota` 桶，稳定实现未绑定账号的邮箱自动回填。
+- **只读被动桥接与外部快照解耦**：除被动读取 `dataDir/cli_identity.json` 外，还支持默认关闭的只读 `external_quota.json` 外部伴随快照（字段白名单、`O_NOFOLLOW`、`≤ 32 KiB`、拒绝一切凭据键）。
+- **纯元数据切号监听与三端内置 CLI 登录向导**：默认关闭的元数据监听器仅关注非敏感时间戳与作用域文件变化（不读凭据、自触发屏蔽、噪点熔断），防抖后自动对齐；**Linux / macOS / Windows** 均内置官方 PKCE S256 CLI 登录/换号向导与独立的手动更新 CLI（`agy update`）按钮，后台短命探针自动禁用 CLI 后台自更新以消除 Windows 闪窗（完整安全边界与图示见 [额度监控方案对比与安全边界说明](quota-safety-and-architecture.md)）。
+- **三步切号状态机**：整合权威邮箱匹配（`S1`）、统一自适应容差指纹匹配（`S2`）、`IDLE_UNCERTAIN` 防全局重置误报、本地时钟 `5h/7d` 首轮反推（A 级自动落地回溯封顶 `≤ 30 分钟` 并支持无损撤销——在 `desktopSyncMode=auto` 且两端时间线一致时同步切换桌面端与 CLI，两端分离或 `prompt`/`off` 模式下仅写 `source='cli'` 并按需提供一键同步桌面端），以及 B/C 级单例待确认队列（pending 期间暂停写入 `quota_anchors` 防污染）。

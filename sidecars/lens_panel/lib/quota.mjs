@@ -14,10 +14,12 @@ import { randomBytes } from 'node:crypto';
 import { calculateTurnCost } from './pricing.mjs';
 import {
   buildSyncMeta,
+  findFirstRemoteTurnAfter,
   hasSyncSchema,
   listSyncPeers,
   normalizeDeviceScope,
   queryRemoteQuotaSpend,
+  queryRemoteQuotaTurns,
 } from './sync_schema.mjs';
 import { calibrateQuotaCycle, evaluateCalibrationWeightedSpend } from './quota_calibrator.mjs';
 import {
@@ -176,7 +178,7 @@ export function validateResetAtForWindow(capturedAt, resetAt, windowType) {
   }
 }
 
-const VALID_ANCHOR_SOURCES = new Set(['manual', 'auto_agy_cli', 'auto_statusline']);
+const VALID_ANCHOR_SOURCES = new Set(['manual', 'auto_agy_cli', 'auto_statusline', 'external_snapshot']);
 
 function normalizeAnchorSource(raw) {
   const s = String(raw || '').trim().toLowerCase();
@@ -1358,7 +1360,7 @@ function createScopedQuotaQueryFns(
     },
     firstTurnAfter(pool, startExclusiveMs, endInclusiveMs) {
       if (endInclusiveMs <= startExclusiveMs) return null;
-      return findFirstTurnTimestampAfter(cacheDb, {
+      const localTs = findFirstTurnTimestampAfter(cacheDb, {
         accCtx,
         pool,
         accountId: accFilter,
@@ -1368,10 +1370,20 @@ function createScopedQuotaQueryFns(
         hasNullCompleted,
         hasLegacyArgon,
       });
+      if (!includeRemoteRollups) return localTs;
+      const remoteTs = findFirstRemoteTurnAfter(cacheDb, {
+        pool,
+        accountId: accFilter,
+        startExcl: startExclusiveMs,
+        endIncl: endInclusiveMs,
+      });
+      if (localTs == null) return remoteTs;
+      if (remoteTs == null) return localTs;
+      return Math.min(localTs, remoteTs);
     },
     getRawTurns(pool, startExclusiveMs, endInclusiveMs) {
       if (endInclusiveMs <= startExclusiveMs) return [];
-      return queryRawTurnsInRange(cacheDb, {
+      const localTurns = queryRawTurnsInRange(cacheDb, {
         accCtx,
         pool,
         accountId: accFilter,
@@ -1381,6 +1393,22 @@ function createScopedQuotaQueryFns(
         hasNullCompleted,
         hasLegacyArgon,
       });
+      if (!includeRemoteRollups) return localTurns;
+      const remoteTurns = queryRemoteQuotaTurns(cacheDb, {
+        pool,
+        accountId: accFilter,
+        startExcl: startExclusiveMs,
+        endIncl: endInclusiveMs,
+      });
+      if (remoteTurns.length === 0) return localTurns;
+      if (localTurns.length === 0) return remoteTurns;
+      const merged = localTurns.concat(remoteTurns);
+      merged.sort((a, b) => {
+        const ta = Number(a.completed_at_ms ?? a.created_at_ms ?? 0);
+        const tb = Number(b.completed_at_ms ?? b.created_at_ms ?? 0);
+        return ta - tb;
+      });
+      return merged;
     },
   };
 }
@@ -1403,7 +1431,22 @@ function sliceSortedTurnsRange(turns, tsArr, startExclusiveMs, endInclusiveMs) {
     if (tsArr[mid] <= endInclusiveMs) lo = mid + 1;
     else hi = mid;
   }
-  return turns.slice(startIdx, lo);
+  const sliced = turns.slice(startIdx, lo);
+  // Enforce strict `(startExclusiveMs, endInclusiveMs]` containment for synthetic remote rollup buckets
+  // so buckets straddling an intermediate anchor boundary are never attributed to either side.
+  let hasRemote = false;
+  for (let i = 0; i < sliced.length; i++) {
+    if (sliced[i]._isRemoteRollup) {
+      hasRemote = true;
+      break;
+    }
+  }
+  if (!hasRemote) return sliced;
+  return sliced.filter(
+    (t) =>
+      !t._isRemoteRollup ||
+      (t._spanStartMs > startExclusiveMs && t._spanEndMs <= endInclusiveMs)
+  );
 }
 
 function resolveInferredBoundsForDescriptor(
@@ -3840,7 +3883,7 @@ export function getQuotaStatus(
                   startExcl: cycleStart,
                   endIncl: nowMs,
                 })
-              : { exactSpendUsd: 0, ambiguousSpendUsd: 0, ambiguousRowCount: 0, unpricedTurns: 0 };
+              : { exactSpendUsd: 0, ambiguousSpendUsd: 0, ambiguousRowCount: 0, ambiguousBuckets: [], unpricedTurns: 0 };
           const remoteTail =
             tailStart > 0
               ? queryRemoteQuotaSpend(cacheDb, pricingState, {
@@ -3849,22 +3892,75 @@ export function getQuotaStatus(
                   startExcl: tailStart,
                   endIncl: nowMs,
                 })
-              : { exactSpendUsd: 0, ambiguousSpendUsd: 0, ambiguousRowCount: 0, unpricedTurns: 0 };
+              : { exactSpendUsd: 0, ambiguousSpendUsd: 0, ambiguousRowCount: 0, ambiguousBuckets: [], unpricedTurns: 0 };
+          // Also account for remote buckets straddling intermediate anchors inside the active cycle
+          // so `syncSpendSplit` and `calibrationComplete` align with segmented calibration math,
+          // deduplicating remote buckets by their primary key so a single straddling bucket is never
+          // double-counted across adjacent segments.
+          const ambigByKey = new Map();
+          const collectAmbig = (r) => {
+            for (const b of r?.ambiguousBuckets || []) {
+              if (!ambigByKey.has(b.key)) {
+                ambigByKey.set(b.key, Number(b.costUsd || 0));
+              }
+            }
+          };
+          collectAmbig(remoteCycle);
+          collectAmbig(remoteTail);
+          const curAnchors = Array.isArray(s.currentCycleAnchors) ? s.currentCycleAnchors : [];
+          if (curAnchors.length >= 1) {
+            const ascCaps = curAnchors
+              .map((a) => Number(a?.capturedAt || 0))
+              .filter((ts) => ts > 0)
+              .sort((a, b) => a - b);
+            if (ascCaps.length >= 1) {
+              let segExactSum = 0;
+              const preStart = cycleStart > 0 && cycleStart < ascCaps[0] ? cycleStart : 0;
+              if (preStart > 0) {
+                const preR = queryRemoteQuotaSpend(cacheDb, pricingState, {
+                  pool: s.pool,
+                  accountId: targetAccId,
+                  startExcl: preStart,
+                  endIncl: ascCaps[0],
+                });
+                segExactSum += preR.exactSpendUsd;
+                collectAmbig(preR);
+              }
+              for (let i = 1; i < ascCaps.length; i++) {
+                if (ascCaps[i] <= ascCaps[i - 1]) continue;
+                const segR = queryRemoteQuotaSpend(cacheDb, pricingState, {
+                  pool: s.pool,
+                  accountId: targetAccId,
+                  startExcl: ascCaps[i - 1],
+                  endIncl: ascCaps[i],
+                });
+                segExactSum += segR.exactSpendUsd;
+                collectAmbig(segR);
+              }
+              segExactSum += remoteTail.exactSpendUsd;
+              const droppedAcrossAnchors = Math.max(0, remoteCycle.exactSpendUsd - segExactSum);
+              if (droppedAcrossAnchors > 1e-6 || ambigByKey.size > 0) {
+                remoteCycle.exactSpendUsd = segExactSum;
+              }
+            }
+          }
           const hasStaleOrFork = Boolean(
             (syncMeta?.stalePeers?.length || 0) > 0 || (syncMeta?.forkedPeers?.length || 0) > 0
           );
+          let totalAmbiguousUsd = 0;
+          for (const c of ambigByKey.values()) totalAmbiguousUsd += c;
+          const totalAmbiguousRows = ambigByKey.size;
           const calibrationComplete =
             !hasStaleOrFork &&
-            remoteCycle.ambiguousRowCount === 0 &&
-            remoteTail.ambiguousRowCount === 0 &&
+            totalAmbiguousRows === 0 &&
             remoteCycle.unpricedTurns === 0;
           s.syncSpendSplit = {
             quotaDeviceScope: resolvedQuotaScope,
             localCycleSpendUsd: Math.max(0, Math.round((Number(s.cycleSpendUsd || 0) - remoteCycle.exactSpendUsd) * 10000) / 10000),
             remoteCycleSpendUsd: Math.round(remoteCycle.exactSpendUsd * 10000) / 10000,
             remoteTailSpendUsd: Math.round(remoteTail.exactSpendUsd * 10000) / 10000,
-            ambiguousSpendUsd: Math.round(Math.max(remoteCycle.ambiguousSpendUsd, remoteTail.ambiguousSpendUsd) * 10000) / 10000,
-            ambiguousRowCount: remoteCycle.ambiguousRowCount + remoteTail.ambiguousRowCount,
+            ambiguousSpendUsd: Math.round(totalAmbiguousUsd * 10000) / 10000,
+            ambiguousRowCount: totalAmbiguousRows,
             unpricedRemoteTurns: remoteCycle.unpricedTurns,
             calibrationComplete,
           };

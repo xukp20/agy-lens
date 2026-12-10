@@ -279,6 +279,38 @@ export function ensureSyncSchema(db, { localMachineId = '', readOnly = false } =
     );
   }
 
+  // Note: legacy v1.16 `tier_changed_at` reconciliation is handled authoritatively during sync
+  // (when the originating author machine emits explicit `tier.changedAt`) rather than heuristically
+  // guessing at startup, so genuine legacy cross-device `free -> pro` cutoffs are never wiped.
+
+  // One-time self-heal for stale email-based sync_account_aliases where `remote_account_id` already
+  // exists as its own local account ID. Strictly limited to `reason = 'email'` AND non-'default'
+  // IDs (since 'default' is per-machine and legitimately aliases to different accounts across peers),
+  // so explicit `merge_adopt` / `redirect` merge mappings and cross-machine 'default' aliases are
+  // always preserved.
+  const staleAliases = db
+    .prepare(
+      `SELECT a.source_machine_id, a.remote_account_id, a.local_account_id
+       FROM sync_account_aliases a
+       JOIN accounts acc ON acc.id = a.remote_account_id
+       WHERE a.reason = 'email'
+         AND a.remote_account_id != 'default'
+         AND a.remote_account_id != a.local_account_id
+         AND NOT EXISTS (
+           SELECT 1 FROM sync_tombstones t
+           WHERE t.kind = 'account_merge' AND t.entity_id = a.remote_account_id
+         )`
+    )
+    .all();
+  if (staleAliases.length > 0) {
+    const delAlias = db.prepare(
+      "DELETE FROM sync_account_aliases WHERE source_machine_id = ? AND remote_account_id = ? AND reason = 'email' AND remote_account_id != 'default'"
+    );
+    for (const sa of staleAliases) {
+      delAlias.run(sa.source_machine_id, sa.remote_account_id);
+    }
+  }
+
   _hasSyncSchemaCache.set(db, true);
 }
 
@@ -479,6 +511,7 @@ export function queryRemoteQuotaSpend(
     maxSpendUsd: 0,
     ambiguousSpendUsd: 0,
     ambiguousRowCount: 0,
+    ambiguousBuckets: [],
     turns: 0,
     unpricedTurns: 0,
     contributingPeers: [],
@@ -522,8 +555,10 @@ export function queryRemoteQuotaSpend(
   let exactSpendUsd = 0;
   let ambiguousSpendUsd = 0;
   let ambiguousRowCount = 0;
+  const ambiguousBuckets = [];
   let turns = 0;
   let unpricedTurns = 0;
+  let maxLastTurnMs = 0;
   const peersSet = new Set();
 
   for (const r of rows) {
@@ -534,6 +569,8 @@ export function queryRemoteQuotaSpend(
     const costUsd = Number(evaluated?.costUsd || 0);
     const rowTurns = Number(r.turns_count || 0);
     const unpriced = Boolean(evaluated?.unpriced);
+    const rowLastMs = Number(r.last_turn_ms || 0);
+    if (rowLastMs > maxLastTurnMs) maxLastTurnMs = rowLastMs;
 
     const strictlyContained = r.first_turn_ms > startExcl && r.last_turn_ms <= endIncl;
     peersSet.add(r.machine_id);
@@ -544,6 +581,10 @@ export function queryRemoteQuotaSpend(
     } else {
       ambiguousSpendUsd += costUsd;
       ambiguousRowCount += 1;
+      ambiguousBuckets.push({
+        key: `${r.machine_id}|${r.account_id}|${r.bucket_ms}|${r.bucket_size_ms}|${r.source}|${r.canonical_model_id}|${r.pool}|${r.long_ctx}`,
+        costUsd,
+      });
       if (unpriced) unpricedTurns += rowTurns;
     }
   }
@@ -554,10 +595,144 @@ export function queryRemoteQuotaSpend(
     maxSpendUsd: exactSpendUsd + ambiguousSpendUsd,
     ambiguousSpendUsd,
     ambiguousRowCount,
+    ambiguousBuckets,
     turns,
     unpricedTurns,
+    maxLastTurnMs,
     contributingPeers: [...peersSet],
   };
+}
+
+/**
+ * Query strictly-contained remote rollup rows in `(startExcl, endIncl]` and project them
+ * as turn-compatible synthetic records for quota segment calibration & post-anchor spend math.
+ *
+ * Preserves the exact `(startExcl, endIncl]` containment invariant and per-row `long_ctx` pricing
+ * classification (`long_ctx_override`) so aggregated short-context buckets never falsely trigger
+ * long-context pricing tiers.
+ */
+export function queryRemoteQuotaTurns(
+  db,
+  {
+    pool = null,
+    accountId = 'all',
+    startExcl = 0,
+    endIncl = Number.MAX_SAFE_INTEGER,
+    sources = ['desktop', 'cli'],
+    peerMachineId = null,
+  } = {}
+) {
+  if (!db || !hasSyncSchema(db) || endIncl <= startExcl) return [];
+  const activeSources = [...new Set((sources || []).filter((s) => s === 'desktop' || s === 'cli'))];
+  if (activeSources.length === 0) return [];
+
+  const accFilter = normalizeAccountIdFilter(accountId);
+  const resolver = loadSyncAliasResolver(db);
+  const srcPh = activeSources.map(() => '?').join(', ');
+  const params = [startExcl, endIncl, ...activeSources];
+  let poolClause = '';
+  if (pool) {
+    poolClause = 'AND r.pool = ?';
+    params.push(pool);
+  }
+  let peerClause = 'AND p.ignored = 0 AND p.fork_detected = 0';
+  if (peerMachineId) {
+    peerClause = 'AND r.machine_id = ?';
+    params.push(peerMachineId);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT r.machine_id, r.account_id, r.bucket_ms, r.source,
+              r.canonical_model_id, r.pool, r.long_ctx, r.turns_count,
+              r.uncached_in, r.cache_read, r.cache_create,
+              r.thinking_out, r.visible_out, r.total_out,
+              r.first_turn_ms, r.last_turn_ms
+       FROM remote_usage_rollups r
+       JOIN sync_peers p ON p.machine_id = r.machine_id
+       WHERE r.first_turn_ms > ? AND r.last_turn_ms <= ?
+         AND r.source IN (${srcPh})
+         ${poolClause}
+         ${peerClause}
+       ORDER BY r.last_turn_ms ASC, r.first_turn_ms ASC`
+    )
+    .all(...params);
+
+  const out = [];
+  for (const r of rows) {
+    if (accFilter !== 'all' && resolver.resolveAccountId(r.machine_id, r.account_id) !== accFilter) {
+      continue;
+    }
+    const firstMs = Number(r.first_turn_ms || r.bucket_ms || 0);
+    const lastMs = Number(r.last_turn_ms || r.bucket_ms || 0);
+    out.push({
+      canonical_model_id: r.canonical_model_id || 'unknown',
+      raw_model_id: r.canonical_model_id || 'unknown',
+      completed_at_ms: lastMs,
+      created_at_ms: firstMs,
+      uncached_in: Math.max(0, Number(r.uncached_in || 0)),
+      cache_read: Math.max(0, Number(r.cache_read || 0)),
+      cache_create: Math.max(0, Number(r.cache_create || 0)),
+      thinking_out: Math.max(0, Number(r.thinking_out || 0)),
+      visible_out: Math.max(0, Number(r.visible_out || 0)),
+      total_out: Math.max(0, Number(r.total_out || 0)),
+      long_ctx_override: Boolean(r.long_ctx),
+      _isRemoteRollup: true,
+      _spanStartMs: firstMs,
+      _spanEndMs: lastMs,
+    });
+  }
+  return out;
+}
+
+/**
+ * Find earliest remote turn timestamp in `(startExcl, endIncl]` for cycle rollover inference.
+ */
+export function findFirstRemoteTurnAfter(
+  db,
+  {
+    pool = null,
+    accountId = 'all',
+    startExcl = 0,
+    endIncl = Number.MAX_SAFE_INTEGER,
+    sources = ['desktop', 'cli'],
+  } = {}
+) {
+  if (!db || !hasSyncSchema(db) || endIncl <= startExcl) return null;
+  const activeSources = [...new Set((sources || []).filter((s) => s === 'desktop' || s === 'cli'))];
+  if (activeSources.length === 0) return null;
+
+  const accFilter = normalizeAccountIdFilter(accountId);
+  const resolver = loadSyncAliasResolver(db);
+  const srcPh = activeSources.map(() => '?').join(', ');
+  const params = [startExcl, endIncl, ...activeSources];
+  let poolClause = '';
+  if (pool) {
+    poolClause = 'AND r.pool = ?';
+    params.push(pool);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT r.machine_id, r.account_id, r.first_turn_ms
+       FROM remote_usage_rollups r
+       JOIN sync_peers p ON p.machine_id = r.machine_id
+       WHERE r.first_turn_ms > ? AND r.first_turn_ms <= ?
+         AND r.source IN (${srcPh})
+         ${poolClause}
+         AND p.ignored = 0 AND p.fork_detected = 0
+       ORDER BY r.first_turn_ms ASC`
+    )
+    .all(...params);
+
+  for (const r of rows) {
+    if (accFilter !== 'all' && resolver.resolveAccountId(r.machine_id, r.account_id) !== accFilter) {
+      continue;
+    }
+    const ts = Number(r.first_turn_ms || 0);
+    if (Number.isFinite(ts) && ts > startExcl && ts <= endIncl) return ts;
+  }
+  return null;
 }
 
 /**
@@ -615,6 +790,7 @@ export function buildSyncMeta(
     stalePeers: stalePeers.map((p) => ({
       machineId: p.machineId,
       displayName: p.displayName,
+      lastGeneratedAt: p.lastGeneratedAt,
       lastContactAt: p.lastContactAt,
       stalenessMs: p.stalenessMs,
     })),
@@ -630,6 +806,7 @@ export function buildSyncMeta(
       platform: p.platform,
       arch: p.arch,
       activeAccounts: p.activeAccounts,
+      lastGeneratedAt: p.lastGeneratedAt,
       lastContactAt: p.lastContactAt,
       lastCoverageAt: p.lastCoverageAt,
       stalenessMs: p.stalenessMs,

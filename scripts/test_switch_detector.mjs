@@ -7,14 +7,17 @@ import vm from 'node:vm';
 
 import { openTelemetryCacheDb } from '../sidecars/lens_panel/lib/indexer.mjs';
 import { loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
-import { addQuotaAnchor, getQuotaStatus } from '../sidecars/lens_panel/lib/quota.mjs';
+import { addQuotaAnchor, addQuotaGlobalReset, getQuotaStatus } from '../sidecars/lens_panel/lib/quota.mjs';
 import {
   DEFAULT_ACCOUNT_ID,
   addAccountSwitch,
   createAccount,
+  ensureAccountSchema,
   listAccountsState,
+  recordSwitchUndoAnchors,
   saveAccountsSettings,
   undoAccountSwitch,
+  updateAccount,
 } from '../sidecars/lens_panel/lib/accounts.mjs';
 import { createAutoQuotaManager } from '../sidecars/lens_panel/lib/auto_quota.mjs';
 import { createLensRuntime } from '../sidecars/lens_panel/lib/server_core.mjs';
@@ -312,6 +315,29 @@ test('C4 Step 2 & Step 3: <=30m local-clock 5h inference auto-applies CLI-only w
     assert.equal(resACliOnly.offerDesktopSync, true);
     assert.equal(listAccountsState(db, tDetect1 + 2000).activeBySource.desktop, DEFAULT_ACCOUNT_ID);
     undoAccountSwitch(db, resACliOnly.switchEntry.id, tDetect1 + 3000);
+
+    // Explicit `off` mode: keeps A-level CLI-only AND suppresses offerDesktopSync banner
+    saveAccountsSettings(dir, { desktopSyncMode: 'off' });
+    const resACliOff = evaluateAccountSwitchDetection(db, pricing, {
+      dataDir: dir,
+      email: 'b@example.com',
+      planTier: 'Google AI Pro',
+      lastConfirmedAtMs: tLo,
+      buckets: [
+        {
+          pool: 'gemini',
+          windowType: '5h',
+          remainingPct: 88.5,
+          resetAt: turnK1 + 5 * HOUR,
+          localResetAt: turnK1 + 5 * HOUR,
+        },
+      ],
+      nowMs: tDetect1 + 3500,
+    });
+    assert.equal(resACliOff.switchEntry.source, 'cli');
+    assert.equal(resACliOff.offerDesktopSync, false);
+    assert.equal(resACliOff.notice?.offerDesktopSync, false);
+    undoAccountSwitch(db, resACliOff.switchEntry.id, tDetect1 + 3800);
     saveAccountsSettings(dir, { syncDesktopAndCliTimeline: true });
 
     // Case 2: 5h first turn > 30m ago (45m ago) -> safety cap downgrades to B-level ambiguous with 2 crisp candidates!
@@ -677,11 +703,223 @@ test('C5 UI: bilingual ZH/EN i18n key parity, DOM IDs, CSP compliance, and M1 he
     '/api/accounts/switch-proposals',
     '/api/accounts/switch-proposals/confirm',
     '/api/accounts/switch-proposals/dismiss',
-    '/api/accounts/switches/',
+    '/api/accounts/switch/undo',
+    '/api/accounts/switch/sync-desktop',
+    '/api/accounts/switch-notice/dismiss',
   ]) {
     assert.ok(
       appSrc.includes(endpoint) || setSrc.includes(endpoint),
       `Expected UI to wire ${endpoint}`
     );
+  }
+});
+
+
+test('v1.17 split auto-apply switches (email vs strict dual-7d fingerprint), global-reset guard, lossless anchor undo, and onboarding set-union merge', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-v117-sw-'));
+  const nowMs = Date.now();
+  try {
+    const { db } = openTelemetryCacheDb(dir);
+    const pricing = loadPricingState(dir);
+    ensureAccountSchema(db, nowMs);
+    updateAccount(db, { id: 'default', name: 'AccA', externalEmail: 'a@example.com' }, nowMs);
+    const { account: accB } = createAccount(db, { name: 'AccB', externalEmail: 'b@example.com' }, nowMs);
+
+    const gemResetA = nowMs + 5 * 86400_000;
+    const tpResetA = nowMs + 4 * 86400_000;
+    const gemResetB = nowMs + 2 * 86400_000;
+    const tpResetB = nowMs + 3 * 86400_000;
+
+    // Seed active 7d cycles for A and B
+    addQuotaAnchor(db, { accountId: 'default', pool: 'gemini', windowType: '7d', remainingPct: 60, capturedAt: nowMs - 2 * 60_000, resetAt: gemResetA }, nowMs - 2 * 60_000);
+    addQuotaAnchor(db, { accountId: 'default', pool: '3p', windowType: '7d', remainingPct: 70, capturedAt: nowMs - 2 * 60_000, resetAt: tpResetA }, nowMs - 2 * 60_000);
+    addQuotaAnchor(db, { accountId: accB.id, pool: 'gemini', windowType: '7d', remainingPct: 80, capturedAt: nowMs - 30 * 60_000, resetAt: gemResetB }, nowMs - 30 * 60_000);
+    addQuotaAnchor(db, { accountId: accB.id, pool: '3p', windowType: '7d', remainingPct: 85, capturedAt: nowMs - 30 * 60_000, resetAt: tpResetB }, nowMs - 30 * 60_000);
+
+    const dualBucketsB = [
+      { pool: 'gemini', windowType: '7d', remainingPct: 78, resetAt: gemResetB, precisionStep: 0.01 },
+      { pool: '3p', windowType: '7d', remainingPct: 82, resetAt: tpResetB, precisionStep: 0.01 },
+    ];
+
+    // 1. Default settings: autoApplyFingerprintSwitch === false -> dual 7d fingerprint creates proposal, NOT auto-switch
+    const detDefault = evaluateAccountSwitchDetection(db, pricing, {
+      dataDir: dir,
+      buckets: dualBucketsB,
+      email: '',
+      nowMs,
+    });
+    assert.equal(detDefault.level, 'B');
+    assert.equal(detDefault.pauseAnchorWrite, true);
+
+    // 2. Disable autoApplyEmailSwitch -> even email_match creates proposal!
+    saveAccountsSettings(dir, { autoApplyEmailSwitch: false, autoApplyFingerprintSwitch: false });
+    const detEmailOff = evaluateAccountSwitchDetection(db, pricing, {
+      dataDir: dir,
+      buckets: dualBucketsB,
+      email: 'b@example.com',
+      nowMs,
+    });
+    assert.equal(detEmailOff.level, 'B');
+    assert.equal(detEmailOff.pauseAnchorWrite, true);
+
+    // 3. Enable autoApplyFingerprintSwitch -> blocked if existing pending proposal carries an email
+    saveAccountsSettings(dir, { autoApplyEmailSwitch: true, autoApplyFingerprintSwitch: true });
+    const detBlockedByEmailProp = evaluateAccountSwitchDetection(db, pricing, {
+      dataDir: dir,
+      buckets: dualBucketsB,
+      email: '',
+      nowMs,
+    });
+    assert.equal(detBlockedByEmailProp.pauseAnchorWrite, true, 'fingerprint_high must not clobber stronger email proposal');
+
+    // Clear proposal and add a recent official global reset -> fingerprint auto-apply MUST be blocked!
+    resolvePendingProposal(db, dir, { decision: 'dismiss' }, nowMs);
+    addQuotaGlobalReset(db, { resetAt: nowMs - 5 * 60_000, pools: ['gemini', '3p'], note: 'global' }, nowMs);
+    const detBlockedByGlobalReset = evaluateAccountSwitchDetection(db, pricing, {
+      dataDir: dir,
+      buckets: dualBucketsB,
+      email: '',
+      nowMs,
+    });
+    assert.equal(detBlockedByGlobalReset.pauseAnchorWrite, true, 'fingerprint_high must not auto-apply near official global reset');
+
+    // Remove global reset & clear proposal -> now strict unique non-degenerate dual-7d auto-applies cleanly!
+    db.prepare('DELETE FROM quota_global_resets').run();
+    resolvePendingProposal(db, dir, { decision: 'dismiss' }, nowMs);
+    const detFpAuto = evaluateAccountSwitchDetection(db, pricing, {
+      dataDir: dir,
+      buckets: dualBucketsB,
+      email: '',
+      nowMs,
+    });
+    assert.equal(detFpAuto.level, 'A');
+    assert.equal(detFpAuto.action, 'auto_applied');
+    assert.equal(detFpAuto.accountId, accB.id);
+    assert.equal(detFpAuto.notice?.basis, 'fingerprint_high');
+
+    // 4. Lossless undo removes BOTH the switch AND recorded auto-created quota anchors
+    const autoAnchorId = addQuotaAnchor(
+      db,
+      { accountId: accB.id, pool: 'gemini', windowType: '7d', remainingPct: 78, capturedAt: nowMs, resetAt: gemResetB, anchorSource: 'auto_agy_cli' },
+      nowMs
+    );
+    assert.equal(recordSwitchUndoAnchors(db, detFpAuto.switchEntry.id, [autoAnchorId]), true);
+    const undoRes = undoAccountSwitch(db, detFpAuto.switchEntry.id, nowMs + 1000);
+    assert.equal(undoRes.undone, true);
+    assert.deepEqual(undoRes.removedAnchorIds, [autoAnchorId]);
+    assert.equal(db.prepare('SELECT 1 FROM quota_anchors WHERE id = ?').get(autoAnchorId), undefined);
+    db.close();
+
+    // 5. Onboarding seenOnboardingFeatures server-side set-union merge
+    const rt = createLensRuntime({ dataDir: dir, pluginRoot: path.resolve('.'), isStandalone: true });
+    try {
+      const cfg1 = rt.saveConfig({ seenOnboardingFeatures: ['auto_quota_alignment'] });
+      assert.deepEqual(cfg1.seenOnboardingFeatures, ['auto_quota_alignment']);
+      // Stale tab sends only another ID -> union preserves both!
+      const cfg2 = rt.saveConfig({ seenOnboardingFeatures: ['cloud_sync', 'invalid_id_ignored'] });
+      assert.deepEqual(cfg2.seenOnboardingFeatures.sort(), ['auto_quota_alignment', 'cloud_sync']);
+    } finally {
+      rt.close();
+    }
+
+    // 6. Auto-switch notice dismissal persists across restarts/sessions and clears on sync-desktop / undo
+    const dir2 = mkdtempSync(path.join(os.tmpdir(), 'agy-notice-dismiss-'));
+    try {
+      const rt2 = createLensRuntime({ dataDir: dir2, pluginRoot: path.resolve('.'), isStandalone: true });
+      const routes2 = new Map();
+      rt2.registerRoutes((m, p, h) => routes2.set(`${m} ${p}`, h));
+      try {
+        // Create second account & trigger an auto-switch notice (cli-only via prompt mode)
+        await routes2.get('POST /api/accounts/settings')({ desktopSyncMode: 'prompt', autoApplyEmailSwitch: true });
+        await routes2.get('POST /api/accounts/update')({ id: 'default', name: 'AccA', externalEmail: 'a@example.com' });
+        await routes2.get('POST /api/accounts')({ name: 'AccB', externalEmail: 'b@example.com' });
+        const { db: db2 } = openTelemetryCacheDb(dir2);
+        const pricing2 = loadPricingState(dir2);
+        const detN1 = evaluateAccountSwitchDetection(db2, pricing2, {
+          dataDir: dir2,
+          buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 80, resetAt: nowMs + 5 * 86400_000 }],
+          email: 'b@example.com',
+          wizardCompletedAtMs: nowMs,
+          nowMs,
+        });
+        db2.close();
+        assert.equal(detN1.level, 'A');
+        assert.ok(detN1.notice?.switchId > 0);
+
+        // Wrong switchId must NOT clear the active notice
+        const wrongDismiss = await routes2.get('POST /api/accounts/switch-notice/dismiss')({
+          switchId: detN1.notice.switchId + 999,
+        });
+        assert.equal(wrongDismiss.cleared, false);
+        assert.equal((await routes2.get('GET /api/accounts/switch-proposals')({})).notice?.switchId, detN1.notice.switchId);
+
+        // Exact switchId dismiss clears persistently on disk
+        const okDismiss = await routes2.get('POST /api/accounts/switch-notice/dismiss')({
+          switchId: detN1.notice.switchId,
+        });
+        assert.equal(okDismiss.cleared, true);
+        assert.equal((await routes2.get('GET /api/accounts/switch-proposals')({})).notice, null);
+
+        // Another auto-switch notice -> sync-desktop must also clear it persistently
+        const { db: db3 } = openTelemetryCacheDb(dir2);
+        const detN2 = evaluateAccountSwitchDetection(db3, pricing2, {
+          dataDir: dir2,
+          buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 75, resetAt: nowMs + 5 * 86400_000 }],
+          email: 'a@example.com',
+          wizardCompletedAtMs: nowMs + 60_000,
+          nowMs: nowMs + 60_000,
+        });
+        db3.close();
+        assert.equal(detN2.level, 'A');
+        assert.equal((await routes2.get('GET /api/accounts/switch-proposals')({})).notice?.switchId, detN2.notice.switchId);
+        await routes2.get('POST /api/accounts/switch/sync-desktop')({ switchId: detN2.notice.switchId });
+        assert.equal((await routes2.get('GET /api/accounts/switch-proposals')({})).notice, null);
+
+        // 7. watcherEventAtMs auto-applies cleanly even across >5m idle gap, and creating a new proposal clears any stale prior notice
+        const { db: db4 } = openTelemetryCacheDb(dir2);
+        const detWatch = evaluateAccountSwitchDetection(db4, pricing2, {
+          dataDir: dir2,
+          buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 70, resetAt: nowMs + 5 * 86400_000 }],
+          email: 'b@example.com',
+          watcherEventAtMs: nowMs + 12 * 60_000,
+          nowMs: nowMs + 12 * 60_000 + 8_000,
+        });
+        assert.equal(detWatch.level, 'A');
+        assert.equal(detWatch.step2.method, 'watcher_event');
+        assert.equal(detWatch.notice?.method, 'watcher_event');
+        assert.equal((await routes2.get('GET /api/accounts/switch-proposals')({})).notice?.switchId, detWatch.notice.switchId);
+
+        // Now trigger a new B/C proposal (e.g. new unknown email) -> stale prior notice MUST be cleared!
+        const detNewProp = evaluateAccountSwitchDetection(db4, pricing2, {
+          dataDir: dir2,
+          buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 60, resetAt: nowMs + 6 * 86400_000 }],
+          email: 'brandnew@example.com',
+          nowMs: nowMs + 15 * 60_000,
+        });
+        db4.close();
+        assert.equal(detNewProp.level, 'C');
+        assert.equal(detNewProp.notice, null);
+        const afterProp = await routes2.get('GET /api/accounts/switch-proposals')({});
+        assert.ok(afterProp.proposal?.id);
+        assert.equal(afterProp.notice, null, 'new proposal must clear stale prior auto-switch notice');
+
+        // Verify read-only guard on switch-notice/dismiss
+        const roRt = createLensRuntime({ dataDir: dir2, pluginRoot: path.resolve('.'), isStandalone: true, readOnly: true });
+        const roRoutes = new Map();
+        roRt.registerRoutes((m, p, h) => roRoutes.set(`${m} ${p}`, h));
+        try {
+          const roRes = await roRoutes.get('POST /api/accounts/switch-notice/dismiss')({ switchId: 1 });
+          assert.equal(roRes.status, 403);
+        } finally {
+          roRt.close();
+        }
+      } finally {
+        rt2.close();
+      }
+    } finally {
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

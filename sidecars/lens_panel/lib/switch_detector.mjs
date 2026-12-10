@@ -38,6 +38,26 @@ export const MAX_AUTO_BACKDATE_MS = 30 * 60_000;
 
 const FIVE_H_MS = 5 * 3600_000;
 const SEVEN_D_MS = 7 * 24 * 3600_000;
+const GLOBAL_RESET_GUARD_MS = 30 * 60_000;
+
+function hasRecentOfficialGlobalReset(db, nowMs, guardMs = GLOBAL_RESET_GUARD_MS) {
+  try {
+    const exists = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_global_resets'")
+      .get();
+    if (!exists) return false;
+    const row = db
+      .prepare(
+        `SELECT 1 FROM quota_global_resets
+         WHERE reset_at >= ? AND reset_at <= ?
+         LIMIT 1`
+      )
+      .get(nowMs - guardMs, nowMs + guardMs);
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
 
 const SIGNAL_RANK = {
   anomaly_unknown: 0,
@@ -560,14 +580,25 @@ export function evaluateStep1(
     };
   }
 
-  // Cross-account fingerprint matching on non-idle 7d buckets using identical unified tolMs
-  const obs7d = nonIdleBuckets.filter((b) => b.windowType === '7d' && (b.localResetAt ?? b.resetAt) != null);
+  // Cross-account fingerprint matching on deduplicated non-idle 7d buckets (one per distinct pool)
+  const obs7dByPool = new Map();
+  for (const b of nonIdleBuckets) {
+    if (b.windowType !== '7d' || (b.localResetAt ?? b.resetAt) == null) continue;
+    const prev = obs7dByPool.get(b.pool);
+    const curPrec = Number(b.precisionStep || 1);
+    const prevPrec = prev ? Number(prev.precisionStep || 1) : Infinity;
+    if (!prev || curPrec < prevPrec) {
+      obs7dByPool.set(b.pool, b);
+    }
+  }
+  const obs7d = [...obs7dByPool.values()];
   const candidates = [];
   if (obs7d.length > 0) {
     for (const candAcc of accState.activeAccounts || []) {
       if (candAcc.id === activeAccountId) continue;
       const candQuota = getQuotaStatus(db, pricingState, { accountId: candAcc.id }, nowMs);
       let matched7d = 0;
+      let nonDegenerateMatched = 0;
       let conflicted = false;
       for (const ob of obs7d) {
         const obReset = ob.localResetAt ?? ob.resetAt;
@@ -575,6 +606,10 @@ export function evaluateStep1(
         if (cs && cs.cycleResetAt != null && !cs.cycleExpired && cs.cycleResetAt > nowMs - tolMs) {
           if (Math.abs(obReset - cs.cycleResetAt) <= tolMs) {
             matched7d += 1;
+            const remPct = Number(ob.remainingPct);
+            if (Number.isFinite(remPct) && remPct < 99.5) {
+              nonDegenerateMatched += 1;
+            }
           } else {
             conflicted = true;
             break;
@@ -582,7 +617,7 @@ export function evaluateStep1(
         }
       }
       if (!conflicted && matched7d > 0) {
-        candidates.push({ account: candAcc, matched7d });
+        candidates.push({ account: candAcc, matched7d, nonDegenerateMatched });
       }
     }
   }
@@ -590,6 +625,30 @@ export function evaluateStep1(
   candidates.sort((a, b) => b.matched7d - a.matched7d);
   const dualMatches = candidates.filter((c) => c.matched7d >= 2);
   if (dualMatches.length === 1) {
+    // Also verify whether the currently active account itself is contradicted on at least one observed 7d pool.
+    // If active account A still matches every observed 7d reset (e.g. A & B share identical 7d resets and only
+    // A's 5h jumped), B is NOT strictly unique and must stay as a confirmation proposal rather than auto-switching!
+    let activeMatchesAll7d = obs7d.length > 0;
+    let active7dContradicted = false;
+    for (const ob of obs7d) {
+      const obReset = ob.localResetAt ?? ob.resetAt;
+      const as = activeSummaryMap.get(`${ob.pool}|7d`);
+      if (as && as.cycleResetAt != null && !as.cycleExpired && as.cycleResetAt > nowMs - tolMs) {
+        if (Math.abs(obReset - as.cycleResetAt) > tolMs) {
+          active7dContradicted = true;
+          activeMatchesAll7d = false;
+        }
+      } else {
+        activeMatchesAll7d = false;
+      }
+    }
+    // Strict uniqueness for auto-apply: zero other non-conflicting candidates matching even 1 pool,
+    // AND active account is genuinely excluded on 7d evidence (or has no matching 7d cycle).
+    const strictUnique = candidates.length === 1 && !activeMatchesAll7d && (active7dContradicted || obs7d.every((ob) => {
+      const as = activeSummaryMap.get(`${ob.pool}|7d`);
+      return !as || as.cycleResetAt == null || as.cycleExpired || Math.abs((ob.localResetAt ?? ob.resetAt) - as.cycleResetAt) > tolMs;
+    }));
+    const nonDegenerateDualMatch = dualMatches[0].nonDegenerateMatched >= 2;
     return {
       kind: 'fingerprint_high',
       origin: 'auto_fingerprint',
@@ -600,6 +659,10 @@ export function evaluateStep1(
       planTier,
       tolMs,
       nonIdleBuckets,
+      strictUnique,
+      nonDegenerateDualMatch,
+      enteredFromIdleUncertain: wasIdleUncertain,
+      matchedPools: dualMatches[0].matched7d,
       shouldProbeIdentity: true,
       nextDetectorState: { state: 'NORMAL', sinceMs: nowMs, prevAccountId: null },
     };
@@ -685,6 +748,8 @@ export function evaluateStep2(
     nowMs = Date.now(),
     lastConfirmedAtMs = null,
     includeDesktopSwitches = false,
+    wizardCompletedAtMs = null,
+    watcherEventAtMs = null,
   } = {}
 ) {
   const tDetect = Math.round(nowMs);
@@ -693,6 +758,58 @@ export function evaluateStep2(
       ? Math.round(Number(lastConfirmedAtMs))
       : resolveLastConfirmedAtMs(db, activeAccountId, tDetect);
   const tLo = Math.min(tDetect, Math.max(0, rawLo));
+
+  // Verified CLI login wizard completion timestamp (strictly bounded within [tLo, tDetect])
+  const wizTs =
+    wizardCompletedAtMs != null && Number.isFinite(Number(wizardCompletedAtMs))
+      ? Math.round(Number(wizardCompletedAtMs))
+      : null;
+  if (wizTs != null && wizTs >= tLo && wizTs <= tDetect) {
+    return {
+      tSwitch: wizTs,
+      tLo,
+      tDetect,
+      timeConfidence: 'exact',
+      method: 'login_wizard',
+      downgradedOver30m: false,
+      candidates: [{ kind: 'login_wizard', ts: wizTs, label: 'login_wizard' }],
+    };
+  }
+
+  // Real-time login / switch watcher event timestamp (bounded within [tLo, tDetect], not crossing a newer switch)
+  const watchTs =
+    watcherEventAtMs != null && Number.isFinite(Number(watcherEventAtMs))
+      ? Math.round(Number(watcherEventAtMs))
+      : null;
+  if (watchTs != null && watchTs >= tLo && watchTs <= tDetect) {
+    let latestSwForWatcher = 0;
+    try {
+      const srcFilter = includeDesktopSwitches
+        ? "source IN ('cli', 'all', 'desktop')"
+        : "(source = 'cli' OR source = 'all')";
+      const swRow = db
+        .prepare(
+          `SELECT MAX(effective_from_ms) AS max_sw
+           FROM account_switches
+           WHERE ${srcFilter} AND effective_from_ms <= ?`
+        )
+        .get(tDetect);
+      latestSwForWatcher = Number(swRow?.max_sw || 0);
+    } catch {
+      latestSwForWatcher = 0;
+    }
+    if (!(latestSwForWatcher > 0 && watchTs <= latestSwForWatcher)) {
+      return {
+        tSwitch: watchTs,
+        tLo,
+        tDetect,
+        timeConfidence: 'exact',
+        method: 'watcher_event',
+        downgradedOver30m: false,
+        candidates: [{ kind: 'watcher_event', ts: watchTs, label: 'watcher_event' }],
+      };
+    }
+  }
 
   // Fast-path: detection gap <= 5m -> exact at tDetect
   if (tDetect - tLo <= FAST_PATH_THRESHOLD_MS) {
@@ -882,6 +999,9 @@ export function evaluateAccountSwitchDetection(
     lastConfirmedAtMs = null,
     observedJitterMs = null,
     observedAtMs = null,
+    wizardCompletedAtMs = null,
+    watcherEventAtMs = null,
+    anchorSource = 'auto_agy_cli',
     readOnly = false,
     nowMs = Date.now(),
   } = {}
@@ -957,13 +1077,15 @@ export function evaluateAccountSwitchDetection(
   }
 
   const accSettingsForStep2 = loadAccountsSettings(dataDir);
+  const desktopModeForStep2 =
+    accSettingsForStep2.desktopSyncMode || (accSettingsForStep2.syncDesktopAndCliTimeline ? 'auto' : 'prompt');
   const currentDesktopId = accState.activeBySource?.desktop || DEFAULT_ACCOUNT_ID;
   const timelinesAligned = currentDesktopId === currentCliId;
-  // Default both-sides sync applies only when Desktop & CLI are currently aligned (or Desktop is already
-  // on the target account). If a user intentionally keeps Desktop on a different independent account (e.g.
-  // CLI=A, Desktop=C), never silently overwrite Desktop to B — switch CLI only and offer one-click Sync Desktop.
+  // Default both-sides sync applies only in `auto` mode when Desktop & CLI are currently aligned (or Desktop is already
+  // on the target account). In `prompt` mode (default on Linux), switch CLI only and show the top Sync Desktop banner.
+  // In `off` mode, switch CLI only and never show a Desktop sync banner.
   const autoSourcePlan =
-    accSettingsForStep2.syncDesktopAndCliTimeline &&
+    desktopModeForStep2 === 'auto' &&
     (timelinesAligned || (Boolean(step1.targetAccountId) && currentDesktopId === step1.targetAccountId))
       ? 'all'
       : 'cli';
@@ -1002,6 +1124,8 @@ export function evaluateAccountSwitchDetection(
     nowMs: detectNowMs,
     lastConfirmedAtMs,
     includeDesktopSwitches: autoSourcePlan === 'all',
+    wizardCompletedAtMs,
+    watcherEventAtMs,
   });
 
   // Guard: when auto-applying to both timelines ('all'), if Desktop already has a switch newer than step2.tSwitch
@@ -1015,15 +1139,33 @@ export function evaluateAccountSwitchDetection(
       desktopLatestSw.accountId !== step1.targetAccountId
   );
 
-  // Step 3: A-level vs B/C-level
-  const isALevel =
-    !desktopNewerConflict &&
+  // Step 3: A-level vs B/C-level (split deterministic email toggle vs opt-in statistical fingerprint toggle)
+  const timeOkForAuto =
+    step2.timeConfidence === 'exact' ||
+    (step2.timeConfidence === 'inferred_high' &&
+      step2.tSwitch != null &&
+      nowMs - step2.tSwitch <= MAX_AUTO_BACKDATE_MS);
+
+  const allowEmailAuto = accSettingsForStep2.autoApplyEmailSwitch !== false;
+  const allowFingerprintAuto = Boolean(accSettingsForStep2.autoApplyFingerprintSwitch);
+  const existingPendingHasStrongerEmail = Boolean(existingPending?.email);
+
+  const canAutoEmail =
+    allowEmailAuto &&
     step1.kind === 'email_match' &&
+    Boolean(step1.targetAccountId);
+
+  const canAutoFingerprint =
+    allowFingerprintAuto &&
+    step1.kind === 'fingerprint_high' &&
     Boolean(step1.targetAccountId) &&
-    (step2.timeConfidence === 'exact' ||
-      (step2.timeConfidence === 'inferred_high' &&
-        step2.tSwitch != null &&
-        nowMs - step2.tSwitch <= MAX_AUTO_BACKDATE_MS));
+    Boolean(step1.strictUnique) &&
+    Boolean(step1.nonDegenerateDualMatch) &&
+    !step1.enteredFromIdleUncertain &&
+    !existingPendingHasStrongerEmail &&
+    !hasRecentOfficialGlobalReset(db, detectNowMs);
+
+  const isALevel = !desktopNewerConflict && timeOkForAuto && (canAutoEmail || canAutoFingerprint);
 
   if (isALevel && !readOnly) {
     const targetAcc = step1.targetAccount;
@@ -1049,15 +1191,18 @@ export function evaluateAccountSwitchDetection(
         : {}),
     };
 
+    const isFpAuto = step1.kind === 'fingerprint_high';
     const swRes = addAccountSwitch(
       db,
       {
         accountId: targetAcc.id,
         source: autoSource,
         effectiveFromMs: step2.tSwitch,
-        note: `Auto-detected (${step1.email})`,
-        origin: 'auto_email',
-        confidence: 'exact',
+        note: isFpAuto
+          ? `Auto-detected (unique ${step1.matchedPools || 2}-pool 7d fingerprint)`
+          : `Auto-detected (${step1.email})`,
+        origin: isFpAuto ? 'auto_fingerprint' : 'auto_email',
+        confidence: isFpAuto ? 'high' : 'exact',
         undoSnapshot,
       },
       nowMs
@@ -1071,13 +1216,16 @@ export function evaluateAccountSwitchDetection(
       );
     }
 
-    const offerDesktopSync = autoSource === 'cli' && currentDesktopId !== targetAcc.id;
+    const offerDesktopSync =
+      desktopModeForStep2 !== 'off' && autoSource === 'cli' && currentDesktopId !== targetAcc.id;
     const notice = {
       switchId: swRes.switchEntry.id,
       fromAccountId: currentCliId,
       toAccountId: targetAcc.id,
       toAccountName: targetAcc.name,
-      email: step1.email,
+      email: step1.email || targetAcc.externalEmail || '',
+      basis: isFpAuto ? 'fingerprint_high' : 'email_match',
+      origin: isFpAuto ? 'auto_fingerprint' : 'auto_email',
       effectiveFromMs: step2.tSwitch,
       timeConfidence: step2.timeConfidence,
       method: step2.method,
@@ -1172,6 +1320,7 @@ export function evaluateAccountSwitchDetection(
               : existingPending.suggestedTier || 'unknown',
             observedFingerprint: Object.keys(fpNow).length > 0 ? fpNow : existingPending.observedFingerprint,
             observedBuckets,
+            anchorSource: anchorSource || existingPending.anchorSource || 'auto_agy_cli',
             observedAt,
             updatedAt: nowMs,
             expiresAt: nowMs + PENDING_PROPOSAL_TTL_MS,
@@ -1227,6 +1376,7 @@ export function evaluateAccountSwitchDetection(
     candidates: proposalCandidates,
     observedFingerprint: fpNow,
     observedBuckets,
+    anchorSource: anchorSource || 'auto_agy_cli',
     observedAt,
     createdAt: existingPending?.createdAt || nowMs,
     updatedAt: nowMs,
@@ -1235,10 +1385,12 @@ export function evaluateAccountSwitchDetection(
 
   if (!readOnly && dataDir) {
     savePendingProposal(dataDir, proposal);
+    // A newer switch proposal supersedes any stale prior auto-switch notice so conflicting banners never coexist.
     saveDetectorState(dataDir, {
       ...prevDetState,
       ...step1.nextDetectorState,
       observedBaseline: Object.keys(fpNow).length > 0 ? fpNow : prevDetState.observedBaseline,
+      lastAutoSwitchNotice: null,
     });
   }
 
@@ -1253,7 +1405,7 @@ export function evaluateAccountSwitchDetection(
     pauseAnchorWrite: true,
     proposal,
     offerDesktopSync: false,
-    notice: prevDetState.lastAutoSwitchNotice,
+    notice: null,
   };
 }
 
@@ -1329,9 +1481,10 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
 
   let accState = listAccountsState(db, nowMs);
   const accSettings = loadAccountsSettings(dataDir);
+  const desktopMode = accSettings.desktopSyncMode || (accSettings.syncDesktopAndCliTimeline ? 'auto' : 'prompt');
   const preCliId = accState.activeBySource?.cli || DEFAULT_ACCOUNT_ID;
   const preDesktopId = accState.activeBySource?.desktop || DEFAULT_ACCOUNT_ID;
-  const defaultSource = accSettings.syncDesktopAndCliTimeline && preCliId === preDesktopId ? 'all' : 'cli';
+  const defaultSource = desktopMode === 'auto' && preCliId === preDesktopId ? 'all' : 'cli';
   const source =
     action.source === 'all' || action.source === 'cli' || action.source === 'desktop'
       ? action.source
@@ -1499,7 +1652,8 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
   }
 
   const offerDesktopSync = Boolean(
-    swRes.switchEntry &&
+    desktopMode !== 'off' &&
+      swRes.switchEntry &&
       swRes.switchEntry.source === 'cli' &&
       accState.activeBySource?.desktop !== targetAccountId
   );
@@ -1545,10 +1699,18 @@ export function resolvePendingProposal(db, dataDir, action = {}, nowMs = Date.no
   };
 }
 
-export function clearAutoSwitchNotice(dataDir) {
-  if (!dataDir) return;
+export function clearAutoSwitchNotice(dataDir, { switchId = null } = {}) {
+  if (!dataDir) return { ok: true, cleared: false };
   const prev = loadDetectorState(dataDir);
-  if (prev.lastAutoSwitchNotice) {
-    saveDetectorState(dataDir, { ...prev, lastAutoSwitchNotice: null });
+  if (!prev.lastAutoSwitchNotice) return { ok: true, cleared: false };
+  if (
+    switchId !== null &&
+    switchId !== undefined &&
+    switchId !== '' &&
+    Number(prev.lastAutoSwitchNotice.switchId) !== Number(switchId)
+  ) {
+    return { ok: true, cleared: false };
   }
+  saveDetectorState(dataDir, { ...prev, lastAutoSwitchNotice: null });
+  return { ok: true, cleared: true };
 }

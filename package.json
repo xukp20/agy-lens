@@ -1,6 +1,6 @@
 {
   "name": "agy-lens",
-  "version": "1.16.0",
+  "version": "1.17.0",
   "description": "Local-first Antigravity telemetry sidecar & standalone web/CLI dashboard: live context, prompt cache observatory, long-context API cost analytics, calendar heatmap, 2-decimal quota alignment, and zero-knowledge E2EE multi-device sync.",
   "type": "module",
   "license": "MIT",

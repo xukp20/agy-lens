@@ -2096,7 +2096,7 @@ function feedTurnsIntoHash(hash, turns, ps, resolvedRatesMap) {
         resolvedRatesMap.set(rk, resolveRate(modelId, ts || Date.now(), ps));
       }
     }
-    chunk += `${t.completed_at_ms ?? ''},${t.created_at_ms ?? ''},${modelId},${t.uncached_in ?? 0},${t.cache_read ?? 0},${t.cache_create ?? 0},${t.thinking_out ?? 0},${t.visible_out ?? 0},${t.total_out ?? 0};`;
+    chunk += `${t.completed_at_ms ?? ''},${t.created_at_ms ?? ''},${modelId},${t.uncached_in ?? 0},${t.cache_read ?? 0},${t.cache_create ?? 0},${t.thinking_out ?? 0},${t.visible_out ?? 0},${t.total_out ?? 0},${t.long_ctx_override != null ? (t.long_ctx_override ? 1 : 0) : ''};`;
     if ((i & 63) === 63) {
       hash.update(chunk);
       chunk = '';

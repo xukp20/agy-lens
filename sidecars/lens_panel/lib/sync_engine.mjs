@@ -332,6 +332,43 @@ export function loadOrCreateIdentity(dataDir, { readOnly = false } = {}) {
   return identity;
 }
 
+/**
+ * Compute next background auto-sync delay (ms) using wall-clock elapsed time since the last sync,
+ * so machines waking from sleep or booting after long offline gaps catch up quickly (5–15s grace)
+ * instead of waiting a full interval from scratch, while quick restarts only wait the remainder.
+ */
+export function computeNextAutoSyncDelayMs({
+  autoSyncMinutes = 0,
+  lastPushAt = 0,
+  lastPullAt = 0,
+  consecutiveErrors = 0,
+  nowMs = Date.now(),
+  randomFn = Math.random,
+} = {}) {
+  const mins = Number(autoSyncMinutes || 0);
+  if (!Number.isFinite(mins) || mins <= 0) return null;
+  const baseMs = Math.max(1, mins) * 60_000;
+  const rnd = Math.min(0.999999, Math.max(0, Number(randomFn?.() ?? 0)));
+  const jitterMs = Math.floor(rnd * 15_000);
+  const errs = Math.max(0, Math.floor(Number(consecutiveErrors || 0)));
+  if (errs > 0) {
+    // Exponential retry starting at 30s (30s -> 1m -> 2m -> 4m -> ...), strictly capped at `baseMs` even after jitter
+    const retryMs = Math.min(baseMs, 30_000 * Math.pow(2, Math.min(12, errs - 1)));
+    const retryJitter = Math.floor(rnd * (retryMs < 120_000 ? 5_000 : 15_000));
+    return Math.min(baseMs, retryMs + retryJitter);
+  }
+  const lastSyncAt = Math.max(Number(lastPushAt || 0), Number(lastPullAt || 0));
+  if (lastSyncAt > 0) {
+    const elapsed = Math.max(0, nowMs - lastSyncAt);
+    if (elapsed >= baseMs) {
+      // Already overdue after power-off/sleep: brief 5–15s grace for network readiness + peer de-sync
+      return 5_000 + Math.floor(rnd * 10_000);
+    }
+    return baseMs - elapsed + jitterMs;
+  }
+  return baseMs + jitterMs;
+}
+
 export function defaultSyncConfig() {
   return {
     schemaVersion: 2,
@@ -622,17 +659,36 @@ function parseFieldVersions(jsonStr, row, fallbackAuthor) {
     }
   }
   if (parsed.tier && typeof parsed.tier === 'object') {
-    out.tier = {
+    const tierSource = normalizeTierSource(parsed.tier.source ?? row.tier_source);
+    const versionTs = Number(parsed.tier.versionTs || row.tier_changed_at || baseTs);
+    const tierAuthor = String(parsed.tier.authorMachineId || author);
+    const hasExplicitChangedAt = Object.prototype.hasOwnProperty.call(parsed.tier, 'changedAt');
+    const tierObj = {
       value: normalizeAccountTier(parsed.tier.value ?? row.tier),
-      source: normalizeTierSource(parsed.tier.source ?? row.tier_source),
-      versionTs: Number(parsed.tier.versionTs || row.tier_changed_at || baseTs),
+      source: tierSource,
+      versionTs,
       versionSeq: Number(parsed.tier.versionSeq || 1),
-      authorMachineId: String(parsed.tier.authorMachineId || author),
+      authorMachineId: tierAuthor,
     };
+    if (hasExplicitChangedAt) {
+      tierObj.changedAt = parsed.tier.changedAt != null ? Math.round(Number(parsed.tier.changedAt)) : null;
+    } else if (parsed.tier.changedAtImplicit) {
+      // Relayed legacy version where this peer kept its own NULL cutoff on a same-tier merge:
+      // never promote the relayed NULL into an authoritative `changedAt: null` that would wipe the author's cutoff.
+      tierObj.changedAtImplicit = true;
+    } else if (row.tier_changed_at == null) {
+      // On legacy v1.16 rows lacking explicit `changedAt`, a NULL `tier_changed_at` is unambiguously
+      // an initial `unknown -> tier` classification (never produced by the v1.16 versionTs poison bug),
+      // so emit `changedAt: null` authoritatively to heal poisoned peers. Conversely, a non-null legacy
+      // `tier_changed_at` is left implicit so genuine cutoffs survive locally without overwriting a peer's NULL.
+      tierObj.changedAt = null;
+    }
+    out.tier = tierObj;
   } else {
     out.tier = {
       value: normalizeAccountTier(row.tier),
       source: normalizeTierSource(row.tier_source),
+      changedAt: row.tier_changed_at != null ? Math.round(Number(row.tier_changed_at)) : null,
       versionTs: Number(row.tier_changed_at || baseTs),
       versionSeq: 1,
       authorMachineId: author,
@@ -659,7 +715,16 @@ function pickWinningTierVersion(localTier, remoteTier) {
   if (rank(remoteTier) !== rank(localTier)) {
     return rank(remoteTier) > rank(localTier) ? remoteTier : localTier;
   }
-  return compareFieldVersion(remoteTier, localTier) > 0 ? remoteTier : localTier;
+  const cmpFv = compareFieldVersion(remoteTier, localTier);
+  if (cmpFv !== 0) {
+    return cmpFv > 0 ? remoteTier : localTier;
+  }
+  // Exact version tie (same versionTs, versionSeq, authorMachineId): prefer the version carrying
+  // an explicit authoritative `changedAt` so upgraded author peers heal legacy v1.16 copies cleanly.
+  const remoteExplicit = Object.prototype.hasOwnProperty.call(remoteTier, 'changedAt');
+  const localExplicit = Object.prototype.hasOwnProperty.call(localTier, 'changedAt');
+  if (remoteExplicit && !localExplicit) return remoteTier;
+  return localTier;
 }
 
 /**
@@ -1447,7 +1512,9 @@ export function applyPeerGeneration(
             insertEmail,
             fvMap.tier.value,
             fvMap.tier.source,
-            fvMap.tier.versionTs || null,
+            Object.prototype.hasOwnProperty.call(fvMap.tier, 'changedAt')
+              ? (fvMap.tier.changedAt ?? null)
+              : (ra.tierChangedAt != null ? Math.round(Number(ra.tierChangedAt)) : null),
             Number(fvMap.sort_order.value || localById.size),
             createdAt,
             fvMap.archived_at.value ?? null,
@@ -1509,12 +1576,51 @@ export function applyPeerGeneration(
             changed = true;
           }
         }
+        let resolvedTierChangedAtForDb =
+          targetLocal.tier_changed_at != null ? Math.round(Number(targetLocal.tier_changed_at)) : null;
         if (cleanFv.tier) {
-          const winnerTier = pickWinningTierVersion(localFv.tier, cleanFv.tier);
+          const remoteTierValue = normalizeAccountTier(cleanFv.tier.value ?? ra.tier);
+          const remoteTierSource = normalizeTierSource(cleanFv.tier.source ?? ra.tierSource);
+          const remoteHasExplicitChangedAt = Object.prototype.hasOwnProperty.call(cleanFv.tier, 'changedAt');
+          const normalizedRemoteTier = {
+            ...cleanFv.tier,
+            value: remoteTierValue,
+            source: remoteTierSource,
+          };
+          if (remoteHasExplicitChangedAt) {
+            normalizedRemoteTier.changedAt =
+              cleanFv.tier.changedAt != null ? Math.round(Number(cleanFv.tier.changedAt)) : null;
+          } else {
+            delete normalizedRemoteTier.changedAt;
+          }
+          const winnerTier = pickWinningTierVersion(localFv.tier, normalizedRemoteTier);
+          const winnerIsRemote = winnerTier === normalizedRemoteTier;
+          const winnerHasExplicitChangedAt = Object.prototype.hasOwnProperty.call(winnerTier, 'changedAt');
+          const localHasExplicitChangedAt = Object.prototype.hasOwnProperty.call(localFv.tier, 'changedAt');
+          const localDbTierChangedAt = resolvedTierChangedAtForDb;
+          let nextDbTierChangedAt = localDbTierChangedAt;
+          if (winnerHasExplicitChangedAt) {
+            nextDbTierChangedAt = winnerTier.changedAt ?? null;
+          } else if (winnerIsRemote) {
+            const rawRemoteChangedAt = ra.tierChangedAt != null ? Math.round(Number(ra.tierChangedAt)) : null;
+            const isSameKnownTier =
+              localFv.tier.value !== 'unknown' && localFv.tier.value === remoteTierValue;
+            nextDbTierChangedAt = isSameKnownTier ? localDbTierChangedAt : rawRemoteChangedAt;
+            if (isSameKnownTier && localDbTierChangedAt == null && rawRemoteChangedAt != null) {
+              // Mark relayed NULL as implicit so exporting this row never overwrites the remote author's real cutoff
+              winnerTier.changedAtImplicit = true;
+            }
+          }
+          resolvedTierChangedAtForDb = nextDbTierChangedAt;
           if (
             winnerTier.value !== localFv.tier.value ||
             winnerTier.source !== localFv.tier.source ||
-            winnerTier.versionTs !== localFv.tier.versionTs
+            winnerTier.versionTs !== localFv.tier.versionTs ||
+            Number(winnerTier.versionSeq || 1) !== Number(localFv.tier.versionSeq || 1) ||
+            String(winnerTier.authorMachineId || '') !== String(localFv.tier.authorMachineId || '') ||
+            winnerHasExplicitChangedAt !== localHasExplicitChangedAt ||
+            (winnerHasExplicitChangedAt && (winnerTier.changedAt ?? null) !== (localFv.tier.changedAt ?? null)) ||
+            nextDbTierChangedAt !== localDbTierChangedAt
           ) {
             mergedFv.tier = winnerTier;
             changed = true;
@@ -1537,7 +1643,7 @@ export function applyPeerGeneration(
               nextEmail,
               mergedFv.tier.value,
               mergedFv.tier.source,
-              mergedFv.tier.versionTs || null,
+              resolvedTierChangedAtForDb,
               Number(mergedFv.sort_order.value ?? targetLocal.sort_order),
               mergedFv.archived_at.value ?? null,
               Math.max(Number(targetLocal.updated_at || 0), Number(ra.updatedAt || 0)),
@@ -1555,6 +1661,12 @@ export function applyPeerGeneration(
             remoteEmail && normalizeExternalEmail(targetLocal.external_email) === remoteEmail ? 'email' : 'redirect',
             nowMs
           );
+        } else if (ra.id === targetLocal.id && !dryRun) {
+          // Clear stale legacy email-based alias when the canonical account exists directly locally,
+          // while strictly preserving explicit `merge_adopt` / `redirect` merge mappings.
+          db.prepare(
+            "DELETE FROM sync_account_aliases WHERE source_machine_id = ? AND remote_account_id = ? AND reason = 'email'"
+          ).run(peerId, ra.id);
         }
       }
     }
@@ -4433,9 +4545,17 @@ export function createSyncEngine({
       throw err;
     });
     if (pullRes?.autoFollowedMigration?.push) {
+      if (!dryRun) {
+        consecutiveBgErrors = 0;
+        if (!inScheduledSync) rescheduleBackground();
+      }
       return { ok: true, dryRun, pull: pullRes, push: pullRes.autoFollowedMigration.push };
     }
     const pushRes = await push({ passphrase, dryRun });
+    if (!dryRun) {
+      consecutiveBgErrors = 0;
+      if (!inScheduledSync) rescheduleBackground();
+    }
     return { ok: true, dryRun, pull: pullRes, push: pushRes };
   }
 
@@ -4500,6 +4620,9 @@ export function createSyncEngine({
    * Per-machine aggregated usage overview for the Devices Overview Modal (`GET /api/sync/devices`).
    */
   function getDevicesOverview({ fromMs, toMs, sources = ['desktop', 'cli'], accountId = 'all', nowMs = Date.now() } = {}) {
+    const cfg = loadSyncConfig(dataDir);
+    const localLastPushAt = Number(cfg.lastPushAt || 0);
+    const localLastPullAt = Number(cfg.lastPullAt || 0);
     const pricingState = loadPricingState(dataDir);
     const activeSources = [...new Set(sources.filter((s) => s === 'desktop' || s === 'cli'))];
     const peers = listSyncPeers(cacheDb, { nowMs, includeIgnored: true });
@@ -4563,7 +4686,10 @@ export function createSyncEngine({
         forkDetected: false,
         stale: false,
         stalenessMs: 0,
-        lastContactAt: nowMs,
+        lastGeneratedAt: localLastPushAt,
+        lastPushAt: localLastPushAt,
+        lastPullAt: localLastPullAt,
+        lastContactAt: localLastPullAt || nowMs,
         lastCoverageAt: nowMs,
         activeAccounts: { desktop: activeDesktop, cli: activeCli },
         kpi: {
@@ -4613,6 +4739,7 @@ export function createSyncEngine({
         forkInfo: p.forkInfo,
         stale: p.stale,
         stalenessMs: p.stalenessMs,
+        lastGeneratedAt: p.lastGeneratedAt,
         lastContactAt: p.lastContactAt,
         lastCoverageAt: p.lastCoverageAt,
         lastError: p.lastError,
@@ -4630,35 +4757,84 @@ export function createSyncEngine({
       });
     }
 
-    return { devices, localMachineId: identity.machineId };
+    return {
+      devices,
+      localMachineId: identity.machineId,
+      lastPushAt: localLastPushAt,
+      lastPullAt: localLastPullAt,
+    };
   }
+
+  let schedulerStopped = false;
+  let inScheduledSync = false;
 
   function rescheduleBackground() {
     if (schedulerTimer) {
       clearTimeout(schedulerTimer);
       schedulerTimer = null;
     }
-    if (readOnly) return;
+    if (readOnly || schedulerStopped) return;
     const cfg = loadSyncConfig(dataDir);
     const mins = Number(cfg.autoSyncMinutes || 0);
     if (!cfg.enabled || !cfg.store || mins <= 0) return;
 
-    const baseMs = Math.max(1, mins) * 60_000;
-    const backoffFactor = Math.min(8, Math.pow(2, consecutiveBgErrors));
-    const jitterMs = Math.floor(Math.random() * 15_000);
-    const delayMs = baseMs * backoffFactor + jitterMs;
+    const now0 = Date.now();
+    const initialDelay = computeNextAutoSyncDelayMs({
+      autoSyncMinutes: mins,
+      lastPushAt: cfg.lastPushAt,
+      lastPullAt: cfg.lastPullAt,
+      consecutiveErrors: consecutiveBgErrors,
+      nowMs: now0,
+    });
+    if (initialDelay == null) return;
+    const dueAtMs = now0 + initialDelay;
+    const MAX_WALL_TICK_MS = 60_000;
 
-    schedulerTimer = setTimeout(async () => {
-      schedulerTimer = null;
+    const armTick = (prevTickAtMs) => {
+      if (schedulerStopped) return;
+      const now = Date.now();
+      const remaining = dueAtMs - now;
+      if (remaining > 0) {
+        const chunkMs = Math.min(MAX_WALL_TICK_MS, Math.max(250, remaining));
+        const armedAt = now;
+        schedulerTimer = setTimeout(() => {
+          schedulerTimer = null;
+          if (schedulerStopped) return;
+          const wokeAt = Date.now();
+          const sleepJump = wokeAt - armedAt > chunkMs + 90_000;
+          if (sleepJump && wokeAt >= dueAtMs) {
+            // Machine just woke from OS sleep and sync is overdue: wait 6s for Wi-Fi/DHCP before syncing
+            schedulerTimer = setTimeout(() => {
+              schedulerTimer = null;
+              void runScheduledSync();
+            }, 6_000);
+            if (typeof schedulerTimer.unref === 'function') schedulerTimer.unref();
+            return;
+          }
+          armTick(wokeAt);
+        }, chunkMs);
+        if (typeof schedulerTimer.unref === 'function') schedulerTimer.unref();
+        return;
+      }
+      void runScheduledSync();
+    };
+
+    const runScheduledSync = async () => {
+      if (schedulerStopped) return;
       try {
         const curCfg = loadSyncConfig(dataDir);
         const curCreds = loadSyncCredentials(dataDir);
         if (curCfg.enabled && getEffectiveMasterKey(curCfg, curCreds)) {
-          await syncNow();
-          consecutiveBgErrors = 0;
+          inScheduledSync = true;
+          try {
+            await syncNow();
+            consecutiveBgErrors = 0;
+          } finally {
+            inScheduledSync = false;
+          }
         }
       } catch (err) {
-        consecutiveBgErrors = Math.min(4, consecutiveBgErrors + 1);
+        consecutiveBgErrors = Math.min(12, consecutiveBgErrors + 1);
         try {
           const curCfg = loadSyncConfig(dataDir);
           curCfg.lastError = redactSecrets(err?.message || err);
@@ -4667,10 +4843,11 @@ export function createSyncEngine({
           // ignore
         }
       } finally {
-        rescheduleBackground();
+        if (!schedulerStopped) rescheduleBackground();
       }
-    }, delayMs);
-    if (typeof schedulerTimer.unref === 'function') schedulerTimer.unref();
+    };
+
+    armTick(now0);
   }
 
   return {
@@ -4725,8 +4902,12 @@ export function createSyncEngine({
       }
       return res;
     },
-    startScheduler: rescheduleBackground,
+    startScheduler() {
+      schedulerStopped = false;
+      rescheduleBackground();
+    },
     stopScheduler() {
+      schedulerStopped = true;
       if (schedulerTimer) {
         clearTimeout(schedulerTimer);
         schedulerTimer = null;

@@ -15,11 +15,16 @@ import { execFile, spawn } from 'node:child_process';
 import {
   accessSync,
   chmodSync,
+  closeSync,
   constants as fsConstants,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -38,11 +43,12 @@ import {
   listAccountsState,
   mapPlanTierString,
   normalizeExternalEmail,
+  recordSwitchUndoAnchors,
   resolveActiveAccountAt,
   updateAccount,
 } from './accounts.mjs';
-import { calculateTurnCost, writeJsonAtomic } from './pricing.mjs';
-import { addQuotaAnchor, getQuotaStatus } from './quota.mjs';
+import { calculateTurnCost, inferPool, writeJsonAtomic } from './pricing.mjs';
+import { addQuotaAnchor, getQuotaStatus, normalizePool } from './quota.mjs';
 import { evaluateAccountSwitchDetection } from './switch_detector.mjs';
 import { hasSyncSchema, queryRemoteQuotaSpend } from './sync_schema.mjs';
 
@@ -50,6 +56,10 @@ const execFileAsync = promisify(execFile);
 
 const STATE_FILENAME = 'auto_quota_state.json';
 const CLI_IDENTITY_FILENAME = 'cli_identity.json';
+export const EXTERNAL_SNAPSHOT_FILENAME = 'external_quota.json';
+const EXTERNAL_SNAPSHOT_MAX_BYTES = 32 * 1024;
+const EXTERNAL_SNAPSHOT_MAX_AGE_MS = 2 * 3600_000;
+export const EARLY_NEW_WINDOW_MIN_MS = 10 * 60_000;
 const PROBE_CACHE_FILENAME = 'statusline_probe_cache.json';
 const PROBE_STATE_FILENAME = 'statusline_probe_state.json';
 const PROBE_LOCK_FILENAME = 'statusline_probe.lock';
@@ -76,10 +86,13 @@ export const DEFAULT_AUTO_QUOTA_CONFIG = {
   enabled: false,
   provider: 'agy_cli',
   cliPath: '',
-  intervalMinutes: 120,
-  minTurns: 20,
+  intervalMinutes: 30,
+  minTurns: 5,
   minSpendUsd: 3,
+  minSpendUsd3p: 0.5,
   include5h: true,
+  loginWatcherEnabled: false,
+  externalSnapshotEnabled: false,
   accountMode: 'timeline', // 'timeline' | 'fixed'
   accountId: '',
 };
@@ -189,10 +202,17 @@ export function sanitizeAutoQuotaConfig(baseCfg, patchCfg) {
         : typeof b.cliPath === 'string'
           ? b.cliPath.trim().slice(0, 320)
           : '',
-    intervalMinutes: clampNum(p.intervalMinutes, b.intervalMinutes, 15, 1440, true),
+    intervalMinutes: clampNum(p.intervalMinutes, b.intervalMinutes, 5, 1440, true),
     minTurns: clampNum(p.minTurns, b.minTurns, 0, 10000, true),
     minSpendUsd: clampNum(p.minSpendUsd, b.minSpendUsd, 0, 10000, false),
+    minSpendUsd3p: clampNum(p.minSpendUsd3p, b.minSpendUsd3p, 0, 10000, false),
     include5h: typeof p.include5h === 'boolean' ? p.include5h : Boolean(b.include5h),
+    loginWatcherEnabled:
+      typeof p.loginWatcherEnabled === 'boolean' ? p.loginWatcherEnabled : Boolean(b.loginWatcherEnabled),
+    externalSnapshotEnabled:
+      typeof p.externalSnapshotEnabled === 'boolean'
+        ? p.externalSnapshotEnabled
+        : Boolean(b.externalSnapshotEnabled),
     accountMode:
       typeof p.accountMode === 'string' && VALID_ACCOUNT_MODES.has(p.accountMode)
         ? p.accountMode
@@ -623,20 +643,144 @@ export async function installAgyCli({
   }
 }
 
-async function execCliBinary(binaryPath, args, { timeoutMs = 15000, env = process.env, platform = process.platform, execFileFn = execFileAsync } = {}) {
+let cliUpdateInFlight = null;
+
+/**
+ * Return a copy of `env` with `AGY_CLI_DISABLE_AUTO_UPDATE=true` so ephemeral background probes
+ * (3–5s quota/statusLine/login checks) never spawn `agy.exe --bg-updater` outside ConPTY.
+ * User-initiated terminal runs and explicit `agy update` do NOT set this flag.
+ */
+export function withNoAutoUpdateEnv(env = process.env) {
+  return { ...(env || {}), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
+}
+
+/**
+ * Explicit user-initiated update for the official Antigravity CLI (`agy update`).
+ */
+export async function updateAgyCli({
+  cliPath = '',
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  fileExistsFn = isExecutableFile,
+  execFileFn = execFileAsync,
+  timeoutMs = 180_000,
+} = {}) {
+  if (cliUpdateInFlight) return cliUpdateInFlight;
+
+  const runPromise = (async () => {
+    const before = await probeAgyCli({ cliPath, env, platform, homeDir, fileExistsFn, execFileFn });
+    if (!before.installed || !before.cliPath) {
+      return {
+        ok: false,
+        updated: false,
+        alreadyLatest: false,
+        code: 'cli_not_installed',
+        prevVersion: '',
+        version: '',
+        cli: before,
+        outputTail: '',
+        error: before.error || 'agy CLI is not installed',
+      };
+    }
+
+    const prevVersion = String(before.version || '').trim();
+    let stdout = '';
+    let stderr = '';
+    try {
+      const res = await execCliBinary(before.cliPath, ['update'], {
+        timeoutMs,
+        env,
+        platform,
+        execFileFn,
+        disableAutoUpdate: false,
+      });
+      stdout = String(res?.stdout || '');
+      stderr = String(res?.stderr || '');
+    } catch (err) {
+      const outTail = tailInstallerOutput(err?.stdout, err?.stderr || err?.message);
+      const timedOut = Boolean(err?.killed || err?.code === 'ETIMEDOUT');
+      return {
+        ok: false,
+        updated: false,
+        alreadyLatest: false,
+        code: timedOut ? 'update_timeout' : 'update_failed',
+        prevVersion,
+        version: prevVersion,
+        cli: before,
+        outputTail: outTail,
+        error: timedOut
+          ? 'agy update timed out'
+          : String(err?.stderr || err?.message || 'agy update failed').trim().slice(0, 320),
+      };
+    }
+
+    const after = await probeAgyCli({ cliPath, env, platform, homeDir, fileExistsFn, execFileFn });
+    const outputTail = tailInstallerOutput(stdout, stderr);
+    const nextVersion = String(after?.version || prevVersion || '').trim();
+    const versionChanged = Boolean(nextVersion && prevVersion && nextVersion !== prevVersion);
+    const alreadyLatest =
+      !versionChanged &&
+      (/already\s+(up[- ]to[- ]date|latest|current)/i.test(outputTail) || Boolean(nextVersion && nextVersion === prevVersion));
+    return {
+      ok: Boolean(after?.installed && after?.ok),
+      updated: versionChanged,
+      alreadyLatest,
+      code: !(after?.installed && after?.ok)
+        ? 'update_verify_failed'
+        : versionChanged
+          ? 'updated'
+          : 'already_latest',
+      prevVersion,
+      version: nextVersion,
+      cli: after,
+      outputTail,
+      error: after?.installed && after?.ok ? '' : after?.error || 'Updated agy CLI could not be verified',
+    };
+  })();
+
+  cliUpdateInFlight = runPromise;
+  try {
+    return await runPromise;
+  } finally {
+    if (cliUpdateInFlight === runPromise) {
+      cliUpdateInFlight = null;
+    }
+  }
+}
+
+async function execCliBinary(
+  binaryPath,
+  args,
+  {
+    timeoutMs = 15000,
+    env = process.env,
+    platform = process.platform,
+    execFileFn = execFileAsync,
+    disableAutoUpdate = true,
+  } = {}
+) {
   const isWinCmd = platform === 'win32' && /\.(cmd|bat)$/i.test(binaryPath);
   if (isWinCmd && /[&|<>^()%!"]/.test(binaryPath)) {
     throw new Error('Unsafe characters in Windows .cmd/.bat CLI path');
   }
   const cmd = isWinCmd ? env.ComSpec || env.COMSPEC || 'cmd.exe' : binaryPath;
-  const cmdArgs = isWinCmd ? ['/d', '/s', '/c', binaryPath, ...args] : args;
+  let cmdArgs = args;
+  let extraOpts = {};
+  if (isWinCmd) {
+    const inner = [quoteWinArg(binaryPath), ...args.map((a) => quoteWinArg(String(a ?? '')))].join(' ');
+    cmdArgs = ['/d', '/s', '/c', `"${inner}"`];
+    extraOpts = { windowsVerbatimArguments: true };
+  }
+  const childEnv = disableAutoUpdate ? withNoAutoUpdateEnv(env) : env;
   return execFileFn(cmd, cmdArgs, {
     cwd: os.tmpdir(),
-    env,
+    env: childEnv,
     timeout: timeoutMs,
     maxBuffer: 2 * 1024 * 1024,
     windowsHide: true,
     encoding: 'utf8',
+    ...extraOpts,
   });
 }
 
@@ -1530,6 +1674,7 @@ function getActivityTurnsSelectCols(cacheDb) {
     const wanted = [
       'completed_at_ms',
       'created_at_ms',
+      'pool',
       'canonical_model_id',
       'raw_model_id',
       'uncached_in',
@@ -1596,15 +1741,32 @@ function measureActivitySince(cacheDb, pricingState, { sinceMs, nowMs, accountId
   }
 
   let newSpendUsd = 0;
+  let geminiSpendUsd = 0;
+  let thirdPartySpendUsd = 0;
+  let latestGeminiTurnMs = 0;
+  let latest3pTurnMs = 0;
   for (const r of rows) {
+    const turnPool =
+      normalizePool(r.pool) || normalizePool(inferPool(r.canonical_model_id || '', r.raw_model_id || '')) || 'gemini';
+    const turnTs = Number(r.completed_at_ms || r.created_at_ms || 0);
+    if (turnPool === '3p') {
+      if (turnTs > latest3pTurnMs) latest3pTurnMs = turnTs;
+    } else if (turnTs > latestGeminiTurnMs) {
+      latestGeminiTurnMs = turnTs;
+    }
     const c = calculateTurnCost(r, pricingState);
     if (!c.unpriced && Number.isFinite(c.costUsd)) {
       newSpendUsd += c.costUsd;
+      if (turnPool === '3p') thirdPartySpendUsd += c.costUsd;
+      else geminiSpendUsd += c.costUsd;
     }
   }
   const result = {
     newTurns: rows.length,
     newSpendUsd: Math.round(newSpendUsd * 10000) / 10000,
+    geminiSpendUsd: Math.round(geminiSpendUsd * 10000) / 10000,
+    thirdPartySpendUsd: Math.round(thirdPartySpendUsd * 10000) / 10000,
+    latestTurnAtByPool: { gemini: latestGeminiTurnMs, '3p': latest3pTurnMs },
   };
   if (cacheKey) {
     if (!dbCache) {
@@ -1700,9 +1862,43 @@ function getLastPausedForAccount(state, accountId, nowMs) {
   return { at: Math.round(at), reason };
 }
 
+function findCrossedNewWindowBoundary(cacheDb, pricingState, accountId, cfg, lastSyncAt, state, nowMs) {
+  try {
+    const status = getQuotaStatus(cacheDb, pricingState, { accountId }, nowMs);
+    const attemptedMap = state?.lastEarlyBoundaryAttemptByAccount;
+    const accEntry = attemptedMap && typeof attemptedMap === 'object' ? attemptedMap[accountId] : null;
+    for (const s of status?.summaries || []) {
+      if (!s || !s.pool || !s.windowType) continue;
+      if (s.windowType === '5h' && !cfg.include5h) continue;
+      if (s.cycleExpired === true && s.cycleState === 'expired_inferred' && Number.isFinite(Number(s.cycleWindowStart))) {
+        const startMs = Math.round(Number(s.cycleWindowStart));
+        if (startMs > 0 && startMs <= nowMs && lastSyncAt < startMs) {
+          const pwKey = `${s.pool}|${s.windowType}`;
+          const boundaryKey = `${pwKey}|${startMs}`;
+          const prevRecorded =
+            accEntry && typeof accEntry === 'object'
+              ? Number(accEntry[pwKey] || 0)
+              : typeof accEntry === 'string' && accEntry === boundaryKey
+                ? startMs
+                : 0;
+          if (prevRecorded < startMs) {
+            return boundaryKey;
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
 /**
  * Evaluate whether automatic background quota alignment is eligible right now.
- * Strictly requires ALL 3: cooldown elapsed AND newTurns >= minTurns AND newSpendUsd >= minSpendUsd.
+ * - Normal path: cooldown elapsed AND newTurns >= max(1, minTurns) AND per-pool spend threshold met
+ *   (Gemini >= minSpendUsd OR 3P >= minSpendUsd3p; idle = 0 calls even when thresholds are 0).
+ * - Early new-window path: when a pool crosses its 5h/7d reset boundary with a post-reset same-pool turn
+ *   (inferred via getQuotaStatus) AND >= 10min elapsed since last sync (and no backoff/pause block).
  */
 export function evaluateAutoQuotaGate(
   cacheDb,
@@ -1738,7 +1934,18 @@ export function evaluateAutoQuotaGate(
   else if (target.blockedByNearSwitch) earlyReason = 'near_switch';
   else if (cooldownRemainingMs > 0) earlyReason = failures > 0 ? 'backoff' : 'cooldown';
 
-  if (skipActivityWhenBlocked && earlyReason) {
+  // Early new-window check is allowed ONLY during normal (non-pause, non-backoff) cooldown when >= 10min elapsed.
+  const canCheckEarlyWindow =
+    earlyReason === 'cooldown' &&
+    failures === 0 &&
+    !pauseDrivenCooldown &&
+    (refCooldownAt === 0 || nowMs - refCooldownAt >= EARLY_NEW_WINDOW_MIN_MS);
+
+  const earlyBoundaryKey = canCheckEarlyWindow
+    ? findCrossedNewWindowBoundary(cacheDb, pricingState, target.accountId, cfg, lastSyncAt, state, nowMs)
+    : '';
+
+  if (skipActivityWhenBlocked && earlyReason && !earlyBoundaryKey) {
     return {
       eligible: false,
       reason: earlyReason,
@@ -1749,7 +1956,11 @@ export function evaluateAutoQuotaGate(
       newTurns: 0,
       minTurns: cfg.minTurns,
       newSpendUsd: 0,
+      geminiSpendUsd: 0,
+      thirdPartySpendUsd: 0,
       minSpendUsd: cfg.minSpendUsd,
+      minSpendUsd3p: cfg.minSpendUsd3p,
+      earlyBoundaryKey: '',
       targetAccountId: target.accountId,
       targetMatchedBy: target.matchedBy,
       blockedByNearSwitch: target.blockedByNearSwitch,
@@ -1764,25 +1975,44 @@ export function evaluateAutoQuotaGate(
     accountId: target.accountId,
   });
   let totalNewTurns = activity.newTurns;
+  let totalGeminiSpendUsd = activity.geminiSpendUsd || 0;
+  let totalThirdPartySpendUsd = activity.thirdPartySpendUsd || 0;
   let totalNewSpendUsd = activity.newSpendUsd;
   if (hasSyncSchema(cacheDb)) {
-    const remoteAct = queryRemoteQuotaSpend(cacheDb, pricingState, {
+    const remoteGem = queryRemoteQuotaSpend(cacheDb, pricingState, {
       accountId: target.accountId,
+      pool: 'gemini',
       startExcl: sinceMs,
       endIncl: nowMs,
     });
-    totalNewTurns += remoteAct.turns;
-    totalNewSpendUsd = Math.round((totalNewSpendUsd + remoteAct.exactSpendUsd) * 10000) / 10000;
+    const remote3p = queryRemoteQuotaSpend(cacheDb, pricingState, {
+      accountId: target.accountId,
+      pool: '3p',
+      startExcl: sinceMs,
+      endIncl: nowMs,
+    });
+    totalNewTurns += remoteGem.turns + remote3p.turns;
+    totalGeminiSpendUsd = Math.round((totalGeminiSpendUsd + remoteGem.exactSpendUsd) * 10000) / 10000;
+    totalThirdPartySpendUsd = Math.round((totalThirdPartySpendUsd + remote3p.exactSpendUsd) * 10000) / 10000;
+    totalNewSpendUsd = Math.round((totalNewSpendUsd + remoteGem.exactSpendUsd + remote3p.exactSpendUsd) * 10000) / 10000;
   }
 
   let reason = earlyReason || 'eligible';
-  if (!earlyReason) {
-    if (totalNewTurns < cfg.minTurns) reason = 'below_min_turns';
-    else if (totalNewSpendUsd < cfg.minSpendUsd) reason = 'below_min_spend';
+  if (earlyBoundaryKey && earlyReason === 'cooldown') {
+    reason = 'eligible_new_window';
+  } else if (!earlyReason) {
+    const effectiveMinTurns = Math.max(1, cfg.minTurns);
+    const spendEligible =
+      cfg.minSpendUsd === 0 && cfg.minSpendUsd3p === 0
+        ? true
+        : (cfg.minSpendUsd > 0 ? totalGeminiSpendUsd >= cfg.minSpendUsd : totalGeminiSpendUsd > 0) ||
+          (cfg.minSpendUsd3p > 0 ? totalThirdPartySpendUsd >= cfg.minSpendUsd3p : totalThirdPartySpendUsd > 0);
+    if (totalNewTurns < effectiveMinTurns) reason = 'below_min_turns';
+    else if (!spendEligible) reason = 'below_min_spend';
   }
 
   return {
-    eligible: reason === 'eligible',
+    eligible: reason === 'eligible' || reason === 'eligible_new_window',
     reason,
     pauseReason: pauseDrivenCooldown ? paused.reason || 'paused' : null,
     sinceMs,
@@ -1791,7 +2021,11 @@ export function evaluateAutoQuotaGate(
     newTurns: totalNewTurns,
     minTurns: cfg.minTurns,
     newSpendUsd: totalNewSpendUsd,
+    geminiSpendUsd: totalGeminiSpendUsd,
+    thirdPartySpendUsd: totalThirdPartySpendUsd,
     minSpendUsd: cfg.minSpendUsd,
+    minSpendUsd3p: cfg.minSpendUsd3p,
+    earlyBoundaryKey: reason === 'eligible_new_window' ? earlyBoundaryKey : '',
     targetAccountId: target.accountId,
     targetMatchedBy: target.matchedBy,
     blockedByNearSwitch: target.blockedByNearSwitch,
@@ -1808,7 +2042,7 @@ export function applyParsedQuotaBuckets(
   pricingState,
   autoCfg,
   parsed,
-  { nowMs = Date.now(), trigger = 'auto', forceAccountId = '' } = {}
+  { nowMs = Date.now(), trigger = 'auto', forceAccountId = '', anchorSource = 'auto_agy_cli' } = {}
 ) {
   const cfg = sanitizeAutoQuotaConfig(autoCfg);
   const target = forceAccountId
@@ -1953,7 +2187,7 @@ export function applyParsedQuotaBuckets(
         capturedAt: nowMs,
         resetAt: bucket.resetAt,
         resetPrecisionMs: bucket.resetPrecisionMs,
-        anchorSource: 'auto_agy_cli',
+        anchorSource: anchorSource || 'auto_agy_cli',
         note: '',
         requireActiveAccount: true,
       },
@@ -2143,6 +2377,7 @@ export function createAutoQuotaManager({
   fileExistsFn = isExecutableFile,
   ptyRunnerFn = null,
   allowOnDemandProbe = true,
+  onSyncActivity = null,
 } = {}) {
   const statePath = path.join(dataDir, STATE_FILENAME);
   let state = readStateFile(statePath);
@@ -2151,6 +2386,68 @@ export function createAutoQuotaManager({
   let lastProbeAt = 0;
   let probeInFlight = null;
   let probeInFlightKey = '';
+  let identityProbeInFlight = null;
+  let authOpLockHeld = false;
+  let authOpLockToken = null;
+  let pendingTrailingWatcher = null;
+  let syncActivityHandler = typeof onSyncActivity === 'function' ? onSyncActivity : null;
+
+  function notifySyncActivity(phase, info = {}) {
+    if (typeof syncActivityHandler === 'function') {
+      try {
+        syncActivityHandler(phase, info);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  function setOnSyncActivity(fn) {
+    syncActivityHandler = typeof fn === 'function' ? fn : null;
+  }
+
+  async function acquireAuthOpLock() {
+    while (authOpLockHeld) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    authOpLockHeld = true;
+    const token = Symbol('authOpLock');
+    authOpLockToken = token;
+    // Wait for any in-flight sync/probe to drain before mutating CLI auth state
+    while (inFlight) {
+      try {
+        await inFlight;
+      } catch {
+        // ignore
+      }
+    }
+    while (probeInFlight) {
+      try {
+        await probeInFlight;
+      } catch {
+        // ignore
+      }
+    }
+    while (identityProbeInFlight) {
+      try {
+        await identityProbeInFlight;
+      } catch {
+        // ignore
+      }
+    }
+    notifySyncActivity('auth_op_start', {});
+    return () => {
+      if (authOpLockToken === token) {
+        authOpLockHeld = false;
+        authOpLockToken = null;
+        notifySyncActivity('auth_op_end', {});
+      }
+    };
+  }
+
+  function isAuthOpLocked() {
+    return authOpLockHeld;
+  }
 
   function persistState(patch) {
     state = { ...state, ...patch };
@@ -2307,12 +2604,56 @@ export function createAutoQuotaManager({
     };
   }
 
-  async function syncNow(cacheDb, pricingState, autoCfg, { trigger = 'manual', accountId = '' } = {}) {
+  async function syncNow(
+    cacheDb,
+    pricingState,
+    autoCfg,
+    {
+      trigger = 'manual',
+      accountId = '',
+      forceIdentityProbe = false,
+      wizardCompletedAtMs = null,
+      watcherEventAtMs = null,
+      earlyBoundaryKey = '',
+    } = {}
+  ) {
     if (readOnly) {
       return { ok: false, code: 'read_only', error: 'Auto quota sync is disabled in read-only mode' };
     }
+    if (authOpLockHeld && trigger !== 'login_wizard') {
+      return {
+        ok: false,
+        code: 'auth_op_in_progress',
+        error: 'CLI login/switch operation is currently in progress',
+      };
+    }
     while (inFlight) {
+      if (trigger === 'watcher_event') {
+        // Never return a stale pre-switch in-flight result to a watcher event: coalesce into 1 trailing re-sync.
+        pendingTrailingWatcher = {
+          cacheDb,
+          pricingState,
+          autoCfg,
+          watcherEventAtMs,
+          forceIdentityProbe: Boolean(forceIdentityProbe),
+        };
+        await inFlight;
+        if (!pendingTrailingWatcher) {
+          continue;
+        }
+        const nextReq = pendingTrailingWatcher;
+        pendingTrailingWatcher = null;
+        return syncNow(nextReq.cacheDb, nextReq.pricingState, nextReq.autoCfg, {
+          trigger: 'watcher_event',
+          watcherEventAtMs: nextReq.watcherEventAtMs ?? null,
+          forceIdentityProbe: nextReq.forceIdentityProbe,
+        });
+      }
       const existing = await inFlight;
+      if (trigger === 'login_wizard') {
+        // Login wizard ALWAYS executes a brand-new post-login sync after in-flight drains.
+        continue;
+      }
       if (!(trigger === 'manual' && existing?.code === 'near_switch')) {
         return existing;
       }
@@ -2320,9 +2661,30 @@ export function createAutoQuotaManager({
 
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
     const runPromise = (async () => {
+      notifySyncActivity('sync_start', { trigger });
       const attemptStartedAt = Date.now();
       const explicitManualAcc = trigger === 'manual' ? accountId : '';
       const gateTargetAccId = resolveTargetAccount(cacheDb, cfg, { atMs: attemptStartedAt }).accountId;
+      if (earlyBoundaryKey && gateTargetAccId) {
+        const prevMap =
+          state.lastEarlyBoundaryAttemptByAccount && typeof state.lastEarlyBoundaryAttemptByAccount === 'object'
+            ? { ...state.lastEarlyBoundaryAttemptByAccount }
+            : {};
+        const parts = String(earlyBoundaryKey).split('|');
+        if (parts.length === 3) {
+          const pwKey = `${parts[0]}|${parts[1]}`;
+          const startMs = Math.round(Number(parts[2] || 0));
+          const curAccEntry =
+            prevMap[gateTargetAccId] && typeof prevMap[gateTargetAccId] === 'object'
+              ? { ...prevMap[gateTargetAccId] }
+              : {};
+          if (startMs > 0) curAccEntry[pwKey] = startMs;
+          prevMap[gateTargetAccId] = curAccEntry;
+        } else {
+          prevMap[gateTargetAccId] = String(earlyBoundaryKey);
+        }
+        persistState({ lastEarlyBoundaryAttemptByAccount: prevMap });
+      }
       const buildInactivePauseResult = (blockCode, { targetAccountId, matchedBy, layer = null } = {}) => {
         const blockMsg = inactiveTargetAccountMessage(blockCode);
         persistState({
@@ -2385,9 +2747,10 @@ export function createAutoQuotaManager({
 
       const hasPtyRunner = hasStatusLinePtyRunner({ platform, env, fileExistsFn, ptyRunnerFn });
       const usePtyPrimary =
-        cfg.provider === 'agy_cli_statusline_probe' &&
+        (cfg.provider === 'agy_cli_statusline_probe' || Boolean(forceIdentityProbe)) &&
         allowOnDemandProbe &&
-        hasPtyRunner;
+        hasPtyRunner &&
+        !explicitManualAcc;
 
       let raw = null;
       let parsed = null;
@@ -2400,8 +2763,15 @@ export function createAutoQuotaManager({
       if (usePtyPrimary) {
         const probePrimary = await probeIdentityOnDemand({
           dataDir,
-          force: trigger === 'manual',
-          reason: trigger === 'manual' ? 'manual_pty_sync' : 'pty_primary_sync',
+          force: trigger === 'manual' || Boolean(forceIdentityProbe) || trigger === 'login_wizard' || trigger === 'watcher_event',
+          reason:
+            trigger === 'login_wizard'
+              ? 'login_wizard_sync'
+              : trigger === 'watcher_event'
+                ? 'watcher_event_sync'
+                : trigger === 'manual'
+                  ? 'manual_pty_sync'
+                  : 'pty_primary_sync',
           cliPath: cfg.cliPath,
           env,
           platform,
@@ -2645,6 +3015,43 @@ export function createAutoQuotaManager({
           }
         }
 
+        // Probe-first evaluation order (prevents fingerprint_high auto-apply from committing BEFORE
+        // an available on-demand PTY identity probe gets a chance to fetch authoritative email):
+        const resolvedAnchorSource = parsed.layer === 'statusline_pty' ? 'auto_statusline' : 'auto_agy_cli';
+        if (!emailFromLiveOrFreshProbe && allowOnDemandProbe && hasPtyRunner) {
+          const preEvalNowMs = Math.max(detectionObservedAt, Date.now());
+          const preCheck = evaluateAccountSwitchDetection(cacheDb, pricingState, {
+            dataDir,
+            buckets: detectionBuckets,
+            email: '',
+            planTier: '',
+            observedAtMs: detectionObservedAt,
+            wizardCompletedAtMs,
+            watcherEventAtMs,
+            anchorSource: resolvedAnchorSource,
+            readOnly: true,
+            nowMs: preEvalNowMs,
+          });
+          if (preCheck.shouldProbeIdentity) {
+            const probeRes = await probeIdentityOnDemand({
+              dataDir,
+              force: true,
+              reason: preCheck.action === 'idle_uncertain' ? 'idle_uncertain' : 's2_anomaly',
+              cliPath: cfg.cliPath,
+              env,
+              platform,
+              homeDir,
+              fileExistsFn,
+              execFileFn,
+              ptyRunnerFn,
+            });
+            if (probeRes.ok && !probeRes.cached && (probeRes.email || probeRes.plan_tier)) {
+              applyFreshProbeBundle(probeRes);
+            }
+          }
+        }
+
+        const finalAnchorSource = parsed.layer === 'statusline_pty' ? 'auto_statusline' : 'auto_agy_cli';
         const evalNowMs = Math.max(detectionObservedAt, Date.now());
         detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
           dataDir,
@@ -2652,37 +3059,12 @@ export function createAutoQuotaManager({
           email: emailFromLiveOrFreshProbe ? email : '',
           planTier: emailFromLiveOrFreshProbe ? planTier : '',
           observedAtMs: detectionObservedAt,
+          wizardCompletedAtMs,
+          watcherEventAtMs,
+          anchorSource: finalAnchorSource,
           readOnly,
           nowMs: evalNowMs,
         });
-
-        if (detection.shouldProbeIdentity && !emailFromLiveOrFreshProbe && allowOnDemandProbe && hasPtyRunner) {
-          const probeRes = await probeIdentityOnDemand({
-            dataDir,
-            force: true,
-            reason: detection.action === 'idle_uncertain' ? 'idle_uncertain' : 's2_anomaly',
-            cliPath: cfg.cliPath,
-            env,
-            platform,
-            homeDir,
-            fileExistsFn,
-            execFileFn,
-            ptyRunnerFn,
-          });
-          if (probeRes.ok && !probeRes.cached && (probeRes.email || probeRes.plan_tier)) {
-            applyFreshProbeBundle(probeRes);
-            const evalNowMs2 = Math.max(detectionObservedAt, Date.now());
-            detection = evaluateAccountSwitchDetection(cacheDb, pricingState, {
-              dataDir,
-              buckets: detectionBuckets,
-              email,
-              planTier,
-              observedAtMs: detectionObservedAt,
-              readOnly,
-              nowMs: evalNowMs2,
-            });
-          }
-        }
 
         if (detection.pauseAnchorWrite) {
           const pauseCode = detection.action === 'idle_uncertain' ? 'idle_uncertain' : 'pending_switch';
@@ -2795,11 +3177,32 @@ export function createAutoQuotaManager({
       }
 
       const sampleAtMs = detectionObservedAt || Date.now();
+      const appliedAnchorSource = parsed.layer === 'statusline_pty' ? 'auto_statusline' : 'auto_agy_cli';
       const applied = applyParsedQuotaBuckets(cacheDb, pricingState, cfg, parsed, {
         nowMs: sampleAtMs,
         trigger,
         forceAccountId: detectedForceAcc,
+        anchorSource: appliedAnchorSource,
       });
+
+      // Record auto-created anchor IDs into the A-level switch undo_snapshot so Undo cleanly removes them too.
+      if (
+        !readOnly &&
+        detection?.level === 'A' &&
+        detection?.switchEntry?.id &&
+        Array.isArray(applied.inserted) &&
+        applied.inserted.length > 0
+      ) {
+        try {
+          recordSwitchUndoAnchors(
+            cacheDb,
+            detection.switchEntry.id,
+            applied.inserted.map((x) => x.id)
+          );
+        } catch {
+          // ignore
+        }
+      }
 
       const inactiveAppliedCode = applied.skippedByInactiveAccount || applied.skippedByFixedAccount;
       if (inactiveAppliedCode) {
@@ -2865,7 +3268,7 @@ export function createAutoQuotaManager({
         status,
         layer: parsed.layer,
         accountId: applied.accountId,
-        matchedBy: detection?.level === 'A' ? 'auto_email' : applied.matchedBy,
+        matchedBy: detection?.level === 'A' ? (detection?.step1?.origin || 'auto_email') : applied.matchedBy,
         inserted: applied.inserted,
         skipped: applied.skipped,
         summary,
@@ -2882,6 +3285,7 @@ export function createAutoQuotaManager({
       if (inFlight === runPromise) {
         inFlight = null;
       }
+      notifySyncActivity('sync_end', { trigger });
     }
   }
 
@@ -3034,7 +3438,7 @@ export function createAutoQuotaManager({
   }
 
   function maybeTriggerBackgroundSync(cacheDb, pricingState, autoCfg) {
-    if (readOnly || inFlight) return false;
+    if (readOnly || inFlight || authOpLockHeld) return false;
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
     if (!cfg.enabled) return false;
     // Check cooldown & near-switch BEFORE scanning turns so cached /api/quota/anchors stays <1ms.
@@ -3043,7 +3447,10 @@ export function createAutoQuotaManager({
     });
     if (!gate.eligible) return false;
     // Fire-and-forget inside single-flight guard; never blocks request latency.
-    syncNow(cacheDb, pricingState, cfg, { trigger: 'auto' }).catch(() => {});
+    syncNow(cacheDb, pricingState, cfg, {
+      trigger: 'auto',
+      earlyBoundaryKey: gate.earlyBoundaryKey || '',
+    }).catch(() => {});
     return true;
   }
 
@@ -3051,7 +3458,7 @@ export function createAutoQuotaManager({
     cacheDb,
     pricingState,
     autoCfg,
-    { accountId = '', buckets = [], observedAtMs = null, email = '', nowMs = Date.now() } = {}
+    { accountId = '', buckets = [], observedAtMs = null, email = '', anchorSource = 'auto_agy_cli', nowMs = Date.now() } = {}
   ) {
     if (readOnly) return { ok: false, skipped: true, reason: 'read_only', inserted: [] };
     const targetAccId = String(accountId || '').trim();
@@ -3092,7 +3499,7 @@ export function createAutoQuotaManager({
       pricingState,
       cfg,
       { email: email || '', buckets: normBuckets },
-      { nowMs: sampleAt, trigger: 'manual', forceAccountId: targetAccId }
+      { nowMs: sampleAt, trigger: 'manual', forceAccountId: targetAccId, anchorSource: anchorSource || 'auto_agy_cli' }
     );
     const summary = normBuckets
       .filter((b) => (cfg.include5h ? true : b.windowType === '7d'))
@@ -3141,6 +3548,20 @@ export function createAutoQuotaManager({
    * and generates a clean recommended account name derived from the email local-part.
    */
   async function probeAccountIdentityOnly(cacheDb, autoCfg, { force = true } = {}) {
+    if (authOpLockHeld) {
+      return {
+        ok: false,
+        code: 'auth_op_in_progress',
+        error: 'CLI login/switch operation is currently in progress',
+        email: '',
+        planTier: '',
+        tier: 'unknown',
+        suggestedName: '',
+        alreadyBoundAccount: null,
+        capturedAt: null,
+        cached: false,
+      };
+    }
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
     const nowMs = Date.now();
     const hasPtyRunner = hasStatusLinePtyRunner({ platform, env, fileExistsFn, ptyRunnerFn });
@@ -3148,7 +3569,7 @@ export function createAutoQuotaManager({
     let probeRes = null;
     const canRunPtyProbe = !readOnly && allowOnDemandProbe && hasPtyRunner;
     if (canRunPtyProbe) {
-      probeRes = await probeIdentityOnDemand({
+      const idPromise = probeIdentityOnDemand({
         dataDir,
         force,
         reason: 'add_account_prefill',
@@ -3160,6 +3581,14 @@ export function createAutoQuotaManager({
         execFileFn,
         ptyRunnerFn,
       });
+      identityProbeInFlight = idPromise;
+      try {
+        probeRes = await idPromise;
+      } finally {
+        if (identityProbeInFlight === idPromise) {
+          identityProbeInFlight = null;
+        }
+      }
     }
     const latestSnap = getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs);
     // When caller explicitly requested a forced fresh probe and it failed, return ok: false
@@ -3244,14 +3673,203 @@ export function createAutoQuotaManager({
     return res;
   }
 
+  async function updateCli(autoCfg) {
+    if (readOnly) {
+      return {
+        ok: false,
+        updated: false,
+        alreadyLatest: false,
+        code: 'read_only',
+        prevVersion: '',
+        version: '',
+        cli: null,
+        outputTail: '',
+        error: 'Updating agy CLI is disabled in read-only mode',
+      };
+    }
+    if (authOpLockHeld) {
+      return {
+        ok: false,
+        updated: false,
+        alreadyLatest: false,
+        code: 'auth_op_in_progress',
+        prevVersion: '',
+        version: '',
+        cli: null,
+        outputTail: '',
+        error: 'Another CLI auth or update operation is currently in progress',
+      };
+    }
+    const releaseLock = await acquireAuthOpLock('cli_update');
+    try {
+      const cfg = sanitizeAutoQuotaConfig(autoCfg);
+      const res = await updateAgyCli({
+        cliPath: cfg.cliPath,
+        env,
+        platform,
+        homeDir,
+        fileExistsFn,
+        execFileFn,
+      });
+      if (res.cli) {
+        lastProbeCache = res.cli;
+        lastProbeAt = Date.now();
+      }
+      if (res.ok && res.cli?.cliPath) {
+        persistState({
+          detectedCliPath: res.cli.cliPath,
+          detectedCliVersion: res.cli.version || '',
+          lastErrorCode: '',
+          lastError: '',
+        });
+      }
+      return res;
+    } finally {
+      releaseLock();
+    }
+  }
+
+  function ingestExternalQuotaSnapshot(cacheDb, pricingState, autoCfg, { nowMs = Date.now() } = {}) {
+    if (readOnly) {
+      return { ok: false, code: 'read_only', error: 'Read-only mode', inserted: [] };
+    }
+    const cfg = sanitizeAutoQuotaConfig(autoCfg);
+    if (!cfg.externalSnapshotEnabled) {
+      return { ok: false, code: 'disabled', error: 'External snapshot ingestion is disabled', inserted: [] };
+    }
+    const readRes = readExternalQuotaSnapshot(dataDir, { nowMs });
+    if (!readRes.ok) {
+      return { ok: false, code: readRes.code, error: readRes.error || '', inserted: [] };
+    }
+    const snap = readRes.snapshot;
+    const isAppHost = snap.hostKind === 'app' || snap.hostKind === 'ide';
+    let targetAccountId = '';
+    if (isAppHost) {
+      // Non-CLI host snapshots must NEVER blindly bind to CLI fixed account when email is unknown/unmapped.
+      if (snap.account?.email && hasAccountSchema(cacheDb)) {
+        const owner = findAccountByEmail(cacheDb, snap.account.email);
+        if (owner && owner.archivedAt == null) {
+          targetAccountId = owner.id;
+        } else {
+          return {
+            ok: true,
+            code: 'unmapped_external_account',
+            pauseAnchorWrite: true,
+            inserted: [],
+          };
+        }
+      } else {
+        const accState = hasAccountSchema(cacheDb) ? listAccountsState(cacheDb, nowMs) : null;
+        if (accState?.multiAccountActive) {
+          return {
+            ok: true,
+            code: 'unidentified_external_snapshot',
+            pauseAnchorWrite: true,
+            inserted: [],
+          };
+        }
+        targetAccountId = accState?.activeBySource?.desktop || DEFAULT_ACCOUNT_ID;
+      }
+    } else if (cfg.accountMode === 'fixed' && cfg.accountId) {
+      if (snap.account?.email && hasAccountSchema(cacheDb)) {
+        const owner = findAccountByEmail(cacheDb, snap.account.email);
+        if (owner && owner.id !== cfg.accountId) {
+          return {
+            ok: false,
+            code: 'fixed_account_email_mismatch',
+            error: 'External snapshot email does not match fixed account',
+            inserted: [],
+          };
+        }
+        if (!owner) {
+          const fixedAcc = listAccountsState(cacheDb, nowMs)?.accounts?.find((a) => a.id === cfg.accountId);
+          const fixedEmail = normalizeExternalEmail(fixedAcc?.externalEmail || '');
+          if (fixedEmail && fixedEmail !== normalizeExternalEmail(snap.account.email)) {
+            return {
+              ok: false,
+              code: 'fixed_account_email_mismatch',
+              error: 'External snapshot email does not match fixed account',
+              inserted: [],
+            };
+          }
+        }
+      }
+      targetAccountId = cfg.accountId;
+    } else if (snap.account?.email && hasAccountSchema(cacheDb)) {
+      const owner = findAccountByEmail(cacheDb, snap.account.email);
+      if (owner && owner.archivedAt == null) {
+        targetAccountId = owner.id;
+      } else {
+        return {
+          ok: true,
+          code: 'unmapped_external_account',
+          pauseAnchorWrite: true,
+          inserted: [],
+        };
+      }
+    } else {
+      const resolved = resolveTargetAccount(cacheDb, cfg, { email: snap.account?.email || '', atMs: snap.observedAtMs });
+      targetAccountId = resolved.accountId;
+    }
+
+    const wmKey = `${snap.source}|${snap.instanceId}|${targetAccountId}`;
+    const wmMap =
+      state.externalSnapshotWatermarks && typeof state.externalSnapshotWatermarks === 'object'
+        ? { ...state.externalSnapshotWatermarks }
+        : {};
+    const prevObserved = Number(wmMap[wmKey] || 0);
+    if (snap.observedAtMs <= prevObserved) {
+      return {
+        ok: true,
+        code: 'stale_or_duplicate_snapshot',
+        accountId: targetAccountId,
+        inserted: [],
+      };
+    }
+
+    const applied = applyParsedQuotaBuckets(
+      cacheDb,
+      pricingState,
+      cfg,
+      { email: snap.account?.email || '', buckets: snap.buckets },
+      {
+        nowMs: snap.observedAtMs,
+        trigger: 'external_snapshot',
+        forceAccountId: targetAccountId,
+        anchorSource: 'external_snapshot',
+      }
+    );
+    wmMap[wmKey] = snap.observedAtMs;
+    persistState({
+      externalSnapshotWatermarks: wmMap,
+      lastExternalSnapshotAt: snap.observedAtMs,
+      lastExternalSnapshotSource: snap.source,
+    });
+    return {
+      ok: true,
+      code: applied.inserted.length > 0 ? 'synced' : 'unchanged',
+      accountId: applied.accountId,
+      source: snap.source,
+      hostKind: snap.hostKind,
+      observedAtMs: snap.observedAtMs,
+      inserted: applied.inserted,
+      skipped: applied.skipped,
+    };
+  }
+
   return {
     probe,
     installCli,
+    updateCli,
     getStatus,
     syncNow,
     detectAccountSwitch,
     probeAccountIdentityOnly,
     commitProposalBuckets,
+    ingestExternalQuotaSnapshot,
+    acquireAuthOpLock,
+    isAuthOpLocked,
+    setOnSyncActivity,
     clearPauseCooldown,
     migrateAccountId,
     maybeTriggerBackgroundSync,
@@ -3342,6 +3960,61 @@ export function parseStatuslineIdentityPayload(
  * Strictly read-only reader for user-configured `dataDir/cli_identity.json`.
  * Never reads or modifies `~/.gemini/antigravity-cli/settings.json`.
  */
+function readBoundedRegularFileSync(filePath, maxBytes = EXTERNAL_SNAPSHOT_MAX_BYTES) {
+  let lst;
+  try {
+    lst = lstatSync(filePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+      return { ok: false, code: 'missing', error: 'File not found' };
+    }
+    return { ok: false, code: 'read_error', error: err?.message || 'Failed statting file' };
+  }
+  if (lst.isSymbolicLink()) {
+    return { ok: false, code: 'symlink_rejected', error: 'Symbolic links are not permitted' };
+  }
+  if (!lst.isFile()) {
+    return { ok: false, code: 'not_regular_file', error: 'Target must be a regular file' };
+  }
+  let fd = null;
+  try {
+    const flags =
+      fsConstants.O_RDONLY |
+      (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0) |
+      (typeof fsConstants.O_NONBLOCK === 'number' ? fsConstants.O_NONBLOCK : 0);
+    fd = openSync(filePath, flags);
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { ok: false, code: 'not_regular_file', error: 'Target must be a regular file' };
+    }
+    if (st.size > maxBytes) {
+      return { ok: false, code: 'file_too_large', error: `File exceeds ${maxBytes} bytes limit` };
+    }
+    const buf = Buffer.alloc(maxBytes + 1);
+    const bytesRead = readSync(fd, buf, 0, maxBytes + 1, 0);
+    if (bytesRead > maxBytes) {
+      return { ok: false, code: 'file_too_large', error: `File exceeds ${maxBytes} bytes limit` };
+    }
+    return {
+      ok: true,
+      text: buf.subarray(0, bytesRead).toString('utf8'),
+      mtimeMs: st.mtimeMs || 0,
+      size: bytesRead,
+    };
+  } catch (err) {
+    const code = err?.code === 'ELOOP' ? 'symlink_rejected' : err?.code === 'ENOENT' ? 'missing' : 'read_error';
+    return { ok: false, code, error: err?.message || 'Failed reading file' };
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 export function readStatuslineBridgeSnapshot(
   dataDir,
   { maxAgeMs = BRIDGE_DEFAULT_MAX_AGE_MS, nowMs = Date.now() } = {}
@@ -3350,17 +4023,12 @@ export function readStatuslineBridgeSnapshot(
     return { ok: false, code: 'missing', snapshot: null, ageMs: null };
   }
   const filePath = path.join(dataDir, CLI_IDENTITY_FILENAME);
-  if (!existsSync(filePath)) {
-    return { ok: false, code: 'missing', snapshot: null, ageMs: null };
+  const fileRes = readBoundedRegularFileSync(filePath, EXTERNAL_SNAPSHOT_MAX_BYTES);
+  if (!fileRes.ok) {
+    return { ok: false, code: fileRes.code, error: fileRes.error, snapshot: null, ageMs: null };
   }
-  let rawText = '';
-  let fileMtimeMs = 0;
-  try {
-    rawText = readFileSync(filePath, 'utf8');
-    fileMtimeMs = statSync(filePath).mtimeMs || 0;
-  } catch (err) {
-    return { ok: false, code: 'read_error', error: err?.message || 'Failed reading cli_identity.json', snapshot: null };
-  }
+  const rawText = fileRes.text;
+  const fileMtimeMs = fileRes.mtimeMs;
 
   const parsed = parseStatuslineIdentityPayload(rawText, fileMtimeMs || nowMs, {
     requireEmptyConversationId: false,
@@ -3385,6 +4053,191 @@ export function readStatuslineBridgeSnapshot(
     source: 'agy_cli_statusline_bridge',
     ageMs,
     snapshot: { ...parsed, source: 'agy_cli_statusline_bridge' },
+  };
+}
+
+const EXTERNAL_SNAPSHOT_ALLOWED_TOP_KEYS = new Set([
+  'schemaVersion',
+  'source',
+  'hostKind',
+  'instanceId',
+  'observedAtMs',
+  'account',
+  'buckets',
+]);
+const EXTERNAL_SNAPSHOT_ALLOWED_ACCOUNT_KEYS = new Set(['email', 'tier', 'label']);
+const EXTERNAL_SNAPSHOT_ALLOWED_BUCKET_KEYS = new Set([
+  'pool',
+  'windowType',
+  'remainingPct',
+  'resetAt',
+  'resetPrecisionMs',
+  'precisionStep',
+]);
+const FORBIDDEN_SECRET_KEY_RE =
+  /(?:token|cookie|csrf|authorization|secret|password|passwd|api[_-]?key|bearer|credential|keychain|session[_-]?key)/i;
+
+function hasForbiddenSecretKey(obj, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 6) return false;
+  if (Array.isArray(obj)) {
+    return obj.some((item) => hasForbiddenSecretKey(item, depth + 1));
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (FORBIDDEN_SECRET_KEY_RE.test(k)) return true;
+    if (v && typeof v === 'object' && hasForbiddenSecretKey(v, depth + 1)) return true;
+  }
+  return false;
+}
+
+/**
+ * Strictly read-only, symlink-safe, bounded (<= 32 KiB) reader for `<dataDir>/external_quota.json`.
+ * Enforces an explicit field allowlist + recursive secret-key rejection.
+ */
+export function readExternalQuotaSnapshot(
+  dataDir,
+  { maxAgeMs = EXTERNAL_SNAPSHOT_MAX_AGE_MS, nowMs = Date.now(), filename = EXTERNAL_SNAPSHOT_FILENAME } = {}
+) {
+  if (!dataDir) {
+    return { ok: false, code: 'missing', snapshot: null };
+  }
+  const filePath = path.join(dataDir, filename);
+  const fileRes = readBoundedRegularFileSync(filePath, EXTERNAL_SNAPSHOT_MAX_BYTES);
+  if (!fileRes.ok) {
+    return { ok: false, code: fileRes.code, error: fileRes.error, snapshot: null };
+  }
+  const rawText = fileRes.text;
+
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, code: 'parse_error', error: 'Invalid JSON in external_quota.json', snapshot: null };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, code: 'invalid_schema', error: 'Root must be a JSON object', snapshot: null };
+  }
+  if (hasForbiddenSecretKey(parsed)) {
+    return {
+      ok: false,
+      code: 'forbidden_secret_key',
+      error: 'external_quota.json must not contain credentials, tokens, cookies, or CSRF keys',
+      snapshot: null,
+    };
+  }
+  for (const k of Object.keys(parsed)) {
+    if (!EXTERNAL_SNAPSHOT_ALLOWED_TOP_KEYS.has(k)) {
+      return { ok: false, code: 'unknown_field', error: `Unsupported field "${k}"`, snapshot: null };
+    }
+  }
+  if (Number(parsed.schemaVersion) !== 1) {
+    return { ok: false, code: 'unsupported_schema_version', error: 'schemaVersion must be 1', snapshot: null };
+  }
+  const source = String(parsed.source || '').trim().slice(0, 64);
+  if (!source || !/^[a-zA-Z0-9._:-]+$/.test(source)) {
+    return { ok: false, code: 'invalid_source', error: 'Invalid source identifier', snapshot: null };
+  }
+  const hostKind = String(parsed.hostKind || '').trim().toLowerCase();
+  if (!['app', 'ide', 'cli', 'other'].includes(hostKind)) {
+    return { ok: false, code: 'invalid_host_kind', error: 'hostKind must be app, ide, cli, or other', snapshot: null };
+  }
+  const instanceId = String(parsed.instanceId || 'default').trim().slice(0, 64);
+  if (!instanceId || !/^[a-zA-Z0-9._:-]+$/.test(instanceId)) {
+    return { ok: false, code: 'invalid_instance_id', error: 'Invalid instanceId', snapshot: null };
+  }
+  const observedAtMs = Math.round(Number(parsed.observedAtMs));
+  if (!Number.isFinite(observedAtMs) || observedAtMs <= 0) {
+    return { ok: false, code: 'invalid_timestamp', error: 'Invalid observedAtMs', snapshot: null };
+  }
+  const ageMs = nowMs - observedAtMs;
+  if (ageMs > maxAgeMs || ageMs < -60_000) {
+    return { ok: false, code: 'stale', error: 'External quota snapshot is stale or future-dated', ageMs, snapshot: null };
+  }
+
+  let account = null;
+  if (parsed.account !== undefined && parsed.account !== null) {
+    if (typeof parsed.account !== 'object' || Array.isArray(parsed.account)) {
+      return { ok: false, code: 'invalid_account', error: 'account must be an object', snapshot: null };
+    }
+    for (const k of Object.keys(parsed.account)) {
+      if (!EXTERNAL_SNAPSHOT_ALLOWED_ACCOUNT_KEYS.has(k)) {
+        return { ok: false, code: 'unknown_field', error: `Unsupported account field "${k}"`, snapshot: null };
+      }
+    }
+    const rawEmail = parsed.account.email != null ? normalizeExternalEmail(parsed.account.email) : '';
+    if (rawEmail && !EMAIL_RE.test(rawEmail)) {
+      return { ok: false, code: 'invalid_email', error: 'Invalid account.email', snapshot: null };
+    }
+    account = {
+      email: rawEmail,
+      tier: parsed.account.tier != null ? mapPlanTierString(parsed.account.tier) : 'unknown',
+      label: parsed.account.label != null ? String(parsed.account.label).trim().slice(0, 64) : '',
+    };
+  }
+
+  if (!Array.isArray(parsed.buckets) || parsed.buckets.length === 0 || parsed.buckets.length > 8) {
+    return { ok: false, code: 'invalid_buckets', error: 'buckets must be a non-empty array (max 8)', snapshot: null };
+  }
+  const seenKeys = new Set();
+  const buckets = [];
+  for (const rawB of parsed.buckets) {
+    if (!rawB || typeof rawB !== 'object' || Array.isArray(rawB)) {
+      return { ok: false, code: 'invalid_bucket', error: 'Bucket must be an object', snapshot: null };
+    }
+    for (const k of Object.keys(rawB)) {
+      if (!EXTERNAL_SNAPSHOT_ALLOWED_BUCKET_KEYS.has(k)) {
+        return { ok: false, code: 'unknown_field', error: `Unsupported bucket field "${k}"`, snapshot: null };
+      }
+    }
+    const pool = normalizePool(rawB.pool);
+    const wt = String(rawB.windowType || '').trim().toLowerCase();
+    if (!pool || (wt !== '5h' && wt !== '7d')) {
+      return { ok: false, code: 'invalid_bucket', error: 'Invalid bucket pool or windowType', snapshot: null };
+    }
+    const bk = `${pool}|${wt}`;
+    if (seenKeys.has(bk)) {
+      return { ok: false, code: 'duplicate_bucket', error: `Duplicate bucket ${bk}`, snapshot: null };
+    }
+    seenKeys.add(bk);
+    if (typeof rawB.remainingPct !== 'number' || !Number.isFinite(rawB.remainingPct) || rawB.remainingPct < 0 || rawB.remainingPct > 100) {
+      return { ok: false, code: 'invalid_bucket', error: 'remainingPct must be a finite number in [0, 100]', snapshot: null };
+    }
+    const pct = rawB.remainingPct;
+    let resetAt = null;
+    if (rawB.resetAt !== undefined && rawB.resetAt !== null) {
+      const r = Math.round(Number(rawB.resetAt));
+      if (!Number.isFinite(r) || r <= 0) {
+        return { ok: false, code: 'invalid_bucket', error: 'Invalid bucket resetAt', snapshot: null };
+      }
+      resetAt = r;
+    }
+    const prec = rawB.precisionStep != null ? Number(rawB.precisionStep) : 0.01;
+    if (!Number.isFinite(prec) || prec < 0.001 || prec > 10) {
+      return { ok: false, code: 'invalid_bucket', error: 'Invalid precisionStep', snapshot: null };
+    }
+    const resetPrec = rawB.resetPrecisionMs != null ? Number(rawB.resetPrecisionMs) : resetAt != null ? 1000 : null;
+    buckets.push({
+      pool,
+      windowType: wt,
+      remainingPct: Math.round(pct * 100) / 100,
+      precisionStep: Math.round(prec * 1000) / 1000,
+      resetAt,
+      resetPrecisionMs: Number.isFinite(resetPrec) && resetPrec > 0 ? Math.round(resetPrec) : null,
+    });
+  }
+
+  return {
+    ok: true,
+    code: 'ok',
+    ageMs,
+    snapshot: {
+      schemaVersion: 1,
+      source,
+      hostKind,
+      instanceId,
+      observedAtMs,
+      account,
+      buckets,
+    },
   };
 }
 
@@ -3499,7 +4352,7 @@ function resolvePosixHelperBinary(name, env = process.env, fileExistsFn = isExec
   return '';
 }
 
-function resolveWindowsPowerShellBinary(env = process.env, fileExistsFn = isExecutableFile) {
+export function resolveWindowsPowerShellBinary(env = process.env, fileExistsFn = isExecutableFile) {
   const sysRoot = String(env?.SystemRoot || env?.SYSTEMROOT || 'C:\\Windows').trim() || 'C:\\Windows';
   const defaultPs = path.win32.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   if (fileExistsFn(defaultPs, 'win32')) return defaultPs;
@@ -3818,9 +4671,12 @@ async function runWindowsConPtyStatusline({
       ].join('\n'),
       'utf8'
     );
+    const isElectronNode =
+      Boolean(env?.ELECTRON_RUN_AS_NODE || process.env.ELECTRON_RUN_AS_NODE) ||
+      !/node(\.exe)?$/i.test(path.basename(process.execPath || ''));
     writeFileSync(
       hookCmd,
-      `@echo off\r\n"${process.execPath}" "%~dp0hook.mjs" "%~dp0statusline.json"\r\n`,
+      `@echo off\r\n${isElectronNode ? 'set "ELECTRON_RUN_AS_NODE=1"\r\n' : ''}"${process.execPath}" "%~dp0hook.mjs" "%~dp0statusline.json"\r\n`,
       'utf8'
     );
     writeFileSync(
@@ -3835,6 +4691,9 @@ async function runWindowsConPtyStatusline({
       'utf8'
     );
 
+    // Use in-memory Reflection.Emit P/Invoke instead of `Add-Type -Language CSharp` so Windows
+    // PowerShell 5.1 never spawns `csc.exe` (which flashes a visible black console window when
+    // launched from a windowless/hidden Node.js parent process).
     const psScript = `
 param(
   [Parameter(Mandatory=$true)][string]$CommandLine,
@@ -3844,232 +4703,148 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$cs = @"
-using System;
-using System.Diagnostics;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Threading;
+$asmName = New-Object System.Reflection.AssemblyName('AgyLensConPtyNative')
+$ab = [System.Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly($asmName, [System.Reflection.Emit.AssemblyBuilderAccess]::Run)
+$mb = $ab.DefineDynamicModule('NativeMod')
+$tb = $mb.DefineType('K32', 'Public, Abstract, Sealed')
+$cc = [System.Runtime.InteropServices.CallingConvention]::Winapi
+$csU = [System.Runtime.InteropServices.CharSet]::Unicode
+$csA = [System.Runtime.InteropServices.CharSet]::Auto
+$mAttr = [System.Reflection.MethodAttributes]'Public, Static, HideBySig, PinvokeImpl'
 
-public static class AgyConPtyRunner {
-  private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
-  private const uint CREATE_SUSPENDED = 0x00000004;
-  private const uint CREATE_NO_WINDOW = 0x08000000;
-  private const int STARTF_USESHOWWINDOW = 0x00000001;
-  private const short SW_HIDE = 0;
-  private static readonly IntPtr PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = new IntPtr(0x00020016);
-  private const int JobObjectExtendedLimitInformation = 9;
-  private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
-  private const uint WAIT_OBJECT_0 = 0x00000000;
-
-  [StructLayout(LayoutKind.Sequential)]
-  private struct COORD { public short X; public short Y; }
-
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-  private struct STARTUPINFO {
-    public int cb;
-    public string lpReserved;
-    public string lpDesktop;
-    public string lpTitle;
-    public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
-    public short wShowWindow, cbReserved2;
-    public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
-  }
-
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-  private struct STARTUPINFOEX {
-    public STARTUPINFO StartupInfo;
-    public IntPtr lpAttributeList;
-  }
-
-  [StructLayout(LayoutKind.Sequential)]
-  private struct PROCESS_INFORMATION {
-    public IntPtr hProcess;
-    public IntPtr hThread;
-    public int dwProcessId;
-    public int dwThreadId;
-  }
-
-  [StructLayout(LayoutKind.Sequential)]
-  private struct SECURITY_ATTRIBUTES {
-    public int nLength;
-    public IntPtr lpSecurityDescriptor;
-    public bool bInheritHandle;
-  }
-
-  [StructLayout(LayoutKind.Sequential)]
-  private struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
-    public long PerProcessUserTimeLimit;
-    public long PerJobUserTimeLimit;
-    public uint LimitFlags;
-    public UIntPtr MinimumWorkingSetSize;
-    public UIntPtr MaximumWorkingSetSize;
-    public uint ActiveProcessLimit;
-    public UIntPtr Affinity;
-    public uint PriorityClass;
-    public uint SchedulingClass;
-  }
-
-  [StructLayout(LayoutKind.Sequential)]
-  private struct IO_COUNTERS {
-    public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
-    public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
-  }
-
-  [StructLayout(LayoutKind.Sequential)]
-  private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-    public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
-    public IO_COUNTERS IoInfo;
-    public UIntPtr ProcessMemoryLimit;
-    public UIntPtr JobMemoryLimit;
-    public UIntPtr PeakProcessMemoryUsed;
-    public UIntPtr PeakJobMemoryUsed;
-  }
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, ref SECURITY_ATTRIBUTES lpPipeAttributes, uint nSize);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern int CreatePseudoConsole(COORD size, IntPtr hInput, IntPtr hOutput, uint dwFlags, out IntPtr phPC);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern void ClosePseudoConsole(IntPtr hPC);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
-
-  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  private static extern bool CreateProcessW(string lpApplicationName, string lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFOEX lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
-
-  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  private static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, IntPtr lpInfo, uint cbInfo);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern uint ResumeThread(IntPtr hThread);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern bool CloseHandle(IntPtr hObject);
-
-  [DllImport("kernel32.dll", SetLastError = true)]
-  private static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
-
-  public static int Run(string cmdLine, string workDir, string stopFile, int timeoutMs) {
-    IntPtr hInRead = IntPtr.Zero, hInWrite = IntPtr.Zero;
-    IntPtr hOutRead = IntPtr.Zero, hOutWrite = IntPtr.Zero;
-    IntPtr hPC = IntPtr.Zero;
-    IntPtr attrList = IntPtr.Zero;
-    IntPtr hJob = IntPtr.Zero;
-    PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
-    bool attrInit = false;
-
-    try {
-      SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), bInheritHandle = false };
-      if (!CreatePipe(out hInRead, out hInWrite, ref sa, 0)) throw new Exception("CONPTY_PIPE_ERR:" + Marshal.GetLastWin32Error());
-      if (!CreatePipe(out hOutRead, out hOutWrite, ref sa, 0)) throw new Exception("CONPTY_PIPE_ERR:" + Marshal.GetLastWin32Error());
-
-      COORD size = new COORD { X = 120, Y = 30 };
-      int hr = CreatePseudoConsole(size, hInRead, hOutWrite, 0, out hPC);
-      if (hr != 0) throw new Exception("CONPTY_UNAVAILABLE:0x" + hr.ToString("X"));
-
-      CloseHandle(hInRead); hInRead = IntPtr.Zero;
-      CloseHandle(hOutWrite); hOutWrite = IntPtr.Zero;
-
-      IntPtr lpSize = IntPtr.Zero;
-      InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref lpSize);
-      attrList = Marshal.AllocHGlobal(lpSize);
-      if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref lpSize)) throw new Exception("CONPTY_ATTR_ERR:" + Marshal.GetLastWin32Error());
-      attrInit = true;
-
-      if (!UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hPC, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero)) {
-        throw new Exception("CONPTY_ATTR_UPDATE_ERR:" + Marshal.GetLastWin32Error());
-      }
-
-      hJob = CreateJobObjectW(IntPtr.Zero, null);
-      if (hJob != IntPtr.Zero) {
-        var jeli = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        int jSize = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
-        IntPtr jPtr = Marshal.AllocHGlobal(jSize);
-        try {
-          Marshal.StructureToPtr(jeli, jPtr, false);
-          SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, jPtr, (uint)jSize);
-        } finally {
-          Marshal.FreeHGlobal(jPtr);
-        }
-      }
-
-      STARTUPINFOEX si = new STARTUPINFOEX();
-      si.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
-      si.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
-      si.StartupInfo.wShowWindow = SW_HIDE;
-      si.lpAttributeList = attrList;
-
-      uint flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW;
-      if (!CreateProcessW(null, cmdLine, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, workDir, ref si, out pi)) {
-        throw new Exception("CONPTY_SPAWN_ERR:" + Marshal.GetLastWin32Error());
-      }
-
-      if (hJob != IntPtr.Zero) {
-        AssignProcessToJobObject(hJob, pi.hProcess);
-      }
-      ResumeThread(pi.hThread);
-
-      IntPtr drainHandle = hOutRead;
-      Thread drainThread = new Thread(() => {
-        byte[] buf = new byte[4096];
-        uint read = 0;
-        try {
-          while (ReadFile(drainHandle, buf, (uint)buf.Length, out read, IntPtr.Zero) && read > 0) {}
-        } catch {}
-      });
-      drainThread.IsBackground = true;
-      drainThread.Start();
-
-      var sw = Stopwatch.StartNew();
-      while (sw.ElapsedMilliseconds < timeoutMs) {
-        if (File.Exists(stopFile)) break;
-        if (WaitForSingleObject(pi.hProcess, 80) == WAIT_OBJECT_0) break;
-      }
-      return 0;
-    } finally {
-      if (pi.hProcess != IntPtr.Zero) {
-        try { TerminateProcess(pi.hProcess, 0); } catch {}
-        CloseHandle(pi.hProcess);
-      }
-      if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
-      if (hJob != IntPtr.Zero) CloseHandle(hJob);
-      if (hPC != IntPtr.Zero) ClosePseudoConsole(hPC);
-      if (hInRead != IntPtr.Zero) CloseHandle(hInRead);
-      if (hInWrite != IntPtr.Zero) CloseHandle(hInWrite);
-      if (hOutRead != IntPtr.Zero) CloseHandle(hOutRead);
-      if (hOutWrite != IntPtr.Zero) CloseHandle(hOutWrite);
-      if (attrInit) DeleteProcThreadAttributeList(attrList);
-      if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
-    }
-  }
+$dllImpCtor = [System.Runtime.InteropServices.DllImportAttribute].GetConstructor(@([string]))
+$dllImpFields = @(
+  [System.Runtime.InteropServices.DllImportAttribute].GetField('SetLastError'),
+  [System.Runtime.InteropServices.DllImportAttribute].GetField('CharSet'),
+  [System.Runtime.InteropServices.DllImportAttribute].GetField('CallingConvention')
+)
+function Add-K32PInvoke($name, $ret, $params, $charSet = $csA) {
+  $mi = $tb.DefineMethod($name, $mAttr, $ret, $params)
+  $cab = New-Object System.Reflection.Emit.CustomAttributeBuilder($dllImpCtor, @('kernel32.dll'), $dllImpFields, @($true, $charSet, $cc))
+  $mi.SetCustomAttribute($cab)
+  $mi.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)
 }
-"@
 
-Add-Type -TypeDefinition $cs -Language CSharp
-[AgyConPtyRunner]::Run($CommandLine, $WorkDir, $StopFile, $TimeoutMs) | Out-Null
+$intPtrRef = [IntPtr].MakeByRefType()
+Add-K32PInvoke 'CreatePipe' ([bool]) @($intPtrRef, $intPtrRef, [IntPtr], [uint32])
+Add-K32PInvoke 'CreatePseudoConsole' ([int]) @([int], [IntPtr], [IntPtr], [uint32], $intPtrRef)
+Add-K32PInvoke 'ClosePseudoConsole' ([void]) @([IntPtr])
+Add-K32PInvoke 'InitializeProcThreadAttributeList' ([bool]) @([IntPtr], [int], [int], $intPtrRef)
+Add-K32PInvoke 'UpdateProcThreadAttribute' ([bool]) @([IntPtr], [uint32], [IntPtr], [IntPtr], [IntPtr], [IntPtr], [IntPtr])
+Add-K32PInvoke 'DeleteProcThreadAttributeList' ([void]) @([IntPtr])
+Add-K32PInvoke 'CreateProcessW' ([bool]) @([IntPtr], [System.Text.StringBuilder], [IntPtr], [IntPtr], [bool], [uint32], [IntPtr], [string], [IntPtr], [IntPtr]) $csU
+Add-K32PInvoke 'CreateJobObjectW' ([IntPtr]) @([IntPtr], [IntPtr]) $csU
+Add-K32PInvoke 'SetInformationJobObject' ([bool]) @([IntPtr], [int], [IntPtr], [uint32])
+Add-K32PInvoke 'WaitForSingleObject' ([uint32]) @([IntPtr], [uint32])
+Add-K32PInvoke 'TerminateProcess' ([bool]) @([IntPtr], [uint32])
+Add-K32PInvoke 'CloseHandle' ([bool]) @([IntPtr])
+$K32 = $tb.CreateType()
+
+$hInRead = [IntPtr]::Zero; $hInWrite = [IntPtr]::Zero
+$hOutRead = [IntPtr]::Zero; $hOutWrite = [IntPtr]::Zero
+$hPC = [IntPtr]::Zero; $attrList = [IntPtr]::Zero; $hJob = [IntPtr]::Zero
+$siBuf = [IntPtr]::Zero; $piBuf = [IntPtr]::Zero; $jBuf = [IntPtr]::Zero; $jobListPtr = [IntPtr]::Zero
+$hProc = [IntPtr]::Zero; $hThread = [IntPtr]::Zero
+$fs = $null
+$attrInit = $false
+try {
+  if (-not $K32::CreatePipe([ref]$hInRead, [ref]$hInWrite, [IntPtr]::Zero, 0)) {
+    throw ('CONPTY_PIPE_ERR:' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+  }
+  if (-not $K32::CreatePipe([ref]$hOutRead, [ref]$hOutWrite, [IntPtr]::Zero, 0)) {
+    throw ('CONPTY_PIPE_ERR:' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+  }
+
+  $hr = $K32::CreatePseudoConsole((30 -shl 16) -bor 120, $hInRead, $hOutWrite, 0, [ref]$hPC)
+  if ($hr -ne 0) {
+    throw ('CONPTY_UNAVAILABLE:0x' + $hr.ToString('X'))
+  }
+  [void]$K32::CloseHandle($hInRead); $hInRead = [IntPtr]::Zero
+  [void]$K32::CloseHandle($hOutWrite); $hOutWrite = [IntPtr]::Zero
+
+  $ptrSz = [IntPtr]::Size
+  $hJob = $K32::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero)
+  if ($hJob -eq [IntPtr]::Zero) {
+    throw ('CONPTY_JOB_CREATE_ERR:' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+  }
+  $jSz = if ($ptrSz -eq 8) { 144 } else { 112 }
+  $jBuf = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($jSz)
+  for ($i = 0; $i -lt $jSz; $i++) { [System.Runtime.InteropServices.Marshal]::WriteByte($jBuf, $i, 0) }
+  [System.Runtime.InteropServices.Marshal]::WriteInt32($jBuf, 16, 0x00002000)
+  if (-not $K32::SetInformationJobObject($hJob, 9, $jBuf, [uint32]$jSz)) {
+    throw ('CONPTY_JOB_CONFIG_ERR:' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+  }
+  $jobListPtr = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($ptrSz)
+  [System.Runtime.InteropServices.Marshal]::WriteIntPtr($jobListPtr, 0, $hJob)
+
+  $lpSize = [IntPtr]::Zero
+  [void]$K32::InitializeProcThreadAttributeList([IntPtr]::Zero, 2, 0, [ref]$lpSize)
+  $attrList = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($lpSize)
+  if (-not $K32::InitializeProcThreadAttributeList($attrList, 2, 0, [ref]$lpSize)) {
+    throw ('CONPTY_ATTR_ERR:' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+  }
+  $attrInit = $true
+  if (-not $K32::UpdateProcThreadAttribute($attrList, 0, [IntPtr]0x00020016, $hPC, [IntPtr]$ptrSz, [IntPtr]::Zero, [IntPtr]::Zero)) {
+    throw ('CONPTY_ATTR_UPDATE_ERR:' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+  }
+  # Atomically bind the child into the KILL_ON_JOB_CLOSE Job Object inside CreateProcessW
+  # via PROC_THREAD_ATTRIBUTE_JOB_LIST (0x0002000D) so no suspended orphan window exists.
+  if (-not $K32::UpdateProcThreadAttribute($attrList, 0, [IntPtr]0x0002000D, $jobListPtr, [IntPtr]$ptrSz, [IntPtr]::Zero, [IntPtr]::Zero)) {
+    throw ('CONPTY_JOB_ATTR_ERR:' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+  }
+
+  $siSz = if ($ptrSz -eq 8) { 112 } else { 72 }
+  $siBuf = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($siSz)
+  for ($i = 0; $i -lt $siSz; $i++) { [System.Runtime.InteropServices.Marshal]::WriteByte($siBuf, $i, 0) }
+  [System.Runtime.InteropServices.Marshal]::WriteInt32($siBuf, 0, $siSz)
+  [System.Runtime.InteropServices.Marshal]::WriteInt32($siBuf, $(if ($ptrSz -eq 8) { 60 } else { 44 }), 1)
+  [System.Runtime.InteropServices.Marshal]::WriteInt16($siBuf, $(if ($ptrSz -eq 8) { 64 } else { 48 }), 0)
+  [System.Runtime.InteropServices.Marshal]::WriteIntPtr($siBuf, $(if ($ptrSz -eq 8) { 104 } else { 68 }), $attrList)
+
+  $piSz = 2 * $ptrSz + 8
+  $piBuf = [System.Runtime.InteropServices.Marshal]::AllocHGlobal($piSz)
+  for ($i = 0; $i -lt $piSz; $i++) { [System.Runtime.InteropServices.Marshal]::WriteByte($piBuf, $i, 0) }
+
+  $cmdBuf = New-Object System.Text.StringBuilder($CommandLine)
+  # EXTENDED_STARTUPINFO_PRESENT (0x00080000); Job Object is attached atomically via attribute list.
+  # Per Microsoft ConPTY guidance, do NOT combine CREATE_NO_WINDOW with PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE;
+  # the headless ConPTY owns the child console so child & grandchild hooks stay invisible inside ConPTY.
+  $flags = [uint32]0x00080000
+  if (-not $K32::CreateProcessW([IntPtr]::Zero, $cmdBuf, [IntPtr]::Zero, [IntPtr]::Zero, $false, $flags, [IntPtr]::Zero, $WorkDir, $siBuf, $piBuf)) {
+    throw ('CONPTY_SPAWN_ERR:' + [System.Runtime.InteropServices.Marshal]::GetLastWin32Error())
+  }
+  $hProc = [System.Runtime.InteropServices.Marshal]::ReadIntPtr($piBuf, 0)
+  $hThread = [System.Runtime.InteropServices.Marshal]::ReadIntPtr($piBuf, $ptrSz)
+
+  $sfh = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle($hOutRead, $false)
+  $fs = New-Object System.IO.FileStream($sfh, [System.IO.FileAccess]::Read, 4096, $false)
+  $drainTask = $fs.CopyToAsync([System.IO.Stream]::Null)
+
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+    if (Test-Path -LiteralPath $StopFile) { break }
+    if ($K32::WaitForSingleObject($hProc, 80) -eq 0) { break }
+  }
+} finally {
+  if ($hProc -ne [IntPtr]::Zero) {
+    try { [void]$K32::TerminateProcess($hProc, 0) } catch {}
+    [void]$K32::CloseHandle($hProc)
+  }
+  if ($hThread -ne [IntPtr]::Zero) { [void]$K32::CloseHandle($hThread) }
+  if ($hJob -ne [IntPtr]::Zero) { [void]$K32::CloseHandle($hJob) }
+  if ($hPC -ne [IntPtr]::Zero) { $K32::ClosePseudoConsole($hPC) }
+  if ($null -ne $fs) { try { $fs.Dispose() } catch {} }
+  if ($hInRead -ne [IntPtr]::Zero) { [void]$K32::CloseHandle($hInRead) }
+  if ($hInWrite -ne [IntPtr]::Zero) { [void]$K32::CloseHandle($hInWrite) }
+  if ($hOutRead -ne [IntPtr]::Zero) { [void]$K32::CloseHandle($hOutRead) }
+  if ($hOutWrite -ne [IntPtr]::Zero) { [void]$K32::CloseHandle($hOutWrite) }
+  if ($attrInit) { $K32::DeleteProcThreadAttributeList($attrList) }
+  if ($attrList -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::FreeHGlobal($attrList) }
+  if ($siBuf -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::FreeHGlobal($siBuf) }
+  if ($piBuf -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::FreeHGlobal($piBuf) }
+  if ($jBuf -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::FreeHGlobal($jBuf) }
+  if ($jobListPtr -ne [IntPtr]::Zero) { [System.Runtime.InteropServices.Marshal]::FreeHGlobal($jobListPtr) }
+}
 `;
     writeFileSync(ps1File, psScript, 'utf8');
 
@@ -4081,6 +4856,8 @@ Add-Type -TypeDefinition $cs -Language CSharp
       [
         '-NoProfile',
         '-NonInteractive',
+        '-WindowStyle',
+        'Hidden',
         '-ExecutionPolicy',
         'Bypass',
         '-File',
@@ -4096,7 +4873,7 @@ Add-Type -TypeDefinition $cs -Language CSharp
       ],
       {
         cwd: tmpDir,
-        env,
+        env: withNoAutoUpdateEnv(env),
         windowsHide: true,
         stdio: ['ignore', 'ignore', 'pipe'],
       }
@@ -4218,56 +4995,108 @@ async function runPosixPtyStatusline({
     let cliPidFile = '';
     if (pythonBin) {
       const pyScript = [
-        'import json, os, pty, select, subprocess, sys, time',
+        'import ctypes, json, os, pty, select, signal, subprocess, sys, time',
         'out_file = sys.argv[1]',
         'cmd = sys.argv[2:]',
+        'parent_pid = os.getpid()',
         'master, slave = pty.openpty()',
-        'proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)',
+        'def _pdeath():',
+        '  os.setsid()',
+        '  if sys.platform.startswith("linux"):',
+        '    try:',
+        '      ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)',
+        '    except Exception:',
+        '      pass',
+        '    if os.getppid() != parent_pid:',
+        '      os._exit(1)',
+        'proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True, preexec_fn=_pdeath)',
         'os.close(slave)',
+        'def _pgroup_alive(pgid):',
+        '  try:',
+        '    os.killpg(pgid, 0)',
+        '    return True',
+        '  except ProcessLookupError:',
+        '    return False',
+        '  except PermissionError:',
+        '    return True',
+        '  except Exception:',
+        '    return False',
+        'def _cleanup_tree():',
+        '  try:',
+        '    os.killpg(proc.pid, signal.SIGTERM)',
+        '  except Exception:',
+        '    try:',
+        '      proc.terminate()',
+        '    except Exception:',
+        '      pass',
+        '  t_end = time.monotonic() + 0.6',
+        '  while time.monotonic() < t_end:',
+        '    if proc.poll() is not None and not _pgroup_alive(proc.pid):',
+        '      break',
+        '    time.sleep(0.04)',
+        '  if _pgroup_alive(proc.pid) or proc.poll() is None:',
+        '    try:',
+        '      os.killpg(proc.pid, signal.SIGKILL)',
+        '    except Exception:',
+        '      try:',
+        '        proc.kill()',
+        '      except Exception:',
+        '        pass',
+        '  try:',
+        '    proc.wait(timeout=0.4)',
+        '  except Exception:',
+        '    pass',
+        '  try:',
+        '    os.close(master)',
+        '  except Exception:',
+        '    pass',
+        'def _on_sig(signum, _frame):',
+        '  _cleanup_tree()',
+        '  sys.exit(128 + signum)',
+        'for _s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):',
+        '  try:',
+        '    signal.signal(_s, _on_sig)',
+        '  except Exception:',
+        '    pass',
         'deadline = time.monotonic() + float(os.environ.get("AGY_PROBE_TIMEOUT_S", "17.5"))',
         'tier_grace_s = float(os.environ.get("AGY_PROBE_TIER_GRACE_S", "3.0"))',
         'partial_since = None',
         'ready_no_tier_since = None',
-        'while time.monotonic() < deadline:',
-        '  if os.path.exists(out_file) and os.path.getsize(out_file) > 2:',
-        '    try:',
-        '      with open(out_file, "r", encoding="utf-8", errors="ignore") as f:',
-        '        d = json.load(f)',
-        '      if isinstance(d, dict):',
-        '        has_email = isinstance(d.get("email"), str) and "@" in d.get("email", "")',
-        '        q = d.get("quota") or d.get("groups") or d.get("buckets")',
-        '        has_quota = bool(q) and (isinstance(q, dict) and len(q) > 0 or isinstance(q, list) and len(q) > 0)',
-        '        has_tier = bool(str(d.get("plan_tier") or d.get("planTier") or "").strip())',
-        '        if has_email and has_quota and has_tier:',
-        '          break',
-        '        if has_email and has_quota and ready_no_tier_since is None:',
-        '          ready_no_tier_since = time.monotonic()',
-        '        if ready_no_tier_since is not None:',
-        '          if time.monotonic() - ready_no_tier_since >= tier_grace_s:',
+        'try:',
+        '  while time.monotonic() < deadline:',
+        '    if os.path.exists(out_file) and os.path.getsize(out_file) > 2:',
+        '      try:',
+        '        with open(out_file, "r", encoding="utf-8", errors="ignore") as f:',
+        '          d = json.load(f)',
+        '        if isinstance(d, dict):',
+        '          has_email = isinstance(d.get("email"), str) and "@" in d.get("email", "")',
+        '          q = d.get("quota") or d.get("groups") or d.get("buckets")',
+        '          has_quota = bool(q) and (isinstance(q, dict) and len(q) > 0 or isinstance(q, list) and len(q) > 0)',
+        '          has_tier = bool(str(d.get("plan_tier") or d.get("planTier") or "").strip())',
+        '          if has_email and has_quota and has_tier:',
         '            break',
-        '        elif has_email or has_quota or has_tier:',
-        '          if partial_since is None:',
-        '            partial_since = time.monotonic()',
-        '          elif time.monotonic() - partial_since >= 8.5:',
-        '            break',
-        '    except Exception:',
-        '      pass',
-        '  if proc.poll() is not None:',
-        '    break',
-        '  r, _, _ = select.select([master], [], [], 0.08)',
-        '  if r:',
-        '    try:',
-        '      os.read(master, 4096)',
-        '    except OSError:',
+        '          if has_email and has_quota and ready_no_tier_since is None:',
+        '            ready_no_tier_since = time.monotonic()',
+        '          if ready_no_tier_since is not None:',
+        '            if time.monotonic() - ready_no_tier_since >= tier_grace_s:',
+        '              break',
+        '          elif has_email or has_quota or has_tier:',
+        '            if partial_since is None:',
+        '              partial_since = time.monotonic()',
+        '            elif time.monotonic() - partial_since >= 8.5:',
+        '              break',
+        '      except Exception:',
+        '        pass',
+        '    if proc.poll() is not None:',
         '      break',
-        'try:',
-        '  proc.terminate()',
-        'except Exception:',
-        '  pass',
-        'try:',
-        '  os.close(master)',
-        'except Exception:',
-        '  pass',
+        '    r, _, _ = select.select([master], [], [], 0.08)',
+        '    if r:',
+        '      try:',
+        '        os.read(master, 4096)',
+        '      except OSError:',
+        '        break',
+        'finally:',
+        '  _cleanup_tree()',
       ].join('\n');
       spawnCmd = pythonBin;
       spawnArgs = ['-c', pyScript, outFile, cliPath, '--settings', settingsJson];
@@ -4284,7 +5113,7 @@ async function runPosixPtyStatusline({
 
     const effTierGraceMs = resolveProbeTierGraceMs(tierGraceMs, env);
     const childEnv = {
-      ...env,
+      ...withNoAutoUpdateEnv(env),
       AGY_PROBE_TIMEOUT_S: String(Math.max(1, (timeoutMs - 500) / 1000)),
       AGY_PROBE_TIER_GRACE_S: String(effTierGraceMs / 1000),
     };

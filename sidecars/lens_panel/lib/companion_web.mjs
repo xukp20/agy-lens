@@ -425,8 +425,12 @@ export function createCompanionWebManager({
           return sendJson(res, 404, { error: 'Not found' });
         }
 
+        if (routePath === '/api/cli-login/submit-code' && url.searchParams.has('code')) {
+          return sendJson(res, 400, { error: 'Authorization code must be sent in POST JSON body, not URL query' });
+        }
         const data = { ...pathParams };
         for (const [k, v] of url.searchParams.entries()) {
+          if (routePath === '/api/cli-login/submit-code' && k === 'code') continue;
           data[k] = v;
         }
         if (method === 'POST' || method === 'PUT' || method === 'PATCH') {

@@ -40,9 +40,16 @@ export const VALID_ACCOUNT_TIERS = ['unknown', 'free', 'pro_trial', 'pro', 'ultr
 export const VALID_TIER_SOURCES = ['manual', 'auto_plan_tier'];
 export const VALID_SWITCH_ORIGINS = ['manual', 'auto_email', 'auto_fingerprint'];
 export const VALID_SWITCH_CONFIDENCES = ['exact', 'high', 'medium'];
+export const VALID_DESKTOP_SYNC_MODES = ['auto', 'prompt', 'off'];
 export const ACCOUNTS_SETTINGS_FILENAME = 'accounts_settings.json';
+export function getDefaultDesktopSyncMode(platform = process.platform) {
+  return platform === 'linux' ? 'prompt' : 'auto';
+}
 export const DEFAULT_ACCOUNTS_SETTINGS = {
-  syncDesktopAndCliTimeline: true,
+  desktopSyncMode: getDefaultDesktopSyncMode(),
+  syncDesktopAndCliTimeline: getDefaultDesktopSyncMode() === 'auto',
+  autoApplyEmailSwitch: true,
+  autoApplyFingerprintSwitch: false,
 };
 export const ACCOUNT_COLORS = [
   '#5b9cf6',
@@ -103,35 +110,63 @@ export function mapPlanTierString(raw) {
   return 'unknown';
 }
 
-export function sanitizeAccountsSettings(baseSettings, patchSettings) {
+export function sanitizeAccountsSettings(baseSettings, patchSettings, { platform = process.platform } = {}) {
+  const defaultMode = getDefaultDesktopSyncMode(platform);
+  const platformDefaults = {
+    desktopSyncMode: defaultMode,
+    syncDesktopAndCliTimeline: defaultMode === 'auto',
+    autoApplyEmailSwitch: true,
+    autoApplyFingerprintSwitch: false,
+  };
   const b =
     baseSettings && typeof baseSettings === 'object'
-      ? { ...DEFAULT_ACCOUNTS_SETTINGS, ...baseSettings }
-      : { ...DEFAULT_ACCOUNTS_SETTINGS };
+      ? { ...platformDefaults, ...baseSettings }
+      : { ...platformDefaults };
   const p = patchSettings && typeof patchSettings === 'object' ? patchSettings : {};
+
+  let desktopSyncMode;
+  if (typeof p.desktopSyncMode === 'string' && VALID_DESKTOP_SYNC_MODES.includes(p.desktopSyncMode)) {
+    desktopSyncMode = p.desktopSyncMode;
+  } else if (typeof p.syncDesktopAndCliTimeline === 'boolean') {
+    desktopSyncMode = p.syncDesktopAndCliTimeline ? 'auto' : 'prompt';
+  } else if (typeof b.desktopSyncMode === 'string' && VALID_DESKTOP_SYNC_MODES.includes(b.desktopSyncMode)) {
+    desktopSyncMode = b.desktopSyncMode;
+  } else if (typeof b.syncDesktopAndCliTimeline === 'boolean') {
+    desktopSyncMode = b.syncDesktopAndCliTimeline ? 'auto' : 'prompt';
+  } else {
+    desktopSyncMode = defaultMode;
+  }
+
   return {
-    syncDesktopAndCliTimeline:
-      typeof p.syncDesktopAndCliTimeline === 'boolean'
-        ? p.syncDesktopAndCliTimeline
-        : Boolean(b.syncDesktopAndCliTimeline),
+    desktopSyncMode,
+    syncDesktopAndCliTimeline: desktopSyncMode === 'auto',
+    autoApplyEmailSwitch:
+      typeof p.autoApplyEmailSwitch === 'boolean'
+        ? p.autoApplyEmailSwitch
+        : Boolean(b.autoApplyEmailSwitch),
+    autoApplyFingerprintSwitch:
+      typeof p.autoApplyFingerprintSwitch === 'boolean'
+        ? p.autoApplyFingerprintSwitch
+        : Boolean(b.autoApplyFingerprintSwitch),
   };
 }
 
-export function loadAccountsSettings(dataDir) {
-  if (!dataDir) return { ...DEFAULT_ACCOUNTS_SETTINGS };
+export function loadAccountsSettings(dataDir, { platform = process.platform } = {}) {
+  const fallback = sanitizeAccountsSettings(null, null, { platform });
+  if (!dataDir) return fallback;
   const filePath = join(dataDir, ACCOUNTS_SETTINGS_FILENAME);
   try {
-    if (!existsSync(filePath)) return { ...DEFAULT_ACCOUNTS_SETTINGS };
+    if (!existsSync(filePath)) return fallback;
     const parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
-    return sanitizeAccountsSettings(DEFAULT_ACCOUNTS_SETTINGS, parsed);
+    return sanitizeAccountsSettings(fallback, parsed, { platform });
   } catch {
-    return { ...DEFAULT_ACCOUNTS_SETTINGS };
+    return fallback;
   }
 }
 
-export function saveAccountsSettings(dataDir, patch = {}) {
-  const cur = loadAccountsSettings(dataDir);
-  const next = sanitizeAccountsSettings(cur, patch);
+export function saveAccountsSettings(dataDir, patch = {}, { platform = process.platform } = {}) {
+  const cur = loadAccountsSettings(dataDir, { platform });
+  const next = sanitizeAccountsSettings(cur, patch, { platform });
   if (dataDir) {
     writeJsonAtomic(join(dataDir, ACCOUNTS_SETTINGS_FILENAME), next, true);
   }
@@ -683,6 +718,14 @@ function stampAccountFieldVersions(existingJson, patchFields, { nowMs, authorMac
       next.tier = {
         value: val.value,
         source: val.source,
+        changedAt:
+          val.changedAt !== undefined
+            ? val.changedAt != null
+              ? Math.round(Number(val.changedAt))
+              : null
+            : prev.tier && 'changedAt' in prev.tier
+              ? prev.tier.changedAt
+              : null,
         versionTs: nowMs,
         versionSeq: prevSeq + 1,
         authorMachineId,
@@ -770,7 +813,7 @@ export function createAccount(db, payload = {}, nowMs = Date.now()) {
           external_email: externalEmail,
           sort_order: existingCount,
           archived_at: null,
-          tier: { value: tier, source: tierSource },
+          tier: { value: tier, source: tierSource, changedAt: tierChangedAt },
         },
         { nowMs, authorMachineId: originMachineId }
       );
@@ -913,12 +956,18 @@ export function updateAccount(db, payload = {}, nowMs = Date.now()) {
       if (payload.archived !== undefined && nextArchivedAt !== existing.archived_at) {
         patchFv.archived_at = nextArchivedAt;
       }
+      const existingTierSource = normalizeTierSource(existing.tier_source);
+      const existingTierChangedAt = existing.tier_changed_at != null ? Number(existing.tier_changed_at) : null;
       if (
-        payload.tier !== undefined ||
-        payload.tierSource !== undefined ||
-        payload.tier_source !== undefined
+        (payload.tier !== undefined ||
+          payload.tierSource !== undefined ||
+          payload.tier_source !== undefined ||
+          payload.tierChangedAt !== undefined) &&
+        (nextTier !== existingTier ||
+          nextTierSource !== existingTierSource ||
+          nextTierChangedAt !== existingTierChangedAt)
       ) {
-        patchFv.tier = { value: nextTier, source: nextTierSource };
+        patchFv.tier = { value: nextTier, source: nextTierSource, changedAt: nextTierChangedAt };
       }
       const nextFvJson =
         Object.keys(patchFv).length > 0
@@ -1031,7 +1080,9 @@ export function mergeAccount(db, { fromId, toId, anchorAction = 'reassign' } = {
       srcId
     );
     if (hasAliasTable) {
-      db.prepare('UPDATE sync_account_aliases SET local_account_id = ? WHERE local_account_id = ?').run(dstId, srcId);
+      db.prepare(
+        "UPDATE sync_account_aliases SET local_account_id = ?, reason = 'merge_adopt', updated_at = ? WHERE local_account_id = ?"
+      ).run(dstId, nowMs, srcId);
       if (dstIsUnboundPlaceholderDefault && srcEmail) {
         db.prepare(
           `INSERT OR REPLACE INTO sync_account_aliases (source_machine_id, remote_account_id, local_account_id, reason, updated_at)
@@ -1091,14 +1142,14 @@ export function mergeAccount(db, { fromId, toId, anchorAction = 'reassign' } = {
       isDefaultPlaceholderName(dst.name) && src.name && !isDefaultPlaceholderName(src.name) ? src.name : dst.name;
     if (nextName !== dst.name) patchFv.name = nextName;
     const nextEmail = !dstEmail && srcEmail ? srcEmail : dst.external_email || '';
-    if (nextEmail !== (dst.external_email || '')) patchFv.externalEmail = nextEmail;
+    if (nextEmail !== (dst.external_email || '')) patchFv.external_email = nextEmail;
     const dstTier = normalizeAccountTier(dst.tier);
     const srcTier = normalizeAccountTier(src.tier);
     const inheritTier = dstTier === 'unknown' && srcTier !== 'unknown';
     const nextTier = inheritTier ? srcTier : dstTier;
     const nextTierSource = inheritTier ? normalizeTierSource(src.tier_source) : normalizeTierSource(dst.tier_source);
-    const nextTierChangedAt = inheritTier ? src.tier_changed_at ?? nowMs : dst.tier_changed_at ?? null;
-    if (inheritTier) patchFv.tier = { value: nextTier, source: nextTierSource };
+    const nextTierChangedAt = inheritTier ? src.tier_changed_at ?? null : dst.tier_changed_at ?? null;
+    if (inheritTier) patchFv.tier = { value: nextTier, source: nextTierSource, changedAt: nextTierChangedAt };
     const nextNote = !String(dst.note || '').trim() && String(src.note || '').trim() ? src.note : dst.note || '';
     if (nextNote !== (dst.note || '')) patchFv.note = nextNote;
     const nextColor = dstIsUnboundPlaceholderDefault && src.color ? src.color : dst.color;
@@ -1378,8 +1429,56 @@ export function updateAccountSwitch(
 }
 
 /**
+ * Append auto-created quota anchor IDs into an existing switch's `undo_snapshot`
+ * so `undoAccountSwitch()` can losslessly remove those anchors too.
+ */
+export function recordSwitchUndoAnchors(db, switchId, anchorIds = []) {
+  const numId = Number(switchId);
+  if (!Number.isInteger(numId) || numId <= 0) return false;
+  const cleanIds = Array.from(
+    new Set(
+      (Array.isArray(anchorIds) ? anchorIds : [])
+        .map((x) => Number(x))
+        .filter((x) => Number.isInteger(x) && x > 0)
+    )
+  );
+  if (cleanIds.length === 0) return false;
+  const existing = db.prepare('SELECT undo_snapshot FROM account_switches WHERE id = ?').get(numId);
+  if (!existing) return false;
+  const snap = safeParseJsonObj(existing.undo_snapshot) || {};
+  const prev = Array.isArray(snap.createdAnchorIds)
+    ? snap.createdAnchorIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
+    : [];
+  const merged = Array.from(new Set([...prev, ...cleanIds]));
+  const prevUids =
+    snap.createdAnchorUids && typeof snap.createdAnchorUids === 'object' && !Array.isArray(snap.createdAnchorUids)
+      ? { ...snap.createdAnchorUids }
+      : {};
+  try {
+    const qaCols = db.prepare('PRAGMA table_info(quota_anchors)').all();
+    if (qaCols.some((c) => c.name === 'anchor_uid')) {
+      const uidStmt = db.prepare('SELECT anchor_uid FROM quota_anchors WHERE id = ?');
+      for (const aid of cleanIds) {
+        const row = uidStmt.get(aid);
+        if (row?.anchor_uid) {
+          prevUids[String(aid)] = String(row.anchor_uid);
+        }
+      }
+    }
+  } catch {
+    // ignore if quota_anchors does not exist yet
+  }
+  db.prepare('UPDATE account_switches SET undo_snapshot = ? WHERE id = ?').run(
+    JSON.stringify({ ...snap, createdAnchorIds: merged, createdAnchorUids: prevUids }),
+    numId
+  );
+  return true;
+}
+
+/**
  * Losslessly undo a switch (especially auto-applied switches with `undo_snapshot`),
- * removing the switch entry, restoring any auto-updated tier metadata, and rebuilding intervals.
+ * removing the switch entry, any auto-created quota anchors recorded in `undo_snapshot`,
+ * restoring any auto-updated tier metadata, and rebuilding intervals.
  */
 export function undoAccountSwitch(db, switchId, nowMs = Date.now()) {
   ensureAccountSchema(db, nowMs);
@@ -1394,26 +1493,90 @@ export function undoAccountSwitch(db, switchId, nowMs = Date.now()) {
 
   const snap = safeParseJsonObj(existing.undo_snapshot);
   let restoredAccountTier = false;
+  const removedAnchorIds = [];
 
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare('DELETE FROM account_switches WHERE id = ?').run(numId);
+    if (Array.isArray(snap?.createdAnchorIds) && snap.createdAnchorIds.length > 0) {
+      const hasQuotaAnchors = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_anchors'").get()
+      );
+      if (hasQuotaAnchors) {
+        const hasTombstones = Boolean(
+          db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_tombstones'").get()
+        );
+        const qaCols = db.prepare('PRAGMA table_info(quota_anchors)').all();
+        const hasAnchorUidCol = qaCols.some((c) => c.name === 'anchor_uid');
+        const hasOriginCol = qaCols.some((c) => c.name === 'origin_machine_id');
+        const hasAnchorUid = hasTombstones && hasAnchorUidCol;
+        const expectedUidMap =
+          snap.createdAnchorUids && typeof snap.createdAnchorUids === 'object' ? snap.createdAnchorUids : {};
+        for (const rawAid of snap.createdAnchorIds) {
+          const aid = Number(rawAid);
+          if (!Number.isInteger(aid) || aid <= 0) continue;
+          const row = db
+            .prepare(
+              `SELECT account_id${hasAnchorUidCol ? ', anchor_uid' : ''}${hasOriginCol ? ', origin_machine_id' : ''} FROM quota_anchors WHERE id = ?`
+            )
+            .get(aid);
+          if (!row) continue;
+          // Protect user-edited/rebound anchors: only undo if the anchor still belongs to this switch's
+          // account and (when UID was recorded) still carries the exact original anchor_uid.
+          if (row.account_id && existing.account_id && row.account_id !== existing.account_id) {
+            continue;
+          }
+          const expectedUid = expectedUidMap[String(aid)];
+          if (hasAnchorUidCol && row.anchor_uid) {
+            // On sync-enabled rows carrying an anchor_uid, require an exact recorded original UID
+            // so legacy ID-only undo snapshots never delete or tombstone subsequently edited anchors.
+            if (!expectedUid || String(row.anchor_uid) !== String(expectedUid)) {
+              continue;
+            }
+          }
+          if (hasAnchorUid && row.anchor_uid) {
+            db.prepare(
+              `INSERT OR REPLACE INTO sync_tombstones (kind, entity_id, merged_into, deleted_at, origin_machine_id)
+               VALUES ('quota_anchor', ?, '', ?, ?)`
+            ).run(row.anchor_uid, nowMs, row.origin_machine_id || '');
+          }
+          const info = db.prepare('DELETE FROM quota_anchors WHERE id = ?').run(aid);
+          if (info.changes > 0) removedAnchorIds.push(aid);
+        }
+      }
+    }
     if (snap?.prevAccountTier && typeof snap.prevAccountTier === 'object' && snap.prevAccountTier.accountId) {
+      const accCols = db.prepare('PRAGMA table_info(accounts)').all();
+      const hasSyncCols = accCols.some((c) => c.name === 'field_versions_json');
       const targetAcc = db
-        .prepare('SELECT id, tier, tier_source FROM accounts WHERE id = ?')
+        .prepare(
+          `SELECT id, tier, tier_source${hasSyncCols ? ', field_versions_json, origin_machine_id' : ''} FROM accounts WHERE id = ?`
+        )
         .get(snap.prevAccountTier.accountId);
       // Only roll back auto-written tier if user has not subsequently edited the tier manually
       if (targetAcc && normalizeTierSource(targetAcc.tier_source) === 'auto_plan_tier') {
-        db.prepare(
-          `UPDATE accounts
-           SET tier = ?, tier_source = ?, tier_changed_at = ?
-           WHERE id = ?`
-        ).run(
-          normalizeAccountTier(snap.prevAccountTier.tier),
-          normalizeTierSource(snap.prevAccountTier.tierSource),
-          snap.prevAccountTier.tierChangedAt != null ? Math.round(Number(snap.prevAccountTier.tierChangedAt)) : null,
-          snap.prevAccountTier.accountId
-        );
+        const prevTier = normalizeAccountTier(snap.prevAccountTier.tier);
+        const prevTierSource = normalizeTierSource(snap.prevAccountTier.tierSource);
+        const prevTierChangedAt =
+          snap.prevAccountTier.tierChangedAt != null ? Math.round(Number(snap.prevAccountTier.tierChangedAt)) : null;
+        if (hasSyncCols) {
+          const nextFvJson = stampAccountFieldVersions(
+            targetAcc.field_versions_json,
+            { tier: { value: prevTier, source: prevTierSource, changedAt: prevTierChangedAt } },
+            { nowMs, authorMachineId: String(targetAcc.origin_machine_id || '') }
+          );
+          db.prepare(
+            `UPDATE accounts
+             SET tier = ?, tier_source = ?, tier_changed_at = ?, updated_at = ?, field_versions_json = ?
+             WHERE id = ?`
+          ).run(prevTier, prevTierSource, prevTierChangedAt, nowMs, nextFvJson, snap.prevAccountTier.accountId);
+        } else {
+          db.prepare(
+            `UPDATE accounts
+             SET tier = ?, tier_source = ?, tier_changed_at = ?
+             WHERE id = ?`
+          ).run(prevTier, prevTierSource, prevTierChangedAt, snap.prevAccountTier.accountId);
+        }
         restoredAccountTier = true;
       }
     }
@@ -1432,6 +1595,7 @@ export function undoAccountSwitch(db, switchId, nowMs = Date.now()) {
     undone: true,
     switchId: numId,
     restoredAccountTier,
+    removedAnchorIds,
     state: listAccountsState(db, nowMs),
   };
 }

@@ -1855,6 +1855,8 @@ test('Mini Mode expired 7d cycle alignment, proposal confirm commits captured an
     });
     assert.equal(conflictRes.status, 400, 'confirming bindEmail onto an account already bound to a different email must return 400');
 
+    // Explicitly enable auto desktop sync mode for both-sides confirm assertion (Linux defaults to 'prompt')
+    await r.get('POST /api/accounts/settings')({ desktopSyncMode: 'auto' });
     const beforeDataRev = (await r.get('GET /api/health')()).revs.data;
     const confirmRes = await r.get('POST /api/accounts/switch-proposals/confirm')({
       proposalId: det.proposal.id,
@@ -2129,6 +2131,7 @@ test('Codex audit regressions: P0 same-sample detect, P1 email dedup/atomic crea
 
     // P1-5: Newer Desktop switch (switched to accC at -10m and back to default at -5m, so currently aligned on default)
     // vs backdated CLI turn (18m ago) must downgrade A-level all-source backdate to B-level AND put detect_time FIRST
+    saveAccountsSettings(tmpDet, { desktopSyncMode: 'auto' });
     const accC = createAccount(rt.cacheDb, { name: 'AccC', externalEmail: 'c@example.com' }, now - 3600_000).account;
     addAccountSwitch(rt.cacheDb, { accountId: accC.id, source: 'desktop', effectiveFromMs: now - 10 * 60_000 }, now - 10 * 60_000);
     addAccountSwitch(rt.cacheDb, { accountId: 'default', source: 'desktop', effectiveFromMs: now - 5 * 60_000 }, now - 5 * 60_000);
@@ -2497,7 +2500,9 @@ test('dot round-3 regressions: confirm email/effective-time guards, proposal sam
     assert.equal(confDivProp.switchEntry?.source, 'cli', 'proposal confirm on diverged timelines must default to cli');
     assert.equal(confDivProp.state.activeBySource.desktop, accC.id, 'Desktop must still stay on C');
 
-    // Now re-align both sides to accB -> next switch to accA must switch BOTH timelines ('all') by default
+    // Now re-align both sides to accB -> with desktopSyncMode='auto', next switch to accA switches BOTH timelines ('all')
+    const { saveAccountsSettings: saveAccSet4 } = await import('../sidecars/lens_panel/lib/accounts.mjs');
+    saveAccSet4(tmp4, { desktopSyncMode: 'auto' });
     addAccountSwitch(rt.cacheDb, { accountId: accB.id, source: 'all', effectiveFromMs: now + 1000 }, now + 1000);
     const detAligned = evaluateAccountSwitchDetection(rt.cacheDb, pricing, {
       dataDir: tmp4,

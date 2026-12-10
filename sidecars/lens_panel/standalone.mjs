@@ -574,10 +574,14 @@ export async function startStandaloneServer(userOpts = {}) {
         return sendJson(res, 404, { error: 'Not found' });
       }
 
-      // Merge path params + query params (filtering `token`) + JSON body into flat `data` matching SidecarApp contract.
+      // Merge path params + query params (filtering `token` and never allowing OAuth `code` in URL query) + JSON body.
+      if (routePath === '/api/cli-login/submit-code' && url.searchParams.has('code')) {
+        return sendJson(res, 400, { error: 'Authorization code must be sent in POST JSON body, not URL query' });
+      }
       const data = { ...pathParams };
       for (const [k, v] of url.searchParams.entries()) {
         if (k === 'token') continue;
+        if (routePath === '/api/cli-login/submit-code' && k === 'code') continue;
         data[k] = v;
       }
       if (method === 'POST' || method === 'PUT' || method === 'PATCH') {

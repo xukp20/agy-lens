@@ -60,8 +60,8 @@
 </p>
 
 - **紧凑 `7d` + `5h` 双轨卡片与分层智能融合**：**Gemini**（含 Argon）与 **Third-Party** 各自同卡展示 `7d` 主轨与 `5h` 副轨进度条、行内 `5h/7d` 容量比、`i` 详情预测气泡与 `模型 / 缓存 / 输出` 三因子权重校准；默认启用 **折叠方差分层对数空间融合引擎**，自动融合当前周期实测（`L0`）、时间衰减的同账号近期历史（`L1`）、无回环单向 `7d ↔ 5h` 边际协同、默认关闭的同档位跨账号池化（`L2`）以及可本地编辑与只读同步的档位弱先验（`L3`），并展示近似来源权重分解条。
-- **自适应只读自动对齐与三步智能切号**：常规背景同步默认升级为官方 `agy usage --json`（`0` 模型消耗、干净退出、双条件 1970 空闲重置哨兵，旧版自动回退 `-p "/usage"`），按需触发 **Windows (ConPTY) / Linux / macOS 临时 PTY `statusLine` 身份与额度探针**（同时捕获邮箱与 4 路额度桶并自动绑定未绑账号）与严格只读被动桥接（`cli_identity.json`，绝不自动改写用户 `settings.json`）；内置 **三步切号状态机**（`IDLE_UNCERTAIN` 免疫官方全局重置、本地时钟 `5h/7d` 首轮反推且回溯封顶 30 分钟、A 级仅写 CLI 且支持无损撤销与桌面端一键同步、B/C 级单例提案确认队列）。
-- 详细说明：[额度对齐与周期校准说明](docs/zh-CN/quota-alignment.md)
+- **纯元数据自动切号监听、三端内置 CLI 登录向导与三步智能切号**：常规同步默认走官方 `agy usage --json`（默认 `30m` 冷却、按池消费门槛 Gemini `$3` / 第三方 `$0.50`、跨重置首轮 `≥ 10m` 提前对齐、`0` 模型消耗），支持默认关闭的**纯元数据登录/切号事件监听**（仅看文件时间戳与作用域变化，不读任何凭证）、**三态桌面联动**（`自动同步 / 弹窗提醒 / 仅切 CLI`）、按需开启的邮箱/双 7d 唯一命中自动切号与顶部一键无损撤销；内置覆盖 **Linux / macOS / Windows（无窗 ConPTY + 原子 JobObject）** 的官方 PKCE S256 CLI 登录向导、无边框手动更新 CLI（`agy update`）按钮与 Windows 零黑框后台探针，并预留只读 `external_quota.json` 外部伴随工具接口。
+- 详细说明：[额度对齐与周期校准说明](docs/zh-CN/quota-alignment.md) · [额度监控方案对比与零凭证安全边界](docs/zh-CN/quota-safety-and-architecture.md)
 
 ### 4. 全历史累计日历、Top Sessions 与请求测速
 
@@ -93,7 +93,7 @@
   <img src="assets/screenshots/zh-CN/sync-providers.png" alt="自带存储（BYOS）全栈云端、本地网盘与自建同步后端生态" width="100%" />
 </p>
 
-- **零知识端到端加密与全端聚合**：每台设备仅向专属 `machines/<id>/` 前缀写入不可变加密分片（`scrypt` + 分片级 `HKDF-SHA256` + `AES-256-GCM` + AAD），同步账号目录与合并墓碑、7d/5h 额度锚点、官方全局重置与按模型/池聚合的匿名用量；**额度预算卡自动跨设备合并校准**，分析图表支持顶部 **仅本机 / 全部设备 / 单台设备** 自由切换。对话正文、会话标题与 ID、代码路径和 OAuth 凭据永不离开本机。
+- **零知识端到端加密、跨端额度真对齐与休眠自动补拉**：每台设备仅向专属 `machines/<id>/` 前缀写入不可变加密分片（`scrypt` + 分片级 `HKDF-SHA256` + `AES-256-GCM` + AAD），同步账号目录与合并墓碑、7d/5h 额度锚点、官方全局重置与按模型/池聚合的匿名用量；**额度预算卡自动跨设备合并校准且与三端保持一致**，设备列表区分各机上传时间与本机拉取时间，支持关机开机/休眠唤醒 **5–15 秒墙钟自动补同步**与封顶平滑退避重试，分析图表支持顶部 **仅本机 / 全部设备 / 单台设备** 自由切换。对话正文、会话标题与 ID、代码路径和 OAuth 凭据永不离开本机。
 - **自带存储（BYOS）与丰富后端预设**：零中心服务器、零订阅费，原生支持 **对象存储（Cloudflare R2、AWS S3、Backblaze B2、MinIO）**、**WebDAV（坚果云、InfiniCLOUD、Nextcloud / Alist）**、**本地同步盘（Google Drive、OneDrive、iCloud、Dropbox）**、**GitHub 私有仓库（支持本机 `gh` CLI 免填 PAT 或细粒度 PAT）**、**自建 `agy-lens sync-hub` / CF Worker**，所有预设均内置面板分步教程、一键复制给 Agent 辅助配置与全功能 `agy-lens sync` CLI。
 - **多远端搬家、10 秒配对与 3 层密钥容错**：支持预存多个远端并同步组内共享云端配置清单；切换时默认 **「迁移至此」**（全组搬家并在主页面与设置同步展示一键校验跟随横幅，亦支持按需开启自动跟随），**「独立启用」** 可拆分独立同步组；提供 **10 秒 `.agylens-profile` + 6 词码配对**、**无云端 SSH 直拉（`--from-ssh`）**、**离线 `.agylens` 加密导入导出**（支持文件弹窗、直贴路径及无头 Linux 路径另存与内容复制），以及 **3 层防呆密钥恢复**（`AGYRK-1` 恢复密钥 / 已解锁设备免旧口令轮换 / 保历史云端重置）。
 - 详细说明、三端实网测速对比与各后端独立配置教程：[多设备同步架构、选型与实测对比](docs/zh-CN/sync/README.md)
@@ -104,7 +104,7 @@
   <img src="assets/screenshots/zh-CN/settings-drawer.png" alt="设置抽屉、多账号与部署说明图" width="100%" />
 </p>
 
-- **多账号档位与静默分账**：账号支持档位标记（`Pro`、`Ultra 5×`、`Ultra 20×`、`Trial`、`Free`、`Custom`）、规范化邮箱绑定（绑定邮箱跨机自动收敛、合并占位 Default 自动继承属性）、新建自动预填以及设置页单行内联迷你 `7d` 进度条；服务端 UI 视图偏好持久化（`ui_state.json`）毫秒还原偏好且绝不锁死 `conversationId`。
+- **可折叠设置页、增量能力引导与多账号静默分账**：设置页各分组支持手动折叠并持久化偏好，顶栏提供与设置页 1:1 联动的**可选增强能力增量引导**；账号支持档位标记（`Pro`、`Ultra 5×`、`Ultra 20×`、`Trial`、`Free`、`Custom`）、规范化邮箱绑定与设置页单行内联迷你 `7d` 进度条；服务端 UI 视图偏好持久化（`ui_state.json`）毫秒还原偏好且绝不锁死 `conversationId`。
 - **面板内自动更新、独立部署与 Agent CLI**：`boot.mjs` 冷启动预下载与烟雾测试，启动异常自动回滚；支持 `agy-lens serve --read-only` 与 SSH 端口转发独立访问，并提供完整 `--json` CLI（`agy-lens sync ...` / `accounts ...`）便于脚本或 Coding Agent 自动化配置。
 - 详细说明：[设置、多账号与部署说明](docs/zh-CN/settings-and-deploy.md)
 
@@ -126,7 +126,9 @@
 
 | 可选能力 | 默认状态 | 开启后的便利 | 安全边界与建议 |
 | :--- | :---: | :--- | :--- |
-| **PTY 自动额度与邮箱探测**（Win ConPTY / Linux / macOS） | 关闭 | 自动通过临时 PTY 探测官方 `agy` 状态栏，无感捕获邮箱与 4 路额度并绑定账号 | 仅在开启后按需触发，绝不改写用户 `settings.json` |
+| **登录 / 切号事件自动监听**（`authWatcher`） | 关闭 | 切号几秒内自动触发一次官方对齐，无需等待冷却或手动同步 | 仅读取非敏感文件元数据时间戳，零凭证接触，内置自触发屏蔽与噪点熔断 |
+| **邮箱匹配 / 双 7d 唯一匹配自动切号** | 关闭 | 识别到已绑定邮箱或双 7d 唯一命中时自动切换当前账号 | 顶栏提供一键无损撤销与改时间；不确定的新号或冲突仍进待确认队列 |
+| **PTY 自动额度与邮箱探测**（Win ConPTY / Linux / macOS） | 关闭 | 自动通过临时 PTY 探测官方 `agy` 状态栏，无感捕获邮箱与 4 路额度并绑定账号 | 仅在开启后按需触发，绝不改写用户 `settings.json`；Windows 后台无黑框 |
 | **同时加密同步云端凭据**（`shareRemoteCredentials`） | 关闭 | 多台设备自动共享已配置备用云端的 API Key / 应用密码，免重复填写 | 仅在活云端 E2EE 分片中传输，不入离线包与 SSH；仅限全自有可信设备开启 |
 | **发现同组迁移时自动跟随**（`autoFollowMigration`） | 关闭 | 某台设备「迁移至此」后，其余设备下次同步自动校验并切往新云端，免逐台手动确认 | 切换前强制公网 HTTPS 防 SSRF 与目标 `meta.json` HMAC 校验；适合无头服务器与全自有设备 |
 | **本机记住派生密钥**（`rememberMasterKey`） | 关闭 | 重启后免重复输入同步口令，支持后台自动同步与免旧口令轮换 | 本地文件 `0600` 权限存储派生密钥（不存明文口令），公共/共享主机请保持关闭 |
@@ -168,6 +170,7 @@ npx agy-lens status --json
 | 实时上下文、缓存与 Token 流向 | [docs/zh-CN/live-context.md](docs/zh-CN/live-context.md) | [docs/live-context.md](docs/live-context.md) |
 | 全局缓存观测台 | [docs/zh-CN/cache-observatory.md](docs/zh-CN/cache-observatory.md) | [docs/cache-observatory.md](docs/cache-observatory.md) |
 | 额度对齐与周期校准 | [docs/zh-CN/quota-alignment.md](docs/zh-CN/quota-alignment.md) | [docs/quota-alignment.md](docs/quota-alignment.md) |
+| 额度监控方案对比与安全边界 | [docs/zh-CN/quota-safety-and-architecture.md](docs/zh-CN/quota-safety-and-architecture.md) | [docs/quota-safety-and-architecture.md](docs/quota-safety-and-architecture.md) |
 | 成本、热力图与请求速度 | [docs/zh-CN/cost-and-speed.md](docs/zh-CN/cost-and-speed.md) | [docs/cost-and-speed.md](docs/cost-and-speed.md) |
 | 多设备 E2EE 同步、实测对比与后端教程 | [docs/zh-CN/sync/README.md](docs/zh-CN/sync/README.md) | [docs/sync/README.md](docs/sync/README.md) |
 | 设置、多账号与部署 | [docs/zh-CN/settings-and-deploy.md](docs/zh-CN/settings-and-deploy.md) | [docs/settings-and-deploy.md](docs/settings-and-deploy.md) |

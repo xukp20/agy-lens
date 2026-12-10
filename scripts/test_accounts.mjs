@@ -605,12 +605,22 @@ test('C2: schema migrations, tier mapping, external_email uniqueness, undo snaps
     assert.equal(accBAfterUndo.tier, 'pro');
     assert.equal(accBAfterUndo.tierChangedAt, t0);
 
-    // 5. accounts_settings.json persistence (defaults to syncDesktopAndCliTimeline=true)
-    assert.equal(loadAccountsSettings(dir).syncDesktopAndCliTimeline, true);
-    const savedOff = saveAccountsSettings(dir, { syncDesktopAndCliTimeline: false });
+    // 5. accounts_settings.json persistence (platform-aware default: Linux='prompt', Win/Mac='auto'; 3-state + legacy boolean compat)
+    const expectedDefMode = process.platform === 'linux' ? 'prompt' : 'auto';
+    assert.equal(loadAccountsSettings(dir).desktopSyncMode, expectedDefMode);
+    assert.equal(loadAccountsSettings(dir).syncDesktopAndCliTimeline, expectedDefMode === 'auto');
+    assert.equal(loadAccountsSettings(dir, { platform: 'darwin' }).desktopSyncMode, 'auto');
+    assert.equal(loadAccountsSettings(dir, { platform: 'win32' }).desktopSyncMode, 'auto');
+    assert.equal(loadAccountsSettings(dir, { platform: 'linux' }).desktopSyncMode, 'prompt');
+    const savedOff = saveAccountsSettings(dir, { desktopSyncMode: 'off' });
+    assert.equal(savedOff.desktopSyncMode, 'off');
     assert.equal(savedOff.syncDesktopAndCliTimeline, false);
-    assert.equal(loadAccountsSettings(dir).syncDesktopAndCliTimeline, false);
+    assert.equal(loadAccountsSettings(dir).desktopSyncMode, 'off');
+    const savedPrompt = saveAccountsSettings(dir, { syncDesktopAndCliTimeline: false });
+    assert.equal(savedPrompt.desktopSyncMode, 'prompt');
+    assert.equal(savedPrompt.syncDesktopAndCliTimeline, false);
     const savedSettings = saveAccountsSettings(dir, { syncDesktopAndCliTimeline: true });
+    assert.equal(savedSettings.desktopSyncMode, 'auto');
     assert.equal(savedSettings.syncDesktopAndCliTimeline, true);
     assert.equal(loadAccountsSettings(dir).syncDesktopAndCliTimeline, true);
 
@@ -635,18 +645,30 @@ test('C2: HTTP routes expose tier, settings, switches/:id/undo, switches/:id/syn
     assert.equal(created.json.account.externalEmail, 'pro@example.com');
     const accId = created.json.account.id;
 
-    // Settings GET/POST (defaults to syncDesktopAndCliTimeline=true)
+    // Settings GET/POST (platform-aware default + 3-state desktopSyncMode + legacy boolean compat)
     const s0 = await httpCall({ port: srv.port, path: '/api/accounts/settings' });
     assert.equal(s0.status, 200);
-    assert.equal(s0.json.syncDesktopAndCliTimeline, true);
+    const expectedHttpMode = process.platform === 'linux' ? 'prompt' : 'auto';
+    assert.equal(s0.json.desktopSyncMode, expectedHttpMode);
+    assert.equal(s0.json.syncDesktopAndCliTimeline, expectedHttpMode === 'auto');
     const s1 = await httpCall({
       port: srv.port,
       method: 'POST',
       path: '/api/accounts/settings',
-      body: { syncDesktopAndCliTimeline: false },
+      body: { desktopSyncMode: 'off' },
     });
     assert.equal(s1.status, 200);
+    assert.equal(s1.json.desktopSyncMode, 'off');
     assert.equal(s1.json.syncDesktopAndCliTimeline, false);
+    const s2 = await httpCall({
+      port: srv.port,
+      method: 'POST',
+      path: '/api/accounts/settings',
+      body: { syncDesktopAndCliTimeline: true },
+    });
+    assert.equal(s2.status, 200);
+    assert.equal(s2.json.desktopSyncMode, 'auto');
+    assert.equal(s2.json.syncDesktopAndCliTimeline, true);
 
     // Create cli switch and promote via :id/sync-desktop, then undo via :id/undo
     const sw = await httpCall({
@@ -662,10 +684,14 @@ test('C2: HTTP routes expose tier, settings, switches/:id/undo, switches/:id/syn
     const syncRes = await httpCall({
       port: srv.port,
       method: 'POST',
-      path: `/api/accounts/switches/${swId}/sync-desktop`,
-      body: {},
+      path: '/api/accounts/switch/sync-desktop',
+      body: { switchId: swId },
     });
     assert.equal(syncRes.status, 200);
+    // Regression guard: SidecarApp only matches exact paths, so web/app.js must NEVER call `/api/accounts/switches/${...}/`
+    const { readFileSync: readWebFile } = await import('node:fs');
+    const appJsSrc = readWebFile(new URL('../sidecars/lens_panel/web/app.js', import.meta.url), 'utf8');
+    assert.equal(/\/api\/accounts\/switches\/\$\{/.test(appJsSrc), false, 'web/app.js must use exact SidecarApp-safe /api/accounts/switch/* endpoints');
     assert.equal(syncRes.json.synced, true);
     assert.equal(syncRes.json.state.activeBySource.desktop, accId);
 

@@ -61,29 +61,38 @@ function insertSyntheticTurn(db, { convId = 'conv-1', completedAtMs, inputTokens
   );
 }
 
-test('sanitizeAutoQuotaConfig clamps ranges and defaults to disabled with include5h enabled', () => {
+test('sanitizeAutoQuotaConfig clamps ranges and defaults to disabled with 30m cooldown and split pool spend', () => {
   const def = sanitizeAutoQuotaConfig();
   assert.equal(def.enabled, false);
   assert.equal(def.provider, 'agy_cli');
-  assert.equal(def.intervalMinutes, 120);
-  assert.equal(def.minTurns, 20);
+  assert.equal(def.intervalMinutes, 30);
+  assert.equal(def.minTurns, 5);
   assert.equal(def.minSpendUsd, 3.0);
+  assert.equal(def.minSpendUsd3p, 0.5);
   assert.equal(def.include5h, true);
+  assert.equal(def.loginWatcherEnabled, false);
+  assert.equal(def.externalSnapshotEnabled, false);
 
   const clamped = sanitizeAutoQuotaConfig(def, {
     enabled: true,
-    intervalMinutes: 5,
+    intervalMinutes: 1,
     minTurns: -10,
     minSpendUsd: 25000,
+    minSpendUsd3p: -2,
     include5h: false,
+    loginWatcherEnabled: true,
+    externalSnapshotEnabled: true,
     accountMode: 'fixed',
     accountId: 'acc_123',
   });
   assert.equal(clamped.enabled, true);
-  assert.equal(clamped.intervalMinutes, 15);
+  assert.equal(clamped.intervalMinutes, 5);
   assert.equal(clamped.minTurns, 0);
   assert.equal(clamped.minSpendUsd, 10000);
+  assert.equal(clamped.minSpendUsd3p, 0);
   assert.equal(clamped.include5h, false);
+  assert.equal(clamped.loginWatcherEnabled, true);
+  assert.equal(clamped.externalSnapshotEnabled, true);
   assert.equal(clamped.accountMode, 'fixed');
   assert.equal(clamped.accountId, 'acc_123');
 });
@@ -1655,8 +1664,16 @@ test('pauseAnchorWrite (pending_switch / idle_uncertain) and no_quota_buckets en
     assert.equal(stAfterConfirm.lastPausedAtByAccount?.default, undefined, 'confirming proposal must clear pending_switch pause cooldown');
 
     // Per-account isolation & clock rollback / legacy state guards on evaluateAutoQuotaGate
-    // Evaluate 3h later so the anchor freshly committed by confirm above is past normal anchor cooldown.
+    // Evaluate 3h later so the anchor freshly committed by confirm above is past normal anchor cooldown,
+    // and seed 1 priced turn after the anchor so the zero-idle guard is satisfied.
     const futureEvalMs = nowMs + 3 * 3600_000;
+    insertSyntheticTurn(rt.cacheDb, {
+      convId: 'conv-accb-active',
+      completedAtMs: futureEvalMs - 60_000,
+      inputTokens: 10000,
+      outputTokens: 2000,
+      pool: 'gemini',
+    });
     const gateLegacy = evaluateAutoQuotaGate(rt.cacheDb, pricing, cfg, {}, futureEvalMs);
     assert.equal(gateLegacy.eligible, true, 'legacy state without lastPausedAtByAccount must remain eligible');
     assert.equal(gateLegacy.pauseReason, null);
@@ -1685,6 +1702,13 @@ test('pauseAnchorWrite (pending_switch / idle_uncertain) and no_quota_buckets en
     // 2. idle_uncertain pauseAnchorWrite must also obey pause cooldown
     ({ db: dbIdle } = openTelemetryCacheDb(dirIdle));
     const pricingIdle = loadPricingState(dirIdle);
+    insertSyntheticTurn(dbIdle, {
+      convId: 'conv-idle-active',
+      completedAtMs: nowMs - 60_000,
+      inputTokens: 10000,
+      outputTokens: 2000,
+      pool: 'gemini',
+    });
     addQuotaAnchor(
       dbIdle,
       {
@@ -1749,6 +1773,14 @@ test('pauseAnchorWrite (pending_switch / idle_uncertain) and no_quota_buckets en
     // 3. no_quota_buckets (e.g. 5h-only output when include5h=false) must also obey pause cooldown
     ({ db: dbNoB } = openTelemetryCacheDb(dirNoBuckets));
     const pricingNoB = loadPricingState(dirNoBuckets);
+    // Align synthetic turn timestamp with the mock 5h window (3h elapsed -> 2h remaining)
+    insertSyntheticTurn(dbNoB, {
+      convId: 'conv-nob-active',
+      completedAtMs: nowMs - 3 * 3600_000,
+      inputTokens: 10000,
+      outputTokens: 2000,
+      pool: 'gemini',
+    });
     let noBucketCliCalls = 0;
     const mgrNoB = createAutoQuotaManager({
       dataDir: dirNoBuckets,
@@ -2029,5 +2061,126 @@ test('installAgyCli supports one-click Windows & POSIX install, sanity checks, a
     rwRt.close();
   } finally {
     rmSync(rtDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+
+test('v1.17 per-pool spend gate (Gemini $3 OR 3P $0.50), idle=0-calls guard, and >=10m new-window early trigger', () => {
+  const dir = makeTempDataDir();
+  const { db } = openTelemetryCacheDb(dir);
+  const pricing = loadPricingState(dir);
+  const nowMs = Date.now();
+  try {
+    // 1. Idle (0 turns) MUST remain ineligible even when minTurns=0 & minSpendUsd=0 & minSpendUsd3p=0
+    const zeroCfg = { enabled: true, intervalMinutes: 30, minTurns: 0, minSpendUsd: 0, minSpendUsd3p: 0 };
+    const gateIdle = evaluateAutoQuotaGate(db, pricing, zeroCfg, {}, nowMs);
+    assert.equal(gateIdle.eligible, false);
+    assert.equal(gateIdle.reason, 'below_min_turns');
+
+    // 2. Pro 3P Claude spend ~$0.60 with 5 turns passes minSpendUsd3p=0.5 even though Gemini=$0 < $3
+    const splitCfg = { enabled: true, intervalMinutes: 30, minTurns: 5, minSpendUsd: 3, minSpendUsd3p: 0.5 };
+    for (let i = 0; i < 5; i++) {
+      insertSyntheticTurn(db, {
+        convId: 'conv-3p',
+        completedAtMs: nowMs - (10 - i) * 60_000,
+        inputTokens: 40_000,
+        outputTokens: 6_000,
+        pool: '3p',
+        model: 'claude-sonnet-5-5',
+      });
+    }
+    const gate3p = evaluateAutoQuotaGate(db, pricing, splitCfg, {}, nowMs);
+    assert.equal(gate3p.eligible, true, '3P spend >= $0.50 should pass OR spend gate');
+    assert.ok(gate3p.thirdPartySpendUsd >= 0.5);
+    assert.equal(gate3p.geminiSpendUsd, 0);
+
+    // 3. New-window >=10m early trigger using real getQuotaStatus:
+    // Seed an expired 5h Gemini cycle whose reset passed 12m ago, plus a post-reset Gemini turn 2m ago.
+    const resetAt = nowMs - 12 * 60_000;
+    addQuotaAnchor(
+      db,
+      {
+        accountId: 'default',
+        pool: 'gemini',
+        windowType: '5h',
+        remainingPct: 40,
+        precisionStep: 0.01,
+        capturedAt: resetAt - 60 * 60_000,
+        resetAt,
+        resetPrecisionMs: 1000,
+        anchorSource: 'auto_agy_cli',
+      },
+      resetAt - 60 * 60_000
+    );
+    const lastSyncAt = resetAt - 20 * 60_000; // 32m ago -> wait: set 15m ago so normal 30m cooldown is active!
+    const lastSyncRecent = nowMs - 15 * 60_000; // inside 30m cooldown, >= 10m ago, BEFORE resetAt? resetAt is 12m ago, so lastSyncRecent < resetAt!
+    assert.ok(lastSyncRecent < resetAt);
+
+    // Before any post-reset Gemini turn: waiting_first_turn -> MUST NOT trigger early (3P turn must not wake Gemini)
+    const gateBeforeTurn = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      splitCfg,
+      { lastSyncAt: lastSyncRecent, lastSyncAtByAccount: { default: lastSyncRecent } },
+      nowMs,
+      { skipActivityWhenBlocked: true }
+    );
+    assert.equal(gateBeforeTurn.eligible, false, 'cross-pool 3P turn must not trigger Gemini new-window bypass');
+
+    // Add 1 post-reset Gemini turn -> now eligible_new_window bypasses 30m cooldown!
+    insertSyntheticTurn(db, {
+      convId: 'conv-gem-postreset',
+      completedAtMs: resetAt + 3 * 60_000,
+      inputTokens: 5_000,
+      outputTokens: 1_000,
+      pool: 'gemini',
+      model: 'gemini-4-neon',
+    });
+    const gateEarly = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      splitCfg,
+      { lastSyncAt: lastSyncRecent, lastSyncAtByAccount: { default: lastSyncRecent } },
+      nowMs,
+      { skipActivityWhenBlocked: true }
+    );
+    assert.equal(gateEarly.eligible, true, 'post-reset same-pool turn >= 10m after sync must bypass 30m cooldown');
+    assert.equal(gateEarly.reason, 'eligible_new_window');
+    assert.ok(gateEarly.earlyBoundaryKey.startsWith('gemini|5h|'));
+
+    // Repeating same boundary key must be blocked
+    const gateRepeat = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      splitCfg,
+      {
+        lastSyncAt: lastSyncRecent,
+        lastSyncAtByAccount: { default: lastSyncRecent },
+        lastEarlyBoundaryAttemptByAccount: { default: gateEarly.earlyBoundaryKey },
+      },
+      nowMs,
+      { skipActivityWhenBlocked: true }
+    );
+    assert.equal(gateRepeat.eligible, false, 'already-attempted early boundary must not re-fire');
+
+    // Failure backoff must NEVER be bypassed by early-window trigger
+    const gateBackoff = evaluateAutoQuotaGate(
+      db,
+      pricing,
+      splitCfg,
+      {
+        lastSyncAt: lastSyncRecent,
+        lastSyncAtByAccount: { default: lastSyncRecent },
+        lastAttemptAt: lastSyncRecent,
+        consecutiveFailures: 2,
+      },
+      nowMs,
+      { skipActivityWhenBlocked: true }
+    );
+    assert.equal(gateBackoff.eligible, false);
+    assert.equal(gateBackoff.reason, 'backoff');
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
