@@ -1,17 +1,17 @@
 {
-  "updatedAt": "2026-12-10T15:43:01.322Z",
+  "updatedAt": "2026-12-11T16:52:48.561Z",
   "latest": {
-    "capturedAt": "2026-12-10T15:43:01.322Z",
+    "capturedAt": "2026-12-11T16:52:48.561Z",
     "referrers": [
       {
         "referrer": "linux.do",
-        "count": 56,
-        "uniques": 49
+        "count": 62,
+        "uniques": 53
       },
       {
         "referrer": "t.co",
-        "count": 29,
-        "uniques": 26
+        "count": 30,
+        "uniques": 27
       },
       {
         "referrer": "Google",
@@ -20,8 +20,8 @@
       },
       {
         "referrer": "github.com",
-        "count": 59,
-        "uniques": 18
+        "count": 61,
+        "uniques": 19
       },
       {
         "referrer": "Bing",
@@ -53,7 +53,7 @@
   "seenReferrers": {
     "Bing": {
       "firstSeen": "2026-11-24",
-      "lastSeen": "2026-12-10",
+      "lastSeen": "2026-12-11",
       "max14dCount": 13,
       "max14dUniques": 4,
       "lastSeen14dCount": 11,
@@ -61,7 +61,7 @@
     },
     "DuckDuckGo": {
       "firstSeen": "2026-12-09",
-      "lastSeen": "2026-12-10",
+      "lastSeen": "2026-12-11",
       "max14dCount": 1,
       "max14dUniques": 1,
       "lastSeen14dCount": 1,
@@ -69,7 +69,7 @@
     },
     "Google": {
       "firstSeen": "2026-11-27",
-      "lastSeen": "2026-12-10",
+      "lastSeen": "2026-12-11",
       "max14dCount": 38,
       "max14dUniques": 21,
       "lastSeen14dCount": 38,
@@ -77,7 +77,7 @@
     },
     "bitq-m.github.io": {
       "firstSeen": "2026-12-07",
-      "lastSeen": "2026-12-10",
+      "lastSeen": "2026-12-11",
       "max14dCount": 2,
       "max14dUniques": 2,
       "lastSeen14dCount": 2,
@@ -85,23 +85,23 @@
     },
     "github.com": {
       "firstSeen": "2026-11-23",
-      "lastSeen": "2026-12-10",
+      "lastSeen": "2026-12-11",
       "max14dCount": 68,
       "max14dUniques": 20,
-      "lastSeen14dCount": 59,
-      "lastSeen14dUniques": 18
+      "lastSeen14dCount": 61,
+      "lastSeen14dUniques": 19
     },
     "linux.do": {
       "firstSeen": "2026-12-01",
-      "lastSeen": "2026-12-10",
-      "max14dCount": 56,
-      "max14dUniques": 49,
-      "lastSeen14dCount": 56,
-      "lastSeen14dUniques": 49
+      "lastSeen": "2026-12-11",
+      "max14dCount": 62,
+      "max14dUniques": 53,
+      "lastSeen14dCount": 62,
+      "lastSeen14dUniques": 53
     },
     "mjjcp.com": {
       "firstSeen": "2026-12-06",
-      "lastSeen": "2026-12-10",
+      "lastSeen": "2026-12-11",
       "max14dCount": 2,
       "max14dUniques": 2,
       "lastSeen14dCount": 2,
@@ -109,7 +109,7 @@
     },
     "reddit.com": {
       "firstSeen": "2026-11-30",
-      "lastSeen": "2026-12-10",
+      "lastSeen": "2026-12-11",
       "max14dCount": 2,
       "max14dUniques": 1,
       "lastSeen14dCount": 2,
@@ -117,11 +117,11 @@
     },
     "t.co": {
       "firstSeen": "2026-12-01",
-      "lastSeen": "2026-12-10",
-      "max14dCount": 29,
-      "max14dUniques": 26,
-      "lastSeen14dCount": 29,
-      "lastSeen14dUniques": 26
+      "lastSeen": "2026-12-11",
+      "max14dCount": 30,
+      "max14dUniques": 27,
+      "lastSeen14dCount": 30,
+      "lastSeen14dUniques": 27
     }
   },
   "snapshots": {
@@ -557,6 +557,53 @@
         "referrer": "github.com",
         "count": 59,
         "uniques": 18
+      },
+      {
+        "referrer": "Bing",
+        "count": 11,
+        "uniques": 4
+      },
+      {
+        "referrer": "bitq-m.github.io",
+        "count": 2,
+        "uniques": 2
+      },
+      {
+        "referrer": "mjjcp.com",
+        "count": 2,
+        "uniques": 2
+      },
+      {
+        "referrer": "reddit.com",
+        "count": 2,
+        "uniques": 1
+      },
+      {
+        "referrer": "DuckDuckGo",
+        "count": 1,
+        "uniques": 1
+      }
+    ],
+    "2026-12-11": [
+      {
+        "referrer": "linux.do",
+        "count": 62,
+        "uniques": 53
+      },
+      {
+        "referrer": "t.co",
+        "count": 30,
+        "uniques": 27
+      },
+      {
+        "referrer": "Google",
+        "count": 38,
+        "uniques": 21
+      },
+      {
+        "referrer": "github.com",
+        "count": 61,
+        "uniques": 19
       },
       {
         "referrer": "Bing",

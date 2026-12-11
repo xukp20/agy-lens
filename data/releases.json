@@ -1,8 +1,42 @@
 {
-  "updatedAt": "2026-12-10T15:43:01.322Z",
-  "totalAssetDownloads": 91,
-  "releaseCount": 35,
+  "updatedAt": "2026-12-11T16:52:48.561Z",
+  "totalAssetDownloads": 98,
+  "releaseCount": 37,
   "releases": [
+    {
+      "tag": "v1.17.1",
+      "publishedAt": "2026-12-11T12:01:44Z",
+      "totalDownloads": 2,
+      "assets": [
+        {
+          "name": "agy-lens-1.17.1.tgz",
+          "downloads": 1,
+          "sizeBytes": 764793
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "downloads": 1,
+          "sizeBytes": 86
+        }
+      ]
+    },
+    {
+      "tag": "v1.17.0",
+      "publishedAt": "2026-12-10T16:35:48Z",
+      "totalDownloads": 5,
+      "assets": [
+        {
+          "name": "agy-lens-1.17.0.tgz",
+          "downloads": 3,
+          "sizeBytes": 742507
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "downloads": 2,
+          "sizeBytes": 86
+        }
+      ]
+    },
     {
       "tag": "v1.16.0",
       "publishedAt": "2026-12-09T07:56:01Z",
@@ -513,6 +547,10 @@
     "2026-12-10": {
       "totalAssetDownloads": 91,
       "releaseCount": 35
+    },
+    "2026-12-11": {
+      "totalAssetDownloads": 98,
+      "releaseCount": 37
     }
   }
 }
