@@ -2808,6 +2808,10 @@
         if (state.quotaPriors.data) {
           jobs.push(loadQuotaPriors({ silent: true }));
         }
+      } else {
+        // Invalidate cached settings-only payloads while drawer is closed so re-opening fetches fresh synced state
+        state.pricing.data = null;
+        state.quotaEstimation.loaded = false;
       }
     }
 
@@ -4495,7 +4499,23 @@
         kind: 'jump_sync',
         ready: true,
         pendingLoad: !syncKnown
-      }
+      },
+      ...(syncEnabled
+        ? [
+            {
+              id: 'sync_preferences',
+              title: t('onboarding.features.sync_preferences.title'),
+              loc: t('onboarding.features.sync_preferences.loc'),
+              help: '',
+              desc: t('onboarding.features.sync_preferences.desc'),
+              safety: t('onboarding.features.sync_preferences.safety'),
+              enabled: Boolean(syncSt?.config?.syncPreferences),
+              kind: 'toggle',
+              ready: true,
+              pendingLoad: !syncKnown
+            }
+          ]
+        : [])
     ];
   }
 
@@ -4559,6 +4579,7 @@
     state.onboarding.showAll = Boolean(showAll || unseen.length === 0);
     state.onboarding.shownIds = items.map((it) => it.id);
     state.onboarding.draft = draft;
+    state.onboarding.dirtyIds = new Set();
     state.onboarding.error = '';
     state.onboarding.busy = false;
     state.onboarding.open = true;
@@ -4682,9 +4703,12 @@
     renderOnboardingModal();
     try {
       const draft = state.onboarding.draft || {};
+      const dirty = state.onboarding.dirtyIds instanceof Set ? state.onboarding.dirtyIds : new Set();
       const aqPatch = {};
-      if ('auto_quota_alignment' in draft) aqPatch.enabled = Boolean(draft.auto_quota_alignment);
-      if ('pty_identity_probe' in draft) {
+      if (dirty.has('auto_quota_alignment') && 'auto_quota_alignment' in draft) {
+        aqPatch.enabled = Boolean(draft.auto_quota_alignment);
+      }
+      if (dirty.has('pty_identity_probe') && 'pty_identity_probe' in draft) {
         if (draft.pty_identity_probe) {
           aqPatch.provider = 'agy_cli_statusline_probe';
           if (aqPatch.enabled === undefined && !state.config.autoQuota?.enabled) {
@@ -4694,19 +4718,28 @@
           aqPatch.provider = 'agy_cli';
         }
       }
-      if ('login_switch_watcher' in draft) {
+      if (dirty.has('login_switch_watcher') && 'login_switch_watcher' in draft) {
         aqPatch.loginWatcherEnabled = Boolean(draft.login_switch_watcher);
         if (draft.login_switch_watcher && aqPatch.enabled === undefined && !state.config.autoQuota?.enabled) {
           aqPatch.enabled = true;
         }
       }
 
-      if ('auto_apply_fingerprint_switch' in draft) {
+      if (dirty.has('auto_apply_fingerprint_switch') && 'auto_apply_fingerprint_switch' in draft) {
         const res = await postJson('/api/accounts/settings', {
           autoApplyFingerprintSwitch: Boolean(draft.auto_apply_fingerprint_switch)
         });
         if (state.accountsState && res?.settings) {
           state.accountsState.settings = res.settings;
+        }
+      }
+
+      if (dirty.has('sync_preferences') && 'sync_preferences' in draft) {
+        await postJson('/api/sync/config', {
+          syncPreferences: Boolean(draft.sync_preferences)
+        });
+        if (syncUiRef?.fetchSyncStatus) {
+          void syncUiRef.fetchSyncStatus({ silent: true });
         }
       }
 
@@ -4781,7 +4814,10 @@
     dom.onboardingModal.addEventListener('change', (e) => {
       const inp = e.target.closest('input[data-onb-toggle]');
       if (!inp) return;
-      state.onboarding.draft[inp.dataset.onbToggle] = Boolean(inp.checked);
+      const key = inp.dataset.onbToggle;
+      state.onboarding.draft[key] = Boolean(inp.checked);
+      if (!(state.onboarding.dirtyIds instanceof Set)) state.onboarding.dirtyIds = new Set();
+      state.onboarding.dirtyIds.add(key);
       renderOnboardingModal();
     });
     dom.onboardingModal.addEventListener('click', async (e) => {
@@ -9067,10 +9103,12 @@
       if (state.pricing.editingId === id) {
         state.pricing.editingId = null;
         state.pricing.draft = null;
+        state.pricing.editingVersion = null;
       } else {
         const found = state.pricing.data?.models?.find((m) => m.canonicalId === id);
         state.pricing.editingId = id;
         state.pricing.draft = found ? { ...found } : null;
+        state.pricing.editingVersion = String(state.pricing.data?.overrideVersions?.[id] || '');
       }
       renderSettings();
       return;
@@ -9080,14 +9118,26 @@
       if (isReadOnlyMode()) return;
       const id = actionEl.dataset.id;
       try {
-        state.pricing.data = await postJson('/api/pricing/overrides', {
+        const payload = {
           canonicalId: id,
           override: null
-        });
+        };
+        if (state.pricing.data && typeof state.pricing.data.overrideVersions === 'object') {
+          payload.expectedVersion = String(state.pricing.data.overrideVersions[id] || '');
+        }
+        state.pricing.data = await postJson('/api/pricing/overrides', payload);
         state.pricing.editingId = null;
+        state.pricing.draft = null;
+        state.pricing.editingVersion = null;
         renderSettings();
         refreshAll(true);
       } catch (err) {
+        if (err?.status === 409) {
+          await loadPricingList();
+          state.pricing.editingId = null;
+          state.pricing.draft = null;
+          state.pricing.editingVersion = null;
+        }
         state.pricing.syncMsg = t('settings.restoreFail', { msg: err.message });
         renderSettings();
       }
@@ -10056,15 +10106,26 @@
       cacheReadAbovePer1m: toNumOrNull(fd.get('cacheReadAbovePer1m'))
     };
     try {
-      state.pricing.data = await postJson('/api/pricing/overrides', {
+      const payload = {
         canonicalId: id,
         override
-      });
+      };
+      if (typeof state.pricing.editingVersion === 'string') {
+        payload.expectedVersion = state.pricing.editingVersion;
+      }
+      state.pricing.data = await postJson('/api/pricing/overrides', payload);
       state.pricing.editingId = null;
       state.pricing.draft = null;
+      state.pricing.editingVersion = null;
       renderSettings();
       refreshAll(true);
     } catch (err) {
+      if (err?.status === 409) {
+        await loadPricingList();
+        state.pricing.editingId = null;
+        state.pricing.draft = null;
+        state.pricing.editingVersion = null;
+      }
       state.pricing.syncMsg = t('settings.saveFail', { msg: err.message });
       renderSettings();
     }

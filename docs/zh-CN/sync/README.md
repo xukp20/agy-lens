@@ -59,8 +59,9 @@ AGY Lens 多设备同步采用 **本地优先、零外部依赖、端到端加�
 - **会同步（端到端加密）**：
   - 共享账号目录（名称、颜色、备注、邮箱、等级）与账号合并墓碑
   - 配额锚点（5h / 每周额度校准）与全局重置点
-  - 匿名化用量汇总（近期 1 分钟 / 历史 1 小时按模型与额度池聚合的 token 计数）
+  - 匿名化用量汇总（近期 1 分钟 / 历史 1 小时按模型与额度池聚合的 token 计数，并附带自定义非 200k 长上下文阈值拆分以保证跨端等价费用一致）
   - *（可选：结构默认开启，**凭据默认关闭**）* 云端远端配置清单（`s3`、`webdav`、`http`、`github` 模板）与删除墓碑，让多台设备自动保持一致的备用云端列表。
+  - *（可选，**默认关闭**）* 跨设备用户偏好与自定义模型定价（`user_prefs` 分片，可在设置页或 `agy-lens sync set --sync-prefs on|off` 开启）：同步界面语言、模块开关与排序、展示与观测台指标、额度校准与估算策略、自动对齐冷却/消费门槛、自动切号开关及单模型自定义单价覆写（含永久删除墓碑）。采用三态防覆盖合并，确保本机手动修改不会被其他设备的旧默认值盖掉，同时把 OS/本机环境相关项（如桌面端联动策略、CLI 路径、监听/探测开关、数据源、伴随小窗与面板折叠态）严格留在本机。
 - **永不上传**：
   - 对话提示词/回复正文、对话标题、会话 ID、工作区路径、文件名、原始 `turns` 明细、本机 `account_switches` 切号时间线、以及 Antigravity OAuth 凭据。
   - 本地同步盘目录路径（`type: 'fs'`）与本机 `gh_cli` 登录态。
@@ -117,6 +118,7 @@ AGY Lens 多设备同步采用 **本地优先、零外部依赖、端到端加�
   ```bash
   agy-lens sync status --json
   agy-lens sync now --json
+  agy-lens sync set --sync-prefs on --json
   agy-lens sync profile list --json
   agy-lens sync profile activate <name-or-id> --migrate --json
   agy-lens sync pairing-export --out pair.agylens-profile --json

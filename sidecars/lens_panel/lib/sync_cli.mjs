@@ -33,7 +33,7 @@ Usage:
   agy-lens sync configure --type <fs|github|s3|webdav|http> [backend flags] [--name <label>] --passphrase-env <VAR>
   agy-lens sync enable [--passphrase-env <VAR>] [--remember-key] [--json]
   agy-lens sync disable [--json]
-  agy-lens sync set [--auto-sync-min <n>] [--default-scope local_only|all_devices] [--probe-role auto|primary|passive] [--share-profiles on|off] [--share-creds on|off] [--json]
+  agy-lens sync set [--auto-sync-min <n>] [--default-scope local_only|all_devices] [--probe-role auto|primary|passive] [--share-profiles on|off] [--share-creds on|off] [--sync-prefs on|off] [--json]
   agy-lens sync migration follow | dismiss [--passphrase-env <VAR>] [--json]
   agy-lens sync folder-init <dir> --passphrase-env <VAR> [--name <label>] [--prefix <p>] [--remember-key]
   agy-lens sync test [--profile <id|name>] [--data-dir <dir>]
@@ -323,9 +323,10 @@ export async function runSyncCli(argv, { pluginRoot }) {
         probeRole: flags['probe-role'] !== undefined ? String(flags['probe-role']) : undefined,
         shareRemoteProfiles: parseOnOff(flags['share-profiles']),
         shareRemoteCredentials: parseOnOff(flags['share-creds']),
+        syncPreferences: parseOnOff(flags['sync-prefs']),
       });
       outResult(res, asJson, [
-        `Updated sync preferences: autoSync=${res.config.autoSyncMinutes}m scope=${res.config.defaultAnalyticsDeviceScope} probeRole=${res.config.probeRole} shareProfiles=${res.config.shareRemoteProfiles} shareCreds=${res.config.shareRemoteCredentials}`,
+        `Updated sync preferences: autoSync=${res.config.autoSyncMinutes}m scope=${res.config.defaultAnalyticsDeviceScope} probeRole=${res.config.probeRole} shareProfiles=${res.config.shareRemoteProfiles} shareCreds=${res.config.shareRemoteCredentials} syncPrefs=${res.config.syncPreferences}`,
       ]);
       return;
     }
@@ -354,7 +355,7 @@ export async function runSyncCli(argv, { pluginRoot }) {
       outResult(st, asJson, [
         `Machine : ${st.identity.displayName} (${st.identity.machineId}) [${st.identity.platform}/${st.identity.arch}]`,
         `Sync    : ${st.config.enabled ? `enabled (${st.config.store?.type || 'none'})` : 'disabled'} · group=${st.config.syncGroupId || '-'} · seq=${st.config.localSeq}`,
-        `Key     : ${st.unlocked ? 'unlocked' : st.needsUnlock ? 'locked (passphrase required)' : 'not set'} · autoSync=${st.config.autoSyncMinutes}m`,
+        `Key     : ${st.unlocked ? 'unlocked' : st.needsUnlock ? 'locked (passphrase required)' : 'not set'} · autoSync=${st.config.autoSyncMinutes}m · syncPrefs=${st.config.syncPreferences ? 'on' : 'off'}`,
         `Peers   : ${st.peers.length} total (${st.syncMeta.activePeerCount} active, ${st.syncMeta.stalePeers.length} stale, ${st.syncMeta.forkedPeers.length} forked)`,
         ...(st.config.lastError ? [`LastErr : ${st.config.lastError}`] : []),
       ]);

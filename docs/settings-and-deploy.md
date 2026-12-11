@@ -69,6 +69,7 @@ Local AGY Lens Data Dir (~/.gemini/antigravity/sidecar_data/agy-lens/lens_panel/
   ├── ui_state.json               (server-side UI prefs: viewMode, themeMode, miniModules, thresholds)
   ├── companion_server.json       (active 127.0.0.1 Companion Pop-out port discovery file)
   ├── pricing_overrides.json      (user model pricing overrides)
+  ├── prefs_sync_state.json       (opt-in cross-device preference/pricing CRDT sync state)
   ├── auto_quota_state.json       (opt-in CLI probe/sync state & backoff)
   └── update_state.json           (in-panel updater metadata & rollback backups)
 ```
@@ -90,9 +91,10 @@ Local AGY Lens Data Dir (~/.gemini/antigravity/sidecar_data/agy-lens/lens_panel/
 - **Fast Session Switching & Clean Auto-Respawn**: Uses parallel frontend boot, indexed SQL CTE session listing, short-TTL read caches invalidated on writes/index updates, and proper `SIGTERM` re-raise after graceful SQLite flush so Antigravity's supervisor auto-respawns the sidecar cleanly.
 - **v1.16 MCP Global Readiness**: `boot.mjs` and `updater.mjs` pre-allow `mcp_config.json` and `mcp/`, and frontend requests route through the pluggable `api_client.js` transport seam.
 
-## 6. Collapsible Settings, Incremental Onboarding & Built-In CLI Wizard (`v1.17.0`)
+## 6. Collapsible Settings, Incremental Onboarding & Built-In CLI Wizard (`v1.17.0`–`v1.17.1`)
 
 - **Persisted Collapsible Settings Groups**: Language, Modules, Data Sources, Multi-Account, Auto Quota, Quota Estimation, Companion Pop-Out, and Multi-Device Sync can each be folded/expanded with state persisted in `ui_state.json` (`collapsedSections`). Short rules stay inline while detailed notes live cleanly inside `?` tooltips.
-- **Incremental Opt-In Onboarding Bar**: First-time users (and existing users after a release introduces new opt-in capabilities) see a non-intrusive top notice bar; clicking it opens a 1:1 live-synced picker covering opt-in enhancements (Auto Alignment, Metadata Switch Watcher, Auto-Switch, E2EE Sync). Once reviewed or skipped, it stays hidden until future versions add new items.
+- **Incremental Opt-In Onboarding Bar**: First-time users (and existing users after a release introduces new opt-in capabilities) see a non-intrusive top notice bar; clicking it opens a 1:1 live-synced picker covering opt-in enhancements (Auto Alignment, Metadata Switch Watcher, Auto-Switch, E2EE Sync, and Cross-Device Preferences Sync when cloud sync is enabled). Once reviewed or skipped, it stays hidden until future versions add new items.
+- **Opt-In Cross-Device Preferences & Pricing Sync (`v1.17.1`)**: Off by default; once enabled in **Settings → Multi-Device Sync** (or `agy-lens sync set --sync-prefs on`), syncs user-level preferences (language, module visibility/order, display/observatory/quota/auto-switch policies) and custom model pricing overrides (with durable deletion tombstones and HTTP `409` stale-draft protection) via 3-state zero-clobber CRDT merging while keeping OS/hardware-local settings strictly isolated, and aligns custom non-200k long-context thresholds across devices in cost analytics, quota spend, and the calibrator.
 - **Borderless CLI Icon Bar & Zero-Flash Windows Updates**: Re-detect (`↻`) and explicit manual CLI update (`↑`, running `agy update`) adopt the compact borderless top-right header icon style with instant tooltips; ephemeral background probes disable CLI self-updates (`AGY_CLI_DISABLE_AUTO_UPDATE=true`) to eliminate intermittent Windows console flashes.
 - **Cross-Platform Official CLI Login / Switch Wizard**: Built-in official PKCE S256 sign-in/switch flow across **Linux, macOS, and Windows (ConPTY + atomic JobObject)** — one-time codes pass strictly in-memory without touching disk, followed immediately by an automatic quota alignment.

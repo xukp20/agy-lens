@@ -90,6 +90,10 @@
       autoFollowTip: '开启后，当本机下次手动或自动同步检测到同组其他设备发布了远端迁移通知时，自动校验目标同步组 HMAC 并静默切换，无需手动点击确认横幅。',
       autoFollowExplainTitle: '自动跟随说明与须知',
       autoFollowExplainBody: '• 仅在本机下次手动同步或后台自动同步拉取到同组 migration_notice.enc 时触发。\n• 切换前仍强制校验公网 HTTPS（防 SSRF）、目标地址绑定与目标远端 meta.json 的同步组 HMAC 签名。\n• 若目标缺少本机凭据或校验失败，自动回退为保留手动确认横幅，不中断当前同步。\n• 须知：建议仅在无头服务器（如 Linux GPU 节点）或全为本人信任的自有设备开启。',
+      syncPrefsLabel: '跨设备同步偏好与自定义定价',
+      syncPrefsTip: '将界面语言、模块开关与排序、展示与缓存口径、自动切号策略、自动额度消费门槛、分层估算开关及自定义模型定价作为独立加密分片跨机同步。本机路径、端口、窗口布局、数据源开关与桌面端同步策略（desktopSyncMode）始终留在本机，且首次开启绝不覆盖已有配置。',
+      syncPrefsExplainTitle: '同步范围与防覆盖说明',
+      syncPrefsExplainBody: '• 同步内容：界面语言、模块开关/排序、额度与速度展示口径、自动切号策略、自动额度冷却与门槛、校准/分层估算开关、自定义模型定价（含删除）。\n• 留在本机：桌面端同步策略（按系统区分）、CLI 路径、监听/自动对齐开关、小窗端口、窗口宽度阈值与折叠状态。\n• 防覆盖保护：首次开启绝不以默认值覆盖其他设备；两台老设备已有不同配置互不覆盖，此后在任一设备修改将自动跨机同步。',
       profileLocalTag: '路径仅本机',
       profileLocalTagTip: '本地网盘挂载路径因操作系统不同不会跨机同步配置；各设备分别填好本机网盘目录后，仍可通过网盘客户端跨机同步加密数据。',
       profileSharedLocalAuthTag: '云端共享 · 本机认证',
@@ -458,6 +462,10 @@
       autoFollowTip: 'When enabled, the next manual or scheduled sync automatically verifies the target group HMAC and switches without prompting when a peer migrates the group.',
       autoFollowExplainTitle: 'Auto-follow behavior & notice',
       autoFollowExplainBody: '• Evaluated during this device’s next manual or scheduled sync upon reading a peer migration_notice.enc.\n• Still enforces public HTTPS SSRF checks, exact destination binding, and target meta.json HMAC verification before switching.\n• Automatically falls back to the manual confirmation banner if target credentials are missing or verification fails.\n• Notice: Best for headless servers or when every device in the sync group is your own trusted machine.',
+      syncPrefsLabel: 'Sync preferences & custom pricing',
+      syncPrefsTip: 'Syncs language, module visibility/order, display/cache metrics, auto-switch policies, auto-quota thresholds, estimation toggles, and custom model pricing as an E2EE shard. Local paths, ports, layout, sources, and OS-specific desktop sync mode always stay local, with zero-clobber baseline protection.',
+      syncPrefsExplainTitle: 'Synced scope & zero-clobber protection',
+      syncPrefsExplainBody: '• Synced: language, module visibility/order, quota/speed/cache display preferences, auto-switch policies, auto-quota thresholds, calibration/estimation settings, and custom model pricing overrides (including deletions).\n• Local-only: OS-specific desktop sync mode, CLI path, watcher/auto-quota enable switches, companion port, layout thresholds, and fold state.\n• Safe onboarding: untouched defaults never overwrite peers; existing differences stay intact until explicitly edited.',
       profileLocalTag: 'Local path',
       profileLocalTagTip: 'Local sync-folder paths are OS-specific and never synced across machines. Configure each machine’s own folder path to sync encrypted data via your drive client.',
       profileSharedLocalAuthTag: 'Shared · Local auth',
@@ -2686,6 +2694,30 @@
                          </div>`
                       : ''
                   }
+                  <div class="set-mod-row">
+                    <span class="sync-label-row">
+                      <span>${esc(L('syncPrefsLabel'))}</span>
+                      ${tipBadge(L('syncPrefsTip'))}
+                    </span>
+                    <label class="switch">
+                      <input type="checkbox" data-sync-input="syncPreferences" ${cfg.syncPreferences ? 'checked' : ''} ${ro || isAnyBusy() ? 'disabled' : ''}>
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  ${
+                    !cfg.syncPreferences
+                      ? `<div class="aq-provider-hint">
+                           <div class="aq-provider-hint-text">
+                             <strong style="color:var(--text);display:block;margin-bottom:3px">${esc(L('syncPrefsExplainTitle'))}</strong>
+                             ${String(L('syncPrefsExplainBody') || '')
+                               .split('\n')
+                               .filter(Boolean)
+                               .map((line) => `<div style="margin-top:2px">${esc(line)}</div>`)
+                               .join('')}
+                           </div>
+                         </div>`
+                      : ''
+                  }
                   ${renderSectionMsg('share-prefs')}
 
                   ${accItem('store', L('accStore'), L('accStoreTip'), activeProf?.name || (cfg.store?.type ? presetDefaultLabel(cfg.store.type, cfg.store.preset) : ''), renderStoreForm(ro))}
@@ -3888,14 +3920,21 @@
       document.addEventListener('change', async (ev) => {
         const el = ev.target;
         const inp = el.getAttribute?.('data-sync-input');
-        if (inp === 'shareRemoteProfiles' || inp === 'shareRemoteCredentials' || inp === 'autoFollowMigration') {
+        if (
+          inp === 'shareRemoteProfiles' ||
+          inp === 'shareRemoteCredentials' ||
+          inp === 'autoFollowMigration' ||
+          inp === 'syncPreferences'
+        ) {
           if (isReadOnlyMode()) return;
           const payload =
             inp === 'shareRemoteProfiles'
               ? { shareRemoteProfiles: Boolean(el.checked) }
               : inp === 'shareRemoteCredentials'
                 ? { shareRemoteCredentials: Boolean(el.checked) }
-                : { autoFollowMigration: Boolean(el.checked) };
+                : inp === 'autoFollowMigration'
+                  ? { autoFollowMigration: Boolean(el.checked) }
+                  : { syncPreferences: Boolean(el.checked) };
           setSectionMsg('share-prefs', '');
           try {
             await postJson('/api/sync/config', payload);

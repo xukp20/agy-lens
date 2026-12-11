@@ -34,6 +34,7 @@ import {
   listPricingModels,
   loadPricingState,
   maybeAutoSync,
+  sanitizeRateFields,
   saveOverride,
   syncRemotePricing,
   writeJsonAtomic,
@@ -54,7 +55,9 @@ import {
   syncTierPriorsFromGitHub,
 } from './quota_priors.mjs';
 import {
+  QUOTA_ESTIMATION_SETTINGS_FILENAME,
   loadQuotaEstimationSettings,
+  sanitizeQuotaEstimationSettings,
   saveQuotaEstimationSettings,
 } from './quota_hierarchy.mjs';
 import {
@@ -69,6 +72,7 @@ import {
   previewSwitchImpact,
   recordSwitchUndoAnchors,
   resolveActiveAccountAt,
+  sanitizeAccountsSettings,
   saveAccountsSettings,
   setConversationAccountOverride,
   syncSwitchToDesktop,
@@ -115,7 +119,16 @@ import {
   patchUiStateAsync,
 } from './ui_state.mjs';
 import { createCompanionWebManager } from './companion_web.mjs';
-import { createSyncEngine } from './sync_engine.mjs';
+import { createSyncEngine, loadSyncConfig } from './sync_engine.mjs';
+import {
+  buildPricingOverrideVersionsFromMap,
+  commitLocalPrefMutation,
+  computePricingOverrideCasToken,
+  extractAccountsPrefUpdates,
+  extractQuotaEstPrefUpdates,
+  extractSettingsPrefUpdates,
+  withPrefsLock,
+} from './prefs_sync.mjs';
 import { enforcePrivatePermissions } from './sync_crypto.mjs';
 import {
   exportOfflineBundle,
@@ -281,6 +294,7 @@ export const VALID_ONBOARDING_FEATURE_IDS = [
   'login_switch_watcher',
   'auto_apply_fingerprint_switch',
   'cloud_sync',
+  'sync_preferences',
 ];
 const VALID_ONBOARDING_FEATURE_SET = new Set(VALID_ONBOARDING_FEATURE_IDS);
 
@@ -776,9 +790,11 @@ export function createLensRuntime({
   }
 
   const pricingOverridesFile = join(resolvedDataDir, 'pricing_overrides.json');
+  const quotaEstSettingsFile = join(resolvedDataDir, QUOTA_ESTIMATION_SETTINGS_FILENAME);
   let lastSeenSettingsSig = statFileSig(settingsFile);
   let lastSeenUiStateSig = getUiStateDiskSig(resolvedDataDir);
   let lastSeenPricingOverridesSig = statFileSig(pricingOverridesFile);
+  let lastSeenQuotaEstSig = statFileSig(quotaEstSettingsFile);
   const accountsAuxRevFiles = [
     join(resolvedDataDir, 'switch_detector_state.json'),
     join(resolvedDataDir, 'pending_switch_proposal.json'),
@@ -868,6 +884,12 @@ export function createLensRuntime({
     if (curOverridesSig !== lastSeenPricingOverridesSig) {
       lastSeenPricingOverridesSig = curOverridesSig;
       stateRevs.config += 1;
+      stateRevs.data += 1;
+      invalidateReadCache();
+    }
+    const curQuotaEstSig = statFileSig(quotaEstSettingsFile);
+    if (curQuotaEstSig !== lastSeenQuotaEstSig) {
+      lastSeenQuotaEstSig = curQuotaEstSig;
       stateRevs.data += 1;
       invalidateReadCache();
     }
@@ -972,8 +994,18 @@ export function createLensRuntime({
     cacheDb,
     readOnly,
     appVersion: runningVersion,
-    onDataChanged: () => {
-      bumpStateRev('accounts');
+    onDataChanged: (evt = null) => {
+      const domains = Array.isArray(evt?.domains) ? evt.domains : [];
+      if (domains.includes('config')) {
+        lastSeenSettingsSig = statFileSig(settingsFile);
+        bumpStateRev('config');
+      }
+      if (domains.includes('accounts') || !evt || evt.reason !== 'prefs_sync') {
+        bumpStateRev('accounts');
+      }
+      if (domains.includes('data')) {
+        bumpStateRev('data');
+      }
       invalidateReadCache();
     },
   });
@@ -1013,18 +1045,30 @@ export function createLensRuntime({
     return baseCfg;
   }
 
-  function saveConfig(patch, { mirrorToUiState = true, invalidateCache = true } = {}) {
-    let diskBase;
-    try {
-      diskBase = existsSync(settingsFile)
-        ? deepMergeConfig(DEFAULT_CONFIG, migrateRawDiskConfig(JSON.parse(readFileSync(settingsFile, 'utf-8'))))
-        : structuredClone(DEFAULT_CONFIG);
-    } catch {
-      diskBase = structuredClone(DEFAULT_CONFIG);
-    }
-    const prevUiBeforeWrite = mirrorToUiState ? readEffectiveUiState() : null;
-    const next = deepMergeConfig(diskBase, patch);
-    writeJsonAtomic(settingsFile, next, true);
+  function saveConfig(patch, { mirrorToUiState = true, invalidateCache = true, stampPrefs = false } = {}) {
+    let prevUiBeforeWrite = null;
+    const next = withPrefsLock(resolvedDataDir, () => {
+      prevUiBeforeWrite = mirrorToUiState ? readEffectiveUiState() : null;
+      let diskBase;
+      try {
+        diskBase = existsSync(settingsFile)
+          ? deepMergeConfig(DEFAULT_CONFIG, migrateRawDiskConfig(JSON.parse(readFileSync(settingsFile, 'utf-8'))))
+          : structuredClone(DEFAULT_CONFIG);
+      } catch {
+        diskBase = structuredClone(DEFAULT_CONFIG);
+      }
+      const merged = deepMergeConfig(diskBase, patch);
+      const prefUpdates = stampPrefs && !readOnly ? extractSettingsPrefUpdates(patch, merged) : null;
+      const syncGroupId = prefUpdates && Object.keys(prefUpdates).length > 0 ? loadSyncConfig(resolvedDataDir).syncGroupId || '' : '';
+      return commitLocalPrefMutation(resolvedDataDir, syncEngine.identity.machineId, {
+        syncGroupId,
+        fieldUpdates: prefUpdates,
+        applyTarget: () => {
+          writeJsonAtomic(settingsFile, merged, true);
+          return merged;
+        },
+      });
+    });
     lastSeenSettingsSig = statFileSig(settingsFile);
     bumpStateRev('config');
     if (invalidateCache) invalidateReadCache();
@@ -1105,11 +1149,15 @@ export function createLensRuntime({
 
   function buildPricingPayload(config) {
     maybeAttachDiskCacheDb();
+    // Single-file atomic read: `overrideVersions` is computed directly from the exact
+    // `state.overrides` object returned here (lock-free, zero EACCES on read-only dirs, zero tearing).
     const state = loadPricingState(resolvedDataDir);
+    const overrideVersions = buildPricingOverrideVersionsFromMap(state.overrides);
     const observedModelIds = collectObservedModelIds(cacheDb);
     const listed = listPricingModels(state, Date.now(), { observedModelIds });
     return {
       ...listed,
+      overrideVersions,
       overridesFile: getOverridesPath(resolvedDataDir),
       autoSync: Boolean(config.pricingAutoSync),
     };
@@ -1268,7 +1316,7 @@ export function createLensRuntime({
       '/api/config',
       guardWrite((data, ctx) => {
         touchActivity();
-        const next = saveConfig(data);
+        const next = saveConfig(data, { stampPrefs: true });
         if (!readOnly) {
           authWatcher.configure({
             loginWatcher: Boolean(next.autoQuota?.loginWatcherEnabled),
@@ -1322,7 +1370,18 @@ export function createLensRuntime({
       guardWrite((data) => {
         touchActivity();
         try {
-          return saveAccountsSettings(resolvedDataDir, data || {});
+          return withPrefsLock(resolvedDataDir, () => {
+            const cur = loadAccountsSettings(resolvedDataDir);
+            const next = sanitizeAccountsSettings(cur, data || {});
+            const prefUpdates = !readOnly ? extractAccountsPrefUpdates(data || {}, next) : null;
+            const syncGroupId =
+              prefUpdates && Object.keys(prefUpdates).length > 0 ? loadSyncConfig(resolvedDataDir).syncGroupId || '' : '';
+            return commitLocalPrefMutation(resolvedDataDir, syncEngine.identity.machineId, {
+              syncGroupId,
+              fieldUpdates: prefUpdates,
+              applyTarget: () => saveAccountsSettings(resolvedDataDir, data || {}),
+            });
+          });
         } catch (err) {
           return jsonError(400, err.message);
         }
@@ -1758,9 +1817,39 @@ export function createLensRuntime({
         if (ov !== null && ov !== undefined && (typeof ov !== 'object' || Array.isArray(ov))) {
           return jsonError(400, 'override must be an object or null');
         }
-        saveOverride(resolvedDataDir, canonicalId, ov ?? null);
-        const config = loadConfig();
-        return buildPricingPayload(config);
+        const expectedVersion =
+          typeof data?.expectedVersion === 'string' ? data.expectedVersion.trim() : null;
+        return withPrefsLock(resolvedDataDir, () => {
+          const syncCfg = loadSyncConfig(resolvedDataDir);
+          const syncGroupId = syncCfg.syncGroupId || '';
+          if (expectedVersion !== null) {
+            const curState = loadPricingState(resolvedDataDir);
+            const curVer = computePricingOverrideCasToken(curState?.overrides?.[canonicalId] ?? null);
+            if (curVer !== expectedVersion) {
+              const config = loadConfig();
+              return httpResponse(
+                JSON.stringify({
+                  error: 'Pricing override changed in another session or sync; please review latest values and save again',
+                  code: 'PRICING_VERSION_CONFLICT',
+                  pricing: buildPricingPayload(config),
+                }),
+                {
+                  status: 409,
+                  contentType: 'application/json; charset=utf-8',
+                  headers: { 'Cache-Control': 'no-store' },
+                }
+              );
+            }
+          }
+          const sanitizedOverride = ov === null || ov === undefined ? null : sanitizeRateFields(ov, canonicalId);
+          commitLocalPrefMutation(resolvedDataDir, syncEngine.identity.machineId, {
+            syncGroupId,
+            pricingUpdate: !readOnly ? { canonicalId, value: sanitizedOverride } : null,
+            applyTarget: () => saveOverride(resolvedDataDir, canonicalId, ov ?? null),
+          });
+          const config = loadConfig();
+          return buildPricingPayload(config);
+        });
       })
     );
 
@@ -2186,7 +2275,20 @@ export function createLensRuntime({
       guardWrite((data) => {
         touchActivity();
         try {
-          return saveQuotaEstimationSettings(resolvedDataDir, data || {});
+          return withPrefsLock(resolvedDataDir, () => {
+            const cur = loadQuotaEstimationSettings(resolvedDataDir);
+            const next = sanitizeQuotaEstimationSettings(cur, data || {});
+            const prefUpdates = !readOnly ? extractQuotaEstPrefUpdates(data || {}, next) : null;
+            const syncGroupId =
+              prefUpdates && Object.keys(prefUpdates).length > 0 ? loadSyncConfig(resolvedDataDir).syncGroupId || '' : '';
+            const saved = commitLocalPrefMutation(resolvedDataDir, syncEngine.identity.machineId, {
+              syncGroupId,
+              fieldUpdates: prefUpdates,
+              applyTarget: () => saveQuotaEstimationSettings(resolvedDataDir, data || {}),
+            });
+            lastSeenQuotaEstSig = statFileSig(quotaEstSettingsFile);
+            return saved;
+          });
         } catch (err) {
           return jsonError(400, err.message);
         }

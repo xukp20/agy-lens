@@ -60,8 +60,9 @@ AGY Lens multi-device sync is **local-first, zero-dependency, and end-to-end enc
 - **Synced (E2EE)**:
   - Account catalog (name, color, note, email, tier) & account merge tombstones
   - Quota anchors & global resets
-  - Anonymized usage rollups (1-min recent / 1-hr historical counts by model & pool)
+  - Anonymized usage rollups (1-min recent / 1-hr historical counts by model & pool, plus optional custom non-200k long-context threshold splits for exact cross-device cost parity)
   - *(Optional, ON for structure / **OFF by default for credentials**)* Cloud remote profile definitions (`s3`, `webdav`, `http`, `github` templates) & deletion tombstones, so backup remotes stay aligned across your machines.
+  - *(Optional, **OFF by default**)* Cross-device user preferences & custom model pricing (`user_prefs` shard, toggled via **Sync preferences & custom pricing** or `agy-lens sync set --sync-prefs on|off`): syncs language, module visibility/order, display & observatory metrics, quota calibration/estimation flags, auto-quota cooldown & spend thresholds, auto-switch policies, and per-model custom pricing overrides (with durable deletion tombstones). Uses 3-state zero-clobber merging so explicit edits override default baselines while OS/machine-local settings (`desktopSyncMode`, CLI paths, watcher/probe toggles, data sources, companion server, UI fold state) stay strictly local.
 - **Never Uploaded**:
   - Conversation prompts/responses, titles, conversation IDs, workspace paths, filenames, raw `turns` rows, local `account_switches` timeline, or OAuth credentials.
   - Local desktop sync folder paths (`type: 'fs'`) and machine-local `gh_cli` tokens.
@@ -118,6 +119,7 @@ Forgetting a zero-knowledge passphrase does **not** have to mean losing your syn
   ```bash
   agy-lens sync status --json
   agy-lens sync now --json
+  agy-lens sync set --sync-prefs on --json
   agy-lens sync profile list --json
   agy-lens sync profile activate <name-or-id> --migrate --json
   agy-lens sync pairing-export --out pair.agylens-profile --json

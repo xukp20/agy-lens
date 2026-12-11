@@ -2096,7 +2096,7 @@ export function getAnalytics(
     totalCostUsd += Number(evaluated?.costUsd || 0);
     cacheSavedUsd += Number(evaluated?.cacheSavedUsd || 0);
     if (evaluated?.unpriced) unpricedTurns += rTurns;
-    if (r.long_ctx) longContextTurns += rTurns;
+    if (evaluated?.longContextTurns > 0) longContextTurns += Number(evaluated.longContextTurns);
     if (r.first_turn_ms > 0 && r.first_turn_ms < minTs) minTs = r.first_turn_ms;
     if (r.last_turn_ms > maxTs) maxTs = r.last_turn_ms;
 
@@ -2127,7 +2127,7 @@ export function getAnalytics(
       m.cacheCreate += Number(r.cache_create || 0);
       m.totalOut += Number(r.total_out || 0);
       m.thinkingOut += Number(r.thinking_out || 0);
-      if (r.long_ctx) m.longContextTurns += rTurns;
+      if (evaluated?.longContextTurns > 0) m.longContextTurns += Number(evaluated.longContextTurns);
       m.costUsd += Number(evaluated?.costUsd || 0);
       m.cacheSavedUsd += Number(evaluated?.cacheSavedUsd || 0);
     }

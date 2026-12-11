@@ -247,11 +247,17 @@ await test('3. Codex P0-3: Exact contained vs boundary-straddling quota math exc
     db.prepare(`INSERT INTO sync_peers (machine_id, display_name, last_contact_at) VALUES ('m_peer1', 'Peer1', ?)`).run(Date.now());
     // Bucket 1: straddles anchorAt (first_turn_ms at +10s BEFORE anchor, last_turn_ms at +45s AFTER anchor)
     db.prepare(
-      `INSERT INTO remote_usage_rollups VALUES ('m_peer1', 'acc_x', ?, ?, 'cli', 'claude-sonnet-5-5', '3p', 0, 2, 100000, 0, 0, 0, 10000, 10000, ?, ?)`
+      `INSERT INTO remote_usage_rollups
+       (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx,
+        turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, first_turn_ms, last_turn_ms)
+       VALUES ('m_peer1', 'acc_x', ?, ?, 'cli', 'claude-sonnet-5-5', '3p', 0, 2, 100000, 0, 0, 0, 10000, 10000, ?, ?)`
     ).run(baseMin, FINE_BUCKET_MS, baseMin + 10_000, baseMin + 45_000);
     // Bucket 2: strictly contained AFTER anchorAt
     db.prepare(
-      `INSERT INTO remote_usage_rollups VALUES ('m_peer1', 'acc_x', ?, ?, 'cli', 'claude-sonnet-5-5', '3p', 0, 1, 20000, 0, 0, 0, 2000, 2000, ?, ?)`
+      `INSERT INTO remote_usage_rollups
+       (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx,
+        turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, first_turn_ms, last_turn_ms)
+       VALUES ('m_peer1', 'acc_x', ?, ?, 'cli', 'claude-sonnet-5-5', '3p', 0, 1, 20000, 0, 0, 0, 2000, 2000, ?, ?)`
     ).run(baseMin + FINE_BUCKET_MS, FINE_BUCKET_MS, baseMin + FINE_BUCKET_MS + 5_000, baseMin + FINE_BUCKET_MS + 10_000);
 
     const res = queryRemoteQuotaSpend(db, pricing, {

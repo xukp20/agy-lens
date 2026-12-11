@@ -1290,6 +1290,12 @@ const I18N = {
           loc: '设置 · 多设备同步',
           desc: '跨 Windows / macOS / Linux 端到端加密合并统计与额度账本，支持 14+ 自带网盘/对象存储。',
           safety: '零知识 AES-256-GCM 加密 · 不上传任何聊天正文或凭证'
+        },
+        sync_preferences: {
+          title: '跨设备同步偏好与自定义定价',
+          loc: '设置 · 多设备同步',
+          desc: '在同步组内端到端加密同步语言、模块开关、自动切号与额度策略及自定义模型定价，系统相关项仍留本机。',
+          safety: '三态基线防覆盖 · 首次开启绝不覆盖其他设备的已有配置'
         }
       }
     },
@@ -2767,6 +2773,12 @@ const I18N = {
           loc: 'Settings · Multi-Device Sync',
           desc: 'Merge analytics and quota ledgers across Windows, macOS, and Linux via 14+ BYOS clouds/drives.',
           safety: 'Client-side AES-256-GCM · never uploads prompts or credentials'
+        },
+        sync_preferences: {
+          title: 'Sync preferences & custom pricing',
+          loc: 'Settings · Multi-Device Sync',
+          desc: 'End-to-end encrypted sync for language, module visibility/order, auto-switch & quota policies, and custom model pricing.',
+          safety: 'Three-state baseline protection · untouched defaults never overwrite peers'
         }
       }
     },

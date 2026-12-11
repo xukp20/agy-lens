@@ -239,7 +239,7 @@ function numOrNull(v) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
-function sanitizeRateFields(r, canonicalId) {
+export function sanitizeRateFields(r, canonicalId) {
   const input = numOrNull(r.inputPer1m ?? r.input_per_1m) ?? 0;
   const output = numOrNull(r.outputPer1m ?? r.output_per_1m) ?? 0;
   const thinking = numOrNull(r.thinkingPer1m ?? r.thinking_per_1m) ?? output;
@@ -452,6 +452,58 @@ export function resolveRate(canonicalId, timestampMs, state) {
 /**
  * Resolve effective per-1M rates (including long-context tiering) for a turn.
  */
+function parseRemoteTurnLcCustom(raw, threshold) {
+  if (!raw || !(threshold > 0)) return null;
+  try {
+    const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    const key = String(threshold);
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) return null;
+    const sub = obj[key];
+    if (!sub || typeof sub !== 'object') return null;
+    return {
+      ui: Math.max(0, Number(sub.ui || 0)),
+      cr: Math.max(0, Number(sub.cr || 0)),
+      cc: Math.max(0, Number(sub.cc || 0)),
+      tho: Math.max(0, Number(sub.tho || 0)),
+      vis: Math.max(0, Number(sub.vis || 0)),
+      tot: Math.max(0, Number(sub.tot || 0)),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function evalPartCost(rate, longContext, ui, cr, cc, tho, vis, tot) {
+  const inRate = longContext && rate.input_above_per_1m != null ? rate.input_above_per_1m : rate.input_per_1m;
+  const outRate = longContext && rate.output_above_per_1m != null ? rate.output_above_per_1m : rate.output_per_1m;
+  const thinkRate =
+    longContext && rate.thinking_above_per_1m != null
+      ? rate.thinking_above_per_1m
+      : rate.thinking_per_1m ?? outRate;
+  const cacheReadRate =
+    longContext && rate.cache_read_above_per_1m != null
+      ? rate.cache_read_above_per_1m
+      : rate.cache_read_per_1m ?? inRate;
+  const cacheWriteRate =
+    longContext && rate.cache_write_above_per_1m != null
+      ? rate.cache_write_above_per_1m
+      : rate.cache_write_per_1m ?? inRate;
+  const extraOut = Math.max(0, tot - (vis + tho));
+  const outCost = ((vis + extraOut) * outRate + tho * thinkRate) / 1e6;
+  const costUsd = (ui * inRate + cr * cacheReadRate + cc * cacheWriteRate) / 1e6 + outCost;
+  const noCacheBaselineUsd = ((ui + cr + cc) * inRate) / 1e6 + outCost;
+  return { costUsd, noCacheBaselineUsd, cacheSavedUsd: Math.max(0, noCacheBaselineUsd - costUsd) };
+}
+
+function resolveRemoteOverrideLongContext(turn, threshold) {
+  if (!(threshold && threshold > 0)) return false;
+  if (Number(threshold) === 200_000) return Boolean(turn.long_ctx_override);
+  if (Number(threshold) > 200_000 && !turn.long_ctx_override) return false;
+  if (Number(threshold) < 200_000 && turn.long_ctx_override) return true;
+  return false;
+}
+
 function resolveTurnEffectiveRates(turn, state) {
   const canonicalId = turn.canonical_model_id || turn.canonicalModelId || 'unknown';
   const tsMs = turn.completed_at_ms ?? turn.completedAtMs ?? turn.created_at_ms ?? turn.createdAtMs ?? Date.now();
@@ -467,7 +519,9 @@ function resolveTurnEffectiveRates(turn, state) {
   const threshold = rate.long_context_threshold;
   const longContext =
     turn.long_ctx_override !== undefined && turn.long_ctx_override !== null
-      ? Boolean(threshold && threshold > 0 && turn.long_ctx_override)
+      ? turn._isRemoteRollup
+        ? resolveRemoteOverrideLongContext(turn, threshold)
+        : Boolean(threshold && threshold > 0 && turn.long_ctx_override)
       : Boolean(threshold && threshold > 0 && promptTotal > threshold);
 
   const inRate = longContext && rate.input_above_per_1m != null ? rate.input_above_per_1m : rate.input_per_1m;
@@ -527,6 +581,44 @@ export function calculateTurnCost(turn, state) {
       ? Number(visibleOutRaw)
       : totalOut - thinkingOut
   );
+
+  // Remote rollup with custom non-200k threshold split (`lc_custom_json`) on ambiguous band only
+  const thr = eff.rate.long_context_threshold;
+  const isAmbiguousBand =
+    thr && Number(thr) > 0 && Number(thr) !== 200_000 &&
+    ((Number(thr) < 200_000 && !turn.long_ctx_override) || (Number(thr) > 200_000 && Boolean(turn.long_ctx_override)));
+  if (turn._isRemoteRollup && isAmbiguousBand && turn.lc_custom_json) {
+    const sub = parseRemoteTurnLcCustom(turn.lc_custom_json, Number(thr));
+    if (sub) {
+      const lUi = Math.min(eff.uncachedIn, sub.ui);
+      const lCr = Math.min(eff.cacheRead, sub.cr);
+      const lCc = Math.min(eff.cacheCreate, sub.cc);
+      const lTho = Math.min(thinkingOut, sub.tho);
+      const lVis = Math.min(visibleOut, sub.vis);
+      const lTot = Math.min(totalOut, sub.tot);
+      const longEval = evalPartCost(eff.rate, true, lUi, lCr, lCc, lTho, lVis, lTot);
+      const shortEval = evalPartCost(
+        eff.rate,
+        false,
+        Math.max(0, eff.uncachedIn - lUi),
+        Math.max(0, eff.cacheRead - lCr),
+        Math.max(0, eff.cacheCreate - lCc),
+        Math.max(0, thinkingOut - lTho),
+        Math.max(0, visibleOut - lVis),
+        Math.max(0, totalOut - lTot)
+      );
+      return {
+        unpriced: false,
+        longContext: lUi + lCr + lCc + lTot > 0,
+        costUsd: shortEval.costUsd + longEval.costUsd,
+        noCacheBaselineUsd: shortEval.noCacheBaselineUsd + longEval.noCacheBaselineUsd,
+        cacheSavedUsd: shortEval.cacheSavedUsd + longEval.cacheSavedUsd,
+        pricingSource: eff.rate.source,
+        pool: eff.rate.pool || turn.pool || inferPool(eff.canonicalId),
+      };
+    }
+  }
+
   const extraOut = Math.max(0, totalOut - (visibleOut + thinkingOut));
 
   const outCost = ((visibleOut + extraOut) * eff.outRate + thinkingOut * eff.thinkRate) / 1e6;
@@ -562,9 +654,42 @@ export function computeTurnCostUsd(turn, state) {
   const cacheCreate = Math.max(0, Number(turn.cache_create ?? turn.cacheCreate ?? 0));
   const promptTotal = uncachedIn + cacheRead + cacheCreate;
   const threshold = rate.long_context_threshold;
+  const isAmbiguousBand0 =
+    threshold && Number(threshold) > 0 && Number(threshold) !== 200_000 &&
+    ((Number(threshold) < 200_000 && !turn.long_ctx_override) || (Number(threshold) > 200_000 && Boolean(turn.long_ctx_override)));
+  if (turn._isRemoteRollup && isAmbiguousBand0 && turn.lc_custom_json) {
+    const sub = parseRemoteTurnLcCustom(turn.lc_custom_json, Number(threshold));
+    if (sub) {
+      const thinkingOut0 = Math.max(0, Number(turn.thinking_out ?? turn.thinkingOut ?? 0));
+      const totalOut0 = Math.max(0, Number(turn.total_out ?? turn.totalOut ?? 0));
+      const visRaw0 = turn.visible_out ?? turn.visibleOut;
+      const visibleOut0 = Math.max(0, visRaw0 !== undefined && visRaw0 !== null ? Number(visRaw0) : totalOut0 - thinkingOut0);
+      const lUi = Math.min(uncachedIn, sub.ui);
+      const lCr = Math.min(cacheRead, sub.cr);
+      const lCc = Math.min(cacheCreate, sub.cc);
+      const lTho = Math.min(thinkingOut0, sub.tho);
+      const lVis = Math.min(visibleOut0, sub.vis);
+      const lTot = Math.min(totalOut0, sub.tot);
+      return (
+        evalPartCost(rate, true, lUi, lCr, lCc, lTho, lVis, lTot).costUsd +
+        evalPartCost(
+          rate,
+          false,
+          Math.max(0, uncachedIn - lUi),
+          Math.max(0, cacheRead - lCr),
+          Math.max(0, cacheCreate - lCc),
+          Math.max(0, thinkingOut0 - lTho),
+          Math.max(0, visibleOut0 - lVis),
+          Math.max(0, totalOut0 - lTot)
+        ).costUsd
+      );
+    }
+  }
   const longContext =
     turn.long_ctx_override !== undefined && turn.long_ctx_override !== null
-      ? Boolean(threshold && threshold > 0 && turn.long_ctx_override)
+      ? turn._isRemoteRollup
+        ? resolveRemoteOverrideLongContext(turn, threshold)
+        : Boolean(threshold && threshold > 0 && turn.long_ctx_override)
       : Boolean(threshold && threshold > 0 && promptTotal > threshold);
 
   const inRate = longContext && rate.input_above_per_1m != null ? rate.input_above_per_1m : rate.input_per_1m;
@@ -591,6 +716,7 @@ export function computeTurnCostUsd(turn, state) {
       ? Number(visibleOutRaw)
       : totalOut - thinkingOut
   );
+
   const extraOut = Math.max(0, totalOut - (visibleOut + thinkingOut));
   const outCost = ((visibleOut + extraOut) * outRate + thinkingOut * thinkRate) / 1e6;
   return (
@@ -752,12 +878,64 @@ export function calculateTurnCostBreakdown(turn, pricingState, { useListPrice = 
       ? Number(visibleOutRaw)
       : totalOut - thinkingOut
   );
+
   const extraOut = Math.max(0, totalOut - (visibleOut + thinkingOut));
 
-  const effInUsd = (eff.uncachedIn * (eff.inRate ?? 0)) / 1e6;
-  const effCacheReadUsd = (eff.cacheRead * (eff.cacheReadRate ?? 0)) / 1e6;
-  const effCacheWriteUsd = (eff.cacheCreate * (eff.cacheWriteRate ?? 0)) / 1e6;
-  const effOutUsd = ((visibleOut + extraOut) * (eff.outRate ?? 0) + thinkingOut * (eff.thinkRate ?? 0)) / 1e6;
+  let effInUsd;
+  let effCacheReadUsd;
+  let effCacheWriteUsd;
+  let effOutUsd;
+  let effLongContext = eff.longContext;
+
+  const thr = eff.rate.long_context_threshold;
+  const isAmbiguousBand =
+    thr && Number(thr) > 0 && Number(thr) !== 200_000 &&
+    ((Number(thr) < 200_000 && !turn.long_ctx_override) || (Number(thr) > 200_000 && Boolean(turn.long_ctx_override)));
+  const sub = turn._isRemoteRollup && isAmbiguousBand && turn.lc_custom_json
+    ? parseRemoteTurnLcCustom(turn.lc_custom_json, Number(thr))
+    : null;
+
+  if (sub) {
+    const lUi = Math.min(eff.uncachedIn, sub.ui);
+    const lCr = Math.min(eff.cacheRead, sub.cr);
+    const lCc = Math.min(eff.cacheCreate, sub.cc);
+    const lTho = Math.min(thinkingOut, sub.tho);
+    const lVis = Math.min(visibleOut, sub.vis);
+    const lTot = Math.min(totalOut, sub.tot);
+    const lExtra = Math.max(0, lTot - (lVis + lTho));
+
+    const sUi = Math.max(0, eff.uncachedIn - lUi);
+    const sCr = Math.max(0, eff.cacheRead - lCr);
+    const sCc = Math.max(0, eff.cacheCreate - lCc);
+    const sTho = Math.max(0, thinkingOut - lTho);
+    const sVis = Math.max(0, visibleOut - lVis);
+    const sTot = Math.max(0, totalOut - lTot);
+    const sExtra = Math.max(0, sTot - (sVis + sTho));
+
+    const r = eff.rate;
+    const lInR = r.input_above_per_1m != null ? r.input_above_per_1m : r.input_per_1m;
+    const lOutR = r.output_above_per_1m != null ? r.output_above_per_1m : r.output_per_1m;
+    const lThR = r.thinking_above_per_1m != null ? r.thinking_above_per_1m : r.thinking_per_1m ?? lOutR;
+    const lCrR = r.cache_read_above_per_1m != null ? r.cache_read_above_per_1m : r.cache_read_per_1m ?? lInR;
+    const lCwR = r.cache_write_above_per_1m != null ? r.cache_write_above_per_1m : r.cache_write_per_1m ?? lInR;
+
+    const sInR = r.input_per_1m;
+    const sOutR = r.output_per_1m;
+    const sThR = r.thinking_per_1m ?? sOutR;
+    const sCrR = r.cache_read_per_1m ?? sInR;
+    const sCwR = r.cache_write_per_1m ?? sInR;
+
+    effInUsd = (sUi * sInR + lUi * lInR) / 1e6;
+    effCacheReadUsd = (sCr * sCrR + lCr * lCrR) / 1e6;
+    effCacheWriteUsd = (sCc * sCwR + lCc * lCwR) / 1e6;
+    effOutUsd = ((sVis + sExtra) * sOutR + sTho * sThR + (lVis + lExtra) * lOutR + lTho * lThR) / 1e6;
+    effLongContext = lUi + lCr + lCc + lTot > 0;
+  } else {
+    effInUsd = (eff.uncachedIn * (eff.inRate ?? 0)) / 1e6;
+    effCacheReadUsd = (eff.cacheRead * (eff.cacheReadRate ?? 0)) / 1e6;
+    effCacheWriteUsd = (eff.cacheCreate * (eff.cacheWriteRate ?? 0)) / 1e6;
+    effOutUsd = ((visibleOut + extraOut) * (eff.outRate ?? 0) + thinkingOut * (eff.thinkRate ?? 0)) / 1e6;
+  }
   const effTotalUsd = effInUsd + effCacheReadUsd + effCacheWriteUsd + effOutUsd;
 
   const rawDm = Number(eff.rate.discount_multiplier);
@@ -774,7 +952,7 @@ export function calculateTurnCostBreakdown(turn, pricingState, { useListPrice = 
   return {
     canonicalId: eff.canonicalId,
     unpriced: false,
-    longContext: eff.longContext,
+    longContext: effLongContext,
     isPromo,
     discountMultiplier,
     inUsd: useListPrice ? listInUsd : effInUsd,

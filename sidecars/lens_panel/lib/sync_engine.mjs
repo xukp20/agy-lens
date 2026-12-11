@@ -40,7 +40,16 @@ import {
   resolveActiveAccountAt,
   suggestAccountNameFromEmail,
 } from './accounts.mjs';
-import { writeJsonAtomic, loadPricingState, calculateTurnCost } from './pricing.mjs';
+import { writeJsonAtomic, loadPricingState, calculateTurnCost, resolveRate } from './pricing.mjs';
+import {
+  PREFS_SYNC_STATE_FILE,
+  buildUserPrefsExportItems,
+  clearGroupPrefsCheckpoint,
+  getPeerAppliedPrefsSha,
+  mergeAndApplyRemoteUserPrefs,
+  replayPendingPrefsApply,
+  withPrefsLock,
+} from './prefs_sync.mjs';
 import { withReadSnapshot, loadAccountQueryContext, queryRawTurnsInRange } from './turn_query.mjs';
 import {
   CHUNK_TARGET_BYTES,
@@ -75,7 +84,9 @@ import {
   evaluateRemoteRollupRow,
   listSyncPeers,
   loadSyncAliasResolver,
+  mergeLcCustomJson,
   normalizeDeviceScope,
+  sanitizeLcCustomMap,
 } from './sync_schema.mjs';
 import {
   SyncAuthError,
@@ -387,6 +398,7 @@ export function defaultSyncConfig() {
     shareRemoteProfiles: true,
     shareRemoteCredentials: false, // Claude P0-1: strict opt-in for E2EE credential sharing across peers
     autoFollowMigration: false, // Opt-in: automatically verify HMAC & follow peer migration notices on next sync
+    syncPreferences: false, // Opt-in: cross-device E2EE sync for whitelisted display/quota/pricing preferences
     profileTombstones: {}, // destinationBinding -> { deletedAt, originMachineId }
     pendingMigrationNotice: null,
     dismissedMigrationNoticeIds: [],
@@ -413,6 +425,7 @@ export function loadSyncConfig(dataDir) {
     shareRemoteProfiles: raw.shareRemoteProfiles !== false,
     shareRemoteCredentials: Boolean(raw.shareRemoteCredentials),
     autoFollowMigration: Boolean(raw.autoFollowMigration),
+    syncPreferences: Boolean(raw.syncPreferences),
     profileTombstones: raw.profileTombstones && typeof raw.profileTombstones === 'object' ? raw.profileTombstones : {},
     pendingMigrationNotice:
       raw.pendingMigrationNotice && typeof raw.pendingMigrationNotice === 'object' ? raw.pendingMigrationNotice : null,
@@ -580,8 +593,8 @@ export function createPreImportBackup(db, dataDir, reason = 'sync') {
   db.exec(`VACUUM INTO '${escaped}'`);
   enforcePrivatePermissions(targetDbPath);
 
-  // Also back up non-secret sync_config.json & sync_identity.json (NEVER sync_credentials.json)
-  for (const name of [SYNC_IDENTITY_FILE, SYNC_CONFIG_FILE]) {
+  // Also back up non-secret sync_config.json, sync_identity.json & prefs_sync_state.json (NEVER sync_credentials.json)
+  for (const name of [SYNC_IDENTITY_FILE, SYNC_CONFIG_FILE, PREFS_SYNC_STATE_FILE]) {
     const src = join(dataDir, name);
     if (existsSync(src)) {
       const content = readFileSync(src, 'utf-8');
@@ -761,6 +774,7 @@ export function buildLocalGeneration(
     seq,
     appVersion = '',
     pricingVersion = 'v1',
+    pricingState = null,
     nowMs = Date.now(),
     prevManifestSha256 = '',
     portable = false,
@@ -930,7 +944,15 @@ export function buildLocalGeneration(
       const modelId = String(t.canonical_model_id || 'unknown');
       const pool = String(t.pool || 'gemini');
       const totalPrompt = Number(t.uncached_in || 0) + Number(t.cache_read || 0) + Number(t.cache_create || 0);
+      // Keep base `longCtx` strictly in v1.17-compatible 200k semantics so mixed-version peers
+      // never observe corrupted token totals or mispriced 200k buckets.
       const longCtx = totalPrompt > LONG_CTX_THRESHOLD_DEFAULT ? 1 : 0;
+      const effRate = pricingState ? resolveRate(modelId, ts, pricingState) : null;
+      const effThr =
+        effRate && Number(effRate.long_context_threshold) > 0 && Number.isFinite(Number(effRate.long_context_threshold))
+          ? Number(effRate.long_context_threshold)
+          : 0;
+      const hasCustomThr = effThr > 0 && effThr !== LONG_CTX_THRESHOLD_DEFAULT;
 
       const key = `${exportAcc}|${bucketMs}|${bucketSize}|${src}|${modelId}|${pool}|${longCtx}`;
       let targetMap;
@@ -967,13 +989,36 @@ export function buildLocalGeneration(
         };
         targetMap.set(key, agg);
       }
+      const ui = Math.max(0, Math.round(Number(t.uncached_in || 0)));
+      const cr = Math.max(0, Math.round(Number(t.cache_read || 0)));
+      const cc = Math.max(0, Math.round(Number(t.cache_create || 0)));
+      const tho = Math.max(0, Math.round(Number(t.thinking_out || 0)));
+      const vis = Math.max(0, Math.round(Number(t.visible_out || 0)));
+      const tot = Math.max(0, Math.round(Number(t.total_out || 0)));
       agg.turnsCount += 1;
-      agg.uncachedIn += Math.max(0, Math.round(Number(t.uncached_in || 0)));
-      agg.cacheRead += Math.max(0, Math.round(Number(t.cache_read || 0)));
-      agg.cacheCreate += Math.max(0, Math.round(Number(t.cache_create || 0)));
-      agg.thinkingOut += Math.max(0, Math.round(Number(t.thinking_out || 0)));
-      agg.visibleOut += Math.max(0, Math.round(Number(t.visible_out || 0)));
-      agg.totalOut += Math.max(0, Math.round(Number(t.total_out || 0)));
+      agg.uncachedIn += ui;
+      agg.cacheRead += cr;
+      agg.cacheCreate += cc;
+      agg.thinkingOut += tho;
+      agg.visibleOut += vis;
+      agg.totalOut += tot;
+      if (hasCustomThr) {
+        if (!agg.lcCustom) agg.lcCustom = {};
+        const thrKey = String(effThr);
+        if (!agg.lcCustom[thrKey]) {
+          agg.lcCustom[thrKey] = { turns: 0, ui: 0, cr: 0, cc: 0, tho: 0, vis: 0, tot: 0 };
+        }
+        if (totalPrompt > effThr) {
+          const sub = agg.lcCustom[thrKey];
+          sub.turns += 1;
+          sub.ui += ui;
+          sub.cr += cr;
+          sub.cc += cc;
+          sub.tho += tho;
+          sub.vis += vis;
+          sub.tot += tot;
+        }
+      }
       if (ts < agg.firstTurnMs) agg.firstTurnMs = ts;
       if (ts > agg.lastTurnMs) agg.lastTurnMs = ts;
     }
@@ -1001,7 +1046,7 @@ export function buildLocalGeneration(
       for (const p of peerRows) {
         const rRows = db
           .prepare(
-            `SELECT account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx,
+            `SELECT account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx, lc_custom_json,
                     turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out,
                     first_turn_ms, last_turn_ms
              FROM remote_usage_rollups
@@ -1034,6 +1079,7 @@ export function buildLocalGeneration(
             const expAcc =
               localToExportAccId.get(resolvedLocal) ||
               (resolvedLocal === DEFAULT_ACCOUNT_ID ? `default@${p.machine_id}` : resolvedLocal);
+            const cleanLcCustom = sanitizeLcCustomMap(r.lc_custom_json);
             return {
               accountId: expAcc,
               bucketMs: Number(r.bucket_ms),
@@ -1042,6 +1088,7 @@ export function buildLocalGeneration(
               canonicalModelId: r.canonical_model_id,
               pool: r.pool,
               longCtx: Number(r.long_ctx || 0),
+              ...(cleanLcCustom ? { lcCustom: cleanLcCustom } : {}),
               turnsCount: Number(r.turns_count || 0),
               uncachedIn: Number(r.uncached_in || 0),
               cacheRead: Number(r.cache_read || 0),
@@ -1691,12 +1738,32 @@ export function applyPeerGeneration(
         db.prepare('UPDATE sync_account_aliases SET local_account_id = ? WHERE local_account_id = ?').run(dstId, srcId);
         const srcRollups = db.prepare('SELECT * FROM remote_usage_rollups WHERE account_id = ?').all(srcId);
         for (const rr of srcRollups) {
+          const existingDst = db
+            .prepare(
+              `SELECT lc_custom_json FROM remote_usage_rollups
+               WHERE machine_id = ? AND account_id = ? AND bucket_ms = ? AND bucket_size_ms = ?
+                 AND source = ? AND canonical_model_id = ? AND pool = ? AND long_ctx = ?`
+            )
+            .get(
+              rr.machine_id,
+              dstId,
+              rr.bucket_ms,
+              rr.bucket_size_ms,
+              rr.source,
+              rr.canonical_model_id,
+              rr.pool,
+              rr.long_ctx
+            );
+          const mergedLcCustom = existingDst
+            ? mergeLcCustomJson(existingDst.lc_custom_json, rr.lc_custom_json)
+            : String(rr.lc_custom_json || '');
           db.prepare(
             `INSERT INTO remote_usage_rollups
-             (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx,
+             (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx, lc_custom_json,
               turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, first_turn_ms, last_turn_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx) DO UPDATE SET
+               lc_custom_json = excluded.lc_custom_json,
                turns_count = turns_count + excluded.turns_count,
                uncached_in = uncached_in + excluded.uncached_in,
                cache_read = cache_read + excluded.cache_read,
@@ -1715,6 +1782,7 @@ export function applyPeerGeneration(
             rr.canonical_model_id,
             rr.pool,
             rr.long_ctx,
+            mergedLcCustom,
             rr.turns_count,
             rr.uncached_in,
             rr.cache_read,
@@ -1824,16 +1892,18 @@ export function applyPeerGeneration(
     const coarseMinMs = nowMs - COARSE_RETENTION_MS;
     const insertRollup = db.prepare(
       `INSERT OR REPLACE INTO remote_usage_rollups
-       (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx,
+       (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx, lc_custom_json,
         turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out,
         first_turn_ms, last_turn_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     const writeRows = (rows) => {
       for (const r of rows) {
         diff.rollupsWritten++;
         if (!dryRun) {
+          const cleanLcMap = sanitizeLcCustomMap(r.lcCustom);
+          const lcCustomJson = cleanLcMap ? JSON.stringify(cleanLcMap) : '';
           insertRollup.run(
             peerId,
             r.accountId,
@@ -1843,6 +1913,7 @@ export function applyPeerGeneration(
             r.canonicalModelId,
             r.pool,
             r.longCtx ? 1 : 0,
+            lcCustomJson,
             Number(r.turnsCount),
             Number(r.uncachedIn),
             Number(r.cacheRead),
@@ -1933,6 +2004,8 @@ export function applyPeerGeneration(
           validEpRows++;
           diff.rollupsWritten++;
           if (!dryRun) {
+            const cleanEpLcMap = sanitizeLcCustomMap(r.lcCustom);
+            const epLcCustomJson = cleanEpLcMap ? JSON.stringify(cleanEpLcMap) : '';
             insertRollup.run(
               em.machineId,
               mappedAcc,
@@ -1942,6 +2015,7 @@ export function applyPeerGeneration(
               r.canonicalModelId,
               r.pool,
               Number(r.longCtx || 0) ? 1 : 0,
+              epLcCustomJson,
               Number(r.turnsCount),
               Number(r.uncachedIn),
               Number(r.cacheRead),
@@ -2249,6 +2323,7 @@ export function createSyncEngine({
         shareRemoteProfiles: cfg.shareRemoteProfiles !== false,
         shareRemoteCredentials: Boolean(cfg.shareRemoteCredentials),
         autoFollowMigration: Boolean(cfg.autoFollowMigration),
+        syncPreferences: Boolean(cfg.syncPreferences),
         localSeq: Number(cfg.localSeq || 0),
         lastPushAt: Number(cfg.lastPushAt || 0),
         lastPullAt: Number(cfg.lastPullAt || 0),
@@ -2436,6 +2511,7 @@ export function createSyncEngine({
     shareRemoteProfiles = undefined,
     shareRemoteCredentials = undefined,
     autoFollowMigration = undefined,
+    syncPreferences = undefined,
     profileId = '',
     profileName = '',
     expectedGroupId = '',
@@ -2477,7 +2553,12 @@ export function createSyncEngine({
         if (autoFollowMigration !== undefined) {
           cfg.autoFollowMigration = Boolean(autoFollowMigration) && cfg.shareRemoteProfiles !== false;
         }
-        saveSyncConfig(dataDir, cfg);
+        if (syncPreferences !== undefined) {
+          cfg.syncPreferences = Boolean(syncPreferences);
+        }
+        withPrefsLock(dataDir, () => {
+          saveSyncConfig(dataDir, cfg);
+        });
         rescheduleBackground();
         return getStatus();
       }
@@ -2678,6 +2759,10 @@ export function createSyncEngine({
           autoFollowMigration !== undefined
             ? Boolean(autoFollowMigration)
             : Boolean(cfg.autoFollowMigration),
+        syncPreferences:
+          syncPreferences !== undefined
+            ? Boolean(syncPreferences)
+            : Boolean(cfg.syncPreferences),
         lastError: '',
       };
       if (bindingChanged || cfg.syncGroupId !== syncGroupId) {
@@ -2729,8 +2814,10 @@ export function createSyncEngine({
         profileAuthById: nextProfileAuthById,
       };
 
-      saveSyncCredentials(dataDir, nextCreds);
-      saveSyncConfig(dataDir, nextCfg);
+      withPrefsLock(dataDir, () => {
+        saveSyncCredentials(dataDir, nextCreds);
+        saveSyncConfig(dataDir, nextCfg);
+      });
       rescheduleBackground();
       const recovery = coldInitialized ? buildRecoveryBundle(masterKey, nextCfg) : null;
       return {
@@ -3757,6 +3844,7 @@ export function createSyncEngine({
           seq: nextSeq,
           appVersion,
           pricingVersion,
+          pricingState,
           nowMs,
           prevManifestSha256: cfg.lastManifestSha256 || '',
         });
@@ -3815,6 +3903,15 @@ export function createSyncEngine({
         addChunkedSection('recent_rollups', generation.recentRollups);
         for (const [month, rows] of Object.entries(generation.monthlyRollups)) {
           addChunkedSection('month_rollups', rows, { month });
+        }
+
+        // Live-sync-only cross-device user preferences & custom pricing overrides (~512 KiB target chunks,
+        // content-hash deduplicated, structurally excluded from offline bundles & SSH bootstrap).
+        if (cfg.syncPreferences && cfg.syncGroupId) {
+          const userPrefsItems = buildUserPrefsExportItems(dataDir, identity.machineId, cfg.syncGroupId, { nowMs, dryRun });
+          if (userPrefsItems.length > 0) {
+            addChunkedSection('user_prefs', userPrefsItems);
+          }
         }
 
         // Live-sync-only shared remote profiles blob (structurally excluded from offline bundles & SSH bootstrap;
@@ -4190,6 +4287,36 @@ export function createSyncEngine({
       let anyMutated = false;
       let backupCreated = false;
       const nowMs = Date.now();
+      const prefsChangedDomains = new Set();
+
+      const isGroupStillEligible = () => {
+        const freshCfg = loadSyncConfig(dataDir);
+        return Boolean(
+          freshCfg.enabled &&
+            freshCfg.syncPreferences &&
+            freshCfg.syncGroupId === cfg.syncGroupId &&
+            Number(freshCfg.keyEpoch) === Number(cfg.keyEpoch)
+        );
+      };
+      const isPeerStillAllowed = (pid) => {
+        if (!pid) return false;
+        const pRow = cacheDb.prepare('SELECT ignored, fork_detected FROM sync_peers WHERE machine_id = ?').get(pid);
+        return !pRow?.ignored && !pRow?.fork_detected;
+      };
+
+      // Recover any interrupted preference disk application before processing peers
+      if (!dryRun && cfg.syncPreferences && cfg.syncGroupId) {
+        try {
+          const replayed = replayPendingPrefsApply(dataDir, cfg.syncGroupId, {
+            shouldApply: isGroupStillEligible,
+            isPeerAllowed: isPeerStillAllowed,
+          });
+          for (const d of replayed.changedDomains || []) prefsChangedDomains.add(d);
+          if ((replayed.changedKeys || []).length > 0) anyMutated = true;
+        } catch {
+          // ignore best-effort replay failure; peer pass below will retry
+        }
+      }
 
       for (const [peerId, info] of peerEntries.entries()) {
         if (forcePeerId && peerId !== forcePeerId) continue;
@@ -4244,6 +4371,16 @@ export function createSyncEngine({
               rawExistingPeer.sync_group_id !== cfg.syncGroupId
           );
           const existingPeer = peerGroupChanged ? null : rawExistingPeer;
+          const manifestBlobs = Array.isArray(manifest.blobs) ? manifest.blobs : [];
+          const userPrefsBlobs = manifestBlobs.filter((b) => b.kind === 'user_prefs');
+          const prefsBlobSha = userPrefsBlobs.map((b) => String(b.sha256 || '')).join('|');
+          const peerIgnored = Boolean(existingPeer?.ignored);
+          const wantPrefs =
+            Boolean(cfg.syncPreferences) &&
+            !peerIgnored &&
+            userPrefsBlobs.length > 0 &&
+            (forcePeerId === peerId || getPeerAppliedPrefsSha(dataDir, cfg.syncGroupId, peerId) !== prefsBlobSha);
+
           if (
             existingPeer &&
             forcePeerId !== peerId &&
@@ -4251,12 +4388,55 @@ export function createSyncEngine({
             String(existingPeer.last_manifest_sha256) === manifestSha256 &&
             !existingPeer.fork_detected
           ) {
+            let prefsRes = null;
+            if (wantPrefs) {
+              const readLimit = Math.max(1, Number(store.capabilities.readConcurrency || 4));
+              const decodedPrefBlobs = await runWithConcurrency(userPrefsBlobs, readLimit, async (b) => {
+                const obj = await store.get(b.key);
+                const actualHash = sha256Hex(obj.data);
+                if (actualHash !== b.sha256) {
+                  throw new SyncStoreError(
+                    `Blob hash mismatch for ${b.key} (expected ${b.sha256.slice(0, 12)}, got ${actualHash.slice(0, 12)})`,
+                    { code: 'BLOB_HASH_MISMATCH' }
+                  );
+                }
+                const dec = decryptBlob(obj.data, masterKey, cfg.kdfSaltB64, {
+                  syncGroupId: cfg.syncGroupId,
+                  keyEpoch: cfg.keyEpoch,
+                  machineId: peerId,
+                  kind: b.kind,
+                  objectKey: b.key,
+                });
+                return Array.isArray(dec?.items) ? dec.items : [];
+              });
+              const prefItems = decodedPrefBlobs.flat();
+              prefsRes = mergeAndApplyRemoteUserPrefs(
+                dataDir,
+                identity.machineId,
+                cfg.syncGroupId,
+                peerId,
+                prefItems,
+                {
+                  prefsBlobSha,
+                  dryRun,
+                  nowMs,
+                  shouldApply: () => isGroupStillEligible() && isPeerStillAllowed(peerId),
+                }
+              );
+              for (const d of prefsRes.changedDomains || []) prefsChangedDomains.add(d);
+              if (!dryRun && prefsRes.applied) anyMutated = true;
+            }
             if (!dryRun) {
               cacheDb
                 .prepare("UPDATE sync_peers SET last_contact_at = ?, last_error = '' WHERE machine_id = ?")
                 .run(nowMs, peerId);
             }
-            results.push({ machineId: peerId, upToDate: true, seq: Number(manifest.seq) });
+            results.push({
+              machineId: peerId,
+              upToDate: !prefsRes?.applied,
+              seq: Number(manifest.seq),
+              ...(prefsRes ? { prefsApplied: Boolean(prefsRes.applied), prefsChangedKeys: prefsRes.changedKeys || [] } : {}),
+            });
             continue;
           }
 
@@ -4297,7 +4477,6 @@ export function createSyncEngine({
           } catch {
             cachedMonthHashes = {};
           }
-          const manifestBlobs = Array.isArray(manifest.blobs) ? manifest.blobs : [];
           const nextMonthHashes = {};
           for (const b of manifestBlobs) {
             if (b.kind === 'month_rollups' && b.month) {
@@ -4322,11 +4501,14 @@ export function createSyncEngine({
             recent_rollups: [],
             months: {},
             remote_profiles: [],
+            user_prefs: [],
           };
 
-          const blobsToFetch = manifestBlobs.filter(
-            (b) => !(b.kind === 'month_rollups' && b.month && !changedMonthsSet.has(b.month))
-          );
+          const blobsToFetch = manifestBlobs.filter((b) => {
+            if (b.kind === 'month_rollups' && b.month && !changedMonthsSet.has(b.month)) return false;
+            if (b.kind === 'user_prefs' && !wantPrefs) return false;
+            return true;
+          });
           const readLimit = Math.max(1, Number(store.capabilities.readConcurrency || 4));
           const decodedBlobs = await runWithConcurrency(blobsToFetch, readLimit, async (b) => {
             const obj = await store.get(b.key);
@@ -4385,6 +4567,25 @@ export function createSyncEngine({
           if (applied.applied) anyMutated = true;
           if (!dryRun && !applied.skipped && sections.remote_profiles.length > 0) {
             applyImportedRemoteProfiles(peerId, sections.remote_profiles, nowMs);
+          }
+          if (!applied.skipped && wantPrefs) {
+            const prefsRes = mergeAndApplyRemoteUserPrefs(
+              dataDir,
+              identity.machineId,
+              cfg.syncGroupId,
+              peerId,
+              sections.user_prefs,
+              {
+                prefsBlobSha,
+                dryRun,
+                nowMs,
+                shouldApply: () => isGroupStillEligible() && isPeerStillAllowed(peerId),
+              }
+            );
+            for (const d of prefsRes.changedDomains || []) prefsChangedDomains.add(d);
+            if (!dryRun && prefsRes.applied) anyMutated = true;
+            applied.prefsApplied = Boolean(prefsRes.applied);
+            applied.prefsChangedKeys = prefsRes.changedKeys || [];
           }
           results.push(applied);
         } catch (err) {
@@ -4473,8 +4674,11 @@ export function createSyncEngine({
           fresh.lastPullAt = nowMs;
           fresh.lastError = '';
         });
-        if (anyMutated && typeof onDataChanged === 'function') {
-          onDataChanged();
+        if ((anyMutated || prefsChangedDomains.size > 0) && typeof onDataChanged === 'function') {
+          onDataChanged({
+            reason: prefsChangedDomains.size > 0 ? 'prefs_sync' : 'sync',
+            domains: [...prefsChangedDomains],
+          });
         }
       }
 
@@ -4566,9 +4770,11 @@ export function createSyncEngine({
       throw new SyncStoreError(`Invalid peer machineId format: "${pid}"`);
     }
     if (action === 'ignore' || action === 'unignore') {
-      const info = cacheDb.prepare('UPDATE sync_peers SET ignored = ? WHERE machine_id = ?').run(
-        action === 'ignore' ? 1 : 0,
-        pid
+      const info = withPrefsLock(dataDir, () =>
+        cacheDb.prepare('UPDATE sync_peers SET ignored = ? WHERE machine_id = ?').run(
+          action === 'ignore' ? 1 : 0,
+          pid
+        )
       );
       if (Number(info?.changes || 0) === 0) {
         throw new SyncNotFoundError(`Peer not found: ${pid}`);
@@ -4577,7 +4783,9 @@ export function createSyncEngine({
       return { ok: true, machineId: pid, action };
     }
     if (action === 'reset_from_remote') {
-      // Fork recovery: force-pull remote head cleanly for this peer
+      // Fork recovery: clear peer prefs checkpoint & force-pull remote head cleanly for this peer
+      const cfg = loadSyncConfig(dataDir);
+      if (cfg.syncGroupId) clearGroupPrefsCheckpoint(dataDir, cfg.syncGroupId, pid);
       return pull({ forcePeerId: pid });
     }
     if (action === 'remove_local' || action === 'remove_remote') {
@@ -4602,6 +4810,8 @@ export function createSyncEngine({
         cacheDb.prepare('DELETE FROM sync_account_aliases WHERE source_machine_id = ?').run(pid);
         cacheDb.prepare('DELETE FROM sync_peers WHERE machine_id = ?').run(pid);
         cacheDb.exec('COMMIT');
+        const cfgAfter = loadSyncConfig(dataDir);
+        if (cfgAfter.syncGroupId) clearGroupPrefsCheckpoint(dataDir, cfgAfter.syncGroupId, pid);
       } catch (err) {
         try {
           cacheDb.exec('ROLLBACK');
@@ -4880,6 +5090,7 @@ export function createSyncEngine({
       buildLocalGeneration(cacheDb, identity, {
         seq: Number(loadSyncConfig(dataDir).localSeq || 0) + 1,
         appVersion,
+        pricingState: loadPricingState(dataDir),
         ...opts,
       }),
     applyGeneration: (gen, opts = {}) => {

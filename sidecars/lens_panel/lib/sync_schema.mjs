@@ -13,6 +13,169 @@ import { createHash } from 'node:crypto';
 import { DEFAULT_ACCOUNT_ID, normalizeAccountIdFilter } from './accounts.mjs';
 import { evaluatePricingBucketRow, listLongContextThresholds, resolveRate } from './pricing.mjs';
 
+export const REMOTE_LONG_CTX_DEFAULT_THRESHOLD = 200_000;
+
+function parseLcCustomMap(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeLcCustomEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const n = (v) => Math.max(0, Math.round(Number(v || 0)));
+  return {
+    turns: n(entry.turns),
+    ui: n(entry.ui),
+    cr: n(entry.cr),
+    cc: n(entry.cc),
+    tho: n(entry.tho),
+    vis: n(entry.vis),
+    tot: n(entry.tot),
+  };
+}
+
+export function sanitizeLcCustomMap(raw) {
+  const src = parseLcCustomMap(raw);
+  if (!src) return null;
+  const out = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(src)) {
+    if (count >= 16) break;
+    const thr = Number(k);
+    if (!Number.isFinite(thr) || thr <= 0 || thr > 1e9) continue;
+    const norm = normalizeLcCustomEntry(v);
+    if (!norm) continue;
+    out[String(thr)] = norm;
+    count++;
+  }
+  return count > 0 ? out : null;
+}
+
+export function mergeLcCustomJson(aRaw, bRaw) {
+  const a = sanitizeLcCustomMap(aRaw);
+  const b = sanitizeLcCustomMap(bRaw);
+  if (!a && !b) return '';
+  const merged = {};
+  for (const src of [a, b]) {
+    if (!src) continue;
+    for (const [k, v] of Object.entries(src)) {
+      if (!merged[k]) {
+        merged[k] = { ...v };
+      } else {
+        merged[k].turns += v.turns;
+        merged[k].ui += v.ui;
+        merged[k].cr += v.cr;
+        merged[k].cc += v.cc;
+        merged[k].tho += v.tho;
+        merged[k].vis += v.vis;
+        merged[k].tot += v.tot;
+      }
+    }
+  }
+  return Object.keys(merged).length > 0 ? JSON.stringify(merged) : '';
+}
+
+function resolveBandForThreshold(cid, localThr, pricingState, thresholdsByModel = null) {
+  const map = thresholdsByModel || listLongContextThresholds(pricingState);
+  const list = map.get(cid) || [];
+  const idx = list.indexOf(localThr);
+  return idx >= 0 ? idx + 1 : 1;
+}
+
+/**
+ * Split a `remote_usage_rollups` row into exact `(shortPart, longPart)` token subsets
+ * matching receiver's effective `localThr` without breaking v1.17 200k semantics or account merges.
+ */
+export function resolveRemoteRollupLongContextSplit(r, pricingState, thresholdsByModel = null) {
+  const cid = r.canonical_model_id || 'unknown';
+  const dayBucket = Math.floor(Number(r.bucket_ms || 0) / 86_400_000);
+  const tsMs = Number(r.last_turn_ms || 0) > 0 ? Number(r.last_turn_ms) : dayBucket === 0 ? 1 : dayBucket * 86_400_000;
+  const rate = resolveRate(cid, tsMs, pricingState);
+  const localThr = rate && Number(rate.long_context_threshold) > 0 ? Number(rate.long_context_threshold) : 0;
+
+  const total = {
+    turns: Math.max(0, Number(r.turns_count || 0)),
+    ui: Math.max(0, Number(r.uncached_in || 0)),
+    cr: Math.max(0, Number(r.cache_read || 0)),
+    cc: Math.max(0, Number(r.cache_create || 0)),
+    tho: Math.max(0, Number(r.thinking_out || 0)),
+    vis: Math.max(0, Number(r.visible_out || 0)),
+    tot: Math.max(0, Number(r.total_out || 0)),
+  };
+
+  if (localThr <= 0) {
+    return { rate, lcBand: 0, shortPart: total, longPart: null, longContextTurns: 0, thresholdMismatch: false };
+  }
+
+  const lcBand = resolveBandForThreshold(cid, localThr, pricingState, thresholdsByModel);
+
+  // Standard 200k receiver: base `long_ctx` column is ALWAYS strict `> 200,000` semantics!
+  if (localThr === REMOTE_LONG_CTX_DEFAULT_THRESHOLD) {
+    if (r.long_ctx) {
+      return { rate, lcBand, shortPart: null, longPart: total, longContextTurns: total.turns, thresholdMismatch: false };
+    }
+    return { rate, lcBand: 0, shortPart: total, longPart: null, longContextTurns: 0, thresholdMismatch: false };
+  }
+
+  // Provable bounds from exact 200k base bucketing (always exact even across merged custom-threshold rows!):
+  // - If localThr > 200k and long_ctx=0, every turn was <= 200k < localThr -> 100% short.
+  // - If localThr < 200k and long_ctx=1, every turn was > 200k > localThr -> 100% long.
+  if (localThr > REMOTE_LONG_CTX_DEFAULT_THRESHOLD && !r.long_ctx) {
+    return { rate, lcBand: 0, shortPart: total, longPart: null, longContextTurns: 0, thresholdMismatch: false };
+  }
+  if (localThr < REMOTE_LONG_CTX_DEFAULT_THRESHOLD && r.long_ctx) {
+    return { rate, lcBand, shortPart: null, longPart: total, longContextTurns: total.turns, thresholdMismatch: false };
+  }
+
+  // Ambiguous band ((localThr, 200k] when localThr < 200k, or (200k, localThr] when localThr > 200k):
+  // use exact threshold split recorded in `lc_custom_json`.
+  const customMap = parseLcCustomMap(r.lc_custom_json);
+  const matchKey = String(localThr);
+  if (customMap && Object.prototype.hasOwnProperty.call(customMap, matchKey)) {
+    const rawSub = normalizeLcCustomEntry(customMap[matchKey]);
+    if (rawSub) {
+      const longPart = {
+        turns: Math.min(total.turns, rawSub.turns),
+        ui: Math.min(total.ui, rawSub.ui),
+        cr: Math.min(total.cr, rawSub.cr),
+        cc: Math.min(total.cc, rawSub.cc),
+        tho: Math.min(total.tho, rawSub.tho),
+        vis: Math.min(total.vis, rawSub.vis),
+        tot: Math.min(total.tot, rawSub.tot),
+      };
+      const shortPart = {
+        turns: Math.max(0, total.turns - longPart.turns),
+        ui: Math.max(0, total.ui - longPart.ui),
+        cr: Math.max(0, total.cr - longPart.cr),
+        cc: Math.max(0, total.cc - longPart.cc),
+        tho: Math.max(0, total.tho - longPart.tho),
+        vis: Math.max(0, total.vis - longPart.vis),
+        tot: Math.max(0, total.tot - longPart.tot),
+      };
+      const hasLong = longPart.turns > 0 || longPart.ui > 0 || longPart.cr > 0 || longPart.cc > 0 || longPart.tot > 0;
+      const hasShort = shortPart.turns > 0 || shortPart.ui > 0 || shortPart.cr > 0 || shortPart.cc > 0 || shortPart.tot > 0;
+      return {
+        rate,
+        lcBand: hasLong ? lcBand : 0,
+        shortPart: hasShort ? shortPart : null,
+        longPart: hasLong ? longPart : null,
+        longContextTurns: longPart.turns,
+        thresholdMismatch: false,
+      };
+    }
+  }
+
+  // Threshold mismatch on ambiguous bucket (cannot safely re-split without per-turn prompt sizes): price conservatively as short
+  return { rate, lcBand: 0, shortPart: total, longPart: null, longContextTurns: 0, thresholdMismatch: true };
+}
+
 /**
  * Evaluate API-equivalent USD & cache savings for a `remote_usage_rollups` row
  * using `pricing.mjs`'s canonical `evaluatePricingBucketRow()` schema.
@@ -20,35 +183,46 @@ import { evaluatePricingBucketRow, listLongContextThresholds, resolveRate } from
 export function evaluateRemoteRollupRow(r, pricingState) {
   const cid = r.canonical_model_id || 'unknown';
   const dayBucket = Math.floor(Number(r.bucket_ms || 0) / 86_400_000);
-  const ui = Math.max(0, Number(r.uncached_in || 0));
-  const cr = Math.max(0, Number(r.cache_read || 0));
-  const cc = Math.max(0, Number(r.cache_create || 0));
-  const tho = Math.max(0, Number(r.thinking_out || 0));
-  const totOut = Math.max(0, Number(r.total_out || 0));
-  const visOut = Math.max(0, Number(r.visible_out || 0));
-  const ntho = Math.max(0, visOut, totOut - tho);
-
   const thresholdsByModel = listLongContextThresholds(pricingState);
-  const lcBand = r.long_ctx && thresholdsByModel.has(cid) ? 1 : 0;
-  const ev = evaluatePricingBucketRow(
-    { cid, day_bucket: dayBucket, lc_band: lcBand, ui, cr, cc, tho, ntho },
-    pricingState,
-    thresholdsByModel
-  );
-  let cacheSavedUsd = 0;
-  if (!ev.unpriced && cr > 0) {
-    const tsMs = dayBucket === 0 ? 1 : dayBucket * 86_400_000;
-    const rate = resolveRate(cid, tsMs, pricingState);
-    if (rate) {
-      const inR = lcBand > 0 && rate.input_above_per_1m != null ? rate.input_above_per_1m : rate.input_per_1m;
-      const crR =
-        lcBand > 0 && rate.cache_read_above_per_1m != null
-          ? rate.cache_read_above_per_1m
-          : rate.cache_read_per_1m ?? inR;
-      cacheSavedUsd = Math.max(0, (cr * (inR - crR)) / 1e6);
+  const split = resolveRemoteRollupLongContextSplit(r, pricingState, thresholdsByModel);
+
+  const evalPart = (part, lcBand) => {
+    if (!part) return { costUsd: 0, cacheSavedUsd: 0, unpriced: false, pool: null, pricingSource: null };
+    const ntho = Math.max(0, part.vis, part.tot - part.tho);
+    const ev = evaluatePricingBucketRow(
+      { cid, day_bucket: dayBucket, lc_band: lcBand, ui: part.ui, cr: part.cr, cc: part.cc, tho: part.tho, ntho },
+      pricingState,
+      thresholdsByModel
+    );
+    let cacheSavedUsd = 0;
+    if (!ev.unpriced && part.cr > 0) {
+      const tsMs = dayBucket === 0 ? 1 : dayBucket * 86_400_000;
+      const rate = split.rate || resolveRate(cid, tsMs, pricingState);
+      if (rate) {
+        const inR = lcBand > 0 && rate.input_above_per_1m != null ? rate.input_above_per_1m : rate.input_per_1m;
+        const crR =
+          lcBand > 0 && rate.cache_read_above_per_1m != null
+            ? rate.cache_read_above_per_1m
+            : rate.cache_read_per_1m ?? inR;
+        cacheSavedUsd = Math.max(0, (part.cr * (inR - crR)) / 1e6);
+      }
     }
-  }
-  return { ...ev, cacheSavedUsd };
+    return { ...ev, cacheSavedUsd };
+  };
+
+  const evShort = evalPart(split.shortPart, 0);
+  const evLong = evalPart(split.longPart, split.lcBand);
+  const ref = split.longPart ? evLong : evShort;
+  return {
+    pool: ref.pool || r.pool || 'gemini',
+    pricingSource: ref.pricingSource || 'default',
+    unpriced: Boolean((split.shortPart && evShort.unpriced) || (split.longPart && evLong.unpriced)),
+    costUsd: Number(evShort.costUsd || 0) + Number(evLong.costUsd || 0),
+    cacheSavedUsd: Number(evShort.cacheSavedUsd || 0) + Number(evLong.cacheSavedUsd || 0),
+    longContext: split.longContextTurns > 0,
+    longContextTurns: split.longContextTurns,
+    longCtxThresholdMismatch: split.thresholdMismatch,
+  };
 }
 import { getCachedStmt } from './turn_query.mjs';
 
@@ -59,6 +233,21 @@ export const COARSE_RETENTION_MS = 400 * 86_400_000;
 export const PEER_STALE_THRESHOLD_MS = 2 * 3_600_000;
 
 const _hasSyncSchemaCache = new WeakMap();
+const _hasRollupCustomLcCache = new WeakMap();
+
+export function hasRollupCustomLcColumn(db) {
+  if (!db) return false;
+  if (_hasRollupCustomLcCache.get(db) === true) return true;
+  try {
+    const cols = db.prepare('PRAGMA table_info(remote_usage_rollups)').all();
+    const ok = cols.some((c) => c.name === 'lc_custom_json');
+    // Only cache positive existence so a long-lived read-only connection picks up later migrations automatically
+    if (ok) _hasRollupCustomLcCache.set(db, true);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 export function hasSyncSchema(db) {
   if (!db) return false;
@@ -149,6 +338,7 @@ export function ensureSyncSchema(db, { localMachineId = '', readOnly = false } =
       total_out INTEGER NOT NULL,
       first_turn_ms INTEGER NOT NULL,
       last_turn_ms INTEGER NOT NULL,
+      lc_custom_json TEXT NOT NULL DEFAULT '',
       PRIMARY KEY (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx)
     );
     CREATE INDEX IF NOT EXISTS idx_remote_rollups_acc_time
@@ -179,6 +369,13 @@ export function ensureSyncSchema(db, { localMachineId = '', readOnly = false } =
   const peerCols = db.prepare('PRAGMA table_info(sync_peers)').all();
   if (peerCols.length > 0 && !peerCols.some((c) => c.name === 'sync_group_id')) {
     db.exec("ALTER TABLE sync_peers ADD COLUMN sync_group_id TEXT NOT NULL DEFAULT ''");
+  }
+
+  // Safe additive column migration on remote_usage_rollups
+  const rollupCols = db.prepare('PRAGMA table_info(remote_usage_rollups)').all();
+  if (rollupCols.length > 0 && !rollupCols.some((c) => c.name === 'lc_custom_json')) {
+    db.exec("ALTER TABLE remote_usage_rollups ADD COLUMN lc_custom_json TEXT NOT NULL DEFAULT ''");
+    _hasRollupCustomLcCache.set(db, true);
   }
 
   // Safe additive column migrations on accounts
@@ -466,9 +663,10 @@ export function queryRemoteRollupsForAnalytics(
     machineClause = 'AND p.ignored = 0 AND p.fork_detected = 0';
   }
 
+  const lcCustomSel = hasRollupCustomLcColumn(db) ? 'r.lc_custom_json' : "'' AS lc_custom_json";
   const sql = `
     SELECT r.machine_id, r.account_id, r.bucket_ms, r.bucket_size_ms, r.source,
-           r.canonical_model_id, r.pool, r.long_ctx, r.turns_count,
+           r.canonical_model_id, r.pool, r.long_ctx, ${lcCustomSel}, r.turns_count,
            r.uncached_in, r.cache_read, r.cache_create,
            r.thinking_out, r.visible_out, r.total_out,
            r.first_turn_ms, r.last_turn_ms
@@ -535,11 +733,12 @@ export function queryRemoteQuotaSpend(
     params.push(peerMachineId);
   }
 
+  const lcCustomSel = hasRollupCustomLcColumn(db) ? 'r.lc_custom_json' : "'' AS lc_custom_json";
   // Fetch all buckets that could possibly intersect (startExcl, endIncl]
   const rows = db
     .prepare(
       `SELECT r.machine_id, r.account_id, r.bucket_ms, r.bucket_size_ms, r.source,
-              r.canonical_model_id, r.pool, r.long_ctx, r.turns_count,
+              r.canonical_model_id, r.pool, r.long_ctx, ${lcCustomSel}, r.turns_count,
               r.uncached_in, r.cache_read, r.cache_create,
               r.thinking_out, r.visible_out, r.total_out,
               r.first_turn_ms, r.last_turn_ms
@@ -641,10 +840,11 @@ export function queryRemoteQuotaTurns(
     params.push(peerMachineId);
   }
 
+  const lcCustomSel = hasRollupCustomLcColumn(db) ? 'r.lc_custom_json' : "'' AS lc_custom_json";
   const rows = db
     .prepare(
       `SELECT r.machine_id, r.account_id, r.bucket_ms, r.source,
-              r.canonical_model_id, r.pool, r.long_ctx, r.turns_count,
+              r.canonical_model_id, r.pool, r.long_ctx, ${lcCustomSel}, r.turns_count,
               r.uncached_in, r.cache_read, r.cache_create,
               r.thinking_out, r.visible_out, r.total_out,
               r.first_turn_ms, r.last_turn_ms
@@ -677,6 +877,7 @@ export function queryRemoteQuotaTurns(
       visible_out: Math.max(0, Number(r.visible_out || 0)),
       total_out: Math.max(0, Number(r.total_out || 0)),
       long_ctx_override: Boolean(r.long_ctx),
+      lc_custom_json: String(r.lc_custom_json || ''),
       _isRemoteRollup: true,
       _spanStartMs: firstMs,
       _spanEndMs: lastMs,

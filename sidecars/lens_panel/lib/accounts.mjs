@@ -12,6 +12,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeJsonAtomic } from './pricing.mjs';
+import { mergeLcCustomJson } from './sync_schema.mjs';
 
 export const DEFAULT_ACCOUNT_ID = 'default';
 export const UNATTRIBUTED_ACCOUNT_ID = 'unattributed';
@@ -1092,42 +1093,107 @@ export function mergeAccount(db, { fromId, toId, anchorAction = 'reassign' } = {
       }
     }
     if (hasRemoteRollups) {
+      const hasLcCustomCol = db
+        .prepare('PRAGMA table_info(remote_usage_rollups)')
+        .all()
+        .some((c) => c.name === 'lc_custom_json');
       const srcRollups = db.prepare('SELECT * FROM remote_usage_rollups WHERE account_id = ?').all(srcId);
       for (const rr of srcRollups) {
-        db.prepare(
-          `INSERT INTO remote_usage_rollups
-           (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx,
-            turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, first_turn_ms, last_turn_ms)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx) DO UPDATE SET
-             turns_count = turns_count + excluded.turns_count,
-             uncached_in = uncached_in + excluded.uncached_in,
-             cache_read = cache_read + excluded.cache_read,
-             cache_create = cache_create + excluded.cache_create,
-             thinking_out = thinking_out + excluded.thinking_out,
-             visible_out = visible_out + excluded.visible_out,
-             total_out = total_out + excluded.total_out,
-             first_turn_ms = MIN(first_turn_ms, excluded.first_turn_ms),
-             last_turn_ms = MAX(last_turn_ms, excluded.last_turn_ms)`
-        ).run(
-          rr.machine_id,
-          dstId,
-          rr.bucket_ms,
-          rr.bucket_size_ms,
-          rr.source,
-          rr.canonical_model_id,
-          rr.pool,
-          rr.long_ctx,
-          rr.turns_count,
-          rr.uncached_in,
-          rr.cache_read,
-          rr.cache_create,
-          rr.thinking_out,
-          rr.visible_out,
-          rr.total_out,
-          rr.first_turn_ms,
-          rr.last_turn_ms
-        );
+        let mergedLcCustom = hasLcCustomCol ? String(rr.lc_custom_json || '') : '';
+        if (hasLcCustomCol) {
+          const existingDst = db
+            .prepare(
+              `SELECT lc_custom_json FROM remote_usage_rollups
+               WHERE machine_id = ? AND account_id = ? AND bucket_ms = ? AND bucket_size_ms = ?
+                 AND source = ? AND canonical_model_id = ? AND pool = ? AND long_ctx = ?`
+            )
+            .get(
+              rr.machine_id,
+              dstId,
+              rr.bucket_ms,
+              rr.bucket_size_ms,
+              rr.source,
+              rr.canonical_model_id,
+              rr.pool,
+              rr.long_ctx
+            );
+          if (existingDst) {
+            mergedLcCustom = mergeLcCustomJson(existingDst.lc_custom_json, rr.lc_custom_json);
+          }
+        }
+        if (hasLcCustomCol) {
+          db.prepare(
+            `INSERT INTO remote_usage_rollups
+             (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx, lc_custom_json,
+              turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, first_turn_ms, last_turn_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx) DO UPDATE SET
+               lc_custom_json = excluded.lc_custom_json,
+               turns_count = turns_count + excluded.turns_count,
+               uncached_in = uncached_in + excluded.uncached_in,
+               cache_read = cache_read + excluded.cache_read,
+               cache_create = cache_create + excluded.cache_create,
+               thinking_out = thinking_out + excluded.thinking_out,
+               visible_out = visible_out + excluded.visible_out,
+               total_out = total_out + excluded.total_out,
+               first_turn_ms = MIN(first_turn_ms, excluded.first_turn_ms),
+               last_turn_ms = MAX(last_turn_ms, excluded.last_turn_ms)`
+          ).run(
+            rr.machine_id,
+            dstId,
+            rr.bucket_ms,
+            rr.bucket_size_ms,
+            rr.source,
+            rr.canonical_model_id,
+            rr.pool,
+            rr.long_ctx,
+            mergedLcCustom,
+            rr.turns_count,
+            rr.uncached_in,
+            rr.cache_read,
+            rr.cache_create,
+            rr.thinking_out,
+            rr.visible_out,
+            rr.total_out,
+            rr.first_turn_ms,
+            rr.last_turn_ms
+          );
+        } else {
+          db.prepare(
+            `INSERT INTO remote_usage_rollups
+             (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx,
+              turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out, first_turn_ms, last_turn_ms)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx) DO UPDATE SET
+               turns_count = turns_count + excluded.turns_count,
+               uncached_in = uncached_in + excluded.uncached_in,
+               cache_read = cache_read + excluded.cache_read,
+               cache_create = cache_create + excluded.cache_create,
+               thinking_out = thinking_out + excluded.thinking_out,
+               visible_out = visible_out + excluded.visible_out,
+               total_out = total_out + excluded.total_out,
+               first_turn_ms = MIN(first_turn_ms, excluded.first_turn_ms),
+               last_turn_ms = MAX(last_turn_ms, excluded.last_turn_ms)`
+          ).run(
+            rr.machine_id,
+            dstId,
+            rr.bucket_ms,
+            rr.bucket_size_ms,
+            rr.source,
+            rr.canonical_model_id,
+            rr.pool,
+            rr.long_ctx,
+            rr.turns_count,
+            rr.uncached_in,
+            rr.cache_read,
+            rr.cache_create,
+            rr.thinking_out,
+            rr.visible_out,
+            rr.total_out,
+            rr.first_turn_ms,
+            rr.last_turn_ms
+          );
+        }
       }
       db.prepare('DELETE FROM remote_usage_rollups WHERE account_id = ?').run(srcId);
     }
