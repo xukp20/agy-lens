@@ -1,27 +1,28 @@
 # xukp20/agy-lens — Traffic & Download Archive
 
-Last updated: `2026-12-11T16:52:48.561Z`
+Last updated: `2026-12-12T15:53:09.342Z`
 
 ## Overview
 
 | Metric | All-Time Archived | Rolling 14d |
 | :--- | ---: | ---: |
-| Git Clones | 1027 | 766 (373 unique) |
-| Repo Views | 955 | 761 (221 unique) |
-| Release Asset Downloads | 98 | — |
+| Git Clones | 1129 | 790 (361 unique) |
+| Repo Views | 1024 | 776 (228 unique) |
+| Release Asset Downloads | 103 | — |
 | Stars / Forks | 23 / 1 | — |
 
 ## Top Referrers (Last 14d)
 
 | Referrer | Views | Unique Visitors |
 | :--- | ---: | ---: |
-| linux.do | 62 | 53 |
-| t.co | 30 | 27 |
-| Google | 38 | 21 |
-| github.com | 61 | 19 |
-| Bing | 11 | 4 |
+| linux.do | 67 | 56 |
+| t.co | 31 | 28 |
+| Google | 36 | 22 |
+| github.com | 59 | 20 |
+| Bing | 11 | 5 |
 | bitq-m.github.io | 2 | 2 |
 | mjjcp.com | 2 | 2 |
+| chatgpt.com | 7 | 1 |
 | reddit.com | 2 | 1 |
 | DuckDuckGo | 1 | 1 |
 
@@ -29,6 +30,10 @@ Last updated: `2026-12-11T16:52:48.561Z`
 
 | Tag | Asset | Downloads |
 | :--- | :--- | ---: |
+| v1.18.0 | `agy-lens-1.18.0.tgz` | 2 |
+| v1.18.0 | `SHA256SUMS.txt` | 1 |
+| v1.17.2 | `agy-lens-1.17.2.tgz` | 1 |
+| v1.17.2 | `SHA256SUMS.txt` | 1 |
 | v1.17.1 | `agy-lens-1.17.1.tgz` | 1 |
 | v1.17.1 | `SHA256SUMS.txt` | 1 |
 | v1.17.0 | `agy-lens-1.17.0.tgz` | 3 |
@@ -55,15 +60,13 @@ Last updated: `2026-12-11T16:52:48.561Z`
 | v1.14.1 | `SHA256SUMS.txt` | 1 |
 | v1.14.0 | `agy-lens-1.14.0.tgz` | 1 |
 | v1.14.0 | `SHA256SUMS.txt` | 1 |
-| v1.13.1 | `agy-lens-1.13.1.tgz` | 4 |
-| v1.13.1 | `SHA256SUMS.txt` | 2 |
-| v1.13.0 | `agy-lens-1.13.0.tgz` | 1 |
-| v1.13.0 | `SHA256SUMS.txt` | 1 |
 
 ## Recent 30 Days (UTC)
 
 | Date (UTC) | Clones (Unique) | Views (Unique) |
 | :--- | ---: | ---: |
+| 2026-12-11 | 38 (18) | 39 (6) |
+| 2026-12-10 | 64 (22) | 30 (18) |
 | 2026-12-09 | 47 (27) | 34 (13) |
 | 2026-12-08 | 36 (19) | 24 (14) |
 | 2026-12-07 | 14 (11) | 38 (21) |
@@ -92,5 +95,3 @@ Last updated: `2026-12-11T16:52:48.561Z`
 | 2026-11-14 | 0 (0) | 0 (0) |
 | 2026-11-13 | 0 (0) | 0 (0) |
 | 2026-11-12 | 0 (0) | 0 (0) |
-| 2026-11-11 | 0 (0) | 0 (0) |
-| 2026-11-10 | 0 (0) | 0 (0) |
