@@ -1191,34 +1191,21 @@ test('limitingWindow converts 5h/7d to shared units when ratio is known without 
     const s5Zero = stZero.summaries.find((s) => s.pool === 'gemini' && s.windowType === '5h');
     assert.equal(s5Zero.coupling.limitingWindow, '5h', '0% 5h vs 12% 7d must report 5h even without ratio');
 
-    // Verify computeRecommendedAccounts does not arbitrarily pick first on exact tie without USD or with asymmetric USD
-    const { readFileSync } = await import('node:fs');
-    const vm = await import('node:vm');
-    const quotaUiSrc = readFileSync(new URL('../sidecars/lens_panel/web/modules/quota_ui.js', import.meta.url), 'utf8');
-    const ctxObj = { window: {} };
-    vm.runInNewContext(quotaUiSrc, ctxObj);
-    const ui = ctxObj.window.__AGY_LENS_MODULES__.quotaUi.createQuotaUi({
-      state: { config: {}, accountsState: {} },
-      t: (k) => k,
-      isReadOnlyMode: () => false,
-      renderCustomDropdown: () => '',
-      renderQuotaAutoBar: () => '',
-      fmt: { num: (v, d = 0) => (Number.isFinite(Number(v)) ? Number(v) : d) },
-    });
-    const mkEntry = (id, impliedRemainingUsd) => ({
+    // Backend ranking requires both windows, with comparable capacities for USD tie-breaking.
+    const { rankRecommendedAccounts } = await import('../sidecars/lens_panel/lib/quota_pacing.mjs');
+    const mkEntry = (id, estimatedPoolUsd) => ({
       account: { id },
-      summaries: [{
+      summaries: ['7d', '5h'].map((windowType) => ({
         pool: 'gemini',
-        windowType: '7d',
-        cycleExpired: false,
+        windowType,
         latestAnchor: { remainingPct: 50 },
-        estimation: impliedRemainingUsd != null ? { impliedRemainingUsd } : {},
-      }],
+        estimation: { estimatedPoolUsd },
+      })),
     });
-    assert.equal(ui.computeRecommendedAccounts([mkEntry('A'), mkEntry('B')]).bestGeminiId, '');
-    assert.equal(ui.computeRecommendedAccounts([mkEntry('B'), mkEntry('A')]).bestGeminiId, '');
-    assert.equal(ui.computeRecommendedAccounts([mkEntry('A', 40), mkEntry('B')]).bestGeminiId, '', 'asymmetric missing USD must not break tie');
-    assert.equal(ui.computeRecommendedAccounts([mkEntry('A', 80), mkEntry('B', 40)]).bestGeminiId, 'A', 'both valid USD with >15% gap should pick higher');
+    assert.equal(rankRecommendedAccounts([mkEntry('A'), mkEntry('B')]).bestGeminiId, '');
+    assert.equal(rankRecommendedAccounts([mkEntry('B'), mkEntry('A')]).bestGeminiId, '');
+    assert.equal(rankRecommendedAccounts([mkEntry('A', 40), mkEntry('B')]).bestGeminiId, '', 'asymmetric missing USD must not break tie');
+    assert.equal(rankRecommendedAccounts([mkEntry('A', 80), mkEntry('B', 40)]).bestGeminiId, 'A', 'both valid USD with >15% gap should pick higher');
 
     db.close();
   } finally {

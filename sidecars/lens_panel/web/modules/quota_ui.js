@@ -843,40 +843,8 @@ function createQuotaUi(ctx) {
         v: resolveEstimationSourceLabel(s, m.usedPrevRef),
       });
 
-      // 5. Pace & forecast (when active and evenUsePaceRatio available)
-      if (!m.isExpired && s.evenUsePaceRatio != null && Number.isFinite(Number(s.evenUsePaceRatio))) {
-        const pr = Number(s.evenUsePaceRatio);
-        const pTone = pr > 1.3 ? 'bad' : pr > 1.05 ? 'warn' : 'ok';
-        const pLbl = pr > 1.3 ? t('quota.paceFastBad') : pr > 1.05 ? t('quota.paceFastWarn') : t('quota.paceOk');
-        let forecastSub = '';
-        if (
-          s.cycleWindowStart != null &&
-          s.cycleResetAt != null &&
-          m.effRem != null &&
-          m.effRem > 0
-        ) {
-          const nowMs = Date.now();
-          const elapsedMs = nowMs - Number(s.cycleWindowStart);
-          const remMs = Number(s.cycleResetAt) - nowMs;
-          const usedPct = 100 - m.effRem;
-          if (elapsedMs > 0 && remMs > 0 && usedPct > 0.1) {
-            const remBurn = (usedPct / elapsedMs) * remMs;
-            if (remBurn < m.effRem) {
-              const resetRem = Math.max(0, Math.round((m.effRem - remBurn) * 10) / 10);
-              forecastSub = t('quota.popPaceResetRem', { pct: fmtPctDirect(resetRem, 0.1) });
-            } else {
-              const depMs = (m.effRem / usedPct) * elapsedMs;
-              forecastSub = t('quota.popPaceDepleteIn', { time: fmtDurationCompact(depMs) });
-            }
-          }
-        }
-        rows.push({
-          k: t('quota.popRowPace'),
-          v: `${pr.toFixed(2)}× · ${pLbl}`,
-          sub: forecastSub,
-          tone: pTone,
-        });
-      }
+      const pace = formatPacing(s);
+      if (pace) rows.push({ k: t('quota.popRowPace'), v: pace.label, sub: pace.eta, tone: pace.tone });
 
       // 6. Conflict notice
       if (s.resetConflict) {
@@ -1043,56 +1011,45 @@ function createQuotaUi(ctx) {
     return null;
   }
 
-  // Temporary frontend scorer until backend quota_pacing.mjs replaces it in v1.18.
-  function computeRecommendedAccounts(byAccount) {
-    const geminiRemByAcc = new Map();
-    const empty = { bestGeminiId: '', best3pId: '', geminiRemByAcc };
-    if (!Array.isArray(byAccount) || byAccount.length < 2) return empty;
+  function formatPacing(summary) {
+    const pacing = summary?.pacing;
+    if (!pacing) return null;
+    const { status, limitingWindow, etaRange } = pacing;
+    const limit = limitingWindow ? t('quotaDetail.limit', { win: limitingWindow }) : '';
+    const label = [t(`quotaDetail.${status}`), limit].filter(Boolean).join(' · ');
+    const tone = status === 'exhausted' ? 'bad' : status === 'ahead' ? 'warn' : status === 'on-track' ? 'ok' : '';
+    let eta = '';
+    if (Array.isArray(etaRange) && etaRange.length === 2 && etaRange.every(Number.isFinite)) {
+      const [lo, hi] = etaRange;
+      const end = new Date(lo).toDateString() === new Date(hi).toDateString() ? fmtClockShort(hi) : fmtTimeShort(hi);
+      eta = t('quotaDetail.eta', { range: `${fmtTimeShort(lo)}–${end}` });
+    }
+    return { label, eta, tone };
+  }
 
-    const scorePool = (pool) => {
-      const scored = [];
-      for (const entry of byAccount) {
-        const aid = entry?.account?.id;
-        if (!aid) continue;
-        const sums = Array.isArray(entry.summaries) ? entry.summaries : [];
-        const s7 = sums.find((s) => s.pool === pool && s.windowType === '7d');
-        const s5 = sums.find((s) => s.pool === pool && s.windowType === '5h');
-        const rem7 = resolveSwitchTrackMetrics(s7)?.effRem;
-        const rem5 = resolveSwitchTrackMetrics(s5)?.effRem;
-        if (pool === 'gemini' && rem7 != null) geminiRemByAcc.set(aid, num(rem7, 0));
-
-        let score = null;
-        if (rem7 === 0) {
-          score = 0;
-        } else if (rem7 != null && rem5 != null) {
-          score = rem5 <= 10 ? Math.min(rem7, rem5 * 1.5) : 0.65 * rem7 + 0.35 * rem5;
-        } else if (rem7 != null) {
-          score = rem7;
-        } else if (rem5 != null) {
-          score = rem5 * 0.8;
-        }
-        if (score != null && Number.isFinite(score)) {
-          const rawUsd = s7?.estimation?.impliedRemainingUsd;
-          const hasUsd = rawUsd != null && Number.isFinite(Number(rawUsd)) && Number(rawUsd) > 0;
-          scored.push({ aid, score, usd: hasUsd ? Number(rawUsd) : 0, hasUsd });
-        }
-      }
-      if (scored.length < 2) return '';
-      scored.sort((a, b) => b.score - a.score || b.usd - a.usd);
-      if (scored[0].score < 20) return '';
-      if (scored[0].score - scored[1].score < 3) {
-        const canBreakByUsd =
-          scored[0].hasUsd && scored[1].hasUsd && scored[0].usd >= scored[1].usd * 1.15;
-        if (!canBreakByUsd) return '';
-      }
-      return scored[0].aid;
+  function readRecommendation(data) {
+    // The server alone chooses winners. Suppress a contradictory depleted window, never pick a runner-up.
+    const winner = (id, pool) => {
+      const entry = data?.byAccount?.find((item) => item.account.id === id);
+      if (!entry) return '';
+      const exhausted = entry.summaries.some((s) => s.pool === pool &&
+        (s.pacing?.status === 'exhausted' || resolveSwitchTrackMetrics(s)?.effRem === 0));
+      return exhausted ? '' : id;
     };
-
     return {
-      bestGeminiId: scorePool('gemini'),
-      best3pId: scorePool('3p'),
-      geminiRemByAcc,
+      bestGeminiId: winner(data?.recommendation?.bestGeminiId, 'gemini'),
+      best3pId: winner(data?.recommendation?.best3pId, '3p'),
     };
+  }
+
+  function renderDetailFooter(key) {
+    const page = state.quotaDetails[key];
+    if (page.loading) return `<div class="quota-page-foot" role="status">${esc(t('quotaDetail.loading'))}</div>`;
+    if (!page.error && !page.nextCursor) return '';
+    return `<div class="quota-page-foot">
+      ${page.error ? `<span role="alert">${esc(t('common.readFailed'))}</span>` : ''}
+      <button type="button" class="btn-xs" data-action="load-quota-detail" data-key="${esc(key)}">${esc(t(page.error ? 'quotaDetail.retry' : 'quotaDetail.more'))}</button>
+    </div>`;
   }
 
   function renderQuotaEstimationDrawerBar() {
@@ -1162,7 +1119,6 @@ function createQuotaUi(ctx) {
 
     const qd = state.quotaData || {};
     const summaries = Array.isArray(qd.summaries) ? qd.summaries : [];
-    const anchors = Array.isArray(qd.anchors) ? qd.anchors : [];
     const isAllMulti =
       isMultiAccountActive() && state.accountId === 'all' && Array.isArray(qd.byAccount);
 
@@ -1175,7 +1131,7 @@ function createQuotaUi(ctx) {
     if (isAllMulti) {
       const cliAct = state.accountsState?.activeBySource?.cli;
       const deskAct = state.accountsState?.activeBySource?.desktop;
-      const recInfo = computeRecommendedAccounts(qd.byAccount);
+      const recInfo = readRecommendation(qd);
 
       const lastSwitchByAcc = new Map();
       for (const sw of state.accountsState?.switches || []) {
@@ -1351,7 +1307,7 @@ function createQuotaUi(ctx) {
 
       let html = `<div class="quota-acc-overview">${accCardsHtml}</div>`;
       if (expanded) {
-        html += renderQuotaExpanded([], [], mode, { overviewOnly: true });
+        html += renderQuotaExpanded([], mode, { overviewOnly: true });
       }
       return { badges: headerBadges, body: html };
     }
@@ -1435,13 +1391,13 @@ function createQuotaUi(ctx) {
 
     let html = compactHtml;
     if (expanded) {
-      html += renderQuotaExpanded(summaries, anchors, mode, { overviewOnly: false });
+      html += renderQuotaExpanded(summaries, mode, { overviewOnly: false });
     }
 
     return { badges: headerBadges, body: html };
   }
 
-  function renderQuotaExpanded(summaries, anchors, mode, { overviewOnly = false } = {}) {
+  function renderQuotaExpanded(summaries, mode, { overviewOnly = false } = {}) {
     const f = state.quotaForm;
     const multi = isMultiAccountActive();
     const formAccountId = multi ? (f.accountId || getDefaultQuotaFormAccountId()) : 'default';
@@ -1492,7 +1448,7 @@ function createQuotaUi(ctx) {
     const isFormOpen =
       state.quotaFormOpen !== null
         ? Boolean(state.quotaFormOpen)
-        : !overviewOnly && anchors.length === 0;
+        : !overviewOnly && state.quotaData?.counts?.anchors === 0;
 
     const formSectionHtml = isFormOpen
       ? `<form id="quota-anchor-form" class="quota-form">
@@ -1622,7 +1578,8 @@ function createQuotaUi(ctx) {
           }
 
           const e = s.estimation;
-          const cal = e.calibration || null;
+          const lab = state.quotaDetails?.[`${s.pool}:${s.windowType}`];
+          const cal = lab?.detail || e.calibration;
           const activeSubset = cal?.activeSubset || 'base';
           const subsets = cal?.subsets || {};
           const activeSubObj = subsets[activeSubset] || subsets.base || null;
@@ -1666,7 +1623,7 @@ function createQuotaUi(ctx) {
 
           const weightStripHtml =
             !isBoot && cal && activeSubset !== 'base' && activeSubObj ? renderCalibWeightStrip(activeSubObj) : '';
-          const calibLabHtml = !isBoot && cal ? buildCalibrationLabHtml(s, cal) : '';
+          const calibLabHtml = !isBoot && cal ? buildCalibrationLabHtml(s, cal, lab) : '';
 
           const ciText =
             e.ciLowUsd != null && e.ciHighUsd != null
@@ -1743,219 +1700,27 @@ function createQuotaUi(ctx) {
         .join('');
     }
 
-    // Bottom anchor history with window filter (all | 7d | 5h) and 5h history cap.
-    const anchorById = new Map();
-    for (const a of anchors) {
-      if (a.id != null) anchorById.set(a.id, a);
-    }
-
-    const winFilter = ['all', '7d', '5h'].includes(state.quotaAnchorWinFilter) ? state.quotaAnchorWinFilter : 'all';
-    const hasAny5hAnchors = anchors.some((a) => (a.windowType ?? a.window_type) === '5h');
-    const poolOrder = ['gemini', '3p'];
-    const currentGroups = [];
-    const shownAnchorIds = new Set();
-    const older7dGroups = [];
-    const other5hGroups = [];
-
-    for (const p of poolOrder) {
-      const s7 = summaries.find((s) => s.pool === p && s.windowType === '7d');
-      const s5 = summaries.find((s) => s.pool === p && s.windowType === '5h');
-
-      const hasAny7d = Boolean(s7 && s7.latestAnchor != null);
-      if (hasAny7d && winFilter !== '5h') {
-        const curRows = Array.isArray(s7.currentCycleAnchors) ? s7.currentCycleAnchors : [];
-        for (const a of curRows) {
-          if (a.id != null) shownAnchorIds.add(a.id);
-        }
-        currentGroups.push({
-          pool: p,
-          windowType: '7d',
-          summary: s7,
-          anchors: curRows,
-        });
-
-        const histCycles = (Array.isArray(s7.cycles) ? s7.cycles : []).filter(
-          (c) => !c.isCurrent && Array.isArray(c.anchorIds) && c.anchorIds.length > 0
-        );
-        if (histCycles.length > 0) {
-          for (const c of histCycles) {
-            const rows = c.anchorIds.map((id) => anchorById.get(id)).filter(Boolean);
-            if (rows.length > 0) {
-              older7dGroups.push({ pool: p, windowType: '7d', cycle: c, anchors: rows });
-            }
-          }
-        } else if (Array.isArray(s7.olderCycleAnchors) && s7.olderCycleAnchors.length > 0) {
-          older7dGroups.push({ pool: p, windowType: '7d', cycle: null, anchors: s7.olderCycleAnchors });
-        }
+    const page = state.quotaDetails?.anchors;
+    const count = page?.totalCount ?? (page && state.quotaAnchorWinFilter !== 'all' ? '…' : state.quotaData?.counts?.anchors ?? 0);
+    expHtml += `
+      <div class="quota-hist-head-row">
+        <button type="button" class="acc-switches-toggle quota-current-toggle ${page ? 'open' : ''}" data-action="toggle-current-anchors" aria-expanded="${Boolean(page)}">
+          <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
+          <span>${esc(t('quotaDetail.history', { n: count }))}</span>
+        </button>
+        ${page ? `<div class="seg" role="group">${['all', '7d', '5h'].map((win) => {
+          const active = state.quotaAnchorWinFilter === win;
+          return `<button type="button" class="${active ? 'active' : ''}" aria-pressed="${active}" data-action="set-quota-win-filter" data-win="${win}">${win === 'all' ? esc(t('quota.histFilterAll')) : win}</button>`;
+        }).join('')}</div>` : ''}
+      </div>
+    `;
+    if (page) {
+      if (page.items.length) {
+        expHtml += `<div class="anchor-history" data-history="anchors">${renderAnchorRows(page.items, mode)}</div>`;
+      } else if (!page.loading && !page.error) {
+        expHtml += `<div class="muted-note">${esc(t('quotaDetail.empty'))}</div>`;
       }
-
-      if (s5 && s5.latestAnchor != null && winFilter !== '7d') {
-        const cur5Rows = Array.isArray(s5.currentCycleAnchors) ? s5.currentCycleAnchors : [];
-        if (winFilter === '5h' || !hasAny7d || cur5Rows.length > 0) {
-          for (const a of cur5Rows) {
-            if (a.id != null) shownAnchorIds.add(a.id);
-          }
-          currentGroups.push({
-            pool: p,
-            windowType: '5h',
-            summary: s5,
-            anchors: cur5Rows,
-          });
-        }
-        const cycles5 = Array.isArray(s5.cycles) ? s5.cycles : [];
-        for (const c of cycles5) {
-          const rows = (c.anchorIds || [])
-            .map((id) => anchorById.get(id))
-            .filter((a) => a && !shownAnchorIds.has(a.id));
-          if (rows.length > 0) {
-            other5hGroups.push({ pool: p, windowType: '5h', cycle: c, anchors: rows });
-          }
-        }
-      }
-    }
-
-    const MAX_VISIBLE_5H_OLDER = 6;
-    const visible5hOlder = state.quotaShowAll5hOlder
-      ? other5hGroups
-      : other5hGroups.slice(0, MAX_VISIBLE_5H_OLDER);
-    const hidden5hCount = Math.max(0, other5hGroups.length - visible5hOlder.length);
-
-    const totalCurrentAnchors = currentGroups.reduce((acc, g) => acc + g.anchors.length, 0);
-    const totalOlderAnchors =
-      older7dGroups.reduce((acc, g) => acc + g.anchors.length, 0) +
-      other5hGroups.reduce((acc, g) => acc + g.anchors.length, 0);
-
-    if (currentGroups.length > 0 || totalOlderAnchors > 0 || hasAny5hAnchors) {
-      const currentHtml = currentGroups
-        .map((g) => {
-          const s = g.summary;
-          const missingReset = s.cycleWindowStart == null || s.cycleResetAt == null;
-
-          let bodyHtml = '';
-          if (g.anchors.length > 0) {
-            bodyHtml = `<div class="anchor-history">${renderAnchorRows(g.anchors, mode)}</div>`;
-          } else if (s.cycleExpired) {
-            const msg =
-              s.cycleState === 'awaiting_activity'
-                ? t('quota.poolCycleEmptyIdle')
-                : t('quota.poolCycleEmptyNew', { usd: fmtUsd(s.cycleSpendUsd) });
-            bodyHtml = `<div class="muted-note" style="font-size:11px;padding:4px 2px">${esc(msg)}</div>`;
-          } else {
-            bodyHtml = `<div class="muted-note" style="font-size:11px;padding:4px 2px">${esc(t('quota.noCurrentAnchors'))}</div>`;
-          }
-
-          return `
-            <div class="quota-cycle-group">
-              <div class="quota-cycle-group-head">
-                <span class="pill accent">${esc(poolLabel(g.pool))} · ${esc(g.windowType)}</span>
-                ${missingReset ? `<span class="muted-note" style="font-size:10px">${esc(t('quota.poolCycleNoReset'))}</span>` : ''}
-              </div>
-              ${bodyHtml}
-            </div>
-          `;
-        })
-        .join('');
-
-      function renderFoldedCycleGroups(groups) {
-        return groups
-          .map((g) => {
-            const c = g.cycle;
-            const spanStr =
-              c && c.startMs != null && c.endMs != null
-                ? `${fmtTimeShort(c.startMs)} → ${fmtTimeShort(c.endMs)}`
-                : '';
-            const grpDrill = c ? renderCycleDrillBtn(c.startMs, c.endMs) : '';
-            const metaParts = [];
-            if (c?.spendUsd > 0) metaParts.push(t('quota.cycleGroupMeta', { usd: fmtUsd(c.spendUsd) }));
-            if (c?.estimationBrief?.estimatedPoolUsd != null) {
-              metaParts.push(t('quota.cycleGroupEst', { usd: fmtUsd(c.estimationBrief.estimatedPoolUsd) }));
-            }
-            return `
-              <div class="quota-cycle-group older">
-                <div class="quota-cycle-group-head">
-                  <span class="pill outline">${esc(poolLabel(g.pool))} · ${esc(g.windowType)}</span>
-                  ${spanStr ? `<span class="quota-cycle-span num mono">${esc(spanStr)}</span>` : ''}
-                  ${
-                    metaParts.length || grpDrill
-                      ? `<span style="margin-left:auto;display:inline-flex;align-items:center;gap:6px">${
-                          metaParts.length
-                            ? `<span class="muted-note num" style="font-size:10px">${esc(metaParts.join(' · '))}</span>`
-                            : ''
-                        }${grpDrill}</span>`
-                      : ''
-                  }
-                </div>
-                <div class="anchor-history">${renderAnchorRows(g.anchors, mode)}</div>
-              </div>
-            `;
-          })
-          .join('');
-      }
-
-      const winFilterHtml = hasAny5hAnchors
-        ? `
-          <div class="seg" role="group">
-            <button type="button" class="${winFilter === 'all' ? 'active' : ''}" data-action="set-quota-win-filter" data-win="all">${esc(t('quota.histFilterAll'))}</button>
-            <button type="button" class="${winFilter === '7d' ? 'active' : ''}" data-action="set-quota-win-filter" data-win="7d">7d</button>
-            <button type="button" class="${winFilter === '5h' ? 'active' : ''}" data-action="set-quota-win-filter" data-win="5h">5h</button>
-          </div>
-        `
-        : '';
-
-      expHtml += `
-        <div style="display:flex;flex-direction:column;gap:6px">
-          <div class="quota-hist-head-row">
-            <button type="button" class="acc-switches-toggle quota-current-toggle ${state.quotaCurrentOpen ? 'open' : ''}" data-action="toggle-current-anchors" aria-expanded="${state.quotaCurrentOpen}">
-              <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-              <span>${esc(t('quota.currentHistoryTitle', { n: totalCurrentAnchors }))}</span>
-            </button>
-          </div>
-          ${
-            state.quotaCurrentOpen
-              ? `
-                ${winFilterHtml ? `<div class="quota-hist-filter-row">${winFilterHtml}</div>` : ''}
-                ${
-                  currentGroups.length > 0
-                    ? currentHtml
-                    : `<div class="muted-note" style="font-size:11px">${esc(t('quota.noCurrentAnchors'))}</div>`
-                }
-              `
-              : ''
-          }
-          ${
-            totalOlderAnchors > 0
-              ? `
-                <button type="button" class="older-cycles-btn older-anchors-toggle ${state.quotaOlderOpen ? 'open' : ''}" data-action="toggle-older-anchors" aria-expanded="${state.quotaOlderOpen}">
-                  <span>${esc(state.quotaOlderOpen ? t('quota.hideOlderCycles', { m: totalOlderAnchors }) : t('quota.showOlderCycles', { m: totalOlderAnchors }))}</span>
-                  <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
-                </button>
-                ${
-                  state.quotaOlderOpen
-                    ? `
-                      <div class="older-cycles-body is-scrollable">
-                        ${
-                          older7dGroups.length > 0
-                            ? `<div class="older-section-label">${esc(t('quota.olderGroup7d'))}</div>${renderFoldedCycleGroups(older7dGroups)}`
-                            : ''
-                        }
-                        ${
-                          visible5hOlder.length > 0
-                            ? `<div class="older-section-label">${esc(t('quota.olderGroup5h'))}</div>${renderFoldedCycleGroups(visible5hOlder)}${
-                                hidden5hCount > 0
-                                  ? `<button type="button" class="older-cycles-btn" data-action="toggle-all-5h-older">${esc(t('quota.showAll5hOlder', { n: hidden5hCount }))}</button>`
-                                  : ''
-                              }`
-                            : ''
-                        }
-                      </div>
-                    `
-                    : ''
-                }
-              `
-              : ''
-          }
-        </div>
-      `;
+      expHtml += renderDetailFooter('anchors');
     }
 
     expHtml += '</div>';
@@ -2017,6 +1782,7 @@ function createQuotaUi(ctx) {
             <div class="anchor-row">
               <div class="anchor-info">
                 <div class="anchor-top num">
+                  <span class="muted-note">${esc(poolLabel(pool))} ${esc(wt)}</span>
                   <strong class="mono">${esc(mode === 'used' ? t('quota.used') : t('quota.remaining'))} ${fmtPctDirect(shown, step)}</strong>
                   <span class="muted-note mono" style="font-size:10px" title="${esc(t('quota.precision', { step }))}">±${step}%</span>
                   ${a.anchorSource && a.anchorSource !== 'manual' ? `<span class="anchor-src-tag" title="${esc(t('autoQuota.badgeAutoTitle'))}">${esc(t('autoQuota.badgeAuto'))}</span>` : ''}
@@ -2162,15 +1928,13 @@ function createQuotaUi(ctx) {
     `;
   }
 
-  function buildCalibrationLabHtml(summary, cal) {
+  function buildCalibrationLabHtml(summary, cal, lab) {
     const labKey = `${summary.pool}:${summary.windowType}`;
     const activeSubset = cal.activeSubset || 'base';
     const recSubset = cal.recommendedSubset || 'base';
     const subsets = cal.subsets || {};
     const activeSubObj = subsets[activeSubset] || subsets.base || null;
-    const isOpen = state.quotaLabOpenByKey.has(labKey)
-      ? Boolean(state.quotaLabOpenByKey.get(labKey))
-      : activeSubset !== 'base';
+    const isOpen = Boolean(lab);
 
     const calibMode = cal.mode || state.config.quotaCalibMode || 'auto';
     const manualTag =
@@ -2186,14 +1950,14 @@ function createQuotaUi(ctx) {
           <svg class="icon chevron" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
         </button>
         ${
-          isOpen
+          lab?.detail
             ? `<div class="calib-lab-body">
                 ${renderCalibControls(summary, cal)}
                 ${renderCalibAnchorSelector(summary, cal, activeSubObj)}
                 ${renderCalibParamTable(cal, activeSubObj)}
                 ${renderCalibResidualSvg(summary, cal, activeSubObj)}
               </div>`
-            : ''
+            : lab ? renderDetailFooter(labKey) || `<div class="muted-note">${esc(t('quotaDetail.noCalibration'))}</div>` : ''
         }
       </div>
     `;
@@ -2685,7 +2449,10 @@ function createQuotaUi(ctx) {
     resolveTrackMetrics,
     resolveSwitchTrackMetrics,
     fmtDurationCompact,
-    computeRecommendedAccounts,
+    formatPacing,
+    readRecommendation,
+    computeRecommendedAccounts: readRecommendation,
+    renderDetailFooter,
     renderQuotaBudget,
     buildQuotaDetailPopoverHtml,
     formatPromoLabel,

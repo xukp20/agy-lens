@@ -258,6 +258,7 @@
   async function postJson(path, body) {
     const res = await rawPostJson(path, body);
     if (typeof path === 'string' && !path.includes('/preview')) {
+      invalidateQuotaMutation(path, res);
       notifyPeerTabs(path);
     }
     return res;
@@ -556,7 +557,6 @@
     quotaNearSwitchWarn: null,
     accSettings: {
       addOpen: false,
-      switchesOpen: false,
       addName: '',
       addEmail: '',
       addTier: 'unknown',
@@ -655,11 +655,8 @@
 
     // Quota Calibration Lab & History UI state
     quotaFormOpen: null, // null = auto (collapsed when anchors exist or in overviewOnly), boolean = explicit
-    quotaCurrentOpen: false,
-    quotaLabOpenByKey: new Map(),
-    quotaOlderOpen: false,
+    quotaDetails: {},
     quotaAnchorWinFilter: 'all', // 'all' | '7d' | '5h'
-    quotaShowAll5hOlder: false,
     quotaEditingRatioPool: null, // 'gemini' | '3p' | null
     quotaEditingRatioDraft: '',
     quotaEditingRatioError: '',
@@ -674,11 +671,9 @@
     analytics: null,
     analyticsError: null,
     quotaData: null,
-    quotaOverviewByAccount: null,
-    quotaGlobalResets: [],
+    quotaOverview: null,
     quotaError: null,
     globalResetUi: {
-      listOpen: false,
       formOpen: false,
       timeMode: 'now', // 'now' | 'custom'
       customAt: '',
@@ -2057,22 +2052,187 @@
     modal.classList.remove('hidden');
   }
 
-  async function refreshQuotaOnly() {
+  let quotaRequestId = 0;
+  let overviewRequestId = 0;
+  let detailRequestId = 0;
+  let quotaAccount = state.accountId;
+  let quotaDataRev = -1;
+
+  function syncQuotaAccount() {
+    if (quotaAccount === state.accountId) return;
+    quotaAccount = state.accountId;
+    quotaRequestId++;
+    state.quotaData = null;
+    state.quotaError = null;
+    closeQuotaDetails();
+  }
+
+  function closeQuotaDetails() {
+    state.quotaEditingAnchorId = null;
+    state.quotaAnchorWinFilter = 'all';
+    for (const key of Object.keys(state.quotaDetails)) {
+      if (key !== 'switches' && key !== 'resets') delete state.quotaDetails[key];
+    }
+  }
+
+  // Each open list or lab owns its own request. Closing or replacing it retires pending reads.
+  async function loadQuotaDetail(key, append = false) {
+    const pages = state.quotaDetails;
+    const previous = pages[key];
+    if (append && (!previous || previous.loading || !(previous.nextCursor || previous.error))) return;
+    const filter = state.accountId;
+    const account = state.quotaData?.accountId || filter || 'all';
+    const settings = key === 'switches' || key === 'resets';
+    const lab = key.includes(':');
+    const query = new URLSearchParams();
+    let path = '/api/quota/history';
+    if (lab) {
+      const [pool, windowType] = key.split(':');
+      path = '/api/quota/calibration';
+      query.set('pool', pool);
+      query.set('window', windowType);
+    } else {
+      if (key === 'switches') path = '/api/accounts/switches';
+      else query.set('kind', key);
+      if (append && previous.nextCursor) query.set('cursor', previous.nextCursor);
+      query.set('limit', '50');
+      if (key === 'anchors' && state.quotaAnchorWinFilter !== 'all') query.set('window', state.quotaAnchorWinFilter);
+    }
+    if (!settings) query.set('account', account);
+    const requestId = ++detailRequestId;
+    const page = { ...(append ? previous : { items: [] }), requestId, loading: true, error: false };
+    pages[key] = page;
+    const isCurrent = () => pages[key]?.requestId === requestId && (settings || state.accountId === filter);
     try {
-      const accQs = `?account=${encodeURIComponent(state.accountId || 'all')}`;
-      const qRes = await getJson(`/api/quota/anchors${accQs}`);
-      state.quotaData = qRes;
-      if (qRes?.estimationSettings) {
-        state.quotaEstimation.data = { ...state.quotaEstimation.data, ...qRes.estimationSettings };
+      const data = await getJson(`${path}?${query}`);
+      if (!isCurrent()) return;
+      if (lab) page.detail = data;
+      else {
+        page.items = page.items.concat(data.items);
+        page.totalCount = data.totalCount;
+        page.nextCursor = data.hasMore ? data.nextCursor : null;
+      }
+    } catch {
+      if (!isCurrent()) return;
+      page.error = true;
+    }
+    page.loading = false;
+    if (settings) renderSettingsIfNotEditing();
+    else renderGrid();
+  }
+
+  function toggleQuotaDetail(key) {
+    if (state.quotaDetails[key]) delete state.quotaDetails[key];
+    else void loadQuotaDetail(key);
+  }
+
+  function invalidateQuotaOverview() {
+    overviewRequestId++;
+    state.quotaOverviewInflight = null;
+    state.quotaOverview = null;
+  }
+
+  function overviewIsOlder(overview) {
+    const syncedRev = state.pendingFullResync ? -1 : state.syncedRevs?.data ?? -1;
+    const rev = Math.max(quotaDataRev, state.quotaData?.dataRev ?? -1, syncedRev);
+    return (overview?.dataRev ?? -1) < rev;
+  }
+
+  function invalidateQuotaMutation(path, result) {
+    const anchors = path.startsWith('/api/quota/anchors') || path === '/api/auto-quota/sync' ||
+      path === '/api/accounts/merge' || path === '/api/accounts/switch-proposals/confirm';
+    const resets = path.startsWith('/api/quota/global-resets');
+    const switches = path === '/api/accounts/switch' || path.startsWith('/api/accounts/switch/') ||
+      path === '/api/accounts/switch-proposals/confirm' || path === '/api/accounts/merge' ||
+      result?.detection?.switchEntry || result?.syncResult?.switchNotice;
+    if (!anchors && !resets && !switches) return;
+    if (resets && state.quotaDetails.resets) void loadQuotaDetail('resets');
+    if (switches && state.quotaDetails.switches) void loadQuotaDetail('switches');
+    if (anchors || resets) {
+      void refreshQuotaOnly();
+    } else {
+      quotaRequestId++;
+      invalidateQuotaOverview();
+      reloadOpenQuotaDetails();
+    }
+  }
+
+  function reloadOpenQuotaDetails() {
+    if (state.quotaDetails.anchors) void loadQuotaDetail('anchors');
+    for (const key of Object.keys(state.quotaDetails)) {
+      if (key.includes(':')) void loadQuotaDetail(key);
+    }
+  }
+
+  function quotaInputs(data) {
+    return JSON.stringify([
+      data.counts, data.estimationSettings, data.quotaRev,
+      data.summaries?.map((s) => [
+        s.pool, s.windowType, s.latestAnchor, s.cycleWindowStart, s.cycleResetAt,
+        s.estimation?.calibration, s.estimation?.modelMix, s.estimation?.windowSpendUsd,
+      ]),
+    ]);
+  }
+
+  function quotaConfigKey() {
+    const { quotaCalibMode, quotaManualFactors, quotaAnchorsByPool, quota5hRatioByPool } = state.config;
+    return JSON.stringify([quotaCalibMode, quotaManualFactors, quotaAnchorsByPool, quota5hRatioByPool]);
+  }
+
+  async function fetchCompactQuota({ detailsRefreshed = false } = {}) {
+    syncQuotaAccount();
+    const account = state.accountId || 'all';
+    const requestId = ++quotaRequestId;
+    const overviewId = account === 'all' ? ++overviewRequestId : null;
+    try {
+      const data = await getJson(`/api/quota/anchors?account=${encodeURIComponent(account)}&compact=1`);
+      if (requestId !== quotaRequestId || account !== (state.accountId || 'all')) return null;
+      const previous = state.quotaData;
+      // Health can report this revision first, while the compact request is still running.
+      const revisionChanged = previous?.dataRev !== data.dataRev && quotaDataRev !== data.dataRev;
+      const inputsChanged = previous && (revisionChanged || quotaInputs(previous) !== quotaInputs(data));
+      quotaDataRev = Math.max(quotaDataRev, data.dataRev ?? -1);
+      state.quotaData = data;
+      // A replacement request retires even an in-flight append via its requestId.
+      if (revisionChanged && state.quotaDetails.switches) void loadQuotaDetail('switches');
+      if (!detailsRefreshed) {
+        if (inputsChanged) reloadOpenQuotaDetails();
+        if (state.quotaDetails.resets &&
+            (revisionChanged || previous?.counts?.globalResets !== data.counts?.globalResets)) {
+          void loadQuotaDetail('resets');
+        }
+      }
+      if (data.estimationSettings) {
+        state.quotaEstimation.data = { ...state.quotaEstimation.data, ...data.estimationSettings };
         state.quotaEstimation.loaded = true;
       }
-      if (Array.isArray(qRes?.byAccount)) state.quotaOverviewByAccount = qRes.byAccount;
-      else if (!qRes?.multiAccountActive) state.quotaOverviewByAccount = null;
-      if (Array.isArray(qRes?.globalResets)) state.quotaGlobalResets = qRes.globalResets;
+      if (overviewId === overviewRequestId && !overviewIsOlder(data)) {
+        state.quotaOverview = data.byAccount ? data : null;
+        if (state.accSwitchOpen && data.byAccount) renderAccountSwitchPopover();
+      } else if (account !== 'all') {
+        const projectionChanged = data.summaries?.some((s, i) => {
+          const prior = previous?.summaries?.[i];
+          return s.projectedRemainingPct !== prior?.projectedRemainingPct || s.pacing?.status !== prior?.pacing?.status ||
+            s.cycleState !== prior?.cycleState || s.cycleSpendUsd !== prior?.cycleSpendUsd;
+        });
+        if (!previous || inputsChanged || projectionChanged || (state.quotaOverview && overviewIsOlder(state.quotaOverview))) {
+          invalidateQuotaOverview();
+          if (state.accSwitchOpen) renderAccountSwitchPopover();
+        }
+      }
       state.quotaError = null;
+      return data;
     } catch (err) {
-      state.quotaError = err.message;
+      if (requestId === quotaRequestId && account === state.accountId) state.quotaError = err.message;
+      throw err;
     }
+  }
+
+  async function refreshQuotaOnly() {
+    reloadOpenQuotaDetails();
+    invalidateQuotaOverview();
+    await fetchCompactQuota({ detailsRefreshed: true }).catch(() => null);
+    if (isMultiAccountActive() && state.accountId !== 'all') void ensureQuotaOverviewByAccount();
     renderGrid();
     renderSettingsIfNotEditing();
   }
@@ -2188,7 +2348,7 @@
         if (!sessionMods.includes('cache-diagnostics')) sessionMods.push('cache-diagnostics');
       }
       const analyticsMods = inMini ? [] : getNeededAnalyticsModules();
-      const needQuota = inMini || isModuleActiveForView('quota-budget');
+      const needQuota = inMini || isModuleActiveForView('quota-budget') || Boolean(state.quotaDetails.resets || state.quotaDetails.switches);
       const tasks = [];
       const bgTasks = [];
       let bgUiDirty = false;
@@ -2232,12 +2392,6 @@
           deferDataRev: true,
         });
         bgTasks.push(syncPromise);
-      }
-
-      // Ensure per-account quota overview (`G XX%` & Settings mini 7d bars) stays populated
-      // consistently across every session even when viewing a single account.
-      if (isMultiAccountActive() && state.accountId !== 'all' && !state.quotaOverviewByAccount) {
-        bgTasks.push(ensureQuotaOverviewByAccount());
       }
 
       if (!fetchedAccounts) {
@@ -2343,22 +2497,13 @@
       if (needQuota) {
         coreTaskTotal += 1;
         tasks.push(
-          getJson(`/api/quota/anchors?account=${accParam}`)
+          fetchCompactQuota()
             .then((d) => {
-              recordCoreDataRev(d);
-              state.quotaData = d;
-              if (d?.estimationSettings) {
-                state.quotaEstimation.data = { ...state.quotaEstimation.data, ...d.estimationSettings };
-                state.quotaEstimation.loaded = true;
-              }
-              if (Array.isArray(d?.byAccount)) state.quotaOverviewByAccount = d.byAccount;
-              else if (!d?.multiAccountActive) state.quotaOverviewByAccount = null;
-              if (Array.isArray(d?.globalResets)) state.quotaGlobalResets = d.globalResets;
-              state.quotaError = null;
+              if (d) recordCoreDataRev(d);
+              else coreTaskFailures += 1;
             })
-            .catch((e) => {
+            .catch(() => {
               coreTaskFailures += 1;
-              state.quotaError = e.message;
             })
         );
       }
@@ -2472,6 +2617,12 @@
           state.pendingFullResync = false;
         }
       }
+      // Core data can advance even when the selected account's projection is unchanged.
+      if (state.quotaOverview && overviewIsOlder(state.quotaOverview)) {
+        invalidateQuotaOverview();
+        if (state.accSwitchOpen) renderAccountSwitchPopover();
+      }
+      if (isMultiAccountActive() && state.accountId !== 'all') bgTasks.push(ensureQuotaOverviewByAccount());
       if (syncPromise) {
         syncPromise.then((syncRes) => {
           if (!syncRes || syncRes.reloaded || !syncRes.dataChanged) return;
@@ -2630,24 +2781,25 @@
 
   async function ensureQuotaOverviewByAccount({ force = false } = {}) {
     if (!isMultiAccountActive()) return null;
-    if (!force && Array.isArray(state.quotaOverviewByAccount)) {
-      return state.quotaOverviewByAccount;
+    if (state.quotaOverview && overviewIsOlder(state.quotaOverview)) invalidateQuotaOverview();
+    if (!force && Array.isArray(state.quotaOverview?.byAccount)) {
+      return state.quotaOverview.byAccount;
     }
-    if (state.quotaOverviewInflight) return state.quotaOverviewInflight;
-    state.quotaOverviewInflight = getJson('/api/quota/anchors?account=all')
+    if (!force && state.quotaOverviewInflight) return state.quotaOverviewInflight;
+    const requestId = ++overviewRequestId;
+    const task = getJson('/api/quota/anchors?account=all&compact=1')
       .then((d) => {
-        if (Array.isArray(d?.byAccount)) {
-          state.quotaOverviewByAccount = d.byAccount;
-          if (state.accSwitchOpen) renderAccountSwitchPopover();
-          if (state.settingsOpen) renderSettingsIfNotEditing();
-          return d.byAccount;
-        }
-        return null;
+        if (requestId !== overviewRequestId || overviewIsOlder(d)) return null;
+        state.quotaOverview = d.byAccount ? d : null;
+        if (state.accSwitchOpen && state.quotaOverview) renderAccountSwitchPopover();
+        if (state.settingsOpen) renderSettingsIfNotEditing();
+        return d.byAccount;
       })
       .catch(() => null)
       .finally(() => {
-        state.quotaOverviewInflight = null;
+        if (state.quotaOverviewInflight === task) state.quotaOverviewInflight = null;
       });
+    state.quotaOverviewInflight = task;
     return state.quotaOverviewInflight;
   }
 
@@ -2692,6 +2844,17 @@
     const uiStateChanged = (restarted || next.uiState !== prev.uiState) && !uiWriteBusy;
     const accountsChanged = restarted || next.accounts !== prev.accounts;
     const dataChanged = restarted || next.data !== prev.data;
+    const quotaChanged = restarted || (dataChanged && next.data > Math.max(quotaDataRev, state.quotaData?.dataRev ?? -1));
+    if (quotaChanged) {
+      quotaDataRev = next.data;
+      reloadOpenQuotaDetails();
+      if (state.quotaDetails.resets) void loadQuotaDetail('resets');
+      if (!accountsChanged && state.quotaDetails.switches) void loadQuotaDetail('switches');
+    }
+    if (accountsChanged || quotaChanged) {
+      invalidateQuotaOverview();
+      if (state.accSwitchOpen) renderAccountSwitchPopover();
+    }
 
     if (!configChanged && !uiStateChanged && !accountsChanged && !dataChanged) {
       if (bootId) state.serverBootId = bootId;
@@ -2710,13 +2873,10 @@
     let dataOk = !dataChanged;
 
     if (configChanged) {
+      const prevQuotaConfig = quotaConfigKey();
       const prevDataAffectingKey = JSON.stringify({
         modules: state.config.modules || {},
         sources: state.config.sources || {},
-        quotaCalibMode: state.config.quotaCalibMode,
-        quotaManualFactors: state.config.quotaManualFactors || {},
-        quotaAnchorsByPool: state.config.quotaAnchorsByPool || {},
-        quota5hRatioByPool: state.config.quota5hRatioByPool || {},
         obsGapBreakpointsSec: state.config.obsGapBreakpointsSec || [],
         defaultRange: state.config.defaultRange,
         defaultAccountId: state.config.defaultAccountId,
@@ -2733,14 +2893,15 @@
             const nextDataAffectingKey = JSON.stringify({
               modules: state.config.modules || {},
               sources: state.config.sources || {},
-              quotaCalibMode: state.config.quotaCalibMode,
-              quotaManualFactors: state.config.quotaManualFactors || {},
-              quotaAnchorsByPool: state.config.quotaAnchorsByPool || {},
-              quota5hRatioByPool: state.config.quota5hRatioByPool || {},
               obsGapBreakpointsSec: state.config.obsGapBreakpointsSec || [],
               defaultRange: state.config.defaultRange,
               defaultAccountId: state.config.defaultAccountId,
             });
+            if (prevQuotaConfig !== quotaConfigKey()) {
+              invalidateQuotaOverview();
+              if (!quotaChanged) reloadOpenQuotaDetails();
+              needRefresh = true;
+            }
             if (prevDataAffectingKey !== nextDataAffectingKey) {
               needRefresh = true;
             }
@@ -2781,7 +2942,7 @@
         getJson('/api/accounts')
           .then((accRes) => {
             if (accRes && typeof accRes === 'object') {
-              updateAccountsState(accRes);
+              updateAccountsState(accRes, { accountsChanged });
               accOk = true;
               needRender = true;
             }
@@ -2882,7 +3043,7 @@
     }
 
     if ((accountsChanged || dataChanged) && isMultiAccountActive() && state.accountId !== 'all') {
-      void ensureQuotaOverviewByAccount({ force: true });
+      void ensureQuotaOverviewByAccount();
     }
 
     if (needRender && state.booted) {
@@ -3439,6 +3600,7 @@
   function setAccountFilterLocal(nextAcc) {
     state.userChangedAccount = true;
     state.accountId = nextAcc;
+    syncQuotaAccount();
     if (state.config) {
       state.config.defaultAccountId = nextAcc;
     }
@@ -3466,6 +3628,7 @@
     if (!nextAcc || nextAcc === state.accountId) return false;
     setAccountFilterLocal(nextAcc);
     renderHeader();
+    renderGrid();
     if (persist) {
       // Single-path write: server mirrors defaultAccountId -> ui_state.selectedAccountFilter atomically.
       await saveConfigPatch({ defaultAccountId: nextAcc });
@@ -3476,13 +3639,16 @@
     return true;
   }
 
-  function updateAccountsState(nextSt, { switchScope = null } = {}) {
+  function updateAccountsState(nextSt, { switchScope = null, accountsChanged = false } = {}) {
     const prevSt = state.accountsState;
     const mergedSt =
       nextSt && typeof nextSt === 'object' && !nextSt.settings && prevSt?.settings
         ? { ...nextSt, settings: prevSt.settings }
         : nextSt;
     const followId = resolveAutoFollowAccountOnSwitch(prevSt, mergedSt, state.accountId, switchScope);
+    if (state.quotaDetails.switches && (accountsChanged || prevSt?.totalSwitchesCount !== mergedSt?.totalSwitchesCount)) {
+      void loadQuotaDetail('switches');
+    }
     state.accountsState = mergedSt;
     if (followId && followId !== state.accountId) {
       setAccountFilterLocal(followId);
@@ -3791,7 +3957,10 @@
         else if (resetAt) hasReset = true;
         const detail = idle && (!resetAt || resetAt > now) ? t('quota.statusReset')
           : resetAt ? t('quota.resetAt', { time: fmtTimeShort(resetAt) }) : '';
+        const pace = quotaUi.formatPacing(s);
         tip.push([`${name} ${win}`, metrics?.pctDisplay || '—', detail].filter(Boolean).join(' · '));
+        if (pace && (metrics || pace.eta)) tip.push(pace.label);
+        if (pace?.eta) tip.push(pace.eta);
       }
       const pct = tightest ? Math.round(mode === 'used' ? 100 - tightest.effRem : tightest.effRem) : null;
       const health = tightest?.healthCls || 'muted';
@@ -3834,8 +4003,16 @@
     const activeAccounts = Array.isArray(st.activeAccounts) ? st.activeAccounts : [];
     const f = state.accSwitchForm;
     const scrollTop = pop.querySelector('.acc-switch-targets')?.scrollTop || 0;
-    const byAccount = state.quotaOverviewByAccount || state.quotaData?.byAccount;
-    const recInfo = computeRecommendedAccounts(byAccount);
+    if (isMultiAccountActive()) {
+      if (pop.classList.contains('hidden') &&
+          (state.accountId !== 'all' || state.quotaOverview?.dataRev !== state.quotaData?.dataRev)) {
+        invalidateQuotaOverview();
+      }
+      void ensureQuotaOverviewByAccount();
+    }
+    const overview = state.quotaOverview || (state.quotaOverviewInflight ? null : state.quotaData);
+    const byAccount = overview?.byAccount;
+    const recInfo = quotaUi.readRecommendation(overview);
     const mode = state.config.quotaDisplayMode === 'used' ? 'used' : 'remaining';
     if (!f.accountId || !activeAccounts.some((a) => a.id === f.accountId)) {
       const cliCur = st.activeBySource?.cli;
@@ -4376,6 +4553,8 @@
   function toggleSettingsSection(secKey) {
     const fullKey = `settings:${secKey}`;
     const curCollapsed = Boolean(state.uiState?.collapsedSections?.[fullKey]);
+    if (!curCollapsed && secKey === 'accounts') delete state.quotaDetails.switches;
+    if (!curCollapsed && secKey === 'auto-quota') delete state.quotaDetails.resets;
     setSettingsSectionCollapsed(fullKey, !curCollapsed);
     renderSettings();
   }
@@ -4947,8 +5126,8 @@
   function renderProposalFingerprintHtml(prop) {
     const fp = prop?.observedFingerprint;
     if (!fp || typeof fp !== 'object' || Object.keys(fp).length === 0) return '';
-    const ov = Array.isArray(state.quotaOverviewByAccount)
-      ? state.quotaOverviewByAccount
+    const ov = Array.isArray(state.quotaOverview?.byAccount)
+      ? state.quotaOverview.byAccount
       : Array.isArray(state.quotaData?.byAccount)
         ? state.quotaData.byAccount
         : [];
@@ -5512,7 +5691,6 @@
     fmt,
   });
   const {
-    computeRecommendedAccounts,
     renderQuotaBudget,
     buildQuotaDetailPopoverHtml,
     formatPromoLabel,
@@ -5520,6 +5698,7 @@
   } = quotaUi;
 
   analyticsUiRef = createAnalyticsUi({
+    apiRequest,
     state,
     getLang,
     t,
@@ -5587,6 +5766,7 @@
     copyTextWithFallback,
     renderAccountSwitchPopover: () => renderAccountSwitchPopover(),
     renderSwitchBanners: () => renderSwitchBanners(),
+    renderDetailFooter: quotaUi.renderDetailFooter,
     renderSettingsSyncSection: () => (syncUiRef ? syncUiRef.renderSettingsSyncSection() : ''),
     fetchSwitchProposals: (opts) => fetchSwitchProposals(opts),
     getRecentUnboundIdentity: () => getRecentUnboundIdentity(),
@@ -5620,6 +5800,7 @@
   }
 
   function renderGrid() {
+    syncQuotaAccount();
     if (state.pinnedHelpEl && dom.modulesGrid?.contains?.(state.pinnedHelpEl)) {
       dismissHelpPin();
     }
@@ -5697,6 +5878,7 @@
       `;
     };
 
+    const historyScroll = dom.modulesGrid.querySelector('[data-history="anchors"]')?.scrollTop;
     if (state.twoColActive && enabledIds.length > 1) {
       const leftCards = [];
       const rightCards = [];
@@ -5709,6 +5891,10 @@
     } else {
       dom.modulesGrid.classList.remove('is-wide-cols');
       dom.modulesGrid.innerHTML = enabledIds.map(renderCard).join('');
+    }
+    if (historyScroll) {
+      const history = dom.modulesGrid.querySelector('[data-history="anchors"]');
+      if (history) history.scrollTop = historyScroll;
     }
     syncPinnedObsPopover();
     syncPinnedQuotaPopover();
@@ -5723,9 +5909,6 @@
     dismissHelpPin();
     dismissQuotaDetailPopover();
     closeCustomDropdown();
-    if (isMultiAccountActive() && !state.quotaOverviewByAccount) {
-      void ensureQuotaOverviewByAccount();
-    }
     if (state.accSwitchOpen) {
       state.accSwitchOpen = false;
       renderAccountSwitchPopover();
@@ -5753,25 +5936,8 @@
     void fetchCliWizardStatus();
     fetchSwitchProposals({ silent: true });
     if (state.config.autoQuota?.enabled) fetchAutoQuotaStatus();
-    if (isMultiAccountActive()) {
-      getJson('/api/quota/anchors?account=all')
-        .then((d) => {
-          if (Array.isArray(d?.byAccount)) state.quotaOverviewByAccount = d.byAccount;
-          else if (!d?.multiAccountActive) state.quotaOverviewByAccount = null;
-          if (Array.isArray(d?.globalResets)) state.quotaGlobalResets = d.globalResets;
-          renderSettingsIfNotEditing();
-        })
-        .catch(() => {});
-    } else {
-      getJson(`/api/quota/anchors?account=${encodeURIComponent(state.accountId || 'all')}`)
-        .then((d) => {
-          state.quotaData = d;
-          state.quotaOverviewByAccount = null;
-          if (Array.isArray(d?.globalResets)) state.quotaGlobalResets = d.globalResets;
-          renderSettingsIfNotEditing();
-        })
-        .catch(() => {});
-    }
+    if (isMultiAccountActive()) void ensureQuotaOverviewByAccount({ force: true });
+    else void fetchCompactQuota().then(renderSettingsIfNotEditing).catch(() => {});
     if (!state.pricing.data && !state.pricing.loading && !state.pricing.prefetching) {
       state.pricing.prefetching = true;
       getJson('/api/pricing')
@@ -5801,6 +5967,8 @@
     dismissHelpPin();
     closeCustomDropdown();
     state.settingsOpen = false;
+    delete state.quotaDetails.switches;
+    delete state.quotaDetails.resets;
     dom.btnSettings.setAttribute('aria-expanded', 'false');
     dom.settingsBackdrop.classList.add('hidden');
     dom.settingsDrawer.classList.add('hidden');
@@ -6020,6 +6188,13 @@
       qp.syncing = false;
       renderSettings();
     }
+  }
+
+  function editModelPrice(id) {
+    const found = state.pricing.data?.models?.find((m) => m.canonicalId === id);
+    state.pricing.editingId = id;
+    state.pricing.draft = found ? { ...found } : null;
+    state.pricing.editingVersion = String(state.pricing.data?.overrideVersions?.[id] || '');
   }
 
   async function loadPricingList() {
@@ -6245,9 +6420,6 @@
           toggleAccountSwitchPopover(actionEl);
         } else {
           state.accSwitchOpen = !state.accSwitchOpen;
-          if (state.accSwitchOpen && isMultiAccountActive() && !state.quotaOverviewByAccount) {
-            void ensureQuotaOverviewByAccount();
-          }
           renderAccountSwitchPopover();
           positionAccountSwitchPopover();
         }
@@ -6425,9 +6597,6 @@
         state.accSwitchForm.error = '';
         state.accSwitchForm.editingSwitchId = null;
         state.accSwitchForm.detectResult = null;
-        if (isMultiAccountActive() && !state.quotaOverviewByAccount) {
-          void ensureQuotaOverviewByAccount();
-        }
       }
       renderAccountSwitchPopover();
     });
@@ -7219,6 +7388,7 @@
         if (stopEl) return;
         const mod = actionEl.dataset.module;
         const next = !isCardExpandedForView(mod);
+        if (!next && mod === 'quota-budget') closeQuotaDetails();
         if (state.query.expandAll || state.query.expandSet) {
           state.localExpandedOverrides.set(mod, next);
           renderGrid();
@@ -7582,6 +7752,23 @@
           renderGrid();
           refreshAll(true);
         }
+        return;
+      }
+
+      if (action === 'open-model-pricing') {
+        e.stopPropagation();
+        if (isReadOnlyMode()) return;
+        const id = actionEl.dataset.id;
+        setSettingsSectionCollapsed('settings:pricing', false);
+        state.pricing.expanded = true;
+        openSettings();
+        if (!state.pricing.data?.models?.some((m) => m.canonicalId === id)) await loadPricingList();
+        if (!state.settingsOpen || state.pricing.error) return;
+        editModelPrice(id);
+        renderSettings();
+        const editor = dom.settingsBody.querySelector('.pricing-editor');
+        editor?.scrollIntoView({ block: 'center' });
+        editor?.querySelector('input')?.focus({ preventScroll: true });
         return;
       }
 
@@ -8178,20 +8365,15 @@
         const wt = actionEl.dataset.window;
         if (wt === '7d' || wt === '5h') {
           state.quotaForm.windowType = wt;
-          if (wt === '5h') {
-            const has5h = (state.quotaData?.anchors || []).some((a) => (a.windowType ?? a.window_type) === '5h');
-            if (has5h) state.quotaOlderOpen = true;
-          }
           renderGrid();
         }
         return;
       }
 
-      if (action === 'toggle-calib-lab') {
+      if (action === 'toggle-calib-lab' || action === 'load-quota-detail') {
         const key = actionEl.dataset.key;
-        if (!key) return;
-        const currentlyOpen = actionEl.classList.contains('open');
-        state.quotaLabOpenByKey.set(key, !currentlyOpen);
+        if (action === 'toggle-calib-lab') toggleQuotaDetail(key);
+        else void loadQuotaDetail(key, true);
         renderGrid();
         return;
       }
@@ -8227,13 +8409,8 @@
       }
 
       if (action === 'toggle-current-anchors') {
-        state.quotaCurrentOpen = !state.quotaCurrentOpen;
-        renderGrid();
-        return;
-      }
-
-      if (action === 'toggle-older-anchors') {
-        state.quotaOlderOpen = !state.quotaOlderOpen;
+        state.quotaEditingAnchorId = null;
+        toggleQuotaDetail('anchors');
         renderGrid();
         return;
       }
@@ -8241,18 +8418,12 @@
       if (action === 'set-quota-win-filter') {
         e.stopPropagation();
         const w = actionEl.dataset.win;
-        if (['all', '7d', '5h'].includes(w)) {
+        if (['all', '7d', '5h'].includes(w) && state.quotaAnchorWinFilter !== w) {
           state.quotaAnchorWinFilter = w;
-          state.quotaShowAll5hOlder = false;
+          state.quotaEditingAnchorId = null;
+          void loadQuotaDetail('anchors');
           renderGrid();
         }
-        return;
-      }
-
-      if (action === 'toggle-all-5h-older') {
-        e.stopPropagation();
-        state.quotaShowAll5hOlder = true;
-        renderGrid();
         return;
       }
 
@@ -8352,7 +8523,7 @@
         if (isReadOnlyMode()) return;
         const id = Number(actionEl.dataset.id);
         if (!Number.isFinite(id)) return;
-        const anchor = (state.quotaData?.anchors || []).find((a) => a.id === id);
+        const anchor = state.quotaDetails.anchors?.items.find((a) => a.id === id);
         state.quotaEditingAnchorId = state.quotaEditingAnchorId === id ? null : id;
         const prefill =
           state.quotaEditingAnchorId != null && anchor?.resetAt != null ? fmtTimeShort(anchor.resetAt) : '';
@@ -8382,7 +8553,7 @@
         state.quotaEditingError = '';
         renderGrid();
         try {
-          state.quotaData = await postJson('/api/quota/anchors/update', {
+          await postJson('/api/quota/anchors/update', {
             id,
             resetAt: null,
             viewAccountId: state.accountId || 'all'
@@ -8403,7 +8574,7 @@
         if (isReadOnlyMode()) return;
         const id = Number(actionEl.dataset.id);
         if (!Number.isFinite(id)) return;
-        const anchor = (state.quotaData?.anchors || []).find((a) => a.id === id);
+        const anchor = state.quotaDetails.anchors?.items.find((a) => a.id === id);
         if (!anchor) return;
         const rawVal = String(state.quotaEditingResetInput || '').trim();
         // Require non-empty modified text to save; clearing must use the explicit Clear button (I4/M4).
@@ -8420,7 +8591,7 @@
         state.quotaEditingError = '';
         renderGrid();
         try {
-          state.quotaData = await postJson('/api/quota/anchors/update', {
+          await postJson('/api/quota/anchors/update', {
             id,
             resetAt: parsed.ts,
             resetPrecisionMs: parsed.precisionMs,
@@ -8443,7 +8614,7 @@
         const id = Number(actionEl.dataset.id);
         if (!Number.isFinite(id)) return;
         try {
-          state.quotaData = await postJson('/api/quota/anchors/delete', {
+          await postJson('/api/quota/anchors/delete', {
             id,
             viewAccountId: state.accountId || 'all'
           });
@@ -8477,7 +8648,7 @@
       state.quotaEditingResetInput = tgt.value;
       state.quotaEditingError = '';
       const id = Number(tgt.dataset.id);
-      const anchor = (state.quotaData?.anchors || []).find((a) => a.id === id);
+      const anchor = state.quotaDetails.anchors?.items.find((a) => a.id === id);
       const wrap = tgt.closest('.anchor-edit-inline');
       if (anchor && wrap) {
         const trimmedVal = String(tgt.value || '').trim();
@@ -8548,10 +8719,6 @@
       renderGrid();
     } else if (tgt.id === 'qa-window') {
       state.quotaForm.windowType = tgt.value;
-      if (tgt.value === '5h') {
-        const has5h = (state.quotaData?.anchors || []).some((a) => (a.windowType ?? a.window_type) === '5h');
-        if (has5h) state.quotaOlderOpen = true;
-      }
       renderGrid();
     } else if (tgt.dataset?.action === 'change-session-acc-target') {
       state.sessionAccTargetId = tgt.value;
@@ -8646,7 +8813,6 @@
         resetPrecisionMs: parsedReset.precisionMs,
         note: f.note.trim() || null
       });
-      state.quotaData = res;
       if (res.nearSwitch && isMultiAccountActive()) {
         state.quotaNearSwitchWarn = {
           switchAccountId: res.nearSwitch.accountId,
@@ -8781,9 +8947,15 @@
       return;
     }
 
+    if (action === 'load-quota-detail') {
+      void loadQuotaDetail(actionEl.dataset.key, true);
+      renderSettings();
+      return;
+    }
+
     if (action === 'toggle-global-resets-list') {
       e.stopPropagation();
-      state.globalResetUi.listOpen = !state.globalResetUi.listOpen;
+      toggleQuotaDetail('resets');
       renderSettings();
       return;
     }
@@ -8832,17 +9004,10 @@
       gr.msg = '';
       renderSettings();
       try {
-        const res = await postJson('/api/quota/global-resets/delete', {
+        await postJson('/api/quota/global-resets/delete', {
           id,
           viewAccountId: state.accountId || 'all'
         });
-        if (Array.isArray(res.globalResets)) state.quotaGlobalResets = res.globalResets;
-        if (res.quota) {
-          state.quotaData = res.quota;
-          if (Array.isArray(res.quota.byAccount)) state.quotaOverviewByAccount = res.quota.byAccount;
-          state.quotaError = null;
-        }
-        if (Array.isArray(res.quotaOverview)) state.quotaOverviewByAccount = res.quotaOverview;
         gr.msg = t('globalReset.deletedMsg');
         renderGrid();
       } catch (err) {
@@ -9223,10 +9388,7 @@
         state.pricing.draft = null;
         state.pricing.editingVersion = null;
       } else {
-        const found = state.pricing.data?.models?.find((m) => m.canonicalId === id);
-        state.pricing.editingId = id;
-        state.pricing.draft = found ? { ...found } : null;
-        state.pricing.editingVersion = String(state.pricing.data?.overrideVersions?.[id] || '');
+        editModelPrice(id);
       }
       renderSettings();
       return;
@@ -9527,7 +9689,7 @@
     }
 
     if (action === 'toggle-acc-switches') {
-      state.accSettings.switchesOpen = !state.accSettings.switchesOpen;
+      toggleQuotaDetail('switches');
       renderSettings();
       return;
     }
@@ -10040,22 +10202,15 @@
       gr.msg = '';
       renderSettings();
       try {
-        const res = await postJson('/api/quota/global-resets', {
+        await postJson('/api/quota/global-resets', {
           resetAt,
           pools: gr.pool === 'all' ? ['gemini', '3p'] : [gr.pool],
           windows: ['7d', '5h'],
           note,
           viewAccountId: state.accountId || 'all'
         });
-        if (Array.isArray(res.globalResets)) state.quotaGlobalResets = res.globalResets;
-        if (res.quota) {
-          state.quotaData = res.quota;
-          if (Array.isArray(res.quota.byAccount)) state.quotaOverviewByAccount = res.quota.byAccount;
-          state.quotaError = null;
-        }
-        if (Array.isArray(res.quotaOverview)) state.quotaOverviewByAccount = res.quotaOverview;
         gr.formOpen = false;
-        gr.listOpen = true;
+        if (state.settingsOpen && !state.quotaDetails.resets) void loadQuotaDetail('resets');
         gr.note = '';
         gr.timeMode = 'now';
         gr.customAt = '';
@@ -10232,6 +10387,13 @@
         payload.expectedVersion = state.pricing.editingVersion;
       }
       state.pricing.data = await postJson('/api/pricing/overrides', payload);
+      const notices = state.analytics?.modelCost?.pricingNotices;
+      if (notices) {
+        for (const kind of ['autoMerged', 'unpriced']) {
+          notices[kind] = notices[kind].filter((item) => item.canonicalId !== id);
+        }
+        renderGrid();
+      }
       state.pricing.editingId = null;
       state.pricing.draft = null;
       state.pricing.editingVersion = null;

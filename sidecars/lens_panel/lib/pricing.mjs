@@ -67,6 +67,7 @@ export const MODEL_ENUM_FALLBACK = {
   1526: 'gemini-4-hydrogen',
   1530: 'gemini-4-hydrogen',
   1532: 'gemini-4-neon',
+  1535: 'gemini-4-neon',
   1667: 'gemini-4-carbon',
 };
 
@@ -193,7 +194,7 @@ export function getRemoteCachePath(dataDir) {
   return join(dataDir, 'remote_pricing_cache.json');
 }
 
-export function loadPricingState(dataDir) {
+export function loadPricingState(dataDir, db = null) {
   const defaults = loadDefaults();
   const overridesRaw = readJsonCached(getOverridesPath(dataDir), null);
   const remoteRaw = readJsonCached(getRemoteCachePath(dataDir), null);
@@ -201,7 +202,7 @@ export function loadPricingState(dataDir) {
     defaults?.defaultAnchors && typeof defaults.defaultAnchors === 'object'
       ? { ...defaults.defaultAnchors }
       : { gemini: 'gemini-4-neon', '3p': 'claude-opus-5-5' };
-  return {
+  const state = {
     defaults,
     defaultAnchors,
     overrides: overridesRaw?.models && typeof overridesRaw.models === 'object' ? overridesRaw.models : {},
@@ -215,6 +216,7 @@ export function loadPricingState(dataDir) {
       models: remoteRaw?.models && typeof remoteRaw.models === 'object' ? remoteRaw.models : {},
     },
   };
+  return db ? withPricingObservations(state, db) : state;
 }
 
 export function saveOverride(dataDir, canonicalId, override) {
@@ -355,15 +357,125 @@ function getRateStateCache(state) {
   return cache;
 }
 
-/**
- * Resolve effective rate for `(canonicalId, timestampMs)`.
- */
-export function resolveRate(canonicalId, timestampMs, state) {
+function knownModel(id, state) {
+  return Object.hasOwn(state.overrides || {}, id) || Object.hasOwn(state.defaults?.models || {}, id) ||
+    Object.hasOwn(state.remote?.models || {}, id);
+}
+
+function pricingAliases(state) {
+  const cache = getRateStateCache(state);
+  if (!cache.aliases) {
+    const aliases = new Map(Object.entries(ORCHESTRATOR_ALIASES));
+    for (const [id, entry] of Object.entries(state.defaults?.models || {})) {
+      for (const alias of entry.aliases || []) if (!aliases.has(alias)) aliases.set(alias, id);
+    }
+    for (const [num, id] of Object.entries(MODEL_ENUM_FALLBACK)) aliases.set('model-' + num, id);
+    cache.aliases = aliases;
+  }
+  return cache.aliases;
+}
+
+// Check only the added suffix. A model's own tier/generation words belong to its base ID.
+const SAFE_VARIANT = /^(?:-([a-z]|preview|exp|experimental|beta|alpha|latest|stable|rc\d*|\d{8}|\d{4}-\d{2}-\d{2}))+$/;
+
+function pricingMatch(id, state, opts) {
+  if (!id || typeof id !== 'string') return null;
+  if (Object.hasOwn(state.overrides || {}, id)) return { target: id, matchedBy: 'override' };
+  if (knownModel(id, state)) return { target: id, matchedBy: 'exact' };
+  const alias = pricingAliases(state).get(id);
+  if (alias && knownModel(alias, state)) return { target: alias, matchedBy: 'alias' };
+  const map = opts?.enumTargetMap ?? state.dynamicEnumMap;
+  const target = map instanceof Map ? map.get(id) : map?.[id];
+  if (typeof target === 'string' && knownModel(target, state)) return { target, matchedBy: 'enum' };
+  for (let i = id.lastIndexOf('-'); i > 0; i = id.lastIndexOf('-', i - 1)) {
+    const base = id.slice(0, i);
+    if (knownModel(base, state) && SAFE_VARIANT.test(id.slice(i))) {
+      return { target: base, matchedBy: 'variant_suffix' };
+    }
+  }
+  return null;
+}
+
+// Cache only observations. Overrides and the remote catalog can change independently of the DB.
+const observationCache = new WeakMap();
+function modelObservations(db) {
+  const revision = db.prepare('SELECT total_changes() AS n, data_version FROM pragma_data_version').get();
+  const cached = observationCache.get(db);
+  if (cached && cached.n === revision.n && cached.data_version === revision.data_version) return cached;
+  const columns = db.prepare('PRAGMA table_info(turns)').all().map((r) => r.name);
+  const enumColumn = columns.includes('model_enum') ? 'model_enum' : 'NULL';
+  const rows = columns.includes('canonical_model_id')
+    ? db.prepare(`SELECT DISTINCT canonical_model_id AS id, ${enumColumn} AS num FROM turns WHERE canonical_model_id != ''`).all()
+    : [];
+  const ids = new Set(rows.map((row) => row.id));
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_usage_rollups'").get()) {
+    for (const row of db.prepare('SELECT DISTINCT canonical_model_id FROM remote_usage_rollups').iterate()) {
+      ids.add(row.canonical_model_id);
+    }
+  }
+  const result = { ...revision, ids, rows };
+  observationCache.set(db, result);
+  return result;
+}
+
+function learnEnumTargets(rows, state) {
+  const targets = new Map();
+  const enums = new Map();
+  function record(map, key, value) {
+    if (!map.has(key)) map.set(key, value);
+    else if (map.get(key) !== value) map.set(key, null);
+  }
+  for (const { id, num } of rows) {
+    if (!(num > 0) || id === 'unknown') continue;
+    const fallback = MODEL_ENUM_FALLBACK[num];
+    if (fallback && knownModel(fallback, state)) record(targets, num, fallback);
+    const target = knownModel(id, state) ? id : pricingAliases(state).get(id);
+    if (target && knownModel(target, state)) record(targets, num, target);
+    else record(enums, id, num);
+  }
+  const map = new Map();
+  for (const [id, num] of enums) {
+    const target = targets.get(num);
+    if (target) map.set(id, target);
+  }
+  return map;
+}
+
+export function buildDynamicEnumMap(db, state = { defaults: loadDefaults() }) {
+  return learnEnumTargets(modelObservations(db).rows, state);
+}
+
+export function withPricingObservations(state, db) {
+  if (!state || !db) return state;
+  const { ids, rows } = modelObservations(db);
+  if (state.observedModelIds === ids) return state;
+  return { ...state, observedModelIds: ids, dynamicEnumMap: learnEnumTargets(rows, state) };
+}
+
+export function resolveRateWithMeta(canonicalId, timestampMs, state, opts) {
+  const match = pricingMatch(canonicalId, state, opts);
+  if (!match) return null;
+  const { target, matchedBy } = match;
+  const rate = exactRate(target, timestampMs, state);
+  return rate && {
+    ...rate,
+    resolvedCanonicalId: target,
+    matchedBy,
+    autoMerged: matchedBy === 'enum' || matchedBy === 'variant_suffix',
+  };
+}
+
+export function resolveRate(canonicalId, timestampMs, state, opts) {
+  const match = pricingMatch(canonicalId, state, opts);
+  return match ? exactRate(match.target, timestampMs, state) : null;
+}
+
+function exactRate(canonicalId, timestampMs, state) {
   const ts = timestampMs ? Number(timestampMs) : Date.now();
   const dayBucket = Number.isFinite(ts) ? Math.floor(ts / 86_400_000) : Math.floor(Date.now() / 86_400_000);
 
   // Check overrides directly before memo lookup so even in-place override updates take effect immediately.
-  if (state.overrides?.[canonicalId]) {
+  if (Object.hasOwn(state.overrides || {}, canonicalId)) {
     const ov = state.overrides[canonicalId];
     return {
       ...ov,
@@ -784,12 +896,14 @@ export function buildRangeTurnCostSql(
   const params = [];
 
   for (const cid of uniqueCids) {
-    const hasOverride = Boolean(pricingState.overrides?.[cid]);
+    const target = pricingMatch(cid, pricingState)?.target;
+    if (!target) continue;
+    const hasOverride = Boolean(pricingState.overrides?.[target]);
     let rate;
     if (hasOverride) {
       rate = resolveRate(cid, hiMs, pricingState);
     } else {
-      const remoteRateRaw = pricingState.remote?.models?.[cid];
+      const remoteRateRaw = pricingState.remote?.models?.[target];
       if (remoteRateRaw && !remoteRateRaw.effective_from && !pricingState.remote?.fetchedAt) {
         return null;
       }
@@ -797,7 +911,7 @@ export function buildRangeTurnCostSql(
       const endRate = resolveRate(cid, hiMs, pricingState);
       if (startRate !== endRate) return null;
       if (hasNullTimestamp && resolveRate(cid, nowMs, pricingState) !== startRate) return null;
-      const slices = cache?.slicesByModel?.get(cid) || [];
+      const slices = cache?.slicesByModel?.get(target) || [];
       for (const s of slices) {
         if (s.effective_from && s.effective_from > startDateStr && s.effective_from <= endDateStr) {
           return null;
@@ -1000,7 +1114,12 @@ export function listLongContextThresholds(state) {
   for (const id of Object.keys(state.defaults?.models || {})) allModelIds.add(id);
   for (const id of Object.keys(state.remote?.models || {})) allModelIds.add(id);
 
-  for (const id of allModelIds) {
+  for (const id of pricingAliases(state).keys()) allModelIds.add(id);
+  for (const id of state.observedModelIds || []) allModelIds.add(id);
+  for (const id of state.dynamicEnumMap?.keys?.() || []) allModelIds.add(id);
+  for (const rawId of allModelIds) {
+    const id = pricingMatch(rawId, state)?.target;
+    if (!id) continue;
     const vals = new Set();
     const ov = state.overrides?.[id];
     if (ov) {
@@ -1015,7 +1134,7 @@ export function listLongContextThresholds(state) {
       if (remEntry) pushThresh(vals, remEntry.long_context_threshold);
     }
     if (vals.size > 0) {
-      out.set(id, [...vals].sort((a, b) => a - b));
+      out.set(rawId, [...vals].sort((a, b) => a - b));
     }
   }
   return out;
@@ -1125,7 +1244,8 @@ export function evaluatePricingBucketRow(row, state, thresholdsByModel = null) {
 
   const threshold = rate.long_context_threshold;
   const band = Number(row.lc_band || 0);
-  const modelThresholds = thresholdsByModel?.get?.(canonicalId);
+  const modelThresholds = thresholdsByModel?.get?.(canonicalId) ??
+    thresholdsByModel?.get?.(pricingMatch(canonicalId, state)?.target);
   // Band `k > 0` means promptTotal strictly exceeded `modelThresholds[k - 1]`.
   // Since `threshold` is in `modelThresholds`, `modelThresholds[k - 1] >= threshold` iff `promptTotal > threshold`.
   const longContext = Boolean(
@@ -1238,14 +1358,23 @@ export function listPricingModels(state, nowMs = Date.now(), { observedModelIds 
     }
   }
 
+  for (const id of state.observedModelIds || observedModelIds || []) {
+    if (!id || id === 'unknown') continue;
+    const match = pricingMatch(id, state);
+    if (match?.matchedBy !== 'alias') allIds.add(id);
+  }
+
   const models = [];
   for (const canonicalId of [...allIds].sort()) {
-    const rate = resolveRate(canonicalId, nowMs, state);
-    if (!rate) continue;
+    const rate = resolveRateWithMeta(canonicalId, nowMs, state) || {};
     models.push({
       canonicalId,
       pool: rate.pool || inferPool(canonicalId),
-      source: rate.source,
+      source: rate.source || 'unpriced',
+      autoMerged: Boolean(rate.autoMerged),
+      matchedCanonicalId: rate.resolvedCanonicalId || null,
+      matchedBy: rate.matchedBy || null,
+      unpriced: !rate.source,
       effectiveFrom: rate.effective_from || dateStr,
       inputPer1m: rate.input_per_1m ?? 0,
       outputPer1m: rate.output_per_1m ?? 0,

@@ -59,7 +59,7 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
   <img src="assets/screenshots/quota-budget.png" alt="Quota Alignment and Cycle Budget annotated view" width="100%" />
 </p>
 
-- **Compact `7d` + `5h` Dual-Track Cards & Hierarchical Smart Fusion**: Tracks **Gemini** (including Argon) and **Third-Party** pools independently with embedded `7d` + `5h` progress bars, inline `5h/7d` capacity ratio, rich forecast popovers (`i`), orthogonal `Model / Cache / Output` weight calibration, and **Hierarchical Log-Space Fusion** (enabled by default) combining single-cycle measurements (`L0`), time-decayed same-account history (`L1`), one-way `7d ↔ 5h` marginal linking, opt-in same-tier cross-account pooling (`L2`, off by default), and editable/syncable tier benchmark weak priors (`L3`) with approximate source attribution bars.
+- **Compact `7d` + `5h` Dual-Track Cards, Burn-Rate Pacing & Account Recommendations**: Tracks **Gemini** (including Argon) and **Third-Party** pools independently with embedded `7d` + `5h` progress bars, inline `5h/7d` capacity ratio, burn-rate pacing & conservative exhaustion ETA, single-truth backend multi-account selection advice (safely gated when multi-device sync is stale), rich forecast popovers (`i`), orthogonal `Model / Cache / Output` weight calibration, **Hierarchical Log-Space Fusion** (`L0`–`L3`) with attribution bars, and compact/cursor-paginated long-horizon loading (`?compact=1` + lazy Calibration Lab).
 - **Metadata-Only Switch Watcher, Cross-Platform CLI Wizard & Smart Switching**: Routine sync runs official `agy usage --json` (`30m` default cooldown, per-pool thresholds Gemini `$3` / 3P `$0.50`, `≥ 10m` post-reset fast path, `0` model tokens), paired with an opt-in **metadata-only login/switch watcher** (`stat` timestamps only, zero credential reads), **3-state desktop sync** (`Auto / Prompt / Off`), opt-in exact-email & unique dual-7d auto-switching with 1-click lossless undo, a built-in official PKCE S256 CLI login/switch wizard across **Linux, macOS, and Windows (zero-flash ConPTY + atomic JobObject)**, explicit manual CLI update (`agy update`), and an opt-in read-only `external_quota.json` snapshot seam.
 - Deep dive: [Quota Alignment Guide](docs/quota-alignment.md) · [Quota Safety & Zero-Credential Architecture](docs/quota-safety-and-architecture.md)
 
@@ -69,7 +69,7 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
   <img src="assets/screenshots/cost-calendar.png" alt="All-Time Cost Calendar, Top Sessions, and Request Speed" width="100%" />
 </p>
 
-- **All-Time 4-Horizon Calendar, Top Sessions & Workspace Filter**: Pure API-equivalent cost accounting with built-in defaults, optional remote sync, local overrides, a **`Today / Week / 30d / All-Time`** horizon strip linked across `API $ / Tokens / Turns` and the 16-week heatmap, **Top Sessions** rankings (sortable by cost, turns, tokens, or cache %) with one-click session pinning, a **Workspaces** breakdown view with safe `file:///` URI decoding and click-to-filter synced across analytics and request logs, 30d+ SQL aggregation, and minute-level custom time ranges.
+- **All-Time 4-Horizon Calendar, Variant Pricing Inheritance & Redacted Report Export**: Pure API-equivalent cost accounting with built-in defaults, optional remote sync, local overrides, and separate-row display with inline raw model IDs & transparent inherited pricing for newly launched model variants; **`Today / Week / 30d / All-Time`** horizon strip linked across `API $ / Tokens / Turns` and the 16-week heatmap, **Top Sessions** rankings, **Workspaces** breakdown with safe `file:///` URI decoding, 30d+ SQL aggregation, minute-level custom ranges, and 1-click **JSON / Markdown / CSV** redacted report export across desktop & headless Linux servers.
 - **On-Demand Request Log & Speed**: Unified 4-column KPI strip with a lightweight latest-request footer, SQL-paginated single-row feed with model/source/miss/slow filters, `TTFT`, Decode & End-to-End `TPS`, and **`Token-Weighted` | `Per-Req P50`** speed summaries.
 - Deep dive: [Cost & Request Speed Guide](docs/cost-and-speed.md)
 
@@ -105,8 +105,8 @@ Inspect the active session's 7-category prompt breakdown (`System`, `Subagents`,
 </p>
 
 - **Collapsible Settings, Incremental Onboarding & Stealth Multi-Account**: Every Settings group folds smoothly with persisted fold state (`ui_state.json`), and an incremental top-bar notice opens a 1:1 live-synced picker for opt-in enhancements; accounts support plan tiers (`Pro`, `Ultra 5×`, `Ultra 20×`, `Trial`, `Free`, `Custom`), unique lowercase email binding, and compact single-row inline `7d` quota bars without locking `conversationId`.
-- **In-Panel Auto-Update, Standalone Web & Agent CLI**: `boot.mjs` stages & smoke-tests releases with automatic rollback after startup failures; runs headless via `agy-lens serve --read-only` or SSH port forwarding, and exposes full `--json` CLI subcommands (`agy-lens sync ...` / `accounts ...`) for scripts and Coding Agents.
-- Deep dive: [Settings, Multi-Account & Deployment Guide](docs/settings-and-deploy.md)
+- **In-Panel Auto-Update, Diagnostics, Agent CLI & Opt-In MCP Server**: `boot.mjs` stages & smoke-tests releases with automatic rollback after startup failures; runs headless via `agy-lens serve --read-only` or SSH port forwarding, ships collapsible **Settings → Diagnostics** (`agy-lens doctor [--deep]`), redacted report export (`agy-lens report`), full `--json` CLI subcommands (`agy-lens sync` / `account` / `config`), and an opt-in zero-dependency read-only stdio **MCP server** (`agy-lens mcp`, never auto-registered in `plugin.json`).
+- Deep dive: [Settings, Multi-Account & Deployment Guide](docs/settings-and-deploy.md) · [Usage Reports, Diagnostics & Opt-In MCP](docs/cli-reports-and-mcp.md)
 
 ---
 
@@ -133,6 +133,7 @@ The features below involve local subprocess probing, derived-key persistence, or
 | **E2EE Shared Cloud Credentials** (`shareRemoteCredentials`) | Off | Automatically syncs saved remote API keys / app passwords across your devices so backup remotes work without re-entry | Live E2EE cloud sync only (never in offline bundles or SSH); enable only when all peers are your own trusted machines |
 | **Auto-Follow Group Migrations** (`autoFollowMigration`) | Off | Automatically verifies and switches to the new cloud remote on the next sync when a peer clicks **Migrate Here** | Still enforces public HTTPS SSRF checks & target `meta.json` HMAC verification; ideal for headless servers & personal devices |
 | **Remember Derived Key** (`rememberMasterKey`) | Off | Skips re-entering your sync passphrase across restarts and enables background auto-sync & passwordless key rotation | Persists derived key with `0600` permissions (never plaintext passphrase); keep off on shared hosts |
+| **Local Read-Only MCP Server** (`agy-lens mcp`) | Off (not in `plugin.json`) | Lets AI agents query redacted usage summaries, quota headroom/recommendations, cache health, and doctor reports over stdio | Never auto-spawned by the plugin; opens SQLite strictly read-only per call with zero network egress and `64 KiB` output cap |
 
 ---
 
@@ -175,6 +176,7 @@ See [Settings, Multi-Account & Deployment Guide](docs/settings-and-deploy.md) fo
 | Cost, Heatmap & Request Speed | [docs/cost-and-speed.md](docs/cost-and-speed.md) | [docs/zh-CN/cost-and-speed.md](docs/zh-CN/cost-and-speed.md) |
 | Multi-Device E2EE Sync, Benchmarks & Guides | [docs/sync/README.md](docs/sync/README.md) | [docs/zh-CN/sync/README.md](docs/zh-CN/sync/README.md) |
 | Settings, Multi-Account & Deploy | [docs/settings-and-deploy.md](docs/settings-and-deploy.md) | [docs/zh-CN/settings-and-deploy.md](docs/zh-CN/settings-and-deploy.md) |
+| Usage Reports, Diagnostics & Opt-In MCP | [docs/cli-reports-and-mcp.md](docs/cli-reports-and-mcp.md) | [docs/zh-CN/cli-reports-and-mcp.md](docs/zh-CN/cli-reports-and-mcp.md) |
 | Contributing & Feedback | [CONTRIBUTING.md](CONTRIBUTING.md) | [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md) |
 
 ---

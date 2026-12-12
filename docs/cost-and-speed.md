@@ -17,11 +17,13 @@ This guide covers API-equivalent cost accounting (**Module #4**), the 16-week us
 - **Model, Session & Workspace Views**: Switch between **By Model**, **Top Sessions**, and **By Workspace**, and sort by `Cost`, `Tokens`, `Turns`, or `Cache%` (selecting true Top-20 sessions per sort dimension). Click any session row to pin and inspect it in Live Context & Cache Diagnostics.
 - **Minute-Level Custom Range**: Global header range pills support `Today / 5h / 7d / 30d / All / Custom`, where `Custom` uses minute-precision `datetime-local` bounds with strict validation.
 
-### Customizing Model Pricing
+### Customizing Model Pricing & Unknown Variant Inheritance (`v1.18.0`)
 
 1. **Built-in Defaults**: Shipped in `sidecars/lens_panel/lib/pricing_defaults.json`.
 2. **Optional Remote Sync**: Disabled by default; click **Sync Remote Pricing** (or enable auto-sync) in **Settings → Model Pricing** to pull public model rates.
 3. **Local Overrides**: Edit any model's `input`, `output`, `cacheRead`, or long-context threshold right inside Settings; overrides persist in `pricing_overrides.json` inside your local sidecar data directory and survive plugin updates.
+4. **Separate-Row Variant Display & Inherited Pricing**: When a newly rolled-out model variant (e.g. `gemini-4-neon-s`) is not yet in the built-in table, AGY Lens keeps it on its **own row** with an inline raw model ID badge rather than silently folding it into the parent row. If matched via observed `model_enum` or a strict safe variant suffix, it automatically inherits the parent model's rates with an **`Inherited`** pill and a subtle notice at the bottom linking directly to its editable row in **Settings → Model Pricing**; pricing-sensitive suffixes (such as `-fast`, `-mini`, `-thinking`, or numeric tier suffixes) are never guessed and remain clearly flagged as unpriced.
+5. **One-Click Redacted Report Export**: Click **Export** in the Cost Analysis header to export structured **JSON / Markdown / CSV** reports across Windows, macOS, Linux desktop, and headless Linux servers (see [Usage Reports, Diagnostics & Opt-In MCP](cli-reports-and-mcp.md)).
 
 ## 2. All-Time Calendar & 16-Week Heatmap (Module #5)
 

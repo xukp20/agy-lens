@@ -371,7 +371,7 @@ test('C7: legacy default mode preserves exact quota output; hierarchical mode in
     const pStart = t0 - 10 * DAY_MS;
     const pReset = t0 - 3 * DAY_MS;
     updateAccount(db, { id: DEFAULT_ACCOUNT_ID, tier: 'pro', tierChangedAt: pStart - HOUR_MS }, pStart - HOUR_MS);
-    const acc2 = createAccount(db, { name: 'ProPeer', tier: 'pro', tierChangedAt: pStart - HOUR_MS }, pStart - HOUR_MS).account;
+    const acc2 = createAccount(db, { name: 'ProPeer', tier: 'pro', tierChangedAt: pStart - HOUR_MS }, pStart - DAY_MS).account;
     assert.ok(acc2.id);
 
     // Give acc2 an archived 'ok' cycle ($105) before t0 so opt-in L2 can also be verified via getQuotaStatus
@@ -2084,7 +2084,7 @@ test('C11: zero-anchor 5h infers rolling 5h window from first post-gap turn, res
         const { db: maDb } = openTelemetryCacheDb(maDir);
         saveQuotaEstimationSettings(maDir, { mode: 'hierarchical', useHistory: true, useCrossWindow: true, useCrossAccount: false, useTierPriors: true });
         updateAccount(maDb, { id: DEFAULT_ACCOUNT_ID, tier: 'pro' }, now - 5 * DAY_MS);
-        const acc2 = createAccount(maDb, { name: 'PeerPro', tier: 'pro', tierChangedAt: now - 5 * DAY_MS }, now - 5 * DAY_MS).account;
+        const acc2 = createAccount(maDb, { name: 'PeerPro', tier: 'pro' }, now - 5 * DAY_MS).account;
         addAccountSwitch(maDb, { accountId: DEFAULT_ACCOUNT_ID, source: 'cli', effectiveFromMs: now - 4 * DAY_MS }, now - 4 * DAY_MS);
         addQuotaAnchor(maDb, { accountId: DEFAULT_ACCOUNT_ID, pool: '3p', windowType: '7d', capturedAt: now - 2 * HOUR_MS, remainingPct: 90, resetAt: now + 2 * DAY_MS }, now - 2 * HOUR_MS);
         addQuotaAnchor(maDb, { accountId: acc2.id, pool: '3p', windowType: '7d', capturedAt: now - 2 * HOUR_MS, remainingPct: 80, resetAt: now + 2 * DAY_MS }, now - 2 * HOUR_MS);
@@ -2231,3 +2231,42 @@ test('C11: zero-anchor 5h infers rolling 5h window from first post-gap turn, res
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const legacy of [false, true]) {
+  test(`Pro first snapshots 85s before creation survive until a real upgrade (legacy=${legacy})`, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-lens-first-snap-'));
+    const { db } = openTelemetryCacheDb(dir);
+    try {
+      const now = Date.parse('2026-12-05T08:00:00Z');
+      const { account } = createAccount(db, {
+        name: 'Pro', tier: 'pro', tierChangedAt: legacy ? now : undefined,
+      }, now);
+      assert.equal(account.tierChangedAt, legacy ? now : null);
+      const accountId = account.id;
+      addAccountSwitch(db, { accountId, source: 'cli', effectiveFromMs: now }, now);
+      for (const windowType of ['5h', '7d']) {
+        addQuotaAnchor(db, {
+          accountId, pool: 'gemini', windowType, capturedAt: now - 85_000, remainingPct: 90,
+          resetAt: now + (windowType === '5h' ? 4 * HOUR_MS : 6 * DAY_MS),
+        }, now);
+      }
+      insertGeminiTurn(db, now + 30_000, 250_000, 50_000);
+      const summaries = () => getQuotaStatus(db, loadPricingState(dir), { accountId, dataDir: dir }, now + 60_000)
+        .summaries.filter((s) => s.pool === 'gemini');
+      const initial = summaries();
+      assert.equal(initial.length, 2);
+      for (const s of initial) {
+        assert.equal(s.hierarchical.cutoffSuppressed, false);
+        assert.ok(s.projectedRemainingPct > 0 && s.projectedRemainingPct < 90);
+      }
+      updateAccount(db, { id: accountId, tier: 'ultra_20x' }, now + 45_000);
+      for (const s of summaries()) {
+        assert.equal(s.hierarchical.cutoffSuppressed, true);
+        assert.equal(s.projectedRemainingPct, null);
+      }
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

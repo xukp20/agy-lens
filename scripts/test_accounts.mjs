@@ -546,7 +546,7 @@ test('C2: schema migrations, tier mapping, external_email uniqueness, undo snaps
     assert.equal(accB.externalEmail, 'alice@example.com');
     assert.equal(accB.tier, 'pro');
     assert.equal(accB.tierSource, 'auto_plan_tier');
-    assert.equal(accB.tierChangedAt, t0);
+    assert.equal(accB.tierChangedAt, null);
     assert.equal(findAccountByEmail(legacyDb, 'ALICE@example.com')?.id, accB.id);
 
     assert.throws(
@@ -575,7 +575,7 @@ test('C2: schema migrations, tier mapping, external_email uniqueness, undo snaps
             accountId: accB.id,
             tier: 'pro',
             tierSource: 'auto_plan_tier',
-            tierChangedAt: t0,
+            tierChangedAt: accB.tierChangedAt,
           },
         },
       },
@@ -603,7 +603,7 @@ test('C2: schema migrations, tier mapping, external_email uniqueness, undo snaps
     assert.equal(undone.state.activeBySource.desktop, DEFAULT_ACCOUNT_ID);
     const accBAfterUndo = undone.state.accounts.find((a) => a.id === accB.id);
     assert.equal(accBAfterUndo.tier, 'pro');
-    assert.equal(accBAfterUndo.tierChangedAt, t0);
+    assert.equal(accBAfterUndo.tierChangedAt, null);
 
     // 5. accounts_settings.json persistence (platform-aware default: Linux='prompt', Win/Mac='auto'; 3-state + legacy boolean compat)
     const expectedDefMode = process.platform === 'linux' ? 'prompt' : 'auto';

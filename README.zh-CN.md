@@ -59,7 +59,7 @@
   <img src="assets/screenshots/zh-CN/quota-budget.png" alt="额度对齐与周期校准分解说明图" width="100%" />
 </p>
 
-- **紧凑 `7d` + `5h` 双轨卡片与分层智能融合**：**Gemini**（含 Argon）与 **Third-Party** 各自同卡展示 `7d` 主轨与 `5h` 副轨进度条、行内 `5h/7d` 容量比、`i` 详情预测气泡与 `模型 / 缓存 / 输出` 三因子权重校准；默认启用 **折叠方差分层对数空间融合引擎**，自动融合当前周期实测（`L0`）、时间衰减的同账号近期历史（`L1`）、无回环单向 `7d ↔ 5h` 边际协同、默认关闭的同档位跨账号池化（`L2`）以及可本地编辑与只读同步的档位弱先验（`L3`），并展示近似来源权重分解条。
+- **紧凑 `7d` + `5h` 双轨卡片、速率预测与多账号选号建议**：**Gemini**（含 Argon）与 **Third-Party** 各自同卡展示 `7d` 主轨与 `5h` 副轨进度条、行内 `5h/7d` 容量比、**消耗速率与保守触底预测（Pacing / Runway）**、后端统一的多账号选号建议（多机滞后时保守静默）、`i` 详情预测气泡、`模型 / 缓存 / 输出` 三因子权重校准、**折叠方差分层对数空间融合引擎（`L0`–`L3`）**，以及面向长周期积累的精简接口（`?compact=1`）、游标分页与校准详情懒加载。
 - **纯元数据自动切号监听、三端内置 CLI 登录向导与三步智能切号**：常规同步默认走官方 `agy usage --json`（默认 `30m` 冷却、按池消费门槛 Gemini `$3` / 第三方 `$0.50`、跨重置首轮 `≥ 10m` 提前对齐、`0` 模型消耗），支持默认关闭的**纯元数据登录/切号事件监听**（仅看文件时间戳与作用域变化，不读任何凭证）、**三态桌面联动**（`自动同步 / 弹窗提醒 / 仅切 CLI`）、按需开启的邮箱/双 7d 唯一命中自动切号与顶部一键无损撤销；内置覆盖 **Linux / macOS / Windows（无窗 ConPTY + 原子 JobObject）** 的官方 PKCE S256 CLI 登录向导、无边框手动更新 CLI（`agy update`）按钮与 Windows 零黑框后台探针，并预留只读 `external_quota.json` 外部伴随工具接口。
 - 详细说明：[额度对齐与周期校准说明](docs/zh-CN/quota-alignment.md) · [额度监控方案对比与零凭证安全边界](docs/zh-CN/quota-safety-and-architecture.md)
 
@@ -69,7 +69,7 @@
   <img src="assets/screenshots/zh-CN/cost-calendar.png" alt="全历史累计日历、Top Sessions 与请求速度总览" width="100%" />
 </p>
 
-- **全历史 4 格累计日历、会话榜与按工作区筛选**：纯官方 API 等价成本折算（内置离线单价表，支持可选远程同步与本地覆写），使用日历提供 **`今日 / 本周 / 近 30 天 / 累计`** 4 格快捷汇总并与 `等价 $ / Tokens / 轮次` 及 16 周热力图全联动；内置 **Top Sessions 排行榜**（一键钉住下钻）、**按工作区分布**（安全解码 `file:///` 中文与 Windows 路径、点击筛选并同步过滤请求速度明细）、30 天以上 SQL 聚合加速与分钟级自定义时间范围。
+- **全历史 4 格累计日历、新模型变体继承定价与一键脱敏报表导出**：纯官方 API 等价成本折算（内置离线单价表、可选远程同步、本地覆写，以及未收录新模型变体独立展示原始 ID、自动继承父模型单价并透明提示）；使用日历提供 **`今日 / 本周 / 近 30 天 / 累计`** 4 格快捷汇总并与 `等价 $ / Tokens / 轮次` 及 16 周热力图全联动；内置 **Top Sessions 排行榜**、**按工作区分布**（安全解码 `file:///` 路径）、30 天以上 SQL 聚合加速、分钟级自定义时间范围，以及支持桌面端与无头 Linux Server 的 **JSON / Markdown / CSV** 脱敏账单导出。
 - **按需请求日志与速度统计**：与全局缓存统一的 1 排 4 列无边框 KPI 瓦片 + 底部轻量最新请求行，SQL 分页单行流水支持模型/来源/未命中/慢请求筛选、`TTFT`、纯生成 & 端到端 `TPS` 及 **`Token 加权` | `逐条 P50`** 速度汇总。
 - 详细说明：[成本、热力图与请求速度说明](docs/zh-CN/cost-and-speed.md)
 
@@ -105,8 +105,8 @@
 </p>
 
 - **可折叠设置页、增量能力引导与多账号静默分账**：设置页各分组支持手动折叠并持久化偏好，顶栏提供与设置页 1:1 联动的**可选增强能力增量引导**；账号支持档位标记（`Pro`、`Ultra 5×`、`Ultra 20×`、`Trial`、`Free`、`Custom`）、规范化邮箱绑定与设置页单行内联迷你 `7d` 进度条；服务端 UI 视图偏好持久化（`ui_state.json`）毫秒还原偏好且绝不锁死 `conversationId`。
-- **面板内自动更新、独立部署与 Agent CLI**：`boot.mjs` 冷启动预下载与烟雾测试，启动异常自动回滚；支持 `agy-lens serve --read-only` 与 SSH 端口转发独立访问，并提供完整 `--json` CLI（`agy-lens sync ...` / `accounts ...`）便于脚本或 Coding Agent 自动化配置。
-- 详细说明：[设置、多账号与部署说明](docs/zh-CN/settings-and-deploy.md)
+- **面板内自动更新、健康自检、Agent CLI 与按需 MCP Server**：`boot.mjs` 冷启动预下载与烟雾测试，启动异常自动回滚；支持 `agy-lens serve --read-only` 与 SSH 端口转发独立访问，内置折叠式 **设置 → 健康自检**（`agy-lens doctor [--deep]`）、脱敏报告导出（`agy-lens report`）、完整 `--json` CLI（`agy-lens sync` / `account` / `config`），以及按需手动接入的零依赖只读 stdio **MCP Server**（`agy-lens mcp`，绝不写入 `plugin.json` 自动拉起）。
+- 详细说明：[设置、多账号与部署说明](docs/zh-CN/settings-and-deploy.md) · [报表导出、只读自检与按需 MCP Server](docs/zh-CN/cli-reports-and-mcp.md)
 
 ---
 
@@ -133,6 +133,7 @@
 | **同时加密同步云端凭据**（`shareRemoteCredentials`） | 关闭 | 多台设备自动共享已配置备用云端的 API Key / 应用密码，免重复填写 | 仅在活云端 E2EE 分片中传输，不入离线包与 SSH；仅限全自有可信设备开启 |
 | **发现同组迁移时自动跟随**（`autoFollowMigration`） | 关闭 | 某台设备「迁移至此」后，其余设备下次同步自动校验并切往新云端，免逐台手动确认 | 切换前强制公网 HTTPS 防 SSRF 与目标 `meta.json` HMAC 校验；适合无头服务器与全自有设备 |
 | **本机记住派生密钥**（`rememberMasterKey`） | 关闭 | 重启后免重复输入同步口令，支持后台自动同步与免旧口令轮换 | 本地文件 `0600` 权限存储派生密钥（不存明文口令），公共/共享主机请保持关闭 |
+| **本地只读 MCP Server**（`agy-lens mcp`） | 关闭（不写入 `plugin.json`） | 允许 AI Agent 通过 stdio 查询脱敏用量、多账号额度建议、缓存健康与自检报告 | 插件永不自动拉起；按次只读打开 SQLite、零外网请求、单次响应上限 `64 KiB` |
 
 ---
 
@@ -175,6 +176,7 @@ npx agy-lens status --json
 | 成本、热力图与请求速度 | [docs/zh-CN/cost-and-speed.md](docs/zh-CN/cost-and-speed.md) | [docs/cost-and-speed.md](docs/cost-and-speed.md) |
 | 多设备 E2EE 同步、实测对比与后端教程 | [docs/zh-CN/sync/README.md](docs/zh-CN/sync/README.md) | [docs/sync/README.md](docs/sync/README.md) |
 | 设置、多账号与部署 | [docs/zh-CN/settings-and-deploy.md](docs/zh-CN/settings-and-deploy.md) | [docs/settings-and-deploy.md](docs/settings-and-deploy.md) |
+| 报表导出、只读自检与按需 MCP | [docs/zh-CN/cli-reports-and-mcp.md](docs/zh-CN/cli-reports-and-mcp.md) | [docs/cli-reports-and-mcp.md](docs/cli-reports-and-mcp.md) |
 | 参与贡献与反馈 | [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md) | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
 ---

@@ -4,6 +4,49 @@
 /**
  * AGY Lens — Formatting, Escaping, Account Helpers & Quota Reset Parser.
  */
+function downloadTextBlob(filename, content, mimeType) {
+  if (!globalThis.document?.body || !globalThis.URL?.createObjectURL || !globalThis.Blob) return false;
+  const link = document.createElement('a');
+  const url = URL.createObjectURL(new Blob([content], { type: mimeType }));
+  try {
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    return true;
+  } finally {
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+}
+
+async function copyTextToClipboard(text) {
+  try {
+    if (globalThis.navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Clipboard permissions can be unavailable in embedded panels.
+  }
+  if (!globalThis.document?.body || !document.execCommand) return false;
+  const previous = document.activeElement;
+  const field = document.createElement('textarea');
+  field.value = text;
+  field.readOnly = true;
+  field.style.cssText = 'position:fixed;left:-9999px;top:0';
+  document.body.appendChild(field);
+  try {
+    field.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    previous?.focus?.();
+  }
+}
+
 function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
   function esc(val) {
     return String(val ?? '')
@@ -762,6 +805,8 @@ function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
   }
 
   return {
+    downloadTextBlob,
+    copyTextToClipboard,
     esc,
     helpTip,
     num,
@@ -810,5 +855,5 @@ function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
   };
 }
 
-  M.format = { createFormatHelpers };
+  M.format = { createFormatHelpers, downloadTextBlob, copyTextToClipboard };
 })();

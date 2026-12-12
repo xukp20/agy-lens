@@ -15,6 +15,7 @@ import {
   patchUiState,
   flushUiState,
 } from '../sidecars/lens_panel/lib/ui_state.mjs';
+import { rankRecommendedAccounts } from '../sidecars/lens_panel/lib/quota_pacing.mjs';
 import { calibrateQuotaCycle } from '../sidecars/lens_panel/lib/quota_calibrator.mjs';
 import { resolveRate } from '../sidecars/lens_panel/lib/pricing.mjs';
 import { createAutoQuotaManager, buildScriptPtyCommandArgs } from '../sidecars/lens_panel/lib/auto_quota.mjs';
@@ -72,6 +73,7 @@ function makeElement(tag = 'div', id = '') {
     querySelectorAll: () => [],
     closest: () => null,
     focus: () => {},
+    scrollIntoView: () => {},
     blur: () => {},
     getBoundingClientRect: () => ({ width: 420, height: 800, top: 0, left: 0, right: 420, bottom: 800 }),
     innerHTML: '',
@@ -235,13 +237,6 @@ test('both contribution guides link to the design principles', () => {
 });
 
 test('weekly exhaustion vetoes even a full 5h window in each recommendation pool', () => {
-  const ctx = vm.createContext({ window: {} });
-  for (const file of ['format.js', 'quota_ui.js']) {
-    vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'modules', file), 'utf8'), ctx);
-  }
-  const modules = ctx.window.__AGY_LENS_MODULES__;
-  const fmt = modules.format.createFormatHelpers({});
-  const { computeRecommendedAccounts } = modules.quotaUi.createQuotaUi({ fmt });
   const entry = (id, weekly, short) => ({
     account: { id },
     summaries: [
@@ -252,11 +247,10 @@ test('weekly exhaustion vetoes even a full 5h window in each recommendation pool
   });
   const empty = entry('empty', 0, 100);
   const available = entry('available', 30, 30);
-  const rec = computeRecommendedAccounts([empty, available]);
+  const rec = rankRecommendedAccounts([empty, available]);
   assert.equal(rec.bestGeminiId, 'available');
   assert.equal(rec.best3pId, 'available');
-  assert.equal(rec.geminiRemByAcc.get('empty'), 0);
-  const exhausted = computeRecommendedAccounts([empty, entry('other', 0, 0)]);
+  const exhausted = rankRecommendedAccounts([empty, entry('other', 0, 0)]);
   assert.equal(exhausted.bestGeminiId, '');
   assert.equal(exhausted.best3pId, '');
 });
@@ -266,7 +260,7 @@ function createSwitchPickerHarness(accounts, byAccount) {
     query: { lang: 'en' }, config: { quotaDisplayMode: 'remaining' },
     accountsState: { accounts, activeAccounts: accounts, activeBySource: { cli: 'a', desktop: 'a' } },
     accSwitchOpen: true, accSwitchForm: { accountId: '', source: 'all', timeMode: 'now' },
-    quotaData: { byAccount },
+    quotaData: { byAccount, recommendation: rankRecommendedAccounts(byAccount) },
   };
   const dom = { accountSwitchPopover: makeElement(), btnAccountSwitch: makeElement() };
   const ctx = vm.createContext({ window: { innerWidth: 340, innerHeight: 720 }, state, dom, isReadOnlyMode: () => false });
@@ -320,7 +314,7 @@ test('switch picker rejects an expired 5h window exhausted by inferred spend', (
 test('switch picker renders isolated quota windows, current sources and recommended radio targets', () => {
   const accounts = [
     { id: 'a', name: 'Long <work> account', externalEmail: 'work@example.com', tier: 'pro' },
-    { id: 'b', name: 'Personal' },
+    { id: 'b', name: 'Personal', tier: 'pro' },
     { id: 'c', name: 'New' },
   ];
   const now = Date.now();
@@ -333,6 +327,7 @@ test('switch picker renders isolated quota windows, current sources and recommen
     ] },
     { account: accounts[1], summaries: [
       { pool: 'gemini', windowType: '7d', latestAnchor: { remainingPct: 90 } },
+      { pool: 'gemini', windowType: '5h', latestAnchor: { remainingPct: 90 } },
       { pool: '3p', windowType: '7d', latestAnchor: { remainingPct: 0 } },
     ] },
     { account: accounts[2], summaries: [
@@ -372,7 +367,7 @@ test('switch picker renders isolated quota windows, current sources and recommen
 
   state.query.lang = 'zh-CN';
   state.config.quotaDisplayMode = 'used';
-  state.quotaOverviewByAccount = byAccount;
+  state.quotaOverview = state.quotaData;
   state.quotaData = null;
   const [used, , detected] = render();
   assert.match(used, /已用/);
@@ -382,7 +377,7 @@ test('switch picker renders isolated quota windows, current sources and recommen
   assert.match(detected, />已识别</);
   assert.doesNotMatch(detected, /recommended|推荐/);
   state.accountsState.activeAccounts = [accounts[0]];
-  state.quotaOverviewByAccount = null;
+  state.quotaOverview = null;
   assert.doesNotMatch(render()[0], /acc-mini-fill|\d%/);
   state.quotaData = { accountId: 'a', summaries: [{
     pool: 'gemini', windowType: '7d', cycleExpired: true, cycleState: 'awaiting_activity',
@@ -3441,6 +3436,7 @@ function createWebHarness() {
     expanded = { 'live-context': true, 'cache-diagnostics': true, 'calendar-trends': true },
     onPatchUiState = null,
     onAnalytics = null,
+    onPricing = null,
     onRequests = null,
     deviceScope = null,
   } = {}) {
@@ -3624,6 +3620,8 @@ function createWebHarness() {
             },
             ioFlow: { totalTokens: 74000, cacheRead: 65000, uncachedIn: 9000, thinkingOut: 500, visibleOut: 1200, costUsd: 0.1 },
           };
+        } else if (u.includes('/api/pricing') && onPricing) {
+          payload = onPricing();
         } else if (u.includes('/api/requests') && onRequests) {
           payload = onRequests(new URL(u, ctx.location.href).searchParams);
         } else if (u.includes('/api/analytics')) {
@@ -4110,4 +4108,52 @@ test('clearing the workspace keeps the expanded request log and analytics on pee
   await click('workspace-filter');
   assert.deepEqual(analytics.slice(-2), [['peers_only', '/project'], ['peers_only', null]]);
   assert.deepEqual(requests.slice(-2), analytics.slice(-2));
+});
+
+test('Pricing notices open a collapsed pricing section at the right editable model', async () => {
+  const canonicalId = 'gemini-4-neon-preview';
+  const targetCanonicalId = 'gemini-4-neon';
+  const pricingNotices = {
+    autoMerged: [{ canonicalId, targetCanonicalId, matchedBy: 'variant_suffix', turns: 2 }],
+    unpriced: [{ canonicalId: 'unpriced-<bad>', turns: 1 }],
+  };
+  const { gridEl, click, settingsBodyEl } = await bootHarness({
+    search: '?only=model-cost',
+    expanded: { 'model-cost': true },
+    initialUiState: {
+      collapsedSections: { 'settings:pricing': true },
+    },
+    onAnalytics: () => ({
+      modelCost: {
+        pricingNotices,
+        models: [
+          {
+            canonicalId,
+            displayName: 'Gemini 4 Neon (High)',
+            inheritedFrom: targetCanonicalId,
+            matchedBy: 'variant_suffix',
+            pricingSource: 'default',
+            turns: 2,
+            costUsd: 0.42,
+            uncachedIn: 1000,
+            cacheRead: 0,
+            totalOut: 500,
+            cacheHitRatio: 0,
+          },
+        ],
+      },
+    }),
+    onPricing: () => ({ models: [
+      { canonicalId, autoMerged: true, matchedCanonicalId: targetCanonicalId, inputPer1m: 3 },
+      { canonicalId: 'unpriced-<bad>', unpriced: true, source: 'unpriced' },
+    ] }),
+  });
+  assert.match(gridEl.innerHTML, /class="pill xs outline mono model-raw-id"[^>]*>gemini-4-neon-preview</);
+  assert.match(gridEl.innerHTML, /class="pill outline pricing-inherited"[^>]*>继承定价</);
+  assert.match(gridEl.innerHTML, /发现新模型 gemini-4-neon-preview.*gemini-4-neon 单价计费/);
+  assert.match(gridEl.innerHTML, /发现未定价新模型 unpriced-&lt;bad&gt;/);
+  assert.match(gridEl.innerHTML, /自定义单价/);
+  await click('modules-grid', { action: 'open-model-pricing', id: canonicalId });
+  assert.match(settingsBodyEl.innerHTML, /继承 → gemini-4-neon/);
+  assert.match(settingsBodyEl.innerHTML, /class="pricing-editor"[^>]+data-id="gemini-4-neon-preview"/);
 });

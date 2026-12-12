@@ -39,13 +39,16 @@ npx agy-lens serve
 # 严格只读模式（所有写接口统一返回 HTTP 403）
 npx agy-lens serve --read-only
 
-# 无界面 CLI 汇总状态（支持 JSON）
+# 无界面 CLI 状态汇总、脱敏报表导出、健康自检与按需 MCP Server
 npx agy-lens status --json
+npx agy-lens report --range 7d --format md
+npx agy-lens doctor --deep --json
+npx agy-lens mcp
 
 # 多设备同步与账号管理 Agent CLI（完整 --json 输出）
 npx agy-lens sync status --json
 npx agy-lens sync now --json
-npx agy-lens accounts list --json
+npx agy-lens account list --json
 
 # 反向代理子路径 + Token 鉴权部署
 npx agy-lens serve --base-path /lens --trust-proxy --token "$AGY_LENS_TOKEN"
@@ -92,7 +95,7 @@ AGY Lens 独立本地数据目录（~/.gemini/antigravity/sidecar_data/agy-lens/
 
 ## 6. 可折叠设置分组、增量引导条与三端内置 CLI 向导（`v1.17.0`–`v1.17.1`）
 
-- **全分组可折叠并持久化**：界面语言、模块开关、数据源与索引、多账号、自动额度对齐、额度估算、独立伴随小窗与多设备同步均支持手动折叠，并持久化至 `ui_state.json`（`collapsedSections`）；统一文案规范——简短规则直接展示，长说明统一收进小问号气泡。
+- **全分组可折叠并持久化**：界面语言、模块开关、数据源与索引、多账号、自动额度对齐、额度估算、独立伴随小窗、多设备同步与 **健康自检（`v1.18.0`）** 均支持手动折叠，并持久化至 `ui_state.json`（`collapsedSections`）；统一文案规范——简短规则直接展示，长说明统一收进小问号气泡。`agy-lens report`、`agy-lens doctor` 与 `agy-lens mcp` 完整用法见 [报表导出、只读自检与按需 MCP Server](cli-reports-and-mcp.md)。
 - **可选增强能力增量引导**：针对所有默认关闭的实用进阶选项（自动对齐、切号事件监听、自动切号、端到端同步，以及开启云同步后的跨设备偏好同步等），首次使用或版本新增配置时在顶栏显示轻量提示条，点开弹窗与设置页 **1:1 实时同步**，确认或跳过后不再重复打扰，后续版本仅增量展示新增项。
 - **跨设备同步偏好与自定义定价（`v1.17.1`）**：默认关闭；在 **设置 → 多设备同步**（或 `agy-lens sync set --sync-prefs on`）开启后，以三态防覆盖 CRDT 同步语言、模块开关/排序、展示/观测台/额度/切号策略及单模型自定义定价（含删除墓碑与 HTTP `409` 防覆盖保护），本机环境与系统差异项保持独立，并同步修复自定义非 200k 长上下文阈值在跨设备费用统计、额度消耗与校准器中的一致折算。
 - **紧凑无边框 CLI 操作栏与零黑框更新**：设置页自动对齐栏将「重新检测」与新增的「手动更新 CLI（`agy update`）」合并为右上角同款无边框图标按钮与即时提示；后台短命探针自动禁用 CLI 后台自更新以彻底消除 Windows 偶发黑框闪窗。

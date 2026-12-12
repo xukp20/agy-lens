@@ -3,12 +3,13 @@
  * Powers both the Antigravity Desktop Sidecar (`main.mjs`) and the Headless
  * Standalone Web Server (`standalone.mjs`).
  */
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import {
   getAnalytics,
   getDayDetail,
@@ -24,11 +25,14 @@ import {
   mirrorUserMetadataFromDiskDb,
   normalizeAnalyticsDeviceScope,
   openTelemetryCacheDb,
+  parseLocalDateRange,
   rebuildIndex,
   resolveDataDir,
   resolveTimeRange,
   runIncrementalIndex,
 } from './indexer.mjs';
+import { runDoctorReport } from './doctor.mjs';
+import { buildUsageReport, formatReportCsv, formatReportJson, formatReportMarkdown } from './report.mjs';
 import {
   DEFAULTS_FILE,
   getOverridesPath,
@@ -45,7 +49,10 @@ import {
   addQuotaGlobalReset,
   deleteQuotaAnchor,
   deleteQuotaGlobalReset,
+  getQuotaCalibrationDetail,
   getQuotaStatus,
+  listGlobalResetsPage,
+  listQuotaAnchorsPage,
   listQuotaGlobalResets,
   updateQuotaAnchor,
 } from './quota.mjs';
@@ -66,6 +73,7 @@ import {
   createAccount,
   deleteAccountSwitch,
   listAccountsState,
+  listAccountSwitchesPage,
   loadAccountsSettings,
   mergeAccount,
   normalizeAccountIdFilter,
@@ -155,6 +163,7 @@ export const WEB_MODULE_FILES = [
   'mini_ui.js',
   'sync_ui.js',
   'settings_ui.js',
+  'doctor_ui.js',
 ];
 
 /**
@@ -531,6 +540,126 @@ export function jsonError(status, message) {
     contentType: 'application/json; charset=utf-8',
     headers: { 'Cache-Control': 'no-store' },
   });
+}
+
+function historyPageOptions({ cursor, limit }) {
+  const n = Number(limit || 50);
+  return { cursor, limit: Number.isFinite(n) ? Math.max(1, Math.min(200, Math.trunc(n))) : 50 };
+}
+
+const REPORT_FORMATS = {
+  json: ['application/json', formatReportJson],
+  md: ['text/markdown', formatReportMarkdown],
+  csv: ['text/csv', formatReportCsv],
+};
+
+const EXPORT_EXT = /\.(agylens|agylens-profile|json|txt|md|csv)$/i;
+const TEXT_EXPORT_EXT = /\.(txt|md|csv)$/i;
+
+function exportName(raw) {
+  const name = String(raw || '').trim();
+  if (!/^[A-Za-z0-9._-]+$/.test(name) || !EXPORT_EXT.test(name)) throw new Error('Invalid export filename');
+  return name;
+}
+
+function exportDirectory(dataDir, create = false) {
+  const dir = resolve(dataDir, 'exports');
+  if (create && !lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== join(realpathSync(dataDir), 'exports')) {
+    throw new Error('Invalid export directory');
+  }
+  return dir;
+}
+
+function checkExportFile(path, required = false) {
+  if (!EXPORT_EXT.test(path)) throw new Error('Invalid export extension');
+  const st = lstatSync(path, { throwIfNoEntry: required });
+  if (st && !st.isFile()) throw new Error('Expected a regular export file');
+}
+
+function exportContent(name, content) {
+  if (TEXT_EXPORT_EXT.test(name)) {
+    if (typeof content !== 'string' || !content.trim()) throw new Error('Missing text export content');
+    return content;
+  }
+  if (/\.json$/i.test(name) && typeof content === 'string') {
+    JSON.parse(content);
+    return content;
+  }
+  if (!content || typeof content !== 'object') throw new Error('Export content must be a JSON object');
+  return JSON.stringify(content, null, 2);
+}
+
+function saveExport(dataDir, name, body) {
+  const dirPath = exportDirectory(dataDir, true);
+  for (let n = 1; n <= 99; n++) {
+    const fileName = n === 1 ? name : name.replace(EXPORT_EXT, `-${n}$&`);
+    const filePath = join(dirPath, fileName);
+    checkExportFile(filePath);
+    try {
+      writeFileSync(filePath, body, { flag: 'wx', mode: 0o600 });
+    } catch (err) {
+      if (err.code === 'EEXIST') continue;
+      throw err;
+    }
+    enforcePrivatePermissions(filePath);
+    return { ok: true, fileName, filePath, dirPath };
+  }
+  throw new Error('Too many export files with the same name');
+}
+
+const runDialog = promisify(execFile);
+
+async function chooseExportPath(program, args, env = {}) {
+  try {
+    const { stdout } = await runDialog(program, args, { windowsHide: true, env: { ...process.env, ...env } });
+    return stdout.trim();
+  } catch (err) {
+    if (program === 'zenity') {
+      if (err.code === 'ENOENT' || /cannot open display/i.test(err.stderr)) return null;
+      if (err.code === 1) return '';
+    }
+    if (program === 'osascript' && /\(-128\)/.test(err.stderr)) return '';
+    throw err;
+  }
+}
+
+function exportError(err) {
+  return jsonError(err.code === 'ENOENT' ? 404 : 400, err.message);
+}
+
+function reportBound(raw, edge) {
+  if (raw == null) return undefined;
+  const local = parseLocalDateRange(raw);
+  if (local) return local[edge];
+  if (/^\d+$/.test(raw) && Number.isFinite(new Date(Number(raw)).getTime())) return Number(raw);
+  throw new RangeError('Invalid report time range');
+}
+
+// HTTP and CLI use the same bounds, dimensions, redaction policy and serializers.
+export function renderUsageReport(cacheDb, pricingState, data) {
+  const format = data.format ?? 'json';
+  if (!Object.hasOwn(REPORT_FORMATS, format)) throw new RangeError('Invalid report format');
+  const [mime, serialize] = REPORT_FORMATS[format];
+  if (data.range != null && resolveTimeRange(data.range).key !== data.range) {
+    throw new RangeError('Invalid report range');
+  }
+  const sources = typeof data.sources === 'string'
+    ? data.sources.split(',').map((s) => s.trim().toLowerCase())
+    : data.sources;
+  if (sources?.some((s) => s !== 'desktop' && s !== 'cli')) throw new RangeError('Invalid report sources');
+  const report = buildUsageReport(cacheDb, pricingState, {
+    range: data.range,
+    fromMs: reportBound(data.from, 'start'),
+    toMs: reportBound(data.to, 'end'),
+    sources,
+    accountId: data.account?.trim() || data.accountId,
+    workspace: data.workspace,
+    deviceScope: data.deviceScope,
+    groupBy: data.groupBy?.split(',').map((s) => s.trim()),
+    includeLabels: data.redact === '0' || data.redact === 'false' || data.redact === false || data.redact === 0,
+  });
+  return { format, contentType: mime + '; charset=utf-8', body: serialize(report) };
 }
 
 function parseModulesSet(queryModules) {
@@ -1151,7 +1280,7 @@ export function createLensRuntime({
     maybeAttachDiskCacheDb();
     // Single-file atomic read: `overrideVersions` is computed directly from the exact
     // `state.overrides` object returned here (lock-free, zero EACCES on read-only dirs, zero tearing).
-    const state = loadPricingState(resolvedDataDir);
+    const state = loadPricingState(resolvedDataDir, cacheDb);
     const overrideVersions = buildPricingOverrideVersionsFromMap(state.overrides);
     const observedModelIds = collectObservedModelIds(cacheDb);
     const listed = listPricingModels(state, Date.now(), { observedModelIds });
@@ -1243,6 +1372,16 @@ export function createLensRuntime({
       finishMutation(res);
       return res;
     };
+
+    const registerRead = (path, handler) => register('GET', path, (data = {}) => {
+      touchActivity();
+      try {
+        return handler(data);
+      } catch (err) {
+        if (err instanceof RangeError) return jsonError(400, err.message);
+        throw err;
+      }
+    });
 
     register('GET', '/', () => {
       const fullPath = join(webDir, 'index.html');
@@ -1353,11 +1492,14 @@ export function createLensRuntime({
 
     register('GET', '/api/accounts', () => {
       touchActivity();
+      const noticeSwitchId = loadDetectorState(resolvedDataDir).lastAutoSwitchNotice?.switchId;
       return {
-        ...listAccountsState(cacheDb),
+        ...listAccountsState(cacheDb, Date.now(), { noticeSwitchId }),
         settings: loadAccountsSettings(resolvedDataDir),
       };
     });
+
+    registerRead('/api/accounts/switches', (data) => listAccountSwitchesPage(cacheDb, historyPageOptions(data)));
 
     register('GET', '/api/accounts/settings', () => {
       touchActivity();
@@ -1708,6 +1850,47 @@ export function createLensRuntime({
       };
     });
 
+    function renderReport(data) {
+      const config = loadConfig();
+      return renderUsageReport(cacheDb, loadPricingState(resolvedDataDir), {
+        ...data,
+        range: data.range ?? config.defaultRange,
+        sources: data.sources ?? enabledSourcesList(config),
+      });
+    }
+
+    register('POST', '/api/report/export', guardWrite((data) => {
+      try {
+        touchActivity();
+        const { format, body } = renderReport(data);
+        const stamp = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+        const saved = saveExport(resolvedDataDir, `agy-lens-report-${stamp}.${format}`, body);
+        return { ...saved, format, bytes: Buffer.byteLength(body) };
+      } catch (err) {
+        return exportError(err);
+      }
+    }, { domain: null, invalidateCache: false }));
+
+    registerRead('/api/report', (data) => {
+      const { format, contentType, body } = renderReport(data);
+      const headers = { 'Cache-Control': 'no-store' };
+      if (data.download === '1') {
+        headers['Content-Disposition'] = `attachment; filename="agy-lens-report.${format}"`;
+      }
+      return httpResponse(body, { contentType, headers });
+    });
+
+    register('GET', '/api/doctor', (data = {}) => {
+      // touchActivity can hot-attach the disk DB and create WAL sidecars before diagnosis.
+      if (typeof onActivity === 'function') onActivity();
+      return runDoctorReport({
+        cacheDb: cacheDbIsEphemeralMemory ? null : cacheDb,
+        dataDir: resolvedDataDir,
+        pricingState: loadPricingState(resolvedDataDir),
+        deepCheck: data.deep === '1',
+      });
+    });
+
     register('GET', '/api/analytics', (data, ctx) => {
       touchActivity();
       const config = loadConfig();
@@ -1870,7 +2053,45 @@ export function createLensRuntime({
       })
     );
 
-    register('GET', '/api/quota/anchors', (data, ctx) => {
+    function quotaFilters(data) {
+      return {
+        accountId: normalizeAccountIdFilter(data.accountId ?? data.account),
+        pool: data.pool || null,
+        windowType: data.window || data.windowType || null,
+        deviceScope: data.deviceScope === 'local_only' || data.deviceScope === 'all_devices' ? data.deviceScope : null,
+        localMachineId: syncEngine.identity.machineId,
+      };
+    }
+
+    function quotaOptions(data, config) {
+      return {
+        ...quotaFilters(data),
+        anchorModel: typeof data.anchorModel === 'string' && data.anchorModel.trim() || null,
+        quotaAnchorsByPool: config.quotaAnchorsByPool || {},
+        quota5hRatioByPool: config.quota5hRatioByPool || {},
+        quotaCalibMode: data.quotaCalibMode || config.quotaCalibMode || 'auto',
+        quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
+        forceSubset: data.forceSubset || null,
+        forceLevel: data.forceLevel || null,
+        dataDir: resolvedDataDir,
+        localDatasetId: syncEngine.identity.datasetId,
+      };
+    }
+
+    registerRead('/api/quota/history', (data) => {
+      const page = historyPageOptions(data);
+      if (data.kind === 'resets') return listGlobalResetsPage(cacheDb, page);
+      if (data.kind && data.kind !== 'anchors') return jsonError(400, 'Invalid quota history kind');
+      return listQuotaAnchorsPage(cacheDb, { ...quotaFilters(data), ...page });
+    });
+
+    registerRead('/api/quota/calibration', (data) => {
+      const detail = getQuotaCalibrationDetail(cacheDb, loadPricingState(resolvedDataDir), quotaOptions(data, loadConfig()));
+      // The HTTP adapters otherwise coerce null (no calibration yet) to {}.
+      return detail ?? httpResponse('null', { contentType: 'application/json; charset=utf-8' });
+    });
+
+    register('GET', '/api/quota/anchors', (data = {}, ctx) => {
       touchActivity();
       const config = loadConfig();
       const sources = enabledSourcesList(config, null);
@@ -1879,38 +2100,10 @@ export function createLensRuntime({
       if (!isReqReadOnly(ctx)) {
         autoQuotaMgr.maybeTriggerBackgroundSync(cacheDb, pricingState, config.autoQuota);
       }
-      const accountId = normalizeAccountIdFilter(data?.account);
+      const opts = { ...quotaOptions(data, config), compact: data.compact === '1' };
       const idxRev = getDbIndexRevision(cacheDb);
-      const poolParam = data?.pool || null;
-      const winParam = data?.window || data?.windowType || null;
-      const anchorModelParam =
-        typeof data?.anchorModel === 'string' && data.anchorModel.trim()
-          ? data.anchorModel.trim()
-          : null;
-      const calibMode = data?.quotaCalibMode || config.quotaCalibMode || 'auto';
-      const forceSubset = data?.forceSubset || null;
-      const forceLevel = data?.forceLevel || null;
-      const deviceScopeParam =
-        data?.deviceScope === 'local_only' || data?.deviceScope === 'all_devices' ? data.deviceScope : null;
-      const cacheKey = `quota|${idxRev}|${accountId}|${deviceScopeParam || 'auto'}|${poolParam || ''}|${winParam || ''}|${anchorModelParam || ''}|${calibMode}|${forceSubset || ''}|${forceLevel || ''}|${JSON.stringify(config.quotaAnchorsByPool || {})}|${JSON.stringify(config.quota5hRatioByPool || {})}|${JSON.stringify(config.quotaManualFactors || {})}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
-      const res = getCachedRead(cacheKey, () =>
-        getQuotaStatus(cacheDb, pricingState, {
-          pool: poolParam,
-          windowType: winParam,
-          anchorModel: anchorModelParam,
-          quotaAnchorsByPool: config.quotaAnchorsByPool || {},
-          quota5hRatioByPool: config.quota5hRatioByPool || {},
-          quotaCalibMode: calibMode,
-          quotaManualFactors: config.quotaManualFactors || { M: false, C: false, O: false },
-          forceSubset,
-          forceLevel,
-          accountId,
-          dataDir: resolvedDataDir,
-          deviceScope: deviceScopeParam,
-          localMachineId: syncEngine.identity.machineId,
-          localDatasetId: syncEngine.identity.datasetId,
-        })
-      );
+      const cacheKey = `quota|${idxRev}|${JSON.stringify(opts)}|${pricingState?.remote?.fetchedAt || 0}|${JSON.stringify(pricingState?.overrides || {})}`;
+      const res = getCachedRead(cacheKey, () => getQuotaStatus(cacheDb, pricingState, opts));
       return res && typeof res === 'object' ? { ...res, dataRev: stateRevs.data } : res;
     });
 
@@ -2790,37 +2983,8 @@ export function createLensRuntime({
       '/api/sync/exports/save',
       guardWrite((data) => {
         try {
-          const rawName = String(data?.filename || '').trim();
-          const safeName = basename(rawName).replace(/[^A-Za-z0-9._-]/g, '_');
-          if (!safeName || !/\.(agylens|agylens-profile|json|txt)$/i.test(safeName)) {
-            return jsonError(400, 'Invalid export filename');
-          }
-          const isText = /\.txt$/i.test(safeName);
-          const payload = data?.content;
-          if (isText) {
-            if (typeof payload !== 'string' || !payload.trim()) {
-              return jsonError(400, 'Text export content must be a non-empty string');
-            }
-          } else if (!payload || typeof payload !== 'object') {
-            return jsonError(400, 'Export content must be a JSON object');
-          }
-          const exportsDir = join(resolvedDataDir, 'exports');
-          mkdirSync(exportsDir, { recursive: true });
-          const targetPath = resolve(exportsDir, safeName);
-          if (!targetPath.startsWith(resolve(exportsDir))) {
-            return jsonError(400, 'Invalid export path');
-          }
-          if (existsSync(targetPath) && lstatSync(targetPath).isSymbolicLink()) {
-            return jsonError(400, 'Invalid export path');
-          }
-          if (isText) {
-            writeFileSync(targetPath, payload, { encoding: 'utf-8', mode: 0o600 });
-            enforcePrivatePermissions(targetPath);
-          } else {
-            writeJsonAtomic(targetPath, payload, true);
-            enforcePrivatePermissions(targetPath);
-          }
-          return { ok: true, fileName: safeName, filePath: targetPath, dirPath: exportsDir };
+          const name = exportName(data?.filename);
+          return saveExport(resolvedDataDir, name, exportContent(name, data?.content));
         } catch (err) {
           return jsonError(err?.status || 400, err.message);
         }
@@ -2909,19 +3073,12 @@ export function createLensRuntime({
     register(
       'POST',
       '/api/sync/exports/open',
-      async (data) => {
+      async (data, ctx) => {
         try {
-          const exportsDir = resolve(join(resolvedDataDir, 'exports'));
-          mkdirSync(exportsDir, { recursive: true });
-          const rawName = String(data?.fileName || '').trim();
-          const safeName = rawName ? basename(rawName).replace(/[^A-Za-z0-9._-]/g, '_') : '';
-          let targetFile = '';
-          if (safeName) {
-            const candidate = resolve(exportsDir, safeName);
-            if (candidate.startsWith(exportsDir) && existsSync(candidate)) {
-              targetFile = candidate;
-            }
-          }
+          const exportsDir = exportDirectory(resolvedDataDir, !isReqReadOnly(ctx));
+          const targetFile = data?.fileName ? join(exportsDir, exportName(data.fileName)) : '';
+          if (targetFile) checkExportFile(targetFile, true);
+          let child;
           if (process.platform === 'win32') {
             // Spawn explorer.exe directly with windowsHide: false and windowsVerbatimArguments: true.
             // explorer.exe is a native GUI subsystem executable (never flashes a console window),
@@ -2930,27 +3087,29 @@ export function createLensRuntime({
             const arg = targetFile
               ? `/select,"${targetFile.replace(/"/g, '')}"`
               : `"${exportsDir.replace(/"/g, '')}"`;
-            const child = spawn('explorer.exe', [arg], {
+            child = spawn('explorer.exe', [arg], {
               detached: true,
               stdio: 'ignore',
               windowsHide: false,
               windowsVerbatimArguments: true,
             });
-            child.unref();
           } else if (process.platform === 'darwin') {
             const args = targetFile ? ['-R', targetFile] : [exportsDir];
-            const child = spawn('open', args, { detached: true, stdio: 'ignore' });
-            child.unref();
+            child = spawn('open', args, { detached: true, stdio: 'ignore' });
           } else {
             if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
               return { ok: false, headless: true, dirPath: exportsDir, filePath: targetFile || exportsDir };
             }
-            const child = spawn('xdg-open', [exportsDir], { detached: true, stdio: 'ignore' });
-            child.unref();
+            child = spawn('xdg-open', [exportsDir], { detached: true, stdio: 'ignore' });
           }
+          await new Promise((resolveSpawn, reject) => {
+            child.once('error', reject);
+            child.once('spawn', resolveSpawn);
+          });
+          child.unref();
           return { ok: true, dirPath: exportsDir, filePath: targetFile || exportsDir };
         } catch (err) {
-          return jsonError(400, err.message);
+          return exportError(err);
         }
       }
     );
@@ -2960,20 +3119,12 @@ export function createLensRuntime({
       '/api/sync/exports/download',
       (query) => {
         try {
-          const rawName = String(query?.fileName || '').trim();
-          const safeName = basename(rawName).replace(/[^A-Za-z0-9._-]/g, '_');
-          if (!safeName || !/\.(agylens|agylens-profile|json|txt)$/i.test(safeName)) {
-            return jsonError(400, 'Invalid export filename');
-          }
-          const exportsDir = resolve(join(resolvedDataDir, 'exports'));
-          const targetPath = resolve(exportsDir, safeName);
-          if (!targetPath.startsWith(exportsDir) || !existsSync(targetPath) || lstatSync(targetPath).isSymbolicLink()) {
-            return jsonError(404, 'Export file not found');
-          }
+          const safeName = exportName(query?.fileName);
+          const targetPath = join(exportDirectory(resolvedDataDir), safeName);
+          checkExportFile(targetPath, true);
           const body = readFileSync(targetPath, 'utf-8');
-          const contentType = /\.txt$/i.test(safeName)
-            ? 'text/plain; charset=utf-8'
-            : 'application/json; charset=utf-8';
+          const mime = { '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv' };
+          const contentType = (mime[extname(safeName).toLowerCase()] || 'application/json') + '; charset=utf-8';
           return httpResponse(body, {
             status: 200,
             contentType,
@@ -2983,7 +3134,7 @@ export function createLensRuntime({
             },
           });
         } catch (err) {
-          return jsonError(400, err.message);
+          return exportError(err);
         }
       }
     );
@@ -2993,34 +3144,17 @@ export function createLensRuntime({
       '/api/sync/exports/save-as',
       guardWrite(async (data) => {
         try {
-          const rawName = String(data?.suggestedName || data?.fileName || 'agy-lens-export.json').trim();
-          const safeName = basename(rawName).replace(/[^A-Za-z0-9._-]/g, '_') || 'agy-lens-export.json';
-          const extMatch = safeName.match(/(\.[a-z0-9-]+)$/i);
-          const ext = extMatch ? extMatch[1].toLowerCase() : '.json';
-          const isText = ext === '.txt';
-
-          // Resolve payload either from already-saved export file or inline content
-          const exportsDir = resolve(join(resolvedDataDir, 'exports'));
-          let payloadBuf = null;
-          const srcName = String(data?.sourceFileName || '').trim();
-          if (srcName) {
-            const safeSrc = basename(srcName).replace(/[^A-Za-z0-9._-]/g, '_');
-            const srcPath = resolve(exportsDir, safeSrc);
-            if (srcPath.startsWith(exportsDir) && existsSync(srcPath) && !lstatSync(srcPath).isSymbolicLink()) {
-              payloadBuf = readFileSync(srcPath);
-            }
-          }
-          if (!payloadBuf) {
-            if (isText) {
-              if (typeof data?.content !== 'string' || !data.content.trim()) {
-                return jsonError(400, 'Text export content must be a non-empty string');
-              }
-              payloadBuf = Buffer.from(data.content, 'utf-8');
-            } else if (data?.content && typeof data.content === 'object') {
-              payloadBuf = Buffer.from(JSON.stringify(data.content, null, 2), 'utf-8');
-            } else {
-              return jsonError(400, 'Export content is missing');
-            }
+          const safeName = exportName(data?.suggestedName || data?.fileName || data?.sourceFileName || 'agy-lens-export.json');
+          const ext = extname(safeName).toLowerCase();
+          let currentPath = resolve(resolvedDataDir, 'exports');
+          let payloadBuf;
+          if (data?.sourceFileName) {
+            const srcName = exportName(data.sourceFileName);
+            currentPath = join(exportDirectory(resolvedDataDir), srcName);
+            checkExportFile(currentPath, true);
+            payloadBuf = readFileSync(currentPath);
+          } else {
+            payloadBuf = exportContent(safeName, data?.content);
           }
 
           let chosenPath = '';
@@ -3031,22 +3165,10 @@ export function createLensRuntime({
               : explicitTarget === '~'
                 ? homedir()
                 : explicitTarget;
-            let resolvedExplicit = resolve(expanded);
-            if (existsSync(resolvedExplicit)) {
-              const stDest = lstatSync(resolvedExplicit);
-              if (stDest.isSymbolicLink()) {
-                return jsonError(400, 'Refusing to overwrite symbolic link');
-              }
-              if (stDest.isDirectory()) {
-                resolvedExplicit = join(resolvedExplicit, safeName);
-              }
-            } else if (!/\.(agylens-profile|agylens|json|txt)$/i.test(resolvedExplicit)) {
-              resolvedExplicit = `${resolvedExplicit}${ext}`;
-            }
-            if (!/\.(agylens-profile|agylens|json|txt)$/i.test(resolvedExplicit)) {
-              return jsonError(400, 'Target file extension must be .agylens-profile, .agylens, .json, or .txt');
-            }
-            chosenPath = resolvedExplicit;
+            chosenPath = resolve(expanded);
+            const dest = lstatSync(chosenPath, { throwIfNoEntry: false });
+            if (dest?.isDirectory()) chosenPath = join(chosenPath, safeName);
+            else if (!dest && !extname(chosenPath)) chosenPath += ext;
           } else if (process.platform === 'win32') {
             const filter = `AGY Lens (*${ext})|*${ext}|All Files (*.*)|*.*`;
             // Enable Per-Monitor V2 DPI awareness before opening WinForms SaveFileDialog so it renders
@@ -3084,78 +3206,27 @@ export function createLensRuntime({
               'if ($res -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $dlg.FileName }',
             ].join('\r\n');
             const enc = Buffer.from(psScript, 'utf16le').toString('base64');
-            chosenPath = await new Promise((resolveP, rejectP) => {
-              const child = spawn('powershell.exe', ['-NoProfile', '-STA', '-NonInteractive', '-EncodedCommand', enc], {
-                windowsHide: true,
-                stdio: ['ignore', 'pipe', 'pipe'],
-                env: { ...process.env, AGY_SAVE_NAME: safeName, AGY_SAVE_FILTER: filter },
-              });
-              let out = '';
-              let errOut = '';
-              child.stdout.on('data', (d) => { out += d.toString('utf-8'); });
-              child.stderr.on('data', (d) => { errOut += d.toString('utf-8'); });
-              child.on('error', rejectP);
-              child.on('close', (code) => {
-                if (code !== 0 && !out.trim()) {
-                  rejectP(new Error(errOut.trim() || `Save dialog exited with code ${code}`));
-                } else {
-                  resolveP(out.trim());
-                }
-              });
-            });
+            chosenPath = await chooseExportPath('powershell.exe',
+              ['-NoProfile', '-STA', '-NonInteractive', '-EncodedCommand', enc],
+              { AGY_SAVE_NAME: safeName, AGY_SAVE_FILTER: filter });
           } else if (process.platform === 'darwin') {
             const script = 'POSIX path of (choose file name with prompt "Save AGY Lens Export" default name (system attribute "AGY_SAVE_NAME"))';
-            chosenPath = await new Promise((resolveP) => {
-              const child = spawn('osascript', ['-e', script], {
-                stdio: ['ignore', 'pipe', 'pipe'],
-                env: { ...process.env, AGY_SAVE_NAME: safeName },
-              });
-              let out = '';
-              child.stdout.on('data', (d) => { out += d.toString('utf-8'); });
-              child.on('error', () => resolveP(''));
-              child.on('close', (code) => resolveP(code === 0 ? out.trim() : ''));
-            });
+            chosenPath = await chooseExportPath('osascript', ['-e', script], { AGY_SAVE_NAME: safeName });
           } else {
-            const hasGui = Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
-            if (hasGui) {
-              chosenPath = await new Promise((resolveP) => {
-                const child = spawn(
-                  'zenity',
-                  ['--file-selection', '--save', '--confirm-overwrite', `--filename=${join(homedir(), safeName)}`],
-                  { stdio: ['ignore', 'pipe', 'pipe'] }
-                );
-                let out = '';
-                child.stdout.on('data', (d) => { out += d.toString('utf-8'); });
-                child.on('error', () => resolveP('__NO_GUI__'));
-                child.on('close', (code) => resolveP(code === 0 ? out.trim() : ''));
-              });
-              if (chosenPath === '__NO_GUI__') {
-                return {
-                  ok: false,
-                  headless: true,
-                  suggestedPath: join(homedir(), safeName),
-                  currentPath: existsSync(join(exportsDir, safeName)) ? join(exportsDir, safeName) : exportsDir,
-                  fileName: safeName,
-                };
-              }
-            } else {
-              return {
-                ok: false,
-                headless: true,
-                suggestedPath: join(homedir(), safeName),
-                currentPath: existsSync(join(exportsDir, safeName)) ? join(exportsDir, safeName) : exportsDir,
-                fileName: safeName,
-              };
+            const suggestedPath = join(homedir(), safeName);
+            chosenPath = process.env.DISPLAY || process.env.WAYLAND_DISPLAY
+              ? await chooseExportPath('zenity', ['--file-selection', '--save', '--confirm-overwrite', `--filename=${suggestedPath}`])
+              : null;
+            if (chosenPath === null) {
+              return { ok: false, headless: true, suggestedPath, currentPath, fileName: safeName };
             }
           }
 
           if (!chosenPath) {
-            return { ok: true, cancelled: true };
+            return { ok: false, cancelled: true };
           }
           const resolvedDest = resolve(chosenPath);
-          if (existsSync(resolvedDest) && lstatSync(resolvedDest).isSymbolicLink()) {
-            return jsonError(400, 'Refusing to overwrite symbolic link');
-          }
+          checkExportFile(resolvedDest);
           mkdirSync(dirname(resolvedDest), { recursive: true });
           writeFileSync(resolvedDest, payloadBuf, { mode: 0o600 });
           enforcePrivatePermissions(resolvedDest);
@@ -3167,7 +3238,7 @@ export function createLensRuntime({
             dirPath: dirname(resolvedDest),
           };
         } catch (err) {
-          return jsonError(err?.status || 400, err.message);
+          return exportError(err);
         }
       }, { domain: 'config', invalidateCache: false })
     );

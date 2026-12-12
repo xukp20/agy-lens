@@ -13,6 +13,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeJsonAtomic } from './pricing.mjs';
 import { mergeLcCustomJson } from './sync_schema.mjs';
+import { withReadSnapshot } from './turn_query.mjs';
 
 export const DEFAULT_ACCOUNT_ID = 'default';
 export const UNATTRIBUTED_ACCOUNT_ID = 'unattributed';
@@ -333,6 +334,9 @@ export function ensureAccountSchema(db, nowMs = Date.now()) {
     db.exec(
       'CREATE INDEX IF NOT EXISTS idx_quota_acc_pool_win ON quota_anchors(account_id, pool, window_type, captured_at)'
     );
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_quota_anchors_acc_cap_id ON quota_anchors(account_id, captured_at DESC, id DESC)'
+    );
   }
 
   // Seed built-in default account
@@ -594,7 +598,48 @@ function formatSwitchRow(r) {
   };
 }
 
-export function listAccountsState(db, nowMs = Date.now()) {
+// Shared by the three timelines. Only callers' constant SQL fragments belong here.
+// Count the entire filtered set, then seek strictly past the last (time, id) pair.
+export function readHistoryPage(db, {
+  table, timeColumn, format, clauses = [], params = [], cursor, limit = 50,
+}) {
+  const size = Number(limit);
+  if (!Number.isSafeInteger(size) || size < 1 || !Number.isSafeInteger(size + 1)) {
+    throw new RangeError('Invalid page limit');
+  }
+  const seek = [];
+  if (cursor != null && cursor !== '') {
+    const parts = /^(\d+):(\d+)$/.exec(cursor);
+    if (!parts || !Number.isSafeInteger(+parts[1]) || !Number.isSafeInteger(+parts[2])) {
+      throw new RangeError('Invalid history cursor');
+    }
+    seek.push(+parts[1], +parts[2]);
+  }
+  return withReadSnapshot(db, () => {
+    if (!db?.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) {
+      return { items: [], totalCount: 0, nextCursor: null, hasMore: false };
+    }
+    const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
+    const { totalCount } = db.prepare(`SELECT COUNT(*) AS totalCount FROM ${table}${where}`).get(...params);
+    const after = seek.length ? `${where ? ' AND' : ' WHERE'} (${timeColumn}, id) < (?, ?)` : '';
+    const rows = db.prepare(
+      `SELECT * FROM ${table}${where}${after} ORDER BY ${timeColumn} DESC, id DESC LIMIT ?`
+    ).all(...params, ...seek, size + 1);
+    const hasMore = rows.length > size;
+    if (hasMore) rows.pop();
+    const last = rows.at(-1);
+    const nextCursor = hasMore ? `${last[timeColumn]}:${last.id}` : null;
+    return { items: rows.map((row) => format(row)), totalCount, nextCursor, hasMore };
+  });
+}
+
+export function listAccountSwitchesPage(db, { cursor, limit = 50 } = {}) {
+  return readHistoryPage(db, {
+    table: 'account_switches', timeColumn: 'effective_from_ms', format: formatSwitchRow, cursor, limit,
+  });
+}
+
+export function listAccountsState(db, nowMs = Date.now(), { noticeSwitchId = null } = {}) {
   if (!hasAccountSchema(db)) {
     const def = {
       id: DEFAULT_ACCOUNT_ID,
@@ -614,6 +659,7 @@ export function listAccountsState(db, nowMs = Date.now()) {
       accounts: [def],
       activeAccounts: [def],
       switches: [],
+      totalSwitchesCount: 0,
       activeBySource: { cli: DEFAULT_ACCOUNT_ID, desktop: DEFAULT_ACCOUNT_ID },
       activeSwitchBySource: { cli: null, desktop: null },
       multiAccountActive: false,
@@ -629,12 +675,12 @@ export function listAccountsState(db, nowMs = Date.now()) {
     .map(formatAccountRow);
   const activeAccounts = accounts.filter((a) => a.archivedAt === null);
 
-  const switches = db
-    .prepare(
-      'SELECT * FROM account_switches ORDER BY effective_from_ms DESC, id DESC LIMIT 200'
-    )
-    .all()
-    .map(formatSwitchRow);
+  const { items: switches, totalCount: totalSwitchesCount } = listAccountSwitchesPage(db, { limit: 200 });
+  // Older notices still need the switch row for membership checks, edit and undo.
+  if (noticeSwitchId != null && !switches.some((s) => s.id === Number(noticeSwitchId))) {
+    const row = db.prepare('SELECT * FROM account_switches WHERE id = ?').get(Number(noticeSwitchId));
+    if (row) switches.push(formatSwitchRow(row));
+  }
 
   const cliAct = resolveActiveAccountAt(db, { source: 'cli', atMs: nowMs });
   const deskAct = resolveActiveAccountAt(db, { source: 'desktop', atMs: nowMs });
@@ -665,6 +711,7 @@ export function listAccountsState(db, nowMs = Date.now()) {
     accounts,
     activeAccounts,
     switches,
+    totalSwitchesCount,
     activeBySource: {
       cli: cliAct.accountId,
       desktop: deskAct.accountId,
@@ -770,9 +817,7 @@ export function createAccount(db, payload = {}, nowMs = Date.now()) {
   const tierChangedAt =
     payload.tierChangedAt !== undefined && payload.tierChangedAt !== null
       ? Math.round(Number(payload.tierChangedAt))
-      : tier !== 'unknown'
-        ? nowMs
-        : null;
+      : null;
   const reassignEmail = Boolean(payload.reassignEmail);
 
   db.exec('BEGIN IMMEDIATE');

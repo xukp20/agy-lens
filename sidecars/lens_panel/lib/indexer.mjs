@@ -14,7 +14,7 @@ import {
   parseStep15Metadata,
   parseTrajectoryMetaBlob,
 } from './protobuf.mjs';
-import { calculateTurnCost, computeTurnCostUsd, inferPool, normalizeModelId, resolveRate } from './pricing.mjs';
+import { calculateTurnCost, computeTurnCostUsd, inferPool, normalizeModelId, resolveRate, resolveRateWithMeta, withPricingObservations } from './pricing.mjs';
 import {
   buildSyncMeta,
   ensureSyncSchema,
@@ -1327,6 +1327,7 @@ function readIndexStatus(cacheDb, pricingState) {
   ).get().cnt;
   let unpricedRatio = null;
   if (pricingState) {
+    pricingState = withPricingObservations(pricingState, cacheDb);
     // resolveRate falls back to the earliest slice. Rate availability depends only on the model.
     const models = cacheDb.prepare(`
       SELECT COALESCE(NULLIF(canonical_model_id, ''), 'unknown') AS model, COUNT(*) AS cnt
@@ -1682,6 +1683,7 @@ export function getSessionSnapshot(
     meta.lastIndexedChangeAt = Date.now();
   }
 
+  pricingState = withPricingObservations(pricingState, cacheDb);
   const fileRow = cacheDb
     .prepare('SELECT title, workspace, indexed_at FROM indexed_files WHERE db_path = ?')
     .get(entry.dbPath);
@@ -2036,6 +2038,7 @@ function buildCalendarCacheKey(cacheDb, pricingState, { sources, workspace, acco
     pricingState?.remote?.fetchedAt || '',
     pricingState?.remote?.cacheVersion || '',
     pricingState?.overrides || {},
+    [...(pricingState?.dynamicEnumMap || [])],
   ];
   const dbPart = hasAcc
     ? [
@@ -2116,6 +2119,7 @@ function isPeerOnlyScope(scope) {
 }
 
 export function getRequests(cacheDb, pricingState, { workspace = '', deviceScope, ...options } = {}) {
+  pricingState = withPricingObservations(pricingState, cacheDb);
   if (isPeerOnlyScope(normalizeAnalyticsDeviceScope(deviceScope))) {
     return queryRequestsPage(cacheDb, pricingState, { ...options, sources: [] });
   }
@@ -2198,6 +2202,7 @@ export function getAnalytics(
   const includeRemote = normDeviceScope !== 'local_only' && !workspace && hasSyncSchema(cacheDb);
   const remoteExcludedByWorkspace = Boolean(normDeviceScope !== 'local_only' && workspace);
   const indexStats = runIncrementalIndex(cacheDb, { sources: activeSources });
+  pricingState = withPricingObservations(pricingState, cacheDb);
   const rangeObj = resolveTimeRange(range, from, to, nowMs);
 
   const wantAll = !modules || modules.size === 0;
@@ -2540,7 +2545,26 @@ export function getAnalytics(
       (a, b) => b.costUsd - a.costUsd || b.turns - a.turns
     );
 
+    const pricingNotices = { autoMerged: [], unpriced: [] };
+    for (const m of models) {
+      if (m.canonicalId === 'unknown') continue;
+      const rate = resolveRateWithMeta(m.canonicalId, nowMs, pricingState);
+      if (rate?.autoMerged) {
+        m.inheritedFrom = rate.resolvedCanonicalId;
+        m.matchedBy = rate.matchedBy;
+        pricingNotices.autoMerged.push({
+          canonicalId: m.canonicalId,
+          targetCanonicalId: rate.resolvedCanonicalId,
+          matchedBy: rate.matchedBy,
+          turns: m.turns,
+        });
+      } else if (!rate) {
+        pricingNotices.unpriced.push({ canonicalId: m.canonicalId, turns: m.turns });
+      }
+    }
+
     modelCost = {
+      pricingNotices,
       totalCostUsd,
       cacheSavedUsd,
       unpricedTurns,
@@ -2810,6 +2834,7 @@ export function getDayDetail(
   const activeSources = [...new Set(sources.filter((s) => s === 'desktop' || s === 'cli'))];
   const accFilter = normalizeAccountIdFilter(accountId);
   runIncrementalIndex(cacheDb, { sources: activeSources });
+  pricingState = withPricingObservations(pricingState, cacheDb);
 
   const turns = queryTurnsWithWorkspace(cacheDb, {
     sources: activeSources,
@@ -2999,6 +3024,7 @@ export function getMiniSummary(
   if (!skipIndex && activeSources.length > 0) {
     runIncrementalIndex(cacheDb, { sources: activeSources });
   }
+  pricingState = withPricingObservations(pricingState, cacheDb);
 
   if (activeSources.length === 0) {
     const empty = finalizeAgg(makeAgg());

@@ -6,6 +6,65 @@
  */
 const I18N = {
   'zh-CN': {
+    // === V1.18 F1 START ===
+    quotaDetail: {
+      ahead: '消耗偏快',
+      'on-track': '节奏正常',
+      'surplus-expiring': '重置前有余量',
+      uncertain: '暂不确定',
+      exhausted: '已耗尽',
+      limit: '{win} 受限',
+      eta: '预计耗尽 {range}',
+      history: '对齐记录 ({n})',
+      empty: '暂无对齐记录',
+      noCalibration: '暂无校准数据',
+      more: '加载更多',
+      loading: '加载中…',
+      retry: '重试',
+    },
+    // === V1.18 F1 END ===
+
+    // === V1.18 F2 START ===
+    report: {
+      export: '导出', format: '格式', md: 'Markdown', csv: 'CSV', json: 'JSON',
+      groupBy: '分组', model: '模型', day: '日期', pool: '额度池',
+      workspaceAlias: '工作区', accountAlias: '账号',
+      redact: '脱敏导出（隐藏路径与邮箱）', download: '下载', copy: '复制',
+      loading: '正在生成报告…', downloaded: '已开始下载', downloadFailed: '下载失败',
+      open: '打开目录', saveAs: '另存为', copyPath: '复制路径', browser: '浏览器下载',
+      saved: '已保存报告', savedAs: '已保存到 {path}', cancelled: '已取消',
+      target: '请输入服务器目标路径', savePath: '保存到该路径', headless: '无桌面环境，可指定服务器路径或使用浏览器下载。',
+      browserHint: '已触发浏览器下载；若嵌入式侧边栏拦截，请点“复制”或使用 agy-lens report。',
+      localOnly: '按工作区筛选时，请将设备范围设为仅本机，或清除工作区筛选。'
+    },
+    doctor: {
+      title: '诊断', run: '运行检查', deep: '深度检查', copy: '复制 JSON',
+      loading: '正在检查…', failed: '无法读取诊断结果，请重试。',
+      ok: '正常', warn: '警告', error: '错误', ready: '就绪', unconfirmed: '未确认',
+      index: '索引', sync: '同步', peers: '设备', stale: '过期', fork: '分叉',
+      yes: '是', no: '否', storage: 'SQLite', wal: 'WAL', check: '完整性',
+      issues: {
+        index_status_unavailable: '无法读取索引状态，请在下次扫描后重试。',
+        source_unreadable: '部分文件无法读取，请检查读取权限。',
+        source_missing: '部分源文件缺失，请检查后重新扫描。',
+        unpriced_turns: '部分请求缺少费用估算，请检查模型定价。',
+        sync_stale: '请检查过期设备的同步状态。',
+        sync_fork: '请在同步设置中处理历史分叉。',
+        sync_listing_incomplete: '同步列表不完整，请检查存储限制后重试。',
+        backups_unreadable: '请检查同步备份目录的读取权限。',
+        wal_large: '若 WAL 持续过大，请关闭空闲读取连接并检查磁盘空间。',
+        db_missing: '找不到缓存，请检查数据目录。',
+        db_unavailable: '请等待缓存写入结束后重试，或检查缓存文件。',
+        quick_check_failed: '完整性检查失败，请保留备份并检查缓存。',
+        metadata_only: '仅有元数据，请检查数据源并扫描。',
+        index_schema_missing: '请检查数据目录并初始化索引。',
+        index_empty: '索引为空，请检查数据源并扫描。',
+        sync_unavailable: '无法读取同步状态，请检查同步元数据。',
+        db_unreadable: '请检查缓存权限和数据库完整性。'
+      }
+    },
+    // === V1.18 F2 END ===
+
     common: {
       help: '帮助说明',
       readFailed: '读取失败',
@@ -75,7 +134,10 @@ const I18N = {
     pricingSrc: {
       default: '默认',
       remote: '远程',
-      override: '覆写',
+      override: '自定义',
+      merged: '继承 → {target}',
+      inherited: '继承定价',
+      inheritedTip: '自动继承 {target} 单价',
       unpriced: '未定价'
     },
     modules: {
@@ -282,6 +344,9 @@ const I18N = {
       savedPill: '缓存已省 {usd}',
       longCtxPill: '>200k {n}轮',
       unpricedPill: '未定价 {n}轮',
+      mergedNotice: '发现新模型 {model}（单独展示，暂按 {target} 单价计费）',
+      unpricedNotice: '发现未定价新模型 {model}（未找到相似模型，暂未计费）',
+      customPrice: '自定义单价', setPrice: '去定价',
       emptyRange: '所选时间范围内无模型消费记录。',
       byModel: '按模型 ({n})',
       bySession: '按会话 ({n})',
@@ -1502,6 +1567,65 @@ const I18N = {
     }
   },
   en: {
+    // === V1.18 F1 START ===
+    quotaDetail: {
+      ahead: 'Ahead of pace',
+      'on-track': 'On track',
+      'surplus-expiring': 'Surplus at reset',
+      uncertain: 'Uncertain',
+      exhausted: 'Exhausted',
+      limit: '{win} limit',
+      eta: 'Depletion {range}',
+      history: 'Anchor history ({n})',
+      empty: 'No anchors yet',
+      noCalibration: 'No calibration data yet',
+      more: 'Load more',
+      loading: 'Loading…',
+      retry: 'Retry',
+    },
+    // === V1.18 F1 END ===
+
+    // === V1.18 F2 START ===
+    report: {
+      export: 'Export', format: 'Format', md: 'Markdown', csv: 'CSV', json: 'JSON',
+      groupBy: 'Group by', model: 'Model', day: 'Day', pool: 'Pool',
+      workspaceAlias: 'Workspace', accountAlias: 'Account',
+      redact: 'Redact paths & emails', download: 'Download', copy: 'Copy',
+      loading: 'Preparing report…', downloaded: 'Download started', downloadFailed: 'Download failed',
+      open: 'Open folder', saveAs: 'Save as', copyPath: 'Copy path', browser: 'Browser download',
+      saved: 'Report saved', savedAs: 'Saved to {path}', cancelled: 'Cancelled',
+      target: 'Enter a server path', savePath: 'Save to path', headless: 'No desktop available. Enter a server path or use browser download.',
+      browserHint: 'Browser download requested. If the embedded sidebar blocks it, use Copy or agy-lens report.',
+      localOnly: 'A workspace filter requires local_only scope. Select this device or clear the workspace filter.'
+    },
+    doctor: {
+      title: 'Diagnostics', run: 'Run Check', deep: 'Deep Check', copy: 'Copy JSON',
+      loading: 'Checking…', failed: 'Could not load diagnostics. Try again.',
+      ok: 'OK', warn: 'Warn', error: 'Error', ready: 'Ready', unconfirmed: 'Unconfirmed',
+      index: 'Index', sync: 'Sync', peers: 'Peers', stale: 'Stale', fork: 'Fork',
+      yes: 'Yes', no: 'No', storage: 'SQLite', wal: 'WAL', check: 'Integrity',
+      issues: {
+        index_status_unavailable: 'Index status unavailable. Retry after the next scan.',
+        source_unreadable: 'Some source files are unreadable. Check permissions.',
+        source_missing: 'Check missing source files and rescan.',
+        unpriced_turns: 'Some turns lack estimates. Check model pricing.',
+        sync_stale: 'Check sync on stale peers.',
+        sync_fork: 'Resolve the history fork in Sync settings.',
+        sync_listing_incomplete: 'Incomplete sync list. Check storage limits and retry.',
+        backups_unreadable: 'Check read access to the sync backup directory.',
+        wal_large: 'If the WAL stays large, close idle readers and check disk space.',
+        db_missing: 'Cache missing. Check the data directory.',
+        db_unavailable: 'Retry after cache writes finish or check cache files.',
+        quick_check_failed: 'Integrity check failed. Keep a backup and check the cache.',
+        metadata_only: 'Metadata only. Check sources and run a scan.',
+        index_schema_missing: 'Check the data directory and initialize the index.',
+        index_empty: 'Empty index. Check sources and run a scan.',
+        sync_unavailable: 'Sync status unavailable. Check sync metadata.',
+        db_unreadable: 'Check cache permissions and database integrity.'
+      }
+    },
+    // === V1.18 F2 END ===
+
     common: {
       help: 'Help',
       readFailed: 'Load failed',
@@ -1571,7 +1695,10 @@ const I18N = {
     pricingSrc: {
       default: 'Default',
       remote: 'Remote',
-      override: 'Override',
+      override: 'Custom',
+      merged: 'Inherits → {target}',
+      inherited: 'Inherited',
+      inheritedTip: 'Inherits {target} pricing',
       unpriced: 'Unpriced'
     },
     modules: {
@@ -1778,6 +1905,9 @@ const I18N = {
       savedPill: 'Saved {usd}',
       longCtxPill: '>200k {n}t',
       unpricedPill: 'Unpriced {n}t',
+      mergedNotice: 'New model {model} shown separately, inheriting {target} pricing.',
+      unpricedNotice: 'New model {model} has no matching price. Its cost is excluded.',
+      customPrice: 'Customize price', setPrice: 'Set price',
       emptyRange: 'No model spend in the selected range.',
       byModel: 'Models ({n})',
       bySession: 'Sessions ({n})',

@@ -146,9 +146,16 @@ function createSettingsUi(ctx) {
         : null;
     pendingSettingsScrollAnchor = null;
 
+    const historyScroll = ['switches', 'resets'].map((key) => {
+      const selector = `[data-history="${key}"]`;
+      return [selector, dom.settingsBody.querySelector(selector)?.scrollTop];
+    });
     const prevBodyScrollTop = dom.settingsBody.scrollTop;
     const prevPricingScrollEl = dom.settingsBody.querySelector('[data-pricing-scroll]');
     const prevPricingScrollTop = prevPricingScrollEl ? prevPricingScrollEl.scrollTop : 0;
+    // Async sections above pricing finish loading after a shortcut opens the editor.
+    const pricingTop = state.pricing.editingId && !scrollAnchor
+      ? prevPricingScrollEl?.getBoundingClientRect().top : null;
     const prevAccScrollEl = dom.settingsBody.querySelector('[data-acc-list-scroll]');
     const prevAccScrollTop = prevAccScrollEl ? prevAccScrollEl.scrollTop : 0;
     const ro = isReadOnlyMode();
@@ -215,12 +222,14 @@ function createSettingsUi(ctx) {
                 <div class="model-item-top">
                   <div class="model-item-name">
                     <span class="mono truncate">${esc(m.canonicalId)}</span>
-                    <span class="pill xs ${m.source === 'override' ? 'accent' : 'outline'}">${esc(pricingSourceLabel(m.source))}</span>
+                    ${m.autoMerged
+                      ? `<span class="pill xs pricing-merged">${esc(t('pricingSrc.merged', { target: m.matchedCanonicalId }))}</span>`
+                      : `<span class="pill xs ${m.unpriced ? 'warn' : m.source === 'override' ? 'accent' : 'outline'}">${esc(pricingSourceLabel(m.source))}</span>`}
                     ${m.promoLabel ? `<span class="pill xs warn promo-pill" data-tip="${esc(formatPromoLabel(m.promoLabel))}">${esc(t('settings.promoBadge'))}</span>` : ''}
                   </div>
                   <div style="display:flex;gap:4px">
                     <button type="button" class="btn-xs" data-action="toggle-edit-price" data-id="${esc(m.canonicalId)}" ${ro ? 'disabled' : ''}>${esc(isEditing ? t('common.cancel') : t('common.edit'))}</button>
-                    ${m.source === 'override' ? `<button type="button" class="btn-xs danger" data-action="reset-price-override" data-id="${esc(m.canonicalId)}" ${ro ? 'disabled' : ''}>${esc(t('settings.restoreDefault'))}</button>` : ''}
+                    ${m.source === 'override' && !m.autoMerged ? `<button type="button" class="btn-xs danger" data-action="reset-price-override" data-id="${esc(m.canonicalId)}" ${ro ? 'disabled' : ''}>${esc(t('settings.restoreDefault'))}</button>` : ''}
                   </div>
                 </div>
                 <div class="muted-note num mono" style="font-size:11px">
@@ -485,9 +494,15 @@ function createSettingsUi(ctx) {
 
       ${renderSettingsCompanionSection()}
 
+      <div id="settings-doctor-slot" class="settings-doctor-slot"></div>
+
       ${renderSettingsUpdateSection()}
     `;
 
+    for (const [selector, top] of historyScroll) {
+      const list = top && dom.settingsBody.querySelector(selector);
+      if (list) list.scrollTop = top;
+    }
     dom.settingsBody.scrollTop = prevBodyScrollTop;
     if (scrollAnchor) {
       try {
@@ -508,9 +523,12 @@ function createSettingsUi(ctx) {
         // ignore invalid selector edge cases
       }
     }
-    if (prevPricingScrollTop > 0) {
-      const nextPricingScrollEl = dom.settingsBody.querySelector('[data-pricing-scroll]');
-      if (nextPricingScrollEl) nextPricingScrollEl.scrollTop = prevPricingScrollTop;
+    if (prevPricingScrollTop > 0 || pricingTop != null) {
+      const next = dom.settingsBody.querySelector('[data-pricing-scroll]');
+      if (next) {
+        next.scrollTop = prevPricingScrollTop;
+        if (pricingTop != null) dom.settingsBody.scrollTop += next.getBoundingClientRect().top - pricingTop;
+      }
     }
     if (prevAccScrollTop > 0) {
       const nextAccScrollEl = dom.settingsBody.querySelector('[data-acc-list-scroll]');
@@ -563,7 +581,9 @@ function createSettingsUi(ctx) {
     };
     const as = state.accSettings;
     const accounts = Array.isArray(st.accounts) ? st.accounts : [];
-    const switches = Array.isArray(st.switches) ? st.switches : [];
+    const switchPage = state.quotaDetails?.switches;
+    const switches = switchPage?.items || [];
+    const switchCount = switchPage?.totalCount ?? st.totalSwitchesCount ?? 0;
     const desktopSyncMode =
       st.settings?.desktopSyncMode || (st.settings?.syncDesktopAndCliTimeline ? 'auto' : 'prompt');
     const autoApplyEmail = st.settings?.autoApplyEmailSwitch !== false;
@@ -587,8 +607,8 @@ function createSettingsUi(ctx) {
     };
 
     const getSummariesForAcc = (accId) => {
-      const ov = Array.isArray(state.quotaOverviewByAccount)
-        ? state.quotaOverviewByAccount
+      const ov = Array.isArray(state.quotaOverview?.byAccount)
+        ? state.quotaOverview.byAccount
         : Array.isArray(state.quotaData?.byAccount)
           ? state.quotaData.byAccount
           : null;
@@ -1015,20 +1035,20 @@ function createSettingsUi(ctx) {
       : '';
 
     const switchesSectionHtml =
-      st.multiAccountActive || switches.length > 0
+      st.multiAccountActive || switchCount > 0
         ? `
           <div class="set-fold-block">
             <div class="set-fold-head">
-              <button type="button" class="set-fold-toggle ${as.switchesOpen ? 'open' : ''}" data-action="toggle-acc-switches" aria-expanded="${as.switchesOpen}">
+              <button type="button" class="set-fold-toggle ${switchPage ? 'open' : ''}" data-action="toggle-acc-switches" aria-expanded="${Boolean(switchPage)}">
                 <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-                <span>${esc(t('accounts.switchesTitle', { n: switches.length }))}</span>
+                <span>${esc(t('accounts.switchesTitle', { n: switchCount }))}</span>
               </button>
               <button type="button" class="btn-xs" data-action="open-acc-switch-from-settings" ${ro ? 'disabled' : ''}>${esc(t('accounts.backfillBtn'))}</button>
             </div>
             ${
-              as.switchesOpen
+              switchPage
                 ? switches.length > 0
-                  ? `<div class="acc-switch-list">${switches
+                  ? `<div class="acc-switch-list" data-history="switches">${switches
                       .map((sw) => {
                         const acc = getAccountById(sw.accountId);
                         const srcLbl =
@@ -1073,9 +1093,10 @@ function createSettingsUi(ctx) {
                         `;
                       })
                       .join('')}</div>`
-                  : `<div class="muted-note" style="font-size:11px">${esc(t('accounts.switchesEmpty'))}</div>`
+                  : switchPage.totalCount === 0 ? `<div class="muted-note" style="font-size:11px">${esc(t('accounts.switchesEmpty'))}</div>` : ''
                 : ''
             }
+            ${switchPage ? ctx.renderDetailFooter('switches') : ''}
           </div>
         `
         : '';
@@ -1331,12 +1352,6 @@ function createSettingsUi(ctx) {
       if (res.autoQuota) {
         aq.data = res.autoQuota;
         aq.lastFetchedAt = Date.now();
-      }
-      if (res.quota) {
-        state.quotaData = res.quota;
-        if (Array.isArray(res.quota.byAccount)) state.quotaOverviewByAccount = res.quota.byAccount;
-        if (Array.isArray(res.quota.globalResets)) state.quotaGlobalResets = res.quota.globalResets;
-        state.quotaError = null;
       }
       const sr = res.syncResult || {};
       if (sr.proposal || sr.switchNotice) {
@@ -2034,11 +2049,13 @@ function createSettingsUi(ctx) {
   function renderSettingsGlobalResetsBlock() {
     const ro = isReadOnlyMode();
     const gr = state.globalResetUi;
-    const resets = Array.isArray(state.quotaGlobalResets) ? state.quotaGlobalResets : [];
+    const resetPage = state.quotaDetails?.resets;
+    const resets = resetPage?.items || [];
+    const resetCount = resetPage?.totalCount ?? state.quotaOverview?.counts?.globalResets ?? state.quotaData?.counts?.globalResets ?? 0;
 
     // Check whether a given official reset still has accounts awaiting their first post-reset turn
-    const allSummaryBags = Array.isArray(state.quotaOverviewByAccount)
-      ? state.quotaOverviewByAccount.map((e) => e?.summaries || [])
+    const allSummaryBags = Array.isArray(state.quotaOverview?.byAccount)
+      ? state.quotaOverview.byAccount.map((e) => e?.summaries || [])
       : Array.isArray(state.quotaData?.byAccount)
         ? state.quotaData.byAccount.map((e) => e?.summaries || [])
         : Array.isArray(state.quotaData?.summaries)
@@ -2101,9 +2118,9 @@ function createSettingsUi(ctx) {
         `
         : '';
 
-    const listHtml = gr.listOpen
+    const listHtml = resetPage
       ? resets.length > 0
-        ? `<div class="acc-switch-list">${resets
+        ? `<div class="acc-switch-list" data-history="resets">${resets
             .map((r) => {
               const poolTags = (Array.isArray(r.pools) ? r.pools : ['gemini'])
                 .map((p) => `<span class="pill xs outline">${esc(poolLabel(p))}</span>`)
@@ -2126,16 +2143,16 @@ function createSettingsUi(ctx) {
               `;
             })
             .join('')}</div>`
-        : `<div class="muted-note" style="font-size:11px">${esc(t('globalReset.emptyList'))}</div>`
+        : resetPage.totalCount === 0 ? `<div class="muted-note" style="font-size:11px">${esc(t('globalReset.emptyList'))}</div>` : ''
       : '';
 
     return `
       <div class="set-fold-block gr-block">
         <div class="set-fold-head">
           <div class="set-fold-head-left">
-            <button type="button" class="set-fold-toggle ${gr.listOpen ? 'open' : ''}" data-action="toggle-global-resets-list" aria-expanded="${gr.listOpen}">
+            <button type="button" class="set-fold-toggle ${resetPage ? 'open' : ''}" data-action="toggle-global-resets-list" aria-expanded="${Boolean(resetPage)}">
               <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-              <span>${esc(t('globalReset.title', { n: resets.length }))}</span>
+              <span>${esc(t('globalReset.title', { n: resetCount }))}</span>
             </button>
             ${helpTip(t('globalReset.help'))}
           </div>
@@ -2145,6 +2162,7 @@ function createSettingsUi(ctx) {
         ${!gr.formOpen && gr.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(gr.error)}</div>` : ''}
         ${formHtml}
         ${listHtml}
+        ${resetPage ? ctx.renderDetailFooter('resets') : ''}
       </div>
     `;
   }

@@ -11,7 +11,7 @@
  *   conservative ambiguity-band handling (defaulting boundary anchors to the older cycle).
  */
 import { randomBytes } from 'node:crypto';
-import { calculateTurnCost } from './pricing.mjs';
+import { calculateTurnCost, withPricingObservations } from './pricing.mjs';
 import {
   buildSyncMeta,
   findFirstRemoteTurnAfter,
@@ -22,6 +22,7 @@ import {
   queryRemoteQuotaTurns,
 } from './sync_schema.mjs';
 import { calibrateQuotaCycle, evaluateCalibrationWeightedSpend } from './quota_calibrator.mjs';
+import { computeQuotaPacing, rankRecommendedAccounts } from './quota_pacing.mjs';
 import {
   DEFAULT_ACCOUNT_ID,
   buildTurnAccountSql,
@@ -29,11 +30,13 @@ import {
   listAccountsState,
   normalizeAccountIdFilter,
   normalizeAccountTier,
+  readHistoryPage,
 } from './accounts.mjs';
 import {
   DEFAULT_QUOTA_ESTIMATION_SETTINGS,
   HIERARCHY_CONSTANTS,
   computeHierarchicalPoolEstimate,
+  effectiveTierChangedAt,
   loadQuotaEstimationSettings,
   sanitizeQuotaEstimationSettings,
 } from './quota_hierarchy.mjs';
@@ -566,6 +569,12 @@ export function listQuotaGlobalResets(cacheDb) {
   } catch {
     return [];
   }
+}
+
+export function listGlobalResetsPage(db, { cursor, limit = 50 } = {}) {
+  return readHistoryPage(db, {
+    table: 'quota_global_resets', timeColumn: 'reset_at', format: formatGlobalResetRow, cursor, limit,
+  });
 }
 
 export function addQuotaGlobalReset(cacheDb, payload = {}, nowMs = Date.now()) {
@@ -1313,6 +1322,103 @@ function formatAnchor(row, effectiveResetAt = null) {
     note: row.note || '',
     createdAt: row.created_at,
   };
+}
+
+function setAnchorOrigin(anchor, localMachineId, peerNameById) {
+  const id = anchor.originMachineId;
+  anchor.isRemoteOrigin = Boolean(id && id !== localMachineId);
+  if (anchor.isRemoteOrigin) anchor.originDisplayName = peerNameById.get(id) || id;
+}
+
+function matchingOfficialResetTimes(globalResets, pool, windowType, nowMs) {
+  return globalResets
+    .filter((r) => r.resetAt <= nowMs && r.pools.includes(pool) && r.windows.includes(windowType))
+    .map((r) => r.resetAt);
+}
+
+export function listQuotaAnchorsPage(db, {
+  accountId = 'all', pool, windowType, cursor, limit = 50, deviceScope, localMachineId = '',
+} = {}, nowMs = Date.now()) {
+  const columns = new Set(db.prepare('PRAGMA table_info(quota_anchors)').all().map((c) => c.name));
+  const clauses = [];
+  const params = [];
+  const account = normalizeAccountIdFilter(accountId);
+  if (account !== 'all') {
+    clauses.push(columns.has('account_id') ? 'account_id = ?' : "'default' = ?");
+    params.push(account);
+  }
+  if (pool) {
+    clauses.push('pool = ?');
+    params.push(normalizePool(pool));
+  } else {
+    clauses.push("pool IN ('gemini', '3p')");
+  }
+  if (windowType) {
+    clauses.push('window_type = ?');
+    params.push(normalizeWindowType(windowType));
+  }
+  if (columns.has('origin_machine_id')) {
+    if (deviceScope === 'local_only') {
+      clauses.push("COALESCE(origin_machine_id, '') IN ('', ?)");
+      params.push(localMachineId);
+    } else if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_peers'").get()) {
+      clauses.push(`(origin_machine_id = ? OR NOT EXISTS (
+        SELECT 1 FROM sync_peers p WHERE p.machine_id = quota_anchors.origin_machine_id
+          AND (p.ignored = 1 OR p.fork_detected = 1)
+      ))`);
+      params.push(localMachineId);
+    }
+  }
+  return withReadSnapshot(db, () => {
+    const page = readHistoryPage(db, {
+      table: 'quota_anchors', timeColumn: 'captured_at', format: (row) => row, clauses, params, cursor, limit,
+    });
+    if (!page.items.length) return page;
+    const peers = deviceScope === 'local_only' ? [] : listSyncPeers(db, { nowMs, includeIgnored: false });
+    const peerNames = new Map(peers.map((p) => [p.machineId, p.displayName]));
+    // Seek first. Only groups with a missing reset need cycle context outside the page.
+    const groups = new Map();
+    for (const row of page.items) {
+      if (row.reset_at != null) continue;
+      const id = row.account_id || DEFAULT_ACCOUNT_ID;
+      const key = `${id}|${row.pool}|${row.window_type}`;
+      if (!groups.has(key)) groups.set(key, { id, pool: row.pool, win: row.window_type, rows: new Map() });
+      groups.get(key).rows.set(row.id, row);
+    }
+    const resets = groups.size ? listQuotaGlobalResets(db) : [];
+    const fields = ['id', 'captured_at', 'remaining_pct', 'precision_step', 'reset_at',
+      'reset_source', 'reset_precision_ms', 'anchor_source', 'created_at'].filter((c) => columns.has(c));
+    for (const { id, pool, win, rows } of groups.values()) {
+      const scoped = columns.has('account_id') && account === 'all';
+      const context = db.prepare(`SELECT ${fields.join(', ')} FROM quota_anchors
+        WHERE ${clauses.join(' AND ')} AND pool = ? AND window_type = ?${scoped ? ' AND account_id = ?' : ''}`)
+        .all(...params, pool, win, ...(scoped ? [id] : []));
+      const cycles = buildCycleDescriptorsWithResets(context, win, matchingOfficialResetTimes(resets, pool, win, nowMs));
+      for (const cycle of cycles) {
+        const members = cycle.anchors.filter((a) => rows.has(a.id));
+        if (!members.length) continue;
+        let end = cycle.endMs;
+        const duration = getWindowDurationMs(win);
+        if (end == null && cycle === cycles.at(-1) && !cycle.officialResetEndedAt &&
+            nowMs - cycle.anchors[0].captured_at <= duration + FALLBACK_SPAN_TOL_MS) {
+          // Only the active cycle can inherit an inferred rollover. No spend or calibration is needed.
+          const turnAccount = hasAccountSchema(db) && listAccountsState(db, nowMs).multiAccountActive ? id : 'all';
+          const query = createScopedQuotaQueryFns(db, null, turnAccount, null, {
+            includeRemoteRollups: peers.some((p) => !p.forkDetected),
+          });
+          end = resolveInferredBoundsForDescriptor(cycle, cycles.at(-2), duration, pool,
+            null, null, () => 0, query.firstTurnAfter).resetHi;
+        }
+        for (const a of members) rows.get(a.id).effectiveResetAt = end;
+      }
+    }
+    page.items = page.items.map((row) => {
+      const anchor = formatAnchor(row, row.effectiveResetAt);
+      setAnchorOrigin(anchor, localMachineId, peerNames);
+      return anchor;
+    });
+    return page;
+  });
 }
 
 function createScopedQuotaQueryFns(
@@ -3456,6 +3562,75 @@ function applyHierarchicalWindowSummary(summary, hierWin, { nowMs = Date.now() }
   }
 }
 
+function summaryFields(source, keys) {
+  if (source == null) return source;
+  const result = {};
+  for (const key of keys) {
+    if (key in source) result[key] = source[key];
+  }
+  return result;
+}
+
+function compactQuotaSummary(s, overview) {
+  const result = summaryFields(s, [
+    'pool', 'windowType', 'latestAnchor', 'inheritableResetAt', 'cycleWindowStart', 'cycleResetAt',
+    'cycleResetEarliest', 'cycleResetLatest', 'prevCycleWindowEnd', 'officialResetAt', 'resetConflict',
+    'cycleExpired', 'cycleInferred', 'cycleState', 'cycleSpendUsd', 'spendSinceLastUsd',
+    'projectedRemainingPct', 'evenUsePaceRatio', 'pacing',
+  ]);
+  if (s.syncSpendSplit) {
+    result.syncSpendSplit = overview ? summaryFields(s.syncSpendSplit, ['calibrationComplete']) : s.syncSpendSplit;
+  }
+  result.previousCycleEstimation = summaryFields(s.previousCycleEstimation,
+    ['estimatedPoolUsd', 'cycleWindowStart', 'cycleResetAt']);
+  result.coupling = summaryFields(s.coupling,
+    ['ratio', 'source', 'pairCount', 'confidence', 'derived5hPoolUsd', 'limitingWindow']);
+  const e = s.estimation;
+  result.estimation = summaryFields(e, [
+    'status', 'originBootstrap', 'derivedFrom7d', 'segmentsUsed', 'estimatedPoolUsd',
+    'ciLowUsd', 'ciHighUsd', 'impliedRemainingUsd', 'precisionStepPct',
+  ]);
+  // Only the top-level view renders the expanded estimate and calibration controls.
+  if (!overview) {
+    Object.assign(result.estimation, summaryFields(e,
+      ['cycleOriginRefPoolUsd', 'totalDeltaPct', 'windowSpendUsd', 'modelMix', 'mixedModelWarning']));
+    result.estimation.calibration = summaryFields(e.calibration,
+      ['mode', 'activeSubset', 'recommendedSubset', 'activeFactors', 'segmentsCount']);
+    result.estimation.legacyEstimate = summaryFields(e.legacyEstimate, ['estimatedPoolUsd', 'ciLowUsd', 'ciHighUsd']);
+  }
+  if (s.hierarchical) {
+    result.hierarchical = summaryFields(s.hierarchical, [
+      'tier', 'poolUsd', 'isColdStartPriorOnly', 'bootstrapRejected', 'cutoffSuppressed',
+      'pricingMismatch', 'crossWindowDirection',
+    ]);
+    result.hierarchical.breakdown = s.hierarchical.breakdown.map(({ layer, sharePct, poolUsd, detail }) => {
+      // Account tooltips name the layers. The expanded attribution bar also shows weights and sources.
+      if (overview) return layer === 'cross_window' ? { layer, detail: { direction: detail.direction } } : { layer };
+      return { layer, sharePct, poolUsd, detail: summaryFields(detail,
+        ['cyclesUsed', 'accountsCount', 'direction', 'sourcePoolUsd', 'ratio7dTo5h']) };
+    });
+  }
+  return result;
+}
+
+function compactQuotaView({ anchors, summaries, globalResets, ...rest }, resetCount) {
+  const counts = {
+    anchors: anchors.length,
+    globalResets: resetCount,
+    cycles: summaries.reduce((n, s) => n + s.cycles.length, 0),
+  };
+  const current = summaries.map((s) => compactQuotaSummary(s, Boolean(rest.account)));
+  return { ...rest, summaries: current, counts, anchorsCount: counts.anchors, globalResetsCount: counts.globalResets };
+}
+
+export function getQuotaCalibrationDetail(db, pricingState, opts = {}, nowMs = Date.now()) {
+  const pool = normalizePool(opts.pool);
+  const windowType = normalizeWindowType(opts.windowType);
+  if (!pool || !windowType) throw new RangeError('Calibration detail requires a pool and windowType');
+  const status = getQuotaStatus(db, pricingState, { ...opts, pool, windowType, compact: false }, nowMs);
+  return status.summaries[0]?.estimation.calibration ?? null;
+}
+
 export function getQuotaStatus(
   cacheDb,
   pricingState,
@@ -3470,6 +3645,7 @@ export function getQuotaStatus(
     forceSubset = null,
     forceLevel = null,
     accountId = 'all',
+    compact = false,
     dataDir = null,
     estimationSettings = null,
     deviceScope = null,
@@ -3479,6 +3655,7 @@ export function getQuotaStatus(
   nowMs = Date.now()
 ) {
   return withReadSnapshot(cacheDb, () => {
+    pricingState = withPricingObservations(pricingState, cacheDb);
     const filterPool = pool ? normalizePool(pool) : null;
     const filterWin = windowType ? normalizeWindowType(windowType) : null;
     const accFilter = normalizeAccountIdFilter(accountId);
@@ -3525,17 +3702,6 @@ export function getQuotaStatus(
       hasNullCompleted: tqHasNullCompletedAtTurns(cacheDb),
       hasLegacyArgon: dbHasLegacyArgonPool(cacheDb),
     };
-
-  function matchingOfficialResetTimes(p, w) {
-    if (!globalResets || globalResets.length === 0) return [];
-    const out = [];
-    for (const gr of globalResets) {
-      if (gr.resetAt <= nowMs && gr.pools.includes(p) && gr.windows.includes(w)) {
-        out.push(gr.resetAt);
-      }
-    }
-    return out;
-  }
 
   function computeSingleAccount(targetAccountId, { filterTurnsByAccount = true } = {}) {
     let sql = 'SELECT * FROM quota_anchors';
@@ -3585,7 +3751,7 @@ export function getQuotaStatus(
     );
     const isSingleAccountScope = !accState?.multiAccountActive || (targetAccountId != null && targetAccountId !== 'all');
     const targetAccMeta = isSingleAccountScope ? findAccountMeta(targetAccountId) : null;
-    const inferredFloorMs = Number(targetAccMeta?.tierChangedAt || 0) || 0;
+    const inferredFloorMs = effectiveTierChangedAt(targetAccMeta);
 
     for (const p of pools) {
       const preferredAnchor =
@@ -3608,7 +3774,7 @@ export function getQuotaStatus(
           forceLevel,
           accountId: turnAccFilter,
           queryEngine: scopedQueryEngine,
-          officialResetTimes: matchingOfficialResetTimes(p, w),
+          officialResetTimes: matchingOfficialResetTimes(globalResets, p, w, nowMs),
           allowNoAnchor5hInference: isSingleAccountScope && w === '5h',
           inferredFloorMs,
         });
@@ -3811,12 +3977,24 @@ export function getQuotaStatus(
     sum5h.coupling = coupling;
   }
 
-  function filterResultByRequestedWindow(res) {
-    if (!filterWin) return res;
-    return {
-      anchors: (res.anchors || []).filter((a) => a.windowType === filterWin),
-      summaries: (res.summaries || []).filter((s) => s.windowType === filterWin),
+  // Run after all calibration, coupling and sync enrichment. Rank both windows
+  // before filtering the response so a hidden weekly veto still takes effect.
+  function finish(status) {
+    for (const entry of status.byAccount || [status]) {
+      for (const s of entry.summaries) s.pacing = computeQuotaPacing(s, nowMs);
+    }
+    status.recommendation = status.byAccount == null
+      ? { reason: 'single_account', bestGeminiId: null, best3pId: null }
+      : rankRecommendedAccounts(status.byAccount, { nowMs });
+    const project = (view) => {
+      if (filterWin) {
+        view.anchors = view.anchors.filter((a) => a.windowType === filterWin);
+        view.summaries = view.summaries.filter((s) => s.windowType === filterWin);
+      }
+      return compact ? compactQuotaView(view, globalResets.length) : view;
     };
+    if (status.byAccount) status.byAccount = status.byAccount.map(project);
+    return project(status);
   }
 
   function promoteIdleNoAnchor5h(sum7d, sum5h, hier5h) {
@@ -3853,24 +4031,13 @@ export function getQuotaStatus(
     if (!res) return res;
     if (Array.isArray(res.anchors)) {
       for (const a of res.anchors) {
-        if (a.originMachineId && a.originMachineId !== localMachineId) {
-          a.originDisplayName = peerNameById.get(a.originMachineId) || a.originMachineId;
-          a.isRemoteOrigin = true;
-        } else {
-          a.isRemoteOrigin = false;
-        }
+        setAnchorOrigin(a, localMachineId, peerNameById);
       }
     }
     if (Array.isArray(res.summaries)) {
       for (const s of res.summaries) {
         if (s.latestAnchor) {
-          if (s.latestAnchor.originMachineId && s.latestAnchor.originMachineId !== localMachineId) {
-            s.latestAnchor.originDisplayName =
-              peerNameById.get(s.latestAnchor.originMachineId) || s.latestAnchor.originMachineId;
-            s.latestAnchor.isRemoteOrigin = true;
-          } else {
-            s.latestAnchor.isRemoteOrigin = false;
-          }
+          setAnchorOrigin(s.latestAnchor, localMachineId, peerNameById);
         }
         if (includeRemoteRollups) {
           const cycleStart = s.cycleWindowStart ?? s.latestAnchor?.capturedAt ?? 0;
@@ -3976,18 +4143,17 @@ export function getQuotaStatus(
     const res = computeSingleAccount(singleId, { filterTurnsByAccount: false });
     applyHierarchicalToAccountResult(findAccountMeta(singleId), res, []);
     enrichSyncProvenance(res, 'all');
-    const filtered = filterResultByRequestedWindow(res);
-    return {
+    return finish({
       accountId: singleId,
       primaryAccountId: singleId,
       multiAccountActive: false,
-      anchors: filtered.anchors,
-      summaries: filtered.summaries,
+      anchors: res.anchors,
+      summaries: res.summaries,
       globalResets,
       byAccount: null,
       estimationSettings: resolvedEstimationSettings,
       syncMeta,
-    };
+    });
   }
 
   // Multi-account mode with a specific account selected
@@ -4012,18 +4178,17 @@ export function getQuotaStatus(
       applyHierarchicalToAccountResult(targetAcc, res, peerList);
     }
     enrichSyncProvenance(res, accFilter);
-    const filtered = filterResultByRequestedWindow(res);
-    return {
+    return finish({
       accountId: accFilter,
       primaryAccountId: accFilter,
       multiAccountActive: true,
-      anchors: filtered.anchors,
-      summaries: filtered.summaries,
+      anchors: res.anchors,
+      summaries: res.summaries,
       globalResets,
       byAccount: null,
       estimationSettings: resolvedEstimationSettings,
       syncMeta,
-    };
+    });
   }
 
   // Multi-account mode with 'all' selected:
@@ -4059,11 +4224,10 @@ export function getQuotaStatus(
 
   const byAccount = rawByAccount.map((entry) => {
     enrichSyncProvenance(entry.res, entry.account.id);
-    const filtered = filterResultByRequestedWindow(entry.res);
     return {
       account: entry.account,
-      anchors: filtered.anchors,
-      summaries: filtered.summaries,
+      anchors: entry.res.anchors,
+      summaries: entry.res.summaries,
     };
   });
 
@@ -4076,7 +4240,7 @@ export function getQuotaStatus(
       summaries: [],
     };
 
-  return {
+  return finish({
     accountId: 'all',
     primaryAccountId: primaryEntry.account.id,
     multiAccountActive: true,
@@ -4086,6 +4250,6 @@ export function getQuotaStatus(
     byAccount,
     estimationSettings: resolvedEstimationSettings,
     syncMeta,
-  };
+  });
   });
 }

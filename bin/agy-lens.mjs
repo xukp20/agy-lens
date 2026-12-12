@@ -4,11 +4,15 @@
  * Subcommands:
  *   agy-lens serve [options]   Start standalone web dashboard (default)
  *   agy-lens status [options]  Print compact terminal telemetry & 7d quota summary
+ *   agy-lens report [options]  Export cached usage
+ *   agy-lens doctor [options]  Check local cache health
  *   agy-lens --version         Print version
  *   agy-lens --help            Print help
  */
+import { lstatSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import {
   isLoopbackHost,
   parseStandaloneArgs,
@@ -16,8 +20,9 @@ import {
   printStandaloneHelp,
   startStandaloneServer,
 } from '../sidecars/lens_panel/standalone.mjs';
-import { createLensRuntime } from '../sidecars/lens_panel/lib/server_core.mjs';
-import { getAnalytics, runIncrementalIndex } from '../sidecars/lens_panel/lib/indexer.mjs';
+import { createLensRuntime, renderUsageReport } from '../sidecars/lens_panel/lib/server_core.mjs';
+import { formatDoctorText, openReadOnlyCache, runDoctorReport } from '../sidecars/lens_panel/lib/doctor.mjs';
+import { getAnalytics, openTelemetryCacheDb, resolveDataDir, runIncrementalIndex } from '../sidecars/lens_panel/lib/indexer.mjs';
 import { loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
 import { getQuotaStatus } from '../sidecars/lens_panel/lib/quota.mjs';
 import {
@@ -41,6 +46,9 @@ function printTopHelp() {
 Usage:
   agy-lens [serve] [options]          Start standalone local web UI (SSH / reverse-proxy ready)
   agy-lens status [options]           Print Today/7d API-eq. cost & 7d quota summary in terminal
+  agy-lens report [options]           Export cached usage as JSON, Markdown or CSV (redacted by default)
+  agy-lens doctor [--deep] [--json]   Check local cache health and sync metadata
+  agy-lens mcp [--data-dir <path>]    Run the read-only MCP server over stdio
   agy-lens account <subcmd> [options] Manage accounts (list, create, update, archive, merge, switch)
   agy-lens switch <account> [options] Log a manual account switch (e.g. --scope cli --at -30m)
   agy-lens config <get|set> [options] Read or update panel & auto-quota/sync preferences (--json)
@@ -51,6 +59,83 @@ Usage:
 
 Run \`agy-lens <subcommand> --help\` for detailed options (every command supports \`--json\` for AI Agent automation).
 `);
+}
+
+const readOptions = {
+  help: { type: 'boolean', short: 'h' },
+  json: { type: 'boolean' },
+  'data-dir': { type: 'string' },
+};
+
+function runReport(args) {
+  const { values } = parseArgs({ args, options: {
+    ...readOptions,
+    format: { type: 'string' },
+    range: { type: 'string' },
+    from: { type: 'string' },
+    to: { type: 'string' },
+    'group-by': { type: 'string' },
+    account: { type: 'string' },
+    workspace: { type: 'string' },
+    'device-scope': { type: 'string' },
+    'no-redact': { type: 'boolean' },
+    out: { type: 'string' },
+  } });
+  if (values.help) {
+    process.stdout.write(`Usage: agy-lens report [--format json|md|csv] [--json] [--out <path>] [--data-dir <path>]
+  --range today|5h|7d|30d|90d|all|custom  Default 7d
+  --from <date|ms> --to <date|ms>        Inclusive local dates or Unix milliseconds
+  --group-by <list>                      Comma-separated day, model, pool, accountAlias,
+                                         workspaceAlias, source, pricingSource
+  --account <id|name> --workspace <path>  Workspace requires local_only
+  --device-scope local_only|all_devices|peer:<id>
+  --no-redact                            Include safe account names and workspace basenames
+  --json                                 Alias for --format json (default)
+`);
+    return;
+  }
+  const dataDir = values['data-dir'] || resolveDataDir({ create: false });
+  const path = resolve(dataDir, 'telemetry_cache.db');
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  const db = file
+    ? file.isFile() && openReadOnlyCache(path)
+    : openTelemetryCacheDb(dataDir, { readOnly: true, forceEphemeralMemory: true }).db;
+  if (!db) throw new Error('Cache unavailable for a read-only report');
+  try {
+    let accountId = 'all';
+    if (values.account && values.account.toLowerCase() !== 'all') {
+      const account = findAccountByIdOrName(db, values.account);
+      if (!account) throw new Error(`Account "${values.account}" not found`);
+      accountId = account.id;
+    }
+    const { body } = renderUsageReport(db, loadPricingState(dataDir), {
+      format: values.json ? 'json' : values.format,
+      range: values.range,
+      from: values.from,
+      to: values.to,
+      groupBy: values['group-by'],
+      accountId,
+      workspace: values.workspace,
+      deviceScope: values['device-scope'],
+      redact: values['no-redact'] ? '0' : '1',
+    });
+    if (values.out) writeFileSync(values.out, body);
+    else process.stdout.write(body.endsWith('\n') ? body : body + '\n');
+  } finally {
+    db.close();
+  }
+}
+
+function runDoctor(args) {
+  const { values } = parseArgs({ args, options: { ...readOptions, deep: { type: 'boolean' } } });
+  if (values.help) {
+    process.stdout.write('Usage: agy-lens doctor [--deep] [--json] [--data-dir <path>]\n  --deep  Run SQLite quick_check\n');
+    return;
+  }
+  const dataDir = values['data-dir'] || resolveDataDir({ create: false });
+  // Let doctor open the on-disk cache read-only so a missing cache stays diagnosable.
+  const report = runDoctorReport({ dataDir, pricingState: loadPricingState(dataDir), deepCheck: values.deep });
+  process.stdout.write((values.json ? JSON.stringify(report, null, 2) : formatDoctorText(report)) + '\n');
 }
 
 function parseStatusArgs(argv) {
@@ -381,6 +466,19 @@ async function main() {
   }
   if (first === '-h' || first === '--help' || first === 'help') {
     printTopHelp();
+    return;
+  }
+  if (first === 'report') return runReport(args.slice(1));
+  if (first === 'doctor') return runDoctor(args.slice(1));
+  if (first === 'mcp') {
+    try {
+      const { values } = parseArgs({ args: args.slice(1), options: { 'data-dir': readOptions['data-dir'] } });
+      const { startMcpServer } = await import('../sidecars/lens_panel/lib/mcp_server.mjs');
+      await startMcpServer({ dataDir: values['data-dir'] });
+    } catch {
+      process.stderr.write('[agy-lens] MCP server failed. Usage: agy-lens mcp [--data-dir <path>]\n');
+      process.exitCode = 1;
+    }
     return;
   }
   if (first === 'status') {

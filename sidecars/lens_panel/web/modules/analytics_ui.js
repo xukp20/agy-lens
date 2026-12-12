@@ -729,6 +729,176 @@ function createAnalyticsUi(ctx) {
   // =========================================================================
   // 13. Rendering: Module 4 — Model Cost & Workspaces
   // =========================================================================
+  // Keep the native popover outside the periodically replaced cards.
+  const report = document.createElement('div');
+  let reportOpen = false;
+  report.id = 'report-export';
+  report.popover = 'auto';
+  report.setAttribute('role', 'dialog');
+  document.body.appendChild(report);
+
+  let savedReport = null;
+  function positionReportPopover() {
+    if (!reportOpen) return;
+    const rect = document.getElementById('report-trigger')?.getBoundingClientRect();
+    if (!rect || rect.bottom < 0 || rect.top > window.innerHeight) {
+      report.hidePopover();
+      return;
+    }
+    const below = window.innerHeight - rect.bottom - 13;
+    const above = rect.top - 13;
+    const up = report.offsetHeight > below && above > below;
+    const width = report.offsetWidth || Math.min(296, window.innerWidth - 24);
+    report.style.right = `${clamp(window.innerWidth - rect.right, 8, Math.max(8, window.innerWidth - width - 8))}px`;
+    const top = up ? rect.top - 5 - report.offsetHeight : rect.bottom + 5;
+    report.style.top = `${clamp(top, 8, Math.max(8, window.innerHeight - report.offsetHeight - 8))}px`;
+  }
+
+  const reportObserver = window.ResizeObserver && new window.ResizeObserver(positionReportPopover);
+  const grid = document.getElementById('modules-grid');
+  const gridObserver = grid && window.MutationObserver && new window.MutationObserver(positionReportPopover);
+  report.addEventListener('toggle', positionReportPopover);
+  report.addEventListener('beforetoggle', (event) => {
+    reportOpen = event.newState === 'open';
+    document.getElementById('report-trigger')?.setAttribute('aria-expanded', String(reportOpen));
+    savedReport = null;
+    if (!reportOpen) {
+      window.removeEventListener('scroll', positionReportPopover, true);
+      window.removeEventListener('resize', positionReportPopover);
+      reportObserver?.disconnect();
+      gridObserver?.disconnect();
+      return;
+    }
+    window.addEventListener('scroll', positionReportPopover, { capture: true, passive: true });
+    window.addEventListener('resize', positionReportPopover);
+    reportObserver?.observe(report);
+    gridObserver?.observe(grid, { childList: true });
+    report.setAttribute('aria-label', t('report.export'));
+    const group = state.modelView === 'workspaces' ? 'workspaceAlias' : 'model';
+    const select = (key, options, selected) => `
+      <label>${esc(t('report.' + key))}
+        <span class="select"><select name="${key}">
+          ${options.map((value) => `<option value="${value}" ${value === selected ? 'selected' : ''}>${esc(t('report.' + value))}</option>`).join('')}
+        </select></span>
+      </label>`;
+    report.innerHTML = `
+      <div class="report-options">
+        ${select('format', ['md', 'csv', 'json'], 'md')}
+        ${select('groupBy', ['model', 'day', 'pool', 'workspaceAlias', 'accountAlias'], group)}
+      </div>
+      <label class="report-redact"><input type="checkbox" name="redact" checked>${esc(t('report.redact'))}</label>
+      <div class="report-actions">
+        <button type="button" class="btn-sm" data-report="copy">${esc(t('report.copy'))}</button>
+        <button type="button" class="btn-sm primary" data-report="download">${esc(t('report.download'))}</button>
+      </div>
+      <div class="report-saved" hidden>
+        <div class="report-path mono"></div>
+        <div class="report-actions">
+          ${['open', 'saveAs', 'copyPath', 'browser'].map((key) =>
+            `<button type="button" class="btn-xs" data-report="${key}">${esc(t('report.' + key))}</button>`).join('')}
+        </div>
+        <div class="report-target" hidden>
+          <input name="targetPath" aria-label="${esc(t('report.target'))}" placeholder="${esc(t('report.target'))}">
+          <button type="button" class="btn-xs" data-report="savePath">${esc(t('report.savePath'))}</button>
+        </div>
+      </div>
+      <div class="muted-note" role="status"></div>`;
+  });
+
+  report.addEventListener('click', async (event) => {
+    const action = event.target.closest('[data-report]')?.dataset.report;
+    if (!action) return;
+    const status = report.querySelector('[role="status"]');
+    const controls = report.querySelectorAll('button, select, input');
+    const sources = ['desktop', 'cli'].filter((key) => state.config.sources[key]);
+    const format = report.querySelector('[name="format"]').value;
+    const params = new URLSearchParams({
+      format,
+      groupBy: report.querySelector('[name="groupBy"]').value,
+      redact: report.querySelector('[name="redact"]').checked ? '1' : '0',
+      range: state.rangeKey,
+      accountId: state.accountId || 'all',
+      deviceScope: state.deviceScope || 'local_only',
+      sources: sources.join(','),
+    });
+    if (state.workspaceFilter) params.set('workspace', state.workspaceFilter);
+    if (state.rangeKey === 'custom') {
+      params.set('from', state.customFrom);
+      params.set('to', state.customTo);
+    }
+    controls.forEach((el) => { el.disabled = true; });
+    status.textContent = t('report.loading');
+    status.classList.remove('bad');
+    positionReportPopover();
+    try {
+      const apiRequest = ctx.apiRequest || M.apiClient.createApiClient().apiRequest;
+      async function request(path, body) {
+        const res = await apiRequest(path, body ? {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        } : { method: 'GET' });
+        if (!res.ok) {
+          const { error } = await res.json();
+          if (error === 'A workspace filter requires local_only scope') throw new Error(t('report.localOnly'));
+          throw new Error(error || t('common.readFailed'));
+        }
+        return body ? res.json() : res;
+      }
+
+      const generating = action === 'download' || action === 'copy';
+      if (generating && !sources.length) throw new Error(t('header.sourcesNone'));
+      if (action === 'download' && !state.runtime?.readOnly) {
+        const saved = await request('/api/report/export', Object.fromEntries(params));
+        if (status !== report.querySelector('[role="status"]') || !reportOpen) return;
+        savedReport = saved;
+        report.querySelector('[name="targetPath"]').value = '';
+        report.querySelector('.report-path').textContent = saved.filePath;
+        report.querySelector('.report-saved').hidden = false;
+        report.querySelector('.report-target').hidden = true;
+        status.textContent = t('report.saved');
+      } else if (action === 'copyPath' || action === 'copy') {
+        const text = action === 'copyPath' ? savedReport.filePath : await (await request('/api/report?' + params)).text();
+        if (!await M.format.copyTextToClipboard(text)) throw new Error(t('common.copyFailed'));
+        status.textContent = t('common.copied');
+      } else if (action === 'browser' || action === 'download') {
+        const name = generating ? `agy-lens-report.${format}` : savedReport.fileName;
+        const res = await request(generating ? '/api/report?' + params
+          : '/api/sync/exports/download?fileName=' + encodeURIComponent(name));
+        if (!M.format.downloadTextBlob(name, await res.text(), res.headers.get('content-type'))) {
+          throw new Error(t('report.downloadFailed'));
+        }
+        status.textContent = t(state.runtime?.readOnly || window.self !== window.top ? 'report.browserHint' : 'report.downloaded');
+      } else {
+        const { fileName } = savedReport;
+        const input = report.querySelector('[name="targetPath"]');
+        const targetPath = input.value.trim();
+        if (action === 'savePath' && !targetPath) throw new Error(t('report.target'));
+        const res = action === 'open'
+          ? await request('/api/sync/exports/open', { fileName })
+          : await request('/api/sync/exports/save-as', {
+              sourceFileName: fileName, ...(action === 'savePath' ? { targetPath } : { suggestedName: fileName }),
+            });
+        if (res.cancelled) {
+          status.textContent = t('report.cancelled');
+        } else if (res.headless) {
+          input.value = res.suggestedPath || input.value;
+          report.querySelector('.report-target').hidden = false;
+          status.textContent = t('report.headless');
+        } else if (action === 'open') {
+          status.textContent = '';
+        } else {
+          report.querySelector('.report-target').hidden = true;
+          status.textContent = t('report.savedAs', { path: res.filePath });
+        }
+      }
+    } catch (err) {
+      status.classList.add('bad');
+      status.textContent = err.message || t('common.readFailed');
+    } finally {
+      controls.forEach((el) => { el.disabled = false; });
+      positionReportPopover();
+    }
+  });
+
   function renderWorkspaceRows(workspaces) {
     const key = state.workspaceSort === 'tokens' ? 'totalTokens' : state.workspaceSort === 'turns' ? 'turns' : 'costUsd';
     workspaces.sort((a, b) => num(b[key]) - num(a[key]) || num(b.costUsd) - num(a.costUsd));
@@ -760,6 +930,9 @@ function createAnalyticsUi(ctx) {
   }
 
   function renderModelCost(expanded) {
+    const badges = `<span class="pill outline">${esc(t('cost.badge'))}</span>
+      <button type="button" class="btn-xs" id="report-trigger" data-stop-card
+        popovertarget="report-export" aria-haspopup="dialog" aria-expanded="${reportOpen}">${esc(t('report.export'))}</button>`;
     if (state.analyticsError) {
       return {
         badges: `<span class="pill bad">${esc(t('common.readFailed'))}</span>`,
@@ -770,7 +943,7 @@ function createAnalyticsUi(ctx) {
     const mc = state.analytics?.modelCost;
     if (!mc) {
       return {
-        badges: `<span class="pill outline">${esc(t('cost.badge'))}</span>`,
+        badges,
         body: `<div class="muted-note">${esc(t('cost.noData'))}</div>`
       };
     }
@@ -850,11 +1023,13 @@ function createAnalyticsUi(ctx) {
                       const isUnpriced = m.pricingSource === 'unpriced';
                       const pricingInfo = pricingById.get(m.canonicalId);
                       const promoLabel = m.promoLabel || pricingInfo?.promoLabel || '';
+                      const showRawId = Boolean((m.inheritedFrom || isUnpriced) && m.displayName && m.displayName !== m.canonicalId);
                       return `
                         <div class="model-item">
                           <div class="model-item-top">
                             <div class="model-item-name">
                               <span class="truncate" title="${esc(m.canonicalId)}">${esc(m.displayName || m.canonicalId)}</span>
+                              ${showRawId ? `<span class="pill xs outline mono model-raw-id" title="${esc(m.canonicalId)}">${esc(m.canonicalId)}</span>` : ''}
                               ${m.longContextTurns > 0 ? '<span class="pill warn">&gt;200k</span>' : ''}
                               ${promoLabel ? `<span class="pill warn promo-pill" data-tip="${esc(formatPromoLabel(promoLabel))}">${esc(t('settings.promoBadge'))}</span>` : ''}
                             </div>
@@ -862,7 +1037,9 @@ function createAnalyticsUi(ctx) {
                           </div>
                           <div class="model-item-sub num">
                             <span>${esc(t('cost.modelSub', { turns: num(m.turns), tok: fmtTokens(totTok), cache: fmtPct(m.cacheHitRatio, 0) }))}</span>
-                            <span class="pill outline">${esc(pricingSourceLabel(m.pricingSource))}</span>
+                            ${m.inheritedFrom
+                              ? `<span class="pill outline pricing-inherited" data-tip="${esc(t('pricingSrc.inheritedTip', { target: m.inheritedFrom }))}">${esc(t('pricingSrc.inherited'))}</span>`
+                              : `<span class="pill outline">${esc(pricingSourceLabel(m.pricingSource))}</span>`}
                           </div>
                         </div>
                       `;
@@ -896,8 +1073,22 @@ function createAnalyticsUi(ctx) {
       `;
     }
 
+    for (const kind of ['autoMerged', 'unpriced']) {
+      for (const notice of mc.pricingNotices?.[kind] || []) {
+        const merged = kind === 'autoMerged';
+        const label = t(merged ? 'cost.mergedNotice' : 'cost.unpricedNotice', {
+          model: notice.canonicalId, target: notice.targetCanonicalId,
+        });
+        html += `<div class="pricing-notice${merged ? '' : ' warn'}">
+          <span>${esc(label)}</span>
+          ${state.runtime?.readOnly ? '' : `<button type="button" class="btn-xs" data-action="open-model-pricing"
+            data-id="${esc(notice.canonicalId)}">${esc(t(merged ? 'cost.customPrice' : 'cost.setPrice'))}</button>`}
+        </div>`;
+      }
+    }
+
     return {
-      badges: `<span class="pill outline">${esc(t('cost.badge'))}</span>`,
+      badges,
       body: html
     };
   }

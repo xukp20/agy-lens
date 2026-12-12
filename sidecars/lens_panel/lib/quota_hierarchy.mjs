@@ -54,6 +54,13 @@ const POOL_STRUCTURAL_RATIO_FALLBACK = {
   '3p': { value: 2.0, logSd: 0.42 },
 };
 
+export function effectiveTierChangedAt(account) {
+  const tierChangedAt = Number(account?.tierChangedAt ?? account?.tier_changed_at ?? 0) || 0;
+  const createdAt = Number(account?.createdAt ?? account?.created_at ?? 0) || 0;
+  // Older clients stamped the initial tier at account creation.
+  return tierChangedAt > 0 && createdAt > 0 && tierChangedAt === createdAt ? 0 : tierChangedAt;
+}
+
 function clamp(val, min, max) {
   return Math.min(max, Math.max(min, val));
 }
@@ -464,7 +471,7 @@ export function collapseCrossAccountLayer(
         })
       : [];
 
-    const cutoffMs = Number(peer.cutoffMs ?? acc.tierChangedAt ?? acc.tier_changed_at ?? 0) || 0;
+    const cutoffMs = Number(peer.cutoffMs ?? effectiveTierChangedAt(acc)) || 0;
     const { items } = collectValidCyclesForCollapse(cycles, {
       windowType,
       cutoffMs,
@@ -862,7 +869,7 @@ export function computeHierarchicalPoolEstimate({
   const normPool = pool === '3p' ? '3p' : 'gemini';
   const accountId = account?.id || 'default';
   const tier = normalizeAccountTier(account?.tier || 'unknown');
-  const tierChangedAt = Number(account?.tierChangedAt ?? account?.tier_changed_at ?? 0) || 0;
+  const tierChangedAt = effectiveTierChangedAt(account);
 
   const officialReset7d = resolveLastOfficialResetIfPricingChanged({
     pool: normPool,
@@ -891,7 +898,7 @@ export function computeHierarchicalPoolEstimate({
   const peer5h = [];
   for (const p of peerEntries || []) {
     if (!p?.account) continue;
-    const pTierChanged = Number(p.account.tierChangedAt ?? p.account.tier_changed_at ?? 0) || 0;
+    const pTierChanged = effectiveTierChangedAt(p.account);
     if (p.summary7d) {
       peer7d.push({
         account: p.account,

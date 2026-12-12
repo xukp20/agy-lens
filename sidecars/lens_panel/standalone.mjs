@@ -523,8 +523,9 @@ export async function startStandaloneServer(userOpts = {}) {
         }
       }
 
-      // 4. Read-only mode guard: uniformly reject all non-GET/HEAD requests.
-      if (readOnly && method !== 'GET' && method !== 'HEAD') {
+      // Opening an existing directory uses POST for CSRF protection but never creates it in read-only mode.
+      const openExports = method === 'POST' && routePath === '/api/sync/exports/open';
+      if (readOnly && method !== 'GET' && method !== 'HEAD' && !openExports) {
         return sendJson(res, 403, { error: 'Read-only mode: write operations are disabled' });
       }
 

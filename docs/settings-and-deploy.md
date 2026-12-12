@@ -39,13 +39,16 @@ npx agy-lens serve
 # Strictly read-only mode (blocks all mutating APIs with HTTP 403)
 npx agy-lens serve --read-only
 
-# Headless CLI status summary (JSON supported)
+# Headless CLI status, redacted reports, diagnostics & opt-in MCP server
 npx agy-lens status --json
+npx agy-lens report --range 7d --format md
+npx agy-lens doctor --deep --json
+npx agy-lens mcp
 
 # Multi-device sync & account management Agent CLI (full --json output)
 npx agy-lens sync status --json
 npx agy-lens sync now --json
-npx agy-lens accounts list --json
+npx agy-lens account list --json
 
 # Reverse-proxy subpath deployment with token auth
 npx agy-lens serve --base-path /lens --trust-proxy --token "$AGY_LENS_TOKEN"
@@ -93,7 +96,7 @@ Local AGY Lens Data Dir (~/.gemini/antigravity/sidecar_data/agy-lens/lens_panel/
 
 ## 6. Collapsible Settings, Incremental Onboarding & Built-In CLI Wizard (`v1.17.0`–`v1.17.1`)
 
-- **Persisted Collapsible Settings Groups**: Language, Modules, Data Sources, Multi-Account, Auto Quota, Quota Estimation, Companion Pop-Out, and Multi-Device Sync can each be folded/expanded with state persisted in `ui_state.json` (`collapsedSections`). Short rules stay inline while detailed notes live cleanly inside `?` tooltips.
+- **Persisted Collapsible Settings Groups**: Language, Modules, Data Sources, Multi-Account, Auto Quota, Quota Estimation, Companion Pop-Out, Multi-Device Sync, and **Diagnostics (`v1.18.0`)** can each be folded/expanded with state persisted in `ui_state.json` (`collapsedSections`). Short rules stay inline while detailed notes live cleanly inside `?` tooltips. See [Usage Reports, Diagnostics & Opt-In MCP](cli-reports-and-mcp.md) for `agy-lens report`, `agy-lens doctor`, and `agy-lens mcp`.
 - **Incremental Opt-In Onboarding Bar**: First-time users (and existing users after a release introduces new opt-in capabilities) see a non-intrusive top notice bar; clicking it opens a 1:1 live-synced picker covering opt-in enhancements (Auto Alignment, Metadata Switch Watcher, Auto-Switch, E2EE Sync, and Cross-Device Preferences Sync when cloud sync is enabled). Once reviewed or skipped, it stays hidden until future versions add new items.
 - **Opt-In Cross-Device Preferences & Pricing Sync (`v1.17.1`)**: Off by default; once enabled in **Settings → Multi-Device Sync** (or `agy-lens sync set --sync-prefs on`), syncs user-level preferences (language, module visibility/order, display/observatory/quota/auto-switch policies) and custom model pricing overrides (with durable deletion tombstones and HTTP `409` stale-draft protection) via 3-state zero-clobber CRDT merging while keeping OS/hardware-local settings strictly isolated, and aligns custom non-200k long-context thresholds across devices in cost analytics, quota spend, and the calibrator.
 - **Borderless CLI Icon Bar & Zero-Flash Windows Updates**: Re-detect (`↻`) and explicit manual CLI update (`↑`, running `agy update`) adopt the compact borderless top-right header icon style with instant tooltips; ephemeral background probes disable CLI self-updates (`AGY_CLI_DISABLE_AUTO_UPDATE=true`) to eliminate intermittent Windows console flashes.

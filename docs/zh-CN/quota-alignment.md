@@ -61,3 +61,10 @@ AGY Lens 为 **Gemini**（含 Argon）与 **Third-Party**（Claude & GPT）分�
 - **只读被动桥接与外部快照解耦**：除被动读取 `dataDir/cli_identity.json` 外，还支持默认关闭的只读 `external_quota.json` 外部伴随快照（字段白名单、`O_NOFOLLOW`、`≤ 32 KiB`、拒绝一切凭据键）。
 - **纯元数据切号监听与三端内置 CLI 登录向导**：默认关闭的元数据监听器仅关注非敏感时间戳与作用域文件变化（不读凭据、自触发屏蔽、噪点熔断），防抖后自动对齐；**Linux / macOS / Windows** 均内置官方 PKCE S256 CLI 登录/换号向导与独立的手动更新 CLI（`agy update`）按钮，后台短命探针自动禁用 CLI 后台自更新以消除 Windows 闪窗（完整安全边界与图示见 [额度监控方案对比与安全边界说明](quota-safety-and-architecture.md)）。
 - **三步切号状态机**：整合权威邮箱匹配（`S1`）、统一自适应容差指纹匹配（`S2`）、`IDLE_UNCERTAIN` 防全局重置误报、本地时钟 `5h/7d` 首轮反推（A 级自动落地回溯封顶 `≤ 30 分钟` 并支持无损撤销——在 `desktopSyncMode=auto` 且两端时间线一致时同步切换桌面端与 CLI，两端分离或 `prompt`/`off` 模式下仅写 `source='cli'` 并按需提供一键同步桌面端），以及 B/C 级单例待确认队列（pending 期间暂停写入 `quota_anchors` 防污染）。
+
+## 7. 消耗速率预测、多账号智能选号与长周期性能扩展（`v1.18.0`）
+
+- **消耗速率与预计触底（`quota_pacing.mjs`）**：基于各 `5h` / `7d` 窗口的真实消耗节奏计算保守触底时间区间（`etaRange`）与松紧状态，不靠弹窗刷屏即可一眼看出当前节奏相对重置时间是宽裕还是偏紧。
+- **后端单一真相的多账号选号建议**：后端统一评估所有活跃账号在 **Gemini** 与 **Third-Party** 双池的可用余量与重置临近度（供看板与 MCP `get_quota_status` 共享）；当多设备同步存在滞后设备（`calibrationComplete === false`）时自动保守静默，避免基于过期余额误导切换。
+- **长周期数据精简投影与游标分页**：主面板默认拉取紧凑投影（`?compact=1`），校准实验室详情按展开懒加载，历史 `quota_anchors`、`quota_global_resets` 与 `account_switches` 记录均改为游标分页，确保连续使用数月、积累大量历史记录后依然轻快流畅。
+- **新账号首条快照冷启动修复**：新建账号不再默认把 `tierChangedAt` 设为创建时间，彻底解决通过切号提案创建新号时首条快照被误判为「早于变更时间」而缺少进度条的问题。

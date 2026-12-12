@@ -4191,7 +4191,7 @@ export function createSyncEngine({
         const repairBase = dryRun ? null : await recoverPublication(store, cfg, masterKey, journalPath, scope);
 
         const nextSeq = Number(cfg.localSeq || 0) + 1;
-        const pricingState = loadPricingState(dataDir);
+        const pricingState = loadPricingState(dataDir, cacheDb);
         const pricingVersion = String(pricingState?.remote?.fetchedAt || pricingState?.defaults?.version || 'bundled');
         const generation = buildLocalGeneration(cacheDb, identity, {
           seq: nextSeq,
@@ -5302,7 +5302,7 @@ export function createSyncEngine({
     const cfg = loadSyncConfig(dataDir);
     const localLastPushAt = Number(cfg.lastPushAt || 0);
     const localLastPullAt = Number(cfg.lastPullAt || 0);
-    const pricingState = loadPricingState(dataDir);
+    const pricingState = loadPricingState(dataDir, cacheDb);
     const activeSources = [...new Set(sources.filter((s) => s === 'desktop' || s === 'cli'))];
     const peers = listSyncPeers(cacheDb, { nowMs, includeIgnored: true });
     const resolver = loadSyncAliasResolver(cacheDb);
@@ -5562,7 +5562,7 @@ export function createSyncEngine({
       buildLocalGeneration(cacheDb, identity, {
         seq: Number(loadSyncConfig(dataDir).localSeq || 0) + 1,
         appVersion,
-        pricingState: loadPricingState(dataDir),
+        pricingState: loadPricingState(dataDir, cacheDb),
         ...opts,
         dryRun: readOnly || opts.dryRun,
       }),

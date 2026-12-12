@@ -18,7 +18,7 @@ import {
   hasAccountSchema,
   normalizeAccountIdFilter,
 } from './accounts.mjs';
-import { buildPricingBucketSql, evaluatePricingBucketRow } from './pricing.mjs';
+import { buildPricingBucketSql, evaluatePricingBucketRow, withPricingObservations } from './pricing.mjs';
 
 const KNOWN_SOURCES = ['cli', 'desktop'];
 const MAX_CACHED_STMTS = 128;
@@ -465,6 +465,7 @@ export function queryAggregatedSpend(
         : false;
     const sqlPools = resolveSqlPools(pool, hasArgon);
 
+    if (!pricingState.observedModelIds) pricingState = withPricingObservations(pricingState, db);
     const pb = buildPricingBucketSql(pricingState, {
       alias: 't',
       hasVisibleOut: tableMeta.hasVisibleOut,
