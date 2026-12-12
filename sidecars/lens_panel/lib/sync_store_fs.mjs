@@ -7,7 +7,7 @@
  * - Atomic temp-file write + rename with Windows `EPERM`/`EBUSY` backoff retry.
  * - Supports conditional create (`If-None-Match: *`) via exclusive `wx` flag.
  * - Flags cloud-sync conflicted copies (e.g. "conflicted copy", "(1)") without crashing.
- * - Cleans stale `.tmp-*` files older than 1 hour.
+ * - Ignores temporary files so listing is strictly read-only.
  * - Explicit capabilities: `completeListing: false`, `conditionalUpdate: false`, `readAfterWrite: false`
  *   so SyncEngine uses immutable `gens/gen-<seq>-<hash8>.enc` files for fork detection on cloud folders!
  */
@@ -32,17 +32,22 @@ import {
   SyncNotFoundError,
   SyncStoreError,
   normalizePrefix,
+  recordSyncOp,
   validateBlobKey,
 } from './sync_store.mjs';
 import { sha256Hex } from './sync_crypto.mjs';
 
 const CONFLICT_NAME_RE = /(?:conflicted copy|\(\d+\)|-conflict-|_conflict_)/i;
-const STALE_TMP_AGE_MS = 3_600_000;
 
 function sleepSyncBusy(ms) {
   const sab = new SharedArrayBuffer(4);
   const ia = new Int32Array(sab);
   Atomics.wait(ia, 0, 0, ms);
+}
+
+// Preserve a cheap per-file version for hub listings without reading every shard.
+function listingVersion(st) {
+  return `stat-${st.ino}-${st.size}-${st.mtimeMs}-${st.ctimeMs}`;
 }
 
 function assertNotSymlinkOrJunction(fullPath) {
@@ -165,26 +170,30 @@ export function createFsBlobStore(storeConfig = {}) {
     },
 
     async list(keyPrefix = '') {
+      recordSyncOp('list');
       const realRoot = resolveVerifiedRoot({ createIfMissing: false });
       const subPrefix = keyPrefix ? normalizePrefix(keyPrefix) : '';
       const baseKey = prefix && subPrefix ? `${prefix}/${subPrefix}` : prefix || subPrefix;
       const startDir = baseKey ? join(realRoot, ...baseKey.split('/')) : realRoot;
       const startSt = assertNotSymlinkOrJunction(startDir);
       if (!startSt) return { items: [], warnings: [], truncated: false };
-      if (!startSt.isDirectory()) return { items: [], warnings: [], truncated: false };
+      if (!startSt.isDirectory()) return { items: [], warnings: ['Listing prefix is not a directory'], truncated: true };
       assertPathContained(realRoot, realpathSync(startDir));
 
       const items = [];
       const warnings = [];
-      const nowMs = Date.now();
       const baseRootForRel = prefix ? join(realRoot, ...prefix.split('/')) : realRoot;
 
       function walk(dirPath, depth) {
-        if (depth > 8) return;
+        if (depth > 8) {
+          warnings.push('Folder listing exceeded depth limit');
+          return;
+        }
         let entries;
         try {
           entries = readdirSync(dirPath, { withFileTypes: true });
         } catch {
+          warnings.push('Could not read sync directory');
           return;
         }
         for (const ent of entries) {
@@ -193,18 +202,7 @@ export function createFsBlobStore(storeConfig = {}) {
             warnings.push(`Skipped symlink/junction: ${ent.name}`);
             continue;
           }
-          // Clean up stale temp files (>1h)
-          if (ent.name.startsWith('.tmp-')) {
-            try {
-              const st = lstatSync(child);
-              if (st.isFile() && nowMs - st.mtimeMs > STALE_TMP_AGE_MS) {
-                unlinkSync(child);
-              }
-            } catch {
-              // ignore
-            }
-            continue;
-          }
+          if (ent.isFile() && ent.name.startsWith('.tmp-')) continue;
           if (CONFLICT_NAME_RE.test(ent.name)) {
             warnings.push(`Cloud conflicted copy detected: ${ent.name}`);
             continue;
@@ -220,29 +218,51 @@ export function createFsBlobStore(storeConfig = {}) {
             let st;
             try {
               st = lstatSync(child);
-              if (st.isSymbolicLink()) continue;
+              if (!st.isFile()) throw new Error('File changed during listing');
               assertPathContained(realRoot, realpathSync(child));
             } catch {
+              warnings.push(`Skipped unreadable file: ${ent.name}`);
               continue;
             }
             const relKey = relative(baseRootForRel, child).replace(/\\/g, '/');
-            if (!relKey || relKey.startsWith('..')) continue;
+            if (!relKey || relKey.startsWith('..')) {
+              warnings.push('Skipped unsafe file path');
+              continue;
+            }
             items.push({
               key: relKey,
               size: st.size,
               mtimeMs: Math.round(st.mtimeMs),
-              etag: `${st.size}-${Math.round(st.mtimeMs)}`,
+              etag: listingVersion(st),
             });
+          } else {
+            warnings.push(`Skipped special file: ${ent.name}`);
           }
         }
       }
 
       walk(startDir, 0);
       items.sort((a, b) => a.key.localeCompare(b.key));
-      return { items, warnings, truncated: false };
+      return { items, warnings, truncated: warnings.length > 0 };
+    },
+
+    // A cloud folder cannot certify global completeness. On explicit reset
+    // preserve both old namespaces intact, including any unlisted objects.
+    archiveGroup() {
+      const root = resolveVerifiedRoot();
+      const meta = resolveKeyPath(root, 'meta.json');
+      const machines = resolveKeyPath(root, 'machines');
+      if (!meta.exists && !machines.exists) return null;
+      const name = `archived-${randomBytes(12).toString('hex')}`;
+      const dest = resolveKeyPath(root, name).fullPath;
+      mkdirSync(dest, { mode: 0o700 });
+      if (machines.exists) atomicRenameWithRetry(machines.fullPath, join(dest, 'machines'));
+      if (meta.exists) atomicRenameWithRetry(meta.fullPath, join(dest, 'meta.json'));
+      return name;
     },
 
     async get(rawKey) {
+      recordSyncOp('get');
       const realRoot = resolveVerifiedRoot({ createIfMissing: false });
       const { fullPath, exists } = resolveKeyPath(realRoot, rawKey, { createParents: false });
       if (!exists) throw new SyncNotFoundError(`Not found: ${rawKey}`);
@@ -254,6 +274,7 @@ export function createFsBlobStore(storeConfig = {}) {
         });
       }
       const data = readFileSync(fullPath);
+      recordSyncOp(null, 0, data.length);
       return {
         data,
         etag: sha256Hex(data).slice(0, 16),
@@ -270,6 +291,7 @@ export function createFsBlobStore(storeConfig = {}) {
       const realRoot = resolveVerifiedRoot({ createIfMissing: true });
       const { fullPath } = resolveKeyPath(realRoot, rawKey, { createParents: true });
 
+      recordSyncOp('put', buf.length);
       if (opts.ifNoneMatch === '*') {
         // Atomic no-replace publication: write complete payload to temp file first,
         // then create hardlink (atomic EEXIST on POSIX/NTFS) and unlink temp file!
@@ -341,11 +363,16 @@ export function createFsBlobStore(storeConfig = {}) {
       return { etag: sha256Hex(buf).slice(0, 16), size: buf.length };
     },
 
-    async delete(rawKey) {
+    async delete(rawKey, { ifMatch } = {}) {
+      recordSyncOp('delete');
       const realRoot = resolveVerifiedRoot({ createIfMissing: false });
       const { fullPath, exists } = resolveKeyPath(realRoot, rawKey, { createParents: false });
-      if (!exists) return { deleted: false };
-      const st = assertNotSymlinkOrJunction(fullPath);
+      const st = exists && assertNotSymlinkOrJunction(fullPath);
+      if (ifMatch) {
+        if (!st || !st.isFile()) throw new SyncConflictError('If-Match target does not exist');
+        const version = ifMatch.startsWith('stat-') ? listingVersion(st) : (await this.get(rawKey)).etag;
+        if (version !== ifMatch) throw new SyncConflictError('If-Match ETag mismatch');
+      }
       if (st && st.isFile()) {
         unlinkSync(fullPath);
         return { deleted: true };
@@ -386,6 +413,7 @@ export function createFsBlobStore(storeConfig = {}) {
         objectCount: listed.items.length,
         hasMeta,
         warnings: listed.warnings,
+        truncated: listed.truncated,
         capabilities,
       };
     },

@@ -15,12 +15,12 @@
 import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
-  copyFileSync,
   existsSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -43,6 +43,7 @@ import {
 import { writeJsonAtomic, loadPricingState, calculateTurnCost, resolveRate } from './pricing.mjs';
 import {
   PREFS_SYNC_STATE_FILE,
+  PREFS_SYNC_LOCK_FILE,
   buildUserPrefsExportItems,
   clearGroupPrefsCheckpoint,
   getPeerAppliedPrefsSha,
@@ -96,11 +97,14 @@ import {
   SyncReadOnlyError,
   SyncStoreError,
   assertPublicRoutableHost,
+  completeScan,
   computeDestinationBinding,
   normalizePrefix,
   runWithConcurrency,
   sanitizeImportedStoreAuth,
   validateImportedRemoteStore,
+  validateBlobKey,
+  withSyncOps,
 } from './sync_store.mjs';
 import { createBlobStore } from './sync_store_factory.mjs';
 import { probeGhCliStatus } from './sync_store_github.mjs';
@@ -113,6 +117,7 @@ export const SYNC_WRITER_LOCK_FILE = 'sync_writer.lock';
 export const SYNC_BACKUPS_DIR = 'sync_backups';
 
 const MAX_PEERS_ROLLUP_ROWS = 250_000;
+const GENERATION_KEY_RE = /^machines\/(m_[a-f0-9]+)\/gens\/gen-(\d+)-([a-f0-9]+)\.enc$/;
 const FUTURE_SKEW_POLICY_MS = 10 * 60_000;
 const MAX_BACKUPS_COUNT = 10;
 const MAX_BACKUPS_BYTES = 256 * 1024 * 1024;
@@ -392,6 +397,7 @@ export function defaultSyncConfig() {
     activeProfileId: '',
     profiles: [],
     autoSyncMinutes: 0,
+    discoveryIntervalMs: 30 * 60_000,
     defaultAnalyticsDeviceScope: 'local_only',
     probeRole: 'auto', // 'auto' | 'primary' | 'passive'
     rememberMasterKey: false,
@@ -474,7 +480,25 @@ function patchSyncConfigAndCredentials(dataDir, mutator, { holdLockAlready = fal
   }
 }
 
-export function loadSyncCredentials(dataDir) {
+// Derive legacy bindings only from the persisted destination, never an incoming
+// configure/test request. A path change must still require its own credentials.
+function upgradeS3Bindings(cfg, creds) {
+  let changed = false;
+  function upgrade(store, entry) {
+    if (store?.type !== 's3' || !entry?.destinationBinding || !URL.canParse(store.endpoint)) return;
+    const binding = computeDestinationBinding(store);
+    const legacy = computeDestinationBinding({ ...store, endpoint: new URL(store.endpoint).origin });
+    if (binding !== legacy && entry.destinationBinding === legacy) {
+      entry.destinationBinding = binding;
+      changed = true;
+    }
+  }
+  upgrade(cfg.store, creds);
+  for (const p of cfg.profiles) upgrade(p.store, creds.profileAuthById[p.id]);
+  return changed;
+}
+
+export function loadSyncCredentials(dataDir, { persistUpgrade = false } = {}) {
   const raw = readJsonSafe(join(dataDir, SYNC_CREDENTIALS_FILE));
   if (!raw || typeof raw !== 'object') {
     return {
@@ -486,7 +510,7 @@ export function loadSyncCredentials(dataDir) {
       profileAuthById: {},
     };
   }
-  return {
+  const creds = {
     schemaVersion: 2,
     destinationBinding: String(raw.destinationBinding || ''),
     keyCheckHmacB64: String(raw.keyCheckHmacB64 || ''),
@@ -494,6 +518,20 @@ export function loadSyncCredentials(dataDir) {
     storeAuth: raw.storeAuth && typeof raw.storeAuth === 'object' ? raw.storeAuth : {},
     profileAuthById: raw.profileAuthById && typeof raw.profileAuthById === 'object' ? raw.profileAuthById : {},
   };
+  if (creds.destinationBinding.startsWith('s3:') ||
+      Object.values(creds.profileAuthById).some((p) => String(p?.destinationBinding).startsWith('s3:'))) {
+    if (upgradeS3Bindings(loadSyncConfig(dataDir), creds) && persistUpgrade) {
+      const release = acquireInterprocessWriterLock(dataDir);
+      try {
+        const fresh = loadSyncCredentials(dataDir);
+        saveSyncCredentials(dataDir, fresh);
+        return fresh;
+      } finally {
+        release();
+      }
+    }
+  }
+  return creds;
 }
 
 export function saveSyncCredentials(dataDir, creds) {
@@ -779,9 +817,11 @@ export function buildLocalGeneration(
     prevManifestSha256 = '',
     portable = false,
     includePeers = false,
+    dryRun = false,
+    monthCache = null,
   } = {}
 ) {
-  ensureSyncSchema(db, { localMachineId: identity.machineId });
+  if (!dryRun) ensureSyncSchema(db, { localMachineId: identity.machineId });
   // Single hour-aligned resolution cutoff separating 1-min fine buckets (>= fineCutoffMs) from 1-hr coarse buckets (< fineCutoffMs)
   const fineCutoffMs = Math.floor((nowMs - FINE_RETENTION_MS) / COARSE_BUCKET_MS) * COARSE_BUCKET_MS;
   const coarseMinMs = nowMs - COARSE_RETENTION_MS;
@@ -914,16 +954,36 @@ export function buildLocalGeneration(
 
     // Build OWN rollups only (never re-export remote_usage_rollups!)
     const accCtx = loadAccountQueryContext(db);
-    const rawTurns = queryRawTurnsInRange(db, {
+    // Only whole UTC months strictly inside both retention boundaries are
+    // reusable. total_changes covers same-connection edits; data_version
+    // covers other writers. The cache is private to this engine's pushes.
+    const monthStart = (ms) => Date.parse(new Date(ms).toISOString().slice(0, 7) + '-01T00:00:00Z');
+    const oldest = new Date(coarseMinMs);
+    const coldStart = Date.UTC(oldest.getUTCFullYear(), oldest.getUTCMonth() + 1, 1);
+    const coldEnd = monthStart(fineCutoffMs);
+    const revision = monthCache && sha256Hex(JSON.stringify([
+      db.prepare('SELECT total_changes() AS n').get().n - monthCache.contactWrites,
+      db.prepare('PRAGMA data_version').get().data_version,
+      coldStart, coldEnd, identity.machineId, [...localToExportAccId], [...accCtx.intervalsBySource],
+      [...accCtx.overridesMap], pricingState?.defaults, pricingState?.overrides,
+      pricingState?.remote?.cacheVersion, pricingState?.remote?.models,
+      pricingState?.remote?.fetchedAt && Object.values(pricingState.remote.models || {}).some((r) => r && !r.effective_from)
+        ? new Date(pricingState.remote.fetchedAt).toISOString().slice(0, 10) : null,
+    ]));
+    const reuse = monthCache && monthCache.revision === revision;
+    const readTurns = (startExcl, endIncl) => queryRawTurnsInRange(db, {
       allowedSources: ['desktop', 'cli'],
-      startExcl: coarseMinMs - 1,
-      endIncl: nowMs,
+      startExcl,
+      endIncl,
       accountId: 'all',
       accCtx,
       includeNullCompleted: false,
       enrichAccount: true,
     });
 
+    const rawTurns = reuse
+      ? readTurns(coarseMinMs - 1, coldStart - 1).concat(readTurns(coldEnd - 1, nowMs))
+      : readTurns(coarseMinMs - 1, nowMs);
     const recentMap = new Map();
     const monthsMap = new Map(); // yyyy-mm -> Map(bucketKey -> row)
     let minTurnMs = Infinity;
@@ -1027,6 +1087,23 @@ export function buildLocalGeneration(
     const monthlyRollups = {};
     for (const [month, mMap] of [...monthsMap.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
       monthlyRollups[month] = [...mMap.values()].sort((a, b) => a.bucketMs - b.bucketMs);
+    }
+
+    if (monthCache) {
+      if (reuse) {
+        for (const [month, rows] of monthCache.months) {
+          monthlyRollups[month] = rows;
+          for (const row of rows) {
+            minTurnMs = Math.min(minTurnMs, row.firstTurnMs);
+            maxTurnMs = Math.max(maxTurnMs, row.lastTurnMs);
+          }
+        }
+      } else {
+        monthCache.revision = revision;
+        monthCache.months = Object.entries(monthlyRollups).filter(([, rows]) =>
+          rows[0].bucketMs >= coldStart && rows[0].bucketMs < coldEnd
+        );
+      }
     }
 
     // For portable offline backups, optionally carry non-ignored, non-forked peer rollups so a
@@ -1187,7 +1264,7 @@ export function applyPeerGeneration(
     rollupHashes = null,
   } = {}
 ) {
-  ensureSyncSchema(db, { localMachineId: localIdentity.machineId });
+  if (!dryRun) ensureSyncSchema(db, { localMachineId: localIdentity.machineId });
   const m = generation?.machine;
   if (!m || typeof m.machineId !== 'string' || !m.machineId.startsWith('m_')) {
     throw new SyncStoreError('Invalid generation metadata: missing machineId', { code: 'INVALID_GENERATION' });
@@ -1204,6 +1281,17 @@ export function applyPeerGeneration(
   }
   // Portable mode is strictly caller-derived (offline/SSH import paths only — never trusted from live cloud payloads)
   const isPortableImport = Boolean(allowPortableRefresh && !manifestSha256);
+  const recentRows = Array.isArray(generation.recentRollups) ? generation.recentRollups : [];
+  const monthlyObj = generation.monthlyRollups && typeof generation.monthlyRollups === 'object' ? generation.monthlyRollups : {};
+  const totalRollupRows = Object.values(monthlyObj).reduce((n, rows) => n + (Array.isArray(rows) ? rows.length : 0), recentRows.length);
+  function checkRollupLimit(retained) {
+    if (retained + totalRollupRows > MAX_PEERS_ROLLUP_ROWS) {
+      throw new SyncStoreError(`Peer ${peerId} rollup row count exceeds limit (${MAX_PEERS_ROLLUP_ROWS})`, {
+        code: 'ROLLUP_CAP_EXCEEDED',
+      });
+    }
+  }
+  checkRollupLimit(0);
   const { generatedAt: _volGenAt, ...stableMachine } = m;
   const contentDigest = sha256Hex(
     JSON.stringify({
@@ -1343,9 +1431,6 @@ export function applyPeerGeneration(
   let existingPeer = db.prepare('SELECT * FROM sync_peers WHERE machine_id = ?').get(peerId);
 
   // Validate rollup rows before opening write transaction
-  const recentRows = Array.isArray(generation.recentRollups) ? generation.recentRollups : [];
-  const monthlyObj = generation.monthlyRollups && typeof generation.monthlyRollups === 'object' ? generation.monthlyRollups : {};
-  let totalRollupRows = recentRows.length;
   for (const r of recentRows) {
     if (!validateRollupRow(r)) {
       throw new SyncStoreError(`Invalid recent rollup row from peer ${peerId}`, { code: 'INVALID_ROLLUP' });
@@ -1354,12 +1439,6 @@ export function applyPeerGeneration(
   for (const [month, arr] of Object.entries(monthlyObj)) {
     if (!/^\d{4}-\d{2}$/.test(month) || !Array.isArray(arr)) {
       throw new SyncStoreError(`Invalid monthly rollup shard key "${month}"`, { code: 'INVALID_ROLLUP' });
-    }
-    totalRollupRows += arr.length;
-    if (totalRollupRows > MAX_PEERS_ROLLUP_ROWS) {
-      throw new SyncStoreError(`Peer ${peerId} rollup row count exceeds limit (${MAX_PEERS_ROLLUP_ROWS})`, {
-        code: 'ROLLUP_CAP_EXCEEDED',
-      });
     }
     for (const r of arr) {
       if (!validateRollupRow(r)) {
@@ -1394,7 +1473,7 @@ export function applyPeerGeneration(
       existingTombstones.set(`${row.kind}|${row.entity_id}`, row);
     }
 
-    const upsertTomb = db.prepare(
+    const upsertTomb = !dryRun && db.prepare(
       `INSERT INTO sync_tombstones (kind, entity_id, merged_into, deleted_at, origin_machine_id)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(kind, entity_id) DO UPDATE SET
@@ -1480,7 +1559,7 @@ export function applyPeerGeneration(
     }
 
     const remoteToLocalAcc = new Map();
-    const upsertAlias = db.prepare(
+    const upsertAlias = !dryRun && db.prepare(
       `INSERT INTO sync_account_aliases (source_machine_id, remote_account_id, local_account_id, reason, updated_at)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(source_machine_id, remote_account_id) DO UPDATE SET
@@ -1807,7 +1886,7 @@ export function applyPeerGeneration(
 
     // 3. Reconcile quota anchors (union by anchor_uid, deterministic conflict handling)
     const selectAnchorByUid = db.prepare('SELECT * FROM quota_anchors WHERE anchor_uid = ?');
-    const insertAnchor = db.prepare(
+    const insertAnchor = !dryRun && db.prepare(
       `INSERT INTO quota_anchors
        (account_id, pool, window_type, remaining_pct, precision_step, captured_at, reset_at,
         reset_source, reset_precision_ms, anchor_source, note, created_at,
@@ -1861,7 +1940,7 @@ export function applyPeerGeneration(
 
     // 4. Reconcile quota global resets
     const selectResetByUid = db.prepare('SELECT * FROM quota_global_resets WHERE reset_uid = ?');
-    const insertReset = db.prepare(
+    const insertReset = !dryRun && db.prepare(
       `INSERT INTO quota_global_resets (reset_at, pools, windows, note, created_at, origin_machine_id, reset_uid)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     );
@@ -1890,7 +1969,7 @@ export function applyPeerGeneration(
     // 5. Atomically replace peer's rollups respecting single `fineCutoffMs` boundary
     const fineCutoffMs = Number(m.fineCutoffMs || 0);
     const coarseMinMs = nowMs - COARSE_RETENTION_MS;
-    const insertRollup = db.prepare(
+    const insertRollup = !dryRun && db.prepare(
       `INSERT OR REPLACE INTO remote_usage_rollups
        (machine_id, account_id, bucket_ms, bucket_size_ms, source, canonical_model_id, pool, long_ctx, lc_custom_json,
         turns_count, uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out,
@@ -1946,8 +2025,6 @@ export function applyPeerGeneration(
         coarseMinMs
       );
     }
-    writeRows(recentRows);
-
     if (changedMonths === null) {
       // Full replacement of coarse rows
       if (!dryRun) {
@@ -1955,9 +2032,6 @@ export function applyPeerGeneration(
           peerId,
           COARSE_BUCKET_MS
         );
-      }
-      for (const arr of Object.values(monthlyObj)) {
-        writeRows(arr);
       }
     } else {
       // Replace only updated months and delete retired months
@@ -1970,10 +2044,21 @@ export function applyPeerGeneration(
             'DELETE FROM remote_usage_rollups WHERE machine_id = ? AND bucket_size_ms = ? AND bucket_ms >= ? AND bucket_ms < ?'
           ).run(peerId, COARSE_BUCKET_MS, startMs, nextMonthMs);
         }
-        if (Array.isArray(monthlyObj[month])) {
-          writeRows(monthlyObj[month]);
-        }
       }
+      // Count after pruning and before insertion, under the same BEGIN IMMEDIATE.
+      // Preview the same retained set without executing deletes on a read-only DB.
+      const retained = dryRun
+        ? db.prepare(`SELECT COUNT(*) AS n FROM remote_usage_rollups
+            WHERE machine_id = ? AND bucket_size_ms = ? AND bucket_ms >= ? AND bucket_ms < ?
+              AND strftime('%Y-%m', bucket_ms / 1000, 'unixepoch') NOT IN (SELECT value FROM json_each(?))`)
+            .get(peerId, COARSE_BUCKET_MS, coarseMinMs, fineCutoffMs > 0 ? fineCutoffMs : Number.MAX_SAFE_INTEGER,
+              JSON.stringify([...changedMonths]))
+        : db.prepare('SELECT COUNT(*) AS n FROM remote_usage_rollups WHERE machine_id = ?').get(peerId);
+      checkRollupLimit(retained.n);
+    }
+    writeRows(recentRows);
+    for (const month of changedMonths ?? Object.keys(monthlyObj)) {
+      if (Array.isArray(monthlyObj[month])) writeRows(monthlyObj[month]);
     }
 
     // 5b. P1-4: For portable offline bundles, restore bundled extraPeers usage rollups when local
@@ -2045,7 +2130,7 @@ export function applyPeerGeneration(
                active_accounts_json = excluded.active_accounts_json,
                last_seq = excluded.last_seq,
                last_manifest_sha256 = excluded.last_manifest_sha256,
-               last_generated_at = excluded.last_generated_at,
+               last_generated_at = excluded.last_generated_at, last_heartbeat_at = 0,
                last_contact_at = excluded.last_contact_at,
                last_coverage_at = excluded.last_coverage_at,
                fork_detected = 0,
@@ -2089,7 +2174,7 @@ export function applyPeerGeneration(
            active_accounts_json = excluded.active_accounts_json,
            last_seq = excluded.last_seq,
            last_manifest_sha256 = excluded.last_manifest_sha256,
-           last_generated_at = excluded.last_generated_at,
+           last_generated_at = excluded.last_generated_at, last_heartbeat_at = 0,
            last_contact_at = excluded.last_contact_at,
            last_coverage_at = excluded.last_coverage_at,
            rollup_hashes_json = excluded.rollup_hashes_json,
@@ -2166,6 +2251,7 @@ export function createSyncEngine({
 
   // In-memory unlocked master key (Buffer) — survives session without forcing disk storage
   let sessionMasterKey = null;
+  const monthCache = { contactWrites: 0 };
   let opChain = Promise.resolve();
   let schedulerTimer = null;
   let consecutiveBgErrors = 0;
@@ -2317,6 +2403,7 @@ export function createSyncEngine({
         store: cfg.store,
         activeProfileId: cfg.activeProfileId || '',
         autoSyncMinutes: Number(cfg.autoSyncMinutes || 0),
+        discoveryIntervalMs: cfg.discoveryIntervalMs,
         defaultAnalyticsDeviceScope: cfg.defaultAnalyticsDeviceScope,
         probeRole: cfg.probeRole || 'auto',
         rememberMasterKey: Boolean(cfg.rememberMasterKey),
@@ -2352,24 +2439,40 @@ export function createSyncEngine({
     return identity;
   }
 
+  // A reset may be the only way out of an unreadable or locked old group.
+  // Keep the original intent for diagnosis, outside the active journal path.
+  function quarantinePublication() {
+    const path = join(dataDir, SYNC_PUB_JOURNAL_FILE);
+    if (!existsSync(path)) return;
+    const journal = readJsonSafe(path);
+    if (journal?.state === 'committed') return;
+    renameSync(path, `${path}.quarantined-${randomBytes(8).toString('hex')}`);
+  }
+
   function resetMachineId() {
     assertWritable();
-    identity = {
-      ...identity,
-      machineId: `m_${randomBytes(8).toString('hex')}`,
-      datasetId: `ds_${randomBytes(8).toString('hex')}`,
-      createdAt: Date.now(),
-    };
-    writeJsonAtomic(join(dataDir, SYNC_IDENTITY_FILE), identity, true);
-    enforcePrivatePermissions(join(dataDir, SYNC_IDENTITY_FILE));
-    const cfg = loadSyncConfig(dataDir);
-    cfg.localSeq = 0;
-    cfg.lastManifestSha256 = '';
-    cfg.lastManifestEtag = '';
-    cfg.uploadedBlobs = {};
-    cfg.prevManifestBlobs = [];
-    saveSyncConfig(dataDir, cfg);
-    return identity;
+    const release = acquireInterprocessWriterLock(dataDir);
+    try {
+      quarantinePublication();
+      identity = {
+        ...identity,
+        machineId: `m_${randomBytes(8).toString('hex')}`,
+        datasetId: `ds_${randomBytes(8).toString('hex')}`,
+        createdAt: Date.now(),
+      };
+      writeJsonAtomic(join(dataDir, SYNC_IDENTITY_FILE), identity, true);
+      enforcePrivatePermissions(join(dataDir, SYNC_IDENTITY_FILE));
+      const cfg = loadSyncConfig(dataDir);
+      cfg.localSeq = 0;
+      cfg.lastManifestSha256 = '';
+      cfg.lastManifestEtag = '';
+      cfg.uploadedBlobs = {};
+      cfg.prevManifestBlobs = [];
+      saveSyncConfig(dataDir, cfg);
+      return identity;
+    } finally {
+      release();
+    }
   }
 
   async function resolveMasterKeyInput(
@@ -2505,6 +2608,7 @@ export function createSyncEngine({
     storeAuth = null,
     passphrase = '',
     autoSyncMinutes = undefined,
+    discoveryIntervalMs = undefined,
     defaultAnalyticsDeviceScope = undefined,
     probeRole = undefined,
     rememberMasterKey = undefined,
@@ -2524,6 +2628,9 @@ export function createSyncEngine({
       const cfg = loadSyncConfig(dataDir);
       const creds = loadSyncCredentials(dataDir);
 
+      if (discoveryIntervalMs !== undefined) {
+        cfg.discoveryIntervalMs = Math.max(0, Number(discoveryIntervalMs) || 0);
+      }
       const isPurePrefUpdate =
         !storeConfig &&
         (!storeAuth || Object.keys(storeAuth).length === 0) &&
@@ -2571,7 +2678,10 @@ export function createSyncEngine({
       if (nextStore.prefix) nextStore.prefix = normalizePrefix(nextStore.prefix);
 
       const nextBinding = computeDestinationBinding(nextStore);
-      const bindingChanged = Boolean(creds.destinationBinding && creds.destinationBinding !== nextBinding);
+      const bindingChanged = Boolean(
+        (cfg.store && computeDestinationBinding(cfg.store) !== nextBinding) ||
+        (creds.destinationBinding && creds.destinationBinding !== nextBinding)
+      );
 
       // Destination-bound credentials: never silently reuse old auth on a changed destination!
       let nextAuth;
@@ -2686,7 +2796,6 @@ export function createSyncEngine({
         );
       }
 
-      sessionMasterKey = masterKey;
       const keyCheckHmacB64 = computeKeyCheckHmac(masterKey, kdfSaltB64);
 
       const existingProfiles = Array.isArray(cfg.profiles) ? [...cfg.profiles] : [];
@@ -2730,6 +2839,8 @@ export function createSyncEngine({
       const nextCfg = {
         ...cfg,
         enabled: nextEnabled,
+        lastPayloadSha256: '', // Re-establish publication after a backend join/reconfiguration.
+        discovery: null,
         syncGroupId,
         keyEpoch,
         kdfParams,
@@ -2765,39 +2876,15 @@ export function createSyncEngine({
             : Boolean(cfg.syncPreferences),
         lastError: '',
       };
-      if (bindingChanged || cfg.syncGroupId !== syncGroupId) {
+      const switching = bindingChanged || cfg.syncGroupId !== syncGroupId;
+      if (switching) {
         nextCfg.localSeq = 0;
         nextCfg.lastManifestSha256 = '';
         nextCfg.lastManifestEtag = '';
         nextCfg.uploadedBlobs = {};
         nextCfg.prevManifestBlobs = [];
-        // P1-1: Reset peer checkpoints whenever destination binding OR syncGroupId changes so migrating
-        // to a fresh remote (even when preserving the same syncGroupId!) does NOT trigger false forks
-        // when peers follow and restart at seq=1!
-        if (cacheDb) {
-          try {
-            if (bindingChanged) {
-              cacheDb
-                .prepare(
-                  `UPDATE sync_peers
-                   SET last_seq = 0, last_manifest_sha256 = '', rollup_hashes_json = '{}',
-                       fork_detected = 0, fork_info_json = '', last_error = '', sync_group_id = ?`
-                )
-                .run(syncGroupId);
-            } else {
-              cacheDb
-                .prepare(
-                  `UPDATE sync_peers
-                   SET last_seq = 0, last_manifest_sha256 = '', rollup_hashes_json = '{}',
-                       fork_detected = 0, fork_info_json = '', last_error = '', sync_group_id = ?
-                   WHERE sync_group_id != ?`
-                )
-                .run(syncGroupId, syncGroupId);
-            }
-          } catch {
-            // ignore if sync_peers unavailable
-          }
-        }
+        nextCfg.lastManifestKey = '';
+        nextCfg.lastPayloadSha256 = '';
       }
 
       const nextProfileAuthById = { ...(creds.profileAuthById || {}) };
@@ -2814,10 +2901,45 @@ export function createSyncEngine({
         profileAuthById: nextProfileAuthById,
       };
 
-      withPrefsLock(dataDir, () => {
-        saveSyncCredentials(dataDir, nextCreds);
-        saveSyncConfig(dataDir, nextCfg);
-      });
+      const release = switching ? acquireInterprocessWriterLock(dataDir) : () => {};
+      try {
+        withPrefsLock(dataDir, () => {
+          if (switching) assertScope(publicationScope(cfg), publicationScope(loadSyncConfig(dataDir)));
+          saveSyncCredentials(dataDir, nextCreds);
+          saveSyncConfig(dataDir, nextCfg);
+          if (switching) quarantinePublication();
+        });
+        sessionMasterKey = masterKey;
+        // P1-1: Reset peer checkpoints whenever destination binding OR syncGroupId changes so migrating
+        // to a fresh remote (even when preserving the same syncGroupId!) does NOT trigger false forks
+        // when peers follow and restart at seq=1!
+        if (switching && cacheDb) {
+          try {
+            if (bindingChanged) {
+              cacheDb
+                .prepare(
+                  `UPDATE sync_peers
+                   SET last_seq = 0, last_heartbeat_at = 0, last_manifest_sha256 = '', rollup_hashes_json = '{}',
+                       fork_detected = 0, fork_info_json = '', last_error = '', sync_group_id = ?`
+                )
+                .run(syncGroupId);
+            } else {
+              cacheDb
+                .prepare(
+                  `UPDATE sync_peers
+                   SET last_seq = 0, last_heartbeat_at = 0, last_manifest_sha256 = '', rollup_hashes_json = '{}',
+                       fork_detected = 0, fork_info_json = '', last_error = '', sync_group_id = ?
+                   WHERE sync_group_id != ?`
+                )
+                .run(syncGroupId, syncGroupId);
+            }
+          } catch {
+            // ignore if sync_peers unavailable
+          }
+        }
+      } finally {
+        release();
+      }
       rescheduleBackground();
       const recovery = coldInitialized ? buildRecoveryBundle(masterKey, nextCfg) : null;
       return {
@@ -3499,6 +3621,16 @@ export function createSyncEngine({
           createdAt: Date.now(),
         };
         meta.headerMacB64 = computeMetaHeaderMac(nextMasterKey, meta);
+        const journalPath = join(dataDir, SYNC_PUB_JOURNAL_FILE);
+        const journal = readJsonSafe(journalPath);
+        const scope = publicationScope(cfg);
+        const oldKey = getEffectiveMasterKey(cfg, creds);
+        // Resolve an actual commit while the old key still authenticates it.
+        // Rotating never needs to publish an abandoned old-epoch manifest.
+        if (journal?.state === 'committing' && journal.manifestKey && journal.manifestSha256 &&
+            Object.keys(scope).every((k) => !Object.hasOwn(journal, k) || journal[k] === scope[k])) {
+          await recoverPublication(store, cfg, oldKey, journalPath, scope, { retiring: true });
+        }
         await store.put('meta.json', Buffer.from(JSON.stringify(meta, null, 2), 'utf-8'));
 
         sessionMasterKey = nextMasterKey;
@@ -3508,11 +3640,17 @@ export function createSyncEngine({
           (freshCfg, freshCreds) => {
             freshCfg.syncGroupId = meta.syncGroupId;
             freshCfg.keyEpoch = nextEpoch;
+            // Preserve the sequence and write precondition across epochs.
+            // Nothing from the old epoch is eligible for reuse or heartbeat.
+            freshCfg.localSeq = cfg.localSeq;
+            freshCfg.lastManifestSha256 = cfg.lastManifestSha256;
+            freshCfg.lastManifestEtag = cfg.lastManifestEtag;
+            freshCfg.lastManifestKey = '';
+            freshCfg.lastPayloadSha256 = '';
             freshCfg.kdfSaltB64 = nextSalt;
             freshCfg.kdfParams = nextKdf;
             freshCfg.uploadedBlobs = {};
             freshCfg.prevManifestBlobs = [];
-            freshCfg.lastManifestEtag = '';
             freshCfg.lastError = '';
             freshCreds.keyCheckHmacB64 = nextKeyCheck;
             freshCreds.masterKeyB64 = freshCfg.rememberMasterKey ? nextMasterKey.toString('base64') : '';
@@ -3520,6 +3658,8 @@ export function createSyncEngine({
           },
           { holdLockAlready: true }
         );
+        // A locked recovery only has the predecessor in memory until the checkpoint above succeeds.
+        quarantinePublication();
         const recovery = buildRecoveryBundle(nextMasterKey, { ...cfg, syncGroupId: meta.syncGroupId, keyEpoch: nextEpoch, kdfSaltB64: nextSalt });
         return {
           ok: true,
@@ -3533,6 +3673,74 @@ export function createSyncEngine({
         releaseLock();
       }
     });
+  }
+
+  // Require a complete, stable view of the target namespace. Cloud folders
+  // may only archive on reset, never delete individual objects from a scan.
+  async function fencedListing(store, prefix, { archive = false, expectedMeta = null } = {}) {
+    const caps = store.capabilities;
+    const canDelete = caps.supportsDelete && caps.completeListing && caps.readAfterWrite && caps.conditionalUpdate;
+    const scan = async () => {
+      const listed = await store.list(prefix);
+      if (!completeScan(listed) || (!canDelete && !(archive && store.archiveGroup))) {
+        throw new SyncStoreError(`Unsafe or incomplete listing: ${listed.warnings?.join(', ') || store.type}`, {
+          code: 'INCOMPLETE_LISTING',
+        });
+      }
+      const seen = new Set();
+      for (const { key } of listed.items) {
+        if (validateBlobKey(key) !== key || (prefix && !key.startsWith(prefix + '/')) || seen.has(key)) {
+          throw new SyncConflictError('Invalid or duplicate key in deletion listing');
+        }
+        seen.add(key);
+      }
+      return listed.items;
+    };
+    const items = await scan();
+    const snapshot = (rows) => JSON.stringify(rows.map(({ key, size, etag, mtimeMs }) => [key, size, etag, mtimeMs]).sort());
+    if (snapshot(items) !== snapshot(await scan())) throw new SyncConflictError('Remote listing changed during cleanup');
+    if (expectedMeta) {
+      const meta = JSON.parse((await store.get('meta.json')).data.toString('utf8'));
+      if (meta.syncGroupId !== expectedMeta.syncGroupId || meta.keyEpoch !== expectedMeta.keyEpoch) {
+        throw new SyncConflictError('Remote group changed during cleanup');
+      }
+    }
+    return new Map(items.map(({ key, etag }) => [key, etag]));
+  }
+
+  function requireDeleteVersions(versions, keys) {
+    for (const key of keys) {
+      const version = versions.get(key);
+      if (typeof version !== 'string' || !version.trim().replace(/^"|"$/g, '').trim()) {
+        throw new SyncConflictError(`Missing deletion version for ${key}`);
+      }
+    }
+  }
+
+  async function deleteGuarded(store, versions, keys, message) {
+    requireDeleteVersions(versions, keys);
+    // GitHub compares all SHAs and removes the entire set in one atomic commit.
+    if (store.deleteBatch) {
+      const result = await store.deleteBatch(keys, { message, ifMatchByKey: versions });
+      return result.deletedCount;
+    }
+    const manifests = [];
+    const remaining = [];
+    for (const key of keys) {
+      if (key === 'meta.json') continue;
+      if (key.endsWith('/manifest.enc') || GENERATION_KEY_RE.test(key)) manifests.push(key);
+      else remaining.push(key);
+    }
+    let deleted = 0;
+    const remove = async (key) => {
+      const result = await store.delete(key, { ifMatch: versions.get(key) });
+      if (result.deleted) deleted++;
+    };
+    // A conflicting manifest may still reference any of the listed shards.
+    await runWithConcurrency(manifests, store.capabilities.writeConcurrency, remove);
+    await runWithConcurrency(remaining, store.capabilities.writeConcurrency, remove);
+    if (keys.includes('meta.json')) await remove('meta.json');
+    return deleted;
   }
 
   /**
@@ -3607,7 +3815,10 @@ export function createSyncEngine({
         }
 
         const store = createBlobStore(nextStore, nextAuth);
-        await store.testConnection();
+        const connection = await store.testConnection();
+        if (connection.truncated || connection.complete === false || connection.incomplete) {
+          throw new SyncStoreError('Incomplete listing during reset', { code: 'INCOMPLETE_LISTING' });
+        }
 
         // Derive brand-new group key material BEFORE deleting anything on remote
         const syncGroupId = `grp_${randomBytes(8).toString('hex')}`;
@@ -3617,64 +3828,39 @@ export function createSyncEngine({
         const masterKey = await deriveMasterKey(newPassphrase, kdfSaltB64, kdfParams);
         const keyCheckHmacB64 = computeKeyCheckHmac(masterKey, kdfSaltB64);
 
-        // Backup SQLite + prior sync config/credentials before mutating anything
+        // Back up SQLite and configuration only. Credentials stay in their original private file.
         createPreImportBackup(cacheDb, dataDir, 'reset-group');
-        try {
-          const cfgBackupDir = join(dataDir, SYNC_BACKUPS_DIR, `${new Date().toISOString().replace(/[:.]/g, '-')}_reset-group-config`);
-          mkdirSync(cfgBackupDir, { recursive: true });
-          enforcePrivatePermissions(cfgBackupDir, { isDir: true });
-          for (const fn of [SYNC_CONFIG_FILE, SYNC_CREDENTIALS_FILE]) {
-            const src = join(dataDir, fn);
-            if (existsSync(src)) {
-              const dst = join(cfgBackupDir, fn);
-              copyFileSync(src, dst);
-              enforcePrivatePermissions(dst);
-            }
-          }
-        } catch {
-          // best-effort config snapshot
-        }
 
         // Clean old remote group objects (even when keep-old-blobs is set, remove meta.json, manifests & notices
         // so seq=1 conditional create on manifest.enc never conflicts with retained old manifests).
         let cleanedObjects = 0;
-        const listed = await store.list('');
-        const allKeys = (listed.items || []).map((i) => i.key).filter(Boolean);
+        const versions = await fencedListing(store, '', {
+          archive: true,
+          expectedMeta: connection.hasMeta && cfg.syncGroupId && computeDestinationBinding(cfg.store) === nextBinding
+            ? cfg : null,
+        });
+        assertScope(publicationScope(cfg), publicationScope(loadSyncConfig(dataDir)));
+        const allKeys = [...versions.keys()];
+        let archivedGroup = null;
         const keysToDelete = cleanRemote
           ? allKeys.filter((k) => k === 'meta.json' || k.startsWith('machines/'))
           : allKeys.filter(
               (k) =>
                 k === 'meta.json' ||
-                /^machines\/[^/]+\/(?:manifest\.enc|migration_notice\.enc|gens\/.+)$/.test(k)
+                /^machines\/[^/]+\/(?:manifest\.enc|heartbeat\.enc|migration_notice\.enc|gens\/.+)$/.test(k)
             );
 
-        if (keysToDelete.length > 0 && store.capabilities.supportsDelete) {
-          if (typeof store.deleteBatch === 'function') {
-            const delRes = await store.deleteBatch(keysToDelete, { message: 'agy-lens sync reset group' });
-            cleanedObjects = Number(delRes?.deletedCount || keysToDelete.length);
-          } else {
-            const machineKeys = keysToDelete.filter((k) => k !== 'meta.json');
-            if (machineKeys.length > 0) {
-              await runWithConcurrency(machineKeys, store.capabilities.writeConcurrency || 3, async (k) => {
-                try {
-                  const r = await store.delete(k);
-                  if (r?.deleted) cleanedObjects++;
-                } catch {
-                  // best-effort cleanup for old undecryptable blobs
-                }
-              });
-            }
-            if (keysToDelete.includes('meta.json')) {
-              try {
-                const r = await store.delete('meta.json');
-                if (r?.deleted) cleanedObjects++;
-              } catch (err) {
-                if (!(err instanceof SyncNotFoundError)) throw err;
-              }
-            }
-          }
+        if (connection.hasMeta !== allKeys.includes('meta.json')) {
+          throw new SyncConflictError('Remote metadata changed during reset');
+        }
+        if (store.archiveGroup) {
+          archivedGroup = store.archiveGroup();
+          cleanedObjects = allKeys.filter((k) => k === 'meta.json' || k.startsWith('machines/')).length;
+        } else if (keysToDelete.length > 0) {
+          cleanedObjects = await deleteGuarded(store, versions, keysToDelete, 'agy-lens sync reset group');
         }
 
+        quarantinePublication();
         await ensureGroupMeta(
           store,
           { ...cfg, syncGroupId, keyEpoch, kdfParams, kdfSaltB64 },
@@ -3728,7 +3914,7 @@ export function createSyncEngine({
             cacheDb
               .prepare(
                 `UPDATE sync_peers
-                 SET last_seq = 0, last_manifest_sha256 = '', rollup_hashes_json = '{}',
+                 SET last_seq = 0, last_heartbeat_at = 0, last_manifest_sha256 = '', rollup_hashes_json = '{}',
                      fork_detected = 0, fork_info_json = '', last_error = '', sync_group_id = ?`
               )
               .run(syncGroupId);
@@ -3754,11 +3940,12 @@ export function createSyncEngine({
         rescheduleBackground();
 
         // Immediately push this machine's full local history while holding the writer lock
-        const pushRes = await pushUnlockedInner({ passphrase: '', dryRun: false, holdLockAlready: true });
+        const pushRes = await withSyncOps(() => pushUnlockedInner({ holdLockAlready: true }));
         const recovery = buildRecoveryBundle(masterKey, nextCfg);
         return {
           ok: true,
           cleanedObjects,
+          archivedGroup,
           push: pushRes,
           recoveryKey: recovery.recoveryKey,
           cardText: recovery.cardText,
@@ -3771,13 +3958,200 @@ export function createSyncEngine({
     });
   }
 
+  function publicationScope(cfg) {
+    return {
+      destinationBinding: computeDestinationBinding(cfg.store),
+      syncGroupId: cfg.syncGroupId,
+      keyEpoch: Number(cfg.keyEpoch),
+      machineId: identity.machineId,
+    };
+  }
+
+  function assertScope(scope, actual) {
+    if (Object.keys(scope).some((k) => scope[k] !== actual[k])) {
+      throw new SyncConflictError('Publication destination, group, epoch or machine changed');
+    }
+  }
+
+  async function readPublication(store, key) {
+    try {
+      return await store.get(key);
+    } catch (err) {
+      if (!(err instanceof SyncNotFoundError)) throw err;
+      return null;
+    }
+  }
+
+  function needsHeadCheck(store, localSeq) {
+    const caps = store.capabilities;
+    return !caps.useImmutableGens && !(localSeq ? caps.conditionalUpdate : caps.conditionalCreate);
+  }
+
+  async function checkPredecessor(store, key, cfg) {
+    const head = await readPublication(store, key);
+    if (cfg.localSeq ? !head || sha256Hex(head.data) !== cfg.lastManifestSha256 : head) {
+      throw new SyncForkError('Remote publication changed before manifest write');
+    }
+  }
+
+  async function recoverPublication(store, cfg, masterKey, journalPath, scope, { retiring = false } = {}) {
+    if (!existsSync(journalPath)) return;
+    const j = readJsonSafe(journalPath);
+    if (j?.state === 'committed') return;
+    if (j?.state !== 'committing') throw new SyncConflictError('Unreadable publication journal');
+    const legacy = Object.keys(scope).some((k) => !Object.hasOwn(j, k));
+    assertScope(scope, legacy ? { ...scope, ...j } : j);
+    const seq = j.pendingSeq;
+    const checkpoint = Number(cfg.localSeq || 0);
+    // A repair can itself be interrupted before a good checkpoint is saved.
+    // Retain the authenticated but incomplete parent solely for chaining/CAS.
+    if (j.repairBase && seq > checkpoint) {
+      const { seq: parent, sha256, etag } = j.repairBase;
+      if (parent !== seq - 1 || parent <= checkpoint || !/^[0-9a-f]{64}$/.test(sha256)) {
+        throw new SyncConflictError('Invalid publication repair base');
+      }
+      Object.assign(cfg, { localSeq: parent, lastManifestSha256: sha256, lastManifestEtag: etag, lastPayloadSha256: '' });
+    }
+    const local = Number(cfg.localSeq || 0);
+    const base = `machines/${scope.machineId}/`;
+    const immutable = store.capabilities.useImmutableGens;
+    const prefix = `${base}gens/gen-${String(seq).padStart(10, '0')}-`;
+    const validKey = immutable
+      ? j.manifestKey?.startsWith(prefix) && /^[0-9a-f]{8}\.enc$/.test(j.manifestKey.slice(prefix.length))
+      : j.manifestKey === base + 'manifest.enc';
+    if (legacy && (!validKey || seq < local || (seq === local && j.manifestSha256 !== cfg.lastManifestSha256) ||
+        !j.manifestSha256)) {
+      quarantinePublication();
+      return;
+    }
+    if (!validKey || !Number.isSafeInteger(seq) || seq < 1 || !/^[0-9a-f]{64}$/.test(j.manifestSha256) ||
+        (seq !== local + 1 && !(seq === local && cfg.lastManifestSha256 === j.manifestSha256))) {
+      throw new SyncConflictError('Unexpected pending publication key, digest or sequence');
+    }
+    if (immutable) {
+      const siblings = await store.list(base + 'gens');
+      if (!completeScan(siblings)) throw new SyncConflictError('Incomplete immutable publication listing');
+      for (const { key } of siblings.items) {
+        const match = key.match(GENERATION_KEY_RE);
+        if (!match || match[1] !== scope.machineId) continue;
+        const other = Number(match[2]);
+        if (other > seq || (other === seq && key !== j.manifestKey)) {
+          throw new SyncForkError('Newer or competing immutable publication');
+        }
+      }
+    }
+    let remote = await readPublication(store, j.manifestKey);
+    const digest = remote && sha256Hex(remote.data);
+    let replay = null;
+    if (digest !== j.manifestSha256) {
+      if (seq === local) throw new SyncConflictError('Pending publication no longer matches saved checkpoint');
+      if (!remote && (immutable || !local)) {
+        replay = store.capabilities.conditionalCreate ? { ifNoneMatch: '*' } : {};
+      } else if (!immutable && local && digest === cfg.lastManifestSha256) {
+        if (store.capabilities.conditionalUpdate && (!remote.etag || remote.etag !== cfg.lastManifestEtag)) {
+          throw new SyncConflictError('Pending publication predecessor version changed');
+        }
+        replay = remote.etag ? { ifMatch: remote.etag } : {};
+      } else if (remote) {
+        throw new SyncForkError('Pending publication ciphertext differs from remote head');
+      } else {
+        throw new SyncConflictError('Pending publication unresolved');
+      }
+      if (retiring) {
+        if (immutable) cfg.localSeq = seq; // A cloud folder may still be propagating this generation.
+        return;
+      }
+      // Legacy and atomic batch intents cannot replay ciphertext. Rebuild only
+      // after proving the predecessor, dropping any unverified cached shards.
+      if (legacy || store.capabilities.supportsBatchPut) {
+        cfg.uploadedBlobs = {};
+        cfg.lastPayloadSha256 = '';
+        return j.repairBase;
+      }
+      if (!j.manifestWire) throw new SyncConflictError('Missing pending publication ciphertext');
+      const data = Buffer.from(j.manifestWire, 'base64');
+      if (sha256Hex(data) !== j.manifestSha256) throw new SyncConflictError('Corrupt pending manifest');
+      remote = { data };
+    }
+    if (retiring && !masterKey) {
+      // Locked key rotation quarantines the exact old ciphertext. Only its
+      // occupied sequence and version are needed to fence the new epoch.
+      cfg.localSeq = seq;
+      cfg.lastManifestSha256 = digest;
+      cfg.lastManifestEtag = remote.etag || '';
+      return;
+    }
+    const manifest = decryptBlob(remote.data, masterKey, cfg.kdfSaltB64, {
+      ...scope, kind: 'manifest', objectKey: j.manifestKey,
+    });
+    if (manifest.seq !== seq || manifest.machine?.seq !== seq || manifest.machine.machineId !== scope.machineId ||
+        manifest.machineId !== scope.machineId || manifest.syncGroupId !== scope.syncGroupId ||
+        manifest.keyEpoch !== scope.keyEpoch || (seq > local && manifest.prevManifestSha256 !== cfg.lastManifestSha256)) {
+      throw new SyncConflictError('Pending manifest identity or sequence mismatch');
+    }
+    if (!Array.isArray(manifest.blobs)) throw new SyncConflictError('Invalid pending manifest shards');
+    const verified = await runWithConcurrency(manifest.blobs, store.capabilities.readConcurrency, async (blob) => {
+      const obj = await readPublication(store, blob.key);
+      return obj && (!blob.bytes || obj.data.length === blob.bytes) && sha256Hex(obj.data) === blob.sha256;
+    });
+    if (verified.some((ok) => !ok)) {
+      const invalid = new Set(manifest.blobs.filter((_, i) => !verified[i]).map((b) => b.key));
+      patchSyncConfig(dataDir, (fresh) => {
+        assertScope(scope, publicationScope(fresh));
+        for (const [key, blob] of Object.entries(fresh.uploadedBlobs)) {
+          if (invalid.has(blob.key)) delete fresh.uploadedBlobs[key];
+        }
+        cfg.uploadedBlobs = fresh.uploadedBlobs;
+      });
+      if (!j.rebuild && !retiring) {
+        writeJsonAtomic(journalPath, { ...j, rebuild: true }, true);
+        throw new SyncConflictError('Missing or corrupt publication shard; retry push to rebuild');
+      }
+      // The previous attempt aborted. Rebuild from local data. An already
+      // published damaged head occupies its sequence but is never checkpointed.
+      cfg.lastPayloadSha256 = '';
+      if (replay) return j.repairBase;
+      cfg.localSeq = seq;
+      cfg.lastManifestSha256 = digest;
+      cfg.lastManifestEtag = remote.etag || '';
+      if (seq > checkpoint) return { seq, sha256: digest, etag: cfg.lastManifestEtag };
+      return;
+    }
+    if (replay) {
+      if (needsHeadCheck(store, local)) {
+        await checkPredecessor(store, j.manifestKey, cfg);
+        replay.noRetry = true;
+      }
+      remote.etag = (await store.put(j.manifestKey, remote.data, replay)).etag;
+    }
+    if (seq > local) {
+      const active = manifest.blobs.map((b) => b.key);
+      patchSyncConfig(dataDir, (fresh) => {
+        assertScope(scope, publicationScope(fresh));
+        fresh.localSeq = seq;
+        fresh.lastManifestSha256 = j.manifestSha256;
+        fresh.lastManifestEtag = remote.etag || '';
+        fresh.lastManifestKey = j.manifestKey;
+        fresh.lastPayloadSha256 = j.payloadSha256;
+        fresh.prevManifestBlobs = active;
+        fresh.lastPushAt = manifest.generatedAt;
+        for (const [i, b] of manifest.blobs.entries()) {
+          const cacheKey = j.cacheKeys?.[i];
+          if (cacheKey) fresh.uploadedBlobs[cacheKey] = { key: b.key, sha256: b.sha256, bytes: b.bytes, uploadedAt: j.at };
+        }
+        Object.assign(cfg, fresh);
+      });
+    }
+    writeJsonAtomic(journalPath, { state: 'committed', pendingSeq: seq, at: j.at }, true);
+  }
+
   /**
    * Internal push implementation (caller MUST hold `withMutex`).
    * Used by both `push()` and `resetRemoteGroup()` to avoid non-reentrant mutex deadlocks.
    */
   async function pushUnlockedInner({ passphrase = '', dryRun = false, holdLockAlready = false } = {}) {
     const cfg = loadSyncConfig(dataDir);
-    const creds = loadSyncCredentials(dataDir);
+    const creds = loadSyncCredentials(dataDir, { persistUpgrade: !dryRun && !holdLockAlready });
     if (!cfg.enabled || !cfg.store) {
       throw new SyncStoreError('Multi-device sync is not configured or enabled', { code: 'NOT_CONFIGURED' });
     }
@@ -3793,8 +4167,9 @@ export function createSyncEngine({
     if (!masterKey || !verifyKeyCheckHmac(masterKey, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
       throw new SyncAuthError('Sync key is locked; unlock with your E2EE passphrase first');
     }
-    sessionMasterKey = masterKey;
+    if (!dryRun) sessionMasterKey = masterKey;
 
+    const scope = publicationScope(cfg);
     const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, creds));
     try {
       const { meta } = await ensureGroupMeta(store, cfg, masterKey, { initIfMissing: !dryRun });
@@ -3808,40 +4183,20 @@ export function createSyncEngine({
       try {
         // Reload config fresh under writer lock so concurrent updates are never clobbered
         const lockedCfg = loadSyncConfig(dataDir);
+        assertScope(scope, publicationScope(lockedCfg));
         Object.assign(cfg, lockedCfg);
         const nowMs = Date.now();
         // Recover from any crashed prior commit in sync_pub_journal.json
         const journalPath = join(dataDir, SYNC_PUB_JOURNAL_FILE);
-        const journal = readJsonSafe(journalPath);
-        if (journal && journal.state === 'committing' && Number(journal.pendingSeq) > Number(cfg.localSeq || 0)) {
-          // Check whether remote actually committed pendingSeq
-          if (!store.capabilities.useImmutableGens) {
-            try {
-              const headObj = await store.get(`machines/${identity.machineId}/manifest.enc`);
-              const headManifest = decryptBlob(headObj.data, masterKey, cfg.kdfSaltB64, {
-                syncGroupId: cfg.syncGroupId,
-                keyEpoch: cfg.keyEpoch,
-                machineId: identity.machineId,
-                kind: 'manifest',
-                objectKey: `machines/${identity.machineId}/manifest.enc`,
-              });
-              if (Number(headManifest.seq) >= Number(journal.pendingSeq)) {
-                cfg.localSeq = Number(headManifest.seq);
-                cfg.lastManifestSha256 = sha256Hex(headObj.data);
-                cfg.lastManifestEtag = headObj.etag || '';
-                saveSyncConfig(dataDir, cfg);
-              }
-            } catch {
-              // ignore if not found
-            }
-          }
-        }
+        const repairBase = dryRun ? null : await recoverPublication(store, cfg, masterKey, journalPath, scope);
 
         const nextSeq = Number(cfg.localSeq || 0) + 1;
         const pricingState = loadPricingState(dataDir);
         const pricingVersion = String(pricingState?.remote?.fetchedAt || pricingState?.defaults?.version || 'bundled');
         const generation = buildLocalGeneration(cacheDb, identity, {
           seq: nextSeq,
+          dryRun,
+          monthCache: dryRun || cacheDb.isTransaction ? null : monthCache,
           appVersion,
           pricingVersion,
           pricingState,
@@ -3901,13 +4256,16 @@ export function createSyncEngine({
         addChunkedSection('anchors', generation.quotaAnchors);
         addChunkedSection('resets', generation.quotaGlobalResets);
         addChunkedSection('recent_rollups', generation.recentRollups);
-        for (const [month, rows] of Object.entries(generation.monthlyRollups)) {
+        for (const [month, rows] of Object.entries(generation.monthlyRollups).sort(([a], [b]) => a.localeCompare(b))) {
           addChunkedSection('month_rollups', rows, { month });
         }
 
         // Live-sync-only cross-device user preferences & custom pricing overrides (~512 KiB target chunks,
         // content-hash deduplicated, structurally excluded from offline bundles & SSH bootstrap).
-        if (cfg.syncPreferences && cfg.syncGroupId) {
+        // The preference helper opens its SQLite lock with create-if-missing.
+        // A dry run must not bootstrap that file on older installations.
+        const skipPrefs = dryRun && cfg.syncPreferences && !existsSync(join(dataDir, PREFS_SYNC_LOCK_FILE));
+        if (cfg.syncPreferences && cfg.syncGroupId && !skipPrefs) {
           const userPrefsItems = buildUserPrefsExportItems(dataDir, identity.machineId, cfg.syncGroupId, { nowMs, dryRun });
           if (userPrefsItems.length > 0) {
             addChunkedSection('user_prefs', userPrefsItems);
@@ -3979,16 +4337,48 @@ export function createSyncEngine({
           })),
         };
 
+        // Cutoff changes materialize in the shard hashes when a bucket rolls
+        // over. A pricing refresh timestamp alone is not a payload change.
+        const { generatedAt, seq, prevManifestSha256, fineCutoffMs, pricingVersion: fetchedAt, ...stableMachine } = generation.machine;
+        // A fresh pairing can replace the checkpoint independently of configure().
+        const pairedAt = cfg.profiles.find((p) => p.id === cfg.activeProfileId)?.updatedAt;
+        const payloadSha256 = sha256Hex(JSON.stringify([scope, pairedAt, stableMachine, manifestPayload.blobs]));
+        const newBlobs = blobSpecs.filter((b) => Boolean(b.wire));
+        const unchanged = Boolean(cfg.localSeq && cfg.lastManifestSha256 && cfg.lastManifestKey &&
+          !newBlobs.length && cfg.lastPayloadSha256 === payloadSha256);
         if (dryRun) {
           return {
             dryRun: true,
-            seq: nextSeq,
+            heartbeat: unchanged,
+            warnings: skipPrefs ? ['Preferences omitted from preview because the preferences lock is missing'] : [],
+            seq: unchanged ? cfg.localSeq : nextSeq,
             blobsTotal: blobSpecs.length,
-            blobsToUpload: blobSpecs.filter((b) => !cfg.uploadedBlobs[b.key]).length,
+            blobsToUpload: newBlobs.length,
             accountsCount: generation.accounts.length,
             anchorsCount: generation.quotaAnchors.length,
             recentRollupsCount: generation.recentRollups.length,
             monthsCount: Object.keys(generation.monthlyRollups).length,
+          };
+        }
+
+        if (unchanged) {
+          // Prove the checkpoint is still current before attesting freshness.
+          const current = await store.get(cfg.lastManifestKey);
+          if (sha256Hex(current.data) !== cfg.lastManifestSha256) throw new SyncForkError('Published head changed');
+          const objectKey = `machines/${identity.machineId}/heartbeat.enc`;
+          const beat = encryptBlob({
+            seq: cfg.localSeq, manifestSha256: cfg.lastManifestSha256, publishedAt: nowMs,
+          }, masterKey, cfg.kdfSaltB64, { ...scope, kind: 'heartbeat', objectKey });
+          await store.put(objectKey, beat.wire);
+          patchSyncConfig(dataDir, (fresh) => {
+            assertScope(scope, publicationScope(fresh));
+            fresh.lastPushAt = nowMs;
+            fresh.lastError = '';
+          });
+          return {
+            ok: true, heartbeat: true, seq: cfg.localSeq, manifestKey: cfg.lastManifestKey,
+            manifestSha256: cfg.lastManifestSha256, uploadedBlobs: 0, uploadedBytes: beat.bytes,
+            totalBlobs: blobSpecs.length,
           };
         }
 
@@ -4051,26 +4441,18 @@ export function createSyncEngine({
           );
         }
 
-        const newBlobs = blobSpecs.filter((b) => Boolean(b.wire));
+        const recordIntent = () => writeJsonAtomic(journalPath, {
+          ...scope, pendingSeq: nextSeq, manifestKey, manifestSha256: manifestEnc.sha256,
+          ...(repairBase ? { repairBase } : {}),
+          ...(!store.capabilities.supportsBatchPut ? { manifestWire: manifestEnc.wire.toString('base64') } : {}),
+          cacheKeys: blobSpecs.map((b) => b.cacheKey), payloadSha256, state: 'committing', at: nowMs,
+        }, true);
         let uploadedCount = 0;
         let uploadedBytes = 0;
         let putRes;
 
         if (typeof store.putBatch === 'function' && !store.capabilities.useImmutableGens) {
-          // Record durable publication intent BEFORE atomic batch commit
-          writeJsonAtomic(
-            journalPath,
-            {
-              pendingSeq: nextSeq,
-              manifestKey,
-              manifestSha256: manifestEnc.sha256,
-              blobsCount: newBlobs.length,
-              state: 'committing',
-              at: nowMs,
-            },
-            true
-          );
-
+          recordIntent();
           const batchEntries = newBlobs.map((b) => ({
             key: b.key,
             data: b.wire,
@@ -4131,12 +4513,11 @@ export function createSyncEngine({
             uploadedBytes += entry.bytes;
           }
 
-          writeJsonAtomic(
-            journalPath,
-            { pendingSeq: nextSeq, manifestKey, manifestSha256: manifestEnc.sha256, state: 'committing', at: nowMs },
-            true
-          );
-
+          if (needsHeadCheck(store, cfg.localSeq)) {
+            await checkPredecessor(store, manifestKey, cfg);
+            putOpts.noRetry = true;
+          }
+          recordIntent();
           try {
             putRes = await store.put(manifestKey, manifestEnc.wire, putOpts);
           } catch (err) {
@@ -4153,6 +4534,9 @@ export function createSyncEngine({
         const keepKeys = new Set([...activeBlobKeys, ...(cfg.prevManifestBlobs || [])]);
 
         patchSyncConfig(dataDir, (fresh) => {
+          assertScope(scope, publicationScope(fresh));
+          fresh.lastManifestKey = manifestKey;
+          fresh.lastPayloadSha256 = payloadSha256;
           fresh.prevManifestBlobs = [...activeBlobKeys];
           fresh.localSeq = nextSeq;
           fresh.lastManifestSha256 = manifestEnc.sha256;
@@ -4163,25 +4547,33 @@ export function createSyncEngine({
         });
         writeJsonAtomic(journalPath, { pendingSeq: nextSeq, state: 'committed', at: nowMs }, true);
 
-        // Step 5: Best-effort GC of unreferenced blobs older than grace period
-        if (store.capabilities.supportsDelete) {
-          const deletedKeys = [];
-          for (const [cacheKey, info] of Object.entries({ ...cfg.uploadedBlobs })) {
-            const objKey = info?.key || cacheKey;
-            if (!keepKeys.has(objKey) && nowMs - Number(info?.uploadedAt || 0) > BLOB_GC_GRACE_MS) {
-              try {
-                await store.delete(objKey);
-                delete cfg.uploadedBlobs[cacheKey];
-                deletedKeys.push(cacheKey);
-              } catch {
-                // ignore best-effort GC failure
-              }
+        // Step 5: Only consider expired entries in our existing upload cache.
+        // Fence against the just-published head, never infer garbage from LIST.
+        const warnings = [];
+        const base = `machines/${scope.machineId}`;
+        const candidates = Object.entries(cfg.uploadedBlobs).filter(([, info]) =>
+          info?.key?.startsWith(base + '/blobs/') && !keepKeys.has(info.key) &&
+          nowMs - Number(info.uploadedAt) > BLOB_GC_GRACE_MS
+        );
+        if (candidates.length) {
+          try {
+            const keys = await fencedListing(store, base, { expectedMeta: scope });
+            const head = await store.get(manifestKey);
+            const fresh = loadSyncConfig(dataDir);
+            assertScope(scope, publicationScope(fresh));
+            if (!keys.has(manifestKey) || fresh.lastManifestSha256 !== manifestEnc.sha256 ||
+                sha256Hex(head.data) !== manifestEnc.sha256 || [...keepKeys].some((k) => !keys.has(k))) {
+              throw new SyncConflictError('Publication changed or missing during cleanup');
             }
-          }
-          if (deletedKeys.length > 0) {
-            patchSyncConfig(dataDir, (fresh) => {
-              for (const k of deletedKeys) delete fresh.uploadedBlobs[k];
+            const expired = candidates.filter(([, info]) => keys.has(info.key));
+            requireDeleteVersions(keys, expired.map(([, info]) => info.key));
+            // Evict before deleting: a crash must never leave a reusable dangling pointer.
+            patchSyncConfig(dataDir, (current) => {
+              for (const [cacheKey] of expired) delete current.uploadedBlobs[cacheKey];
             });
+            for (const [, info] of expired) await store.delete(info.key, { ifMatch: keys.get(info.key) });
+          } catch (err) {
+            warnings.push(`Skipped blob cleanup: ${redactSecrets(err.message)}`);
           }
         }
 
@@ -4190,6 +4582,7 @@ export function createSyncEngine({
           seq: nextSeq,
           manifestKey,
           manifestSha256: manifestEnc.sha256,
+          warnings,
           uploadedBlobs: uploadedCount,
           uploadedBytes: uploadedBytes + manifestEnc.bytes,
           totalBlobs: blobSpecs.length,
@@ -4220,18 +4613,18 @@ export function createSyncEngine({
    */
   async function push({ passphrase = '', dryRun = false } = {}) {
     if (!dryRun) assertWritable();
-    return withMutex(() => pushUnlockedInner({ passphrase, dryRun }));
+    return withSyncOps(() => withMutex(() => pushUnlockedInner({ passphrase, dryRun })));
   }
 
   /**
    * Pull all peer generations atomically.
    * Verifies 100% of referenced blobs BEFORE applying each peer inside `BEGIN IMMEDIATE`.
    */
-  async function pullCore({ passphrase = '', dryRun = false, forcePeerId = null } = {}) {
+  async function pullCore({ passphrase = '', dryRun = false, forcePeerId = null, forceDiscovery = false } = {}) {
     if (!dryRun) assertWritable();
     return withMutex(async () => {
       const cfg = loadSyncConfig(dataDir);
-      const creds = loadSyncCredentials(dataDir);
+      const creds = loadSyncCredentials(dataDir, { persistUpgrade: !dryRun });
       if (!cfg.enabled || !cfg.store) {
         throw new SyncStoreError('Multi-device sync is not configured or enabled', { code: 'NOT_CONFIGURED' });
       }
@@ -4247,7 +4640,7 @@ export function createSyncEngine({
       if (!masterKey || !verifyKeyCheckHmac(masterKey, cfg.kdfSaltB64, creds.keyCheckHmacB64)) {
         throw new SyncAuthError('Sync key is locked; unlock with your E2EE passphrase first');
       }
-      sessionMasterKey = masterKey;
+      if (!dryRun) sessionMasterKey = masterKey;
 
       const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, creds));
       try {
@@ -4258,13 +4651,29 @@ export function createSyncEngine({
         );
       }
 
-      const listed = await store.list('machines');
+      const nowMs = Date.now();
+      const scope = publicationScope(cfg);
+      const prior = cfg.discovery;
+      const discover = Boolean(forceDiscovery || forcePeerId || store.capabilities.useImmutableGens ||
+        !Array.isArray(prior?.peers) || Object.keys(scope).some((k) => prior[k] !== scope[k]) ||
+        !(nowMs >= prior.at && nowMs - prior.at < cfg.discoveryIntervalMs));
+      const listed = discover ? await store.list('machines') : { items: [], warnings: [], truncated: false };
+      if (!discover) {
+        for (const pid of prior.peers) {
+          if (!/^m_[a-f0-9]+$/.test(pid)) continue;
+          listed.items.push({ key: `machines/${pid}/manifest.enc` });
+          // Also check known migration sources when another destination is already paired.
+          if (cfg.profiles.length > 1) listed.items.push({ key: `machines/${pid}/migration_notice.enc` });
+        }
+      }
+      const skipPrefs = dryRun && cfg.syncPreferences && !existsSync(join(dataDir, PREFS_SYNC_LOCK_FILE));
+      if (skipPrefs) listed.warnings.push('Preferences omitted from preview because the preferences lock is missing');
+      const listedKeys = new Set(listed.items.map((it) => it.key));
       const peerEntries = new Map(); // peerId -> { manifestKey?, gens: [{ key, seq, hash8 }] }
-      const genRe = /^machines\/(m_[a-f0-9]+)\/gens\/gen-(\d+)-([a-f0-9]+)\.enc$/;
       const manRe = /^machines\/(m_[a-f0-9]+)\/manifest\.enc$/;
 
       for (const item of listed.items) {
-        const gm = item.key.match(genRe);
+        const gm = item.key.match(GENERATION_KEY_RE);
         if (gm) {
           const [, pid, seqStr, hash8] = gm;
           if (pid === identity.machineId) continue;
@@ -4286,7 +4695,6 @@ export function createSyncEngine({
       const results = [];
       let anyMutated = false;
       let backupCreated = false;
-      const nowMs = Date.now();
       const prefsChangedDomains = new Set();
 
       const isGroupStillEligible = () => {
@@ -4344,7 +4752,17 @@ export function createSyncEngine({
           }
           if (!headKey) continue;
 
-          const headObj = await store.get(headKey);
+          let headObj;
+          try {
+            headObj = await store.get(headKey);
+          } catch (err) {
+            if (!discover && err instanceof SyncNotFoundError &&
+                !cacheDb.prepare('SELECT 1 FROM sync_peers WHERE machine_id = ?').get(peerId)) {
+              peerEntries.delete(peerId);
+              continue;
+            }
+            throw err;
+          }
           const manifestSha256 = sha256Hex(headObj.data);
           const manifest = decryptBlob(headObj.data, masterKey, cfg.kdfSaltB64, {
             syncGroupId: cfg.syncGroupId,
@@ -4357,10 +4775,37 @@ export function createSyncEngine({
           if (
             manifest.syncGroupId !== cfg.syncGroupId ||
             Number(manifest.keyEpoch) !== Number(cfg.keyEpoch) ||
-            manifest.machineId !== peerId
+            manifest.machineId !== peerId ||
+            manifest.machine?.machineId !== peerId || manifest.machine.seq !== manifest.seq
           ) {
             throw new SyncStoreError(`Manifest identity/group mismatch for ${peerId}`, { code: 'INVALID_MANIFEST' });
           }
+
+          // A heartbeat is optional (older clients never emit one). Authenticate
+          // its group, epoch, peer and key via AAD and bind it to this exact head.
+          let heartbeatAt = 0;
+          const heartbeatKey = `machines/${peerId}/heartbeat.enc`;
+          if (!discover || listedKeys.has(heartbeatKey)) {
+            try {
+              const obj = await store.get(heartbeatKey);
+              const beat = decryptBlob(obj.data, masterKey, cfg.kdfSaltB64, {
+                ...scope, machineId: peerId, kind: 'heartbeat', objectKey: heartbeatKey,
+              });
+              if (beat.seq === manifest.seq && beat.manifestSha256 === manifestSha256 &&
+                  Number.isSafeInteger(beat.publishedAt) && beat.publishedAt > manifest.generatedAt &&
+                  beat.publishedAt <= nowMs + FUTURE_SKEW_POLICY_MS) heartbeatAt = beat.publishedAt;
+            } catch (err) {
+              if (!(err instanceof SyncNotFoundError)) listed.warnings.push(`Ignored unverifiable heartbeat for ${peerId}`);
+            }
+          }
+          const touchPeer = () => {
+            const { changes } = cacheDb.prepare(
+              `UPDATE sync_peers SET last_contact_at = ?, last_heartbeat_at = MAX(last_heartbeat_at, ?), last_error = ''
+               WHERE machine_id = ? AND last_seq = ? AND last_manifest_sha256 = ? AND fork_detected = 0`
+            ).run(nowMs, heartbeatAt, peerId, manifest.seq, manifestSha256);
+            // A successful poll updates only peer metadata, never local attribution or turns.
+            monthCache.contactWrites += Number(changes);
+          };
 
           // Quick check: if peer already at this exact seq + hash in this same sync group, skip downloading blobs!
           const rawExistingPeer = cacheDb.prepare('SELECT * FROM sync_peers WHERE machine_id = ?').get(peerId);
@@ -4376,7 +4821,7 @@ export function createSyncEngine({
           const prefsBlobSha = userPrefsBlobs.map((b) => String(b.sha256 || '')).join('|');
           const peerIgnored = Boolean(existingPeer?.ignored);
           const wantPrefs =
-            Boolean(cfg.syncPreferences) &&
+            Boolean(cfg.syncPreferences) && !skipPrefs &&
             !peerIgnored &&
             userPrefsBlobs.length > 0 &&
             (forcePeerId === peerId || getPeerAppliedPrefsSha(dataDir, cfg.syncGroupId, peerId) !== prefsBlobSha);
@@ -4426,11 +4871,7 @@ export function createSyncEngine({
               for (const d of prefsRes.changedDomains || []) prefsChangedDomains.add(d);
               if (!dryRun && prefsRes.applied) anyMutated = true;
             }
-            if (!dryRun) {
-              cacheDb
-                .prepare("UPDATE sync_peers SET last_contact_at = ?, last_error = '' WHERE machine_id = ?")
-                .run(nowMs, peerId);
-            }
+            if (!dryRun) touchPeer();
             results.push({
               machineId: peerId,
               upToDate: !prefsRes?.applied,
@@ -4564,7 +5005,10 @@ export function createSyncEngine({
             changedMonths: forceFullMonths ? null : [...changedMonthsSet],
             rollupHashes: nextMonthHashes,
           });
-          if (applied.applied) anyMutated = true;
+          if (applied.applied) {
+            anyMutated = true;
+            if (heartbeatAt) touchPeer();
+          }
           if (!dryRun && !applied.skipped && sections.remote_profiles.length > 0) {
             applyImportedRemoteProfiles(peerId, sections.remote_profiles, nowMs);
           }
@@ -4671,6 +5115,16 @@ export function createSyncEngine({
       if (!dryRun) {
         // P1-2: Reload latest config before updating lastPullAt so concurrent profile saves are never erased
         patchSyncConfig(dataDir, (fresh) => {
+          assertScope(scope, publicationScope(fresh));
+          if (discover) {
+            fresh.discovery = completeScan(listed) && ![...peerEntries.values()].some((p) => p.gens.length)
+              ? { ...scope, at: nowMs, peers: [...peerEntries.keys()] }
+              : null;
+          } else if (results.some((r) => r.error)) {
+            fresh.discovery = null;
+          } else if (Array.isArray(fresh.discovery?.peers) && fresh.discovery.at === prior.at) {
+            fresh.discovery.peers = fresh.discovery.peers.filter((id) => peerEntries.has(id));
+          }
           fresh.lastPullAt = nowMs;
           fresh.lastError = '';
         });
@@ -4686,6 +5140,8 @@ export function createSyncEngine({
         ok: true,
         dryRun,
         peersProcessed: results.length,
+        discovery: discover,
+        truncated: Boolean(listed.truncated),
         warnings: listed.warnings || [],
         results,
         _autoFollowNotice: discoveredMigrationNotice,
@@ -4705,7 +5161,11 @@ export function createSyncEngine({
     });
   }
 
-  async function pull(opts = {}) {
+  function pull(opts = {}) {
+    return withSyncOps(() => pullWithMigration(opts));
+  }
+
+  async function pullWithMigration(opts) {
     const res = await pullCore(opts);
     const candidate = res?._autoFollowNotice || null;
     if (res && Object.prototype.hasOwnProperty.call(res, '_autoFollowNotice')) {
@@ -4739,9 +5199,13 @@ export function createSyncEngine({
     return res;
   }
 
-  async function syncNow({ passphrase = '', dryRun = false } = {}) {
+  function syncNow(opts = {}) {
+    return withSyncOps(() => syncRound(opts));
+  }
+
+  async function syncRound({ passphrase = '', dryRun = false, scheduled = false } = {}) {
     if (!dryRun) assertWritable();
-    const pullRes = await pull({ passphrase, dryRun }).catch((err) => {
+    const pullRes = await pull({ passphrase, dryRun, forceDiscovery: !scheduled }).catch((err) => {
       // If store has no meta.json yet on cold first sync, push will initialize it
       if (err instanceof SyncNotFoundError) {
         return { ok: true, peersProcessed: 0, results: [], coldInit: true };
@@ -4790,18 +5254,23 @@ export function createSyncEngine({
     }
     if (action === 'remove_local' || action === 'remove_remote') {
       if (action === 'remove_remote') {
-        const cfg = loadSyncConfig(dataDir);
-        const creds = loadSyncCredentials(dataDir);
-        if (cfg.store) {
-          const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, creds));
-          const expectedPrefix = `machines/${pid}/`;
-          const listed = await store.list(`machines/${pid}`);
-          for (const it of listed.items) {
-            // Strict prefix verification before deleting any remote object (Codex P1)
-            if (typeof it.key === 'string' && it.key.startsWith(expectedPrefix)) {
-              await store.delete(it.key);
+        const release = acquireInterprocessWriterLock(dataDir);
+        try {
+          const cfg = loadSyncConfig(dataDir);
+          if (!cfg.store || pid === identity.machineId) throw new SyncConflictError('Invalid peer removal target');
+          const scope = publicationScope(cfg);
+          const store = createBlobStore(cfg.store, getBoundStoreAuth(cfg, loadSyncCredentials(dataDir)));
+          const versions = await fencedListing(store, `machines/${pid}`, { expectedMeta: scope });
+          assertScope(scope, publicationScope(loadSyncConfig(dataDir)));
+          await deleteGuarded(store, versions, [...versions.keys()]);
+          patchSyncConfig(dataDir, (fresh) => {
+            assertScope(scope, publicationScope(fresh));
+            if (Array.isArray(fresh.discovery?.peers)) {
+              fresh.discovery.peers = fresh.discovery.peers.filter((id) => id !== pid);
             }
-          }
+          });
+        } finally {
+          release();
         }
       }
       cacheDb.exec('BEGIN IMMEDIATE');
@@ -4950,6 +5419,7 @@ export function createSyncEngine({
         stale: p.stale,
         stalenessMs: p.stalenessMs,
         lastGeneratedAt: p.lastGeneratedAt,
+        lastHeartbeatAt: p.lastHeartbeatAt,
         lastContactAt: p.lastContactAt,
         lastCoverageAt: p.lastCoverageAt,
         lastError: p.lastError,
@@ -5037,7 +5507,7 @@ export function createSyncEngine({
         if (curCfg.enabled && getEffectiveMasterKey(curCfg, curCreds)) {
           inScheduledSync = true;
           try {
-            await syncNow();
+            await syncNow({ scheduled: true });
             consecutiveBgErrors = 0;
           } finally {
             inScheduledSync = false;
@@ -5080,11 +5550,13 @@ export function createSyncEngine({
     followMigration,
     dismissMigrationNotice,
     rotateKey,
-    resetRemoteGroup,
+    resetRemoteGroup: (opts) => withSyncOps(() => resetRemoteGroup(opts)),
     push,
     pull,
     syncNow,
-    managePeer,
+    managePeer: (pid, action) => withSyncOps(() =>
+      action === 'remove_remote' ? withMutex(() => managePeer(pid, action)) : managePeer(pid, action)
+    ),
     getDevicesOverview,
     buildLocalGeneration: (opts = {}) =>
       buildLocalGeneration(cacheDb, identity, {
@@ -5092,6 +5564,7 @@ export function createSyncEngine({
         appVersion,
         pricingState: loadPricingState(dataDir),
         ...opts,
+        dryRun: readOnly || opts.dryRun,
       }),
     applyGeneration: (gen, opts = {}) => {
       if (!opts.dryRun) {

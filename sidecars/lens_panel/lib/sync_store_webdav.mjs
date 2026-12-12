@@ -21,6 +21,7 @@ import {
   SyncStoreError,
   normalizePrefix,
   parseRetryAfterMs,
+  drainResponseBody,
   readResponseBufferBounded,
   runWithConcurrency,
   safeSyncFetch,
@@ -277,6 +278,7 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
       const entries = parseMultiStatusXml(xml);
       return entries.some((e) => e.isCollection);
     }
+    await drainResponseBody(res);
     return false;
   }
 
@@ -288,11 +290,13 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
       const url = buildUrlForRelPath(cur, { trailingSlash: true });
       const res = await davFetch(url, { method: 'MKCOL', idempotent: true, allowRedirectStatus: true });
       if (res.status === 201 || res.status === 200 || res.status === 204) {
+        await drainResponseBody(res);
         knownDirs.add(cur);
         return;
       }
       if (res.status === 405 || res.status === 301 || res.status === 302) {
         // Codex P1-7: verify via PROPFIND Depth: 0 that path is actually a collection, not a file!
+        await drainResponseBody(res);
         const okCol = await isCollectionAt(cur);
         if (!okCol) {
           throw new SyncConflictError(`WebDAV path "${cur}" exists as a file, not a directory (MKCOL 405)`);
@@ -364,7 +368,7 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
             headers: { Depth: '1', 'Content-Type': 'application/xml; charset=utf-8' },
             body: PROPFIND_BODY,
           });
-          if (res.status === 404) return;
+          if (res.status === 404) return drainResponseBody(res);
           if (res.status !== 207) {
             await classifyDavError(res, `PROPFIND ${cur.rel || '/'}`);
           }
@@ -399,7 +403,10 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
       const rel = fullRelKey(rawKey);
       const url = buildUrlForRelPath(rel, { trailingSlash: false });
       const res = await davFetch(url, { method: 'GET' });
-      if (res.status === 404) throw new SyncNotFoundError(`Not found: ${rawKey}`);
+      if (res.status === 404) {
+        await drainResponseBody(res);
+        throw new SyncNotFoundError(`Not found: ${rawKey}`);
+      }
       if (res.status !== 200) await classifyDavError(res, `GET ${rawKey}`);
       const data = await readResponseBufferBounded(res, MAX_STORE_BLOB_BYTES);
       const etag = (res.headers.get('etag') || '').replace(/^W\//, '').replace(/^"|"$/g, '');
@@ -428,14 +435,16 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
       } else if (opts.ifMatch) {
         headers['If-Match'] = `"${String(opts.ifMatch).replace(/^"|"$/g, '')}"`;
       }
-      const res = await davFetch(url, { method: 'PUT', headers, body: buf });
+      const res = await davFetch(url, { method: 'PUT', headers, body: buf, idempotent: !opts.noRetry });
       if (res.status === 412 || res.status === 409) {
+        await drainResponseBody(res);
         throw new SyncConflictError(`WebDAV conflict on PUT ${rawKey}`);
       }
       if (res.status < 200 || res.status >= 300) {
         await classifyDavError(res, `PUT ${rawKey}`);
       }
       const etag = (res.headers.get('etag') || '').replace(/^W\//, '').replace(/^"|"$/g, '');
+      await drainResponseBody(res);
       return { etag, size: buf.length };
     },
 
@@ -443,10 +452,14 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
       const rel = fullRelKey(rawKey);
       const url = buildUrlForRelPath(rel, { trailingSlash: false });
       const res = await davFetch(url, { method: 'DELETE' });
-      if (res.status === 404) return { deleted: false };
+      if (res.status === 404) {
+        await drainResponseBody(res);
+        return { deleted: false };
+      }
       if (res.status < 200 || res.status >= 300) {
         await classifyDavError(res, `DELETE ${rawKey}`);
       }
+      await drainResponseBody(res);
       return { deleted: true };
     },
 
@@ -465,6 +478,7 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
       if (prefix) {
         await ensureCollection(prefix);
       }
+      await drainResponseBody(rootRes);
       const listed = await this.list('');
       const hasMeta = listed.items.some((i) => i.key === 'meta.json');
       return {
@@ -473,6 +487,7 @@ export function createWebDavBlobStore(storeConfig = {}, storeAuth = {}) {
         objectCount: listed.items.length,
         hasMeta,
         warnings: listed.warnings,
+        truncated: listed.truncated,
         capabilities,
       };
     },

@@ -13,6 +13,8 @@ Please open an issue on [GitHub Issues](https://github.com/xukp20/agy-lens/issue
 
 ## Core Design Principles
 
+See the [design principles](docs/DESIGN-PRINCIPLES.md) for architecture and UI guidelines.
+
 Before proposing changes or opening a pull request, please keep these boundaries in mind:
 
 1. **Local-First & Strictly Read-Only Source Access** — Antigravity conversation databases are always opened read-only; AGY Lens never writes to source conversation DBs.

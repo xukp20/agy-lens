@@ -16,6 +16,7 @@ function createAnalyticsUi(ctx) {
     formatPromoLabel,
     fmt: {
       baseName,
+      workspaceParent,
       clamp,
       esc,
       evaluateLiveCacheFreshness,
@@ -728,6 +729,36 @@ function createAnalyticsUi(ctx) {
   // =========================================================================
   // 13. Rendering: Module 4 — Model Cost & Workspaces
   // =========================================================================
+  function renderWorkspaceRows(workspaces) {
+    const key = state.workspaceSort === 'tokens' ? 'totalTokens' : state.workspaceSort === 'turns' ? 'turns' : 'costUsd';
+    workspaces.sort((a, b) => num(b[key]) - num(a[key]) || num(b.costUsd) - num(a.costUsd));
+    // Remote rollups contribute to the headline total but have no workspace.
+    const total = workspaces.reduce((sum, w) => sum + num(w.costUsd), 0);
+    return workspaces.map((w) => {
+      const path = w.workspace;
+      const known = path && path !== '(unknown)';
+      const selected = path === state.workspaceFilter;
+      const share = fmtPct(total > 0 ? num(w.costUsd) / total : 0);
+      const attrs = known
+        ? `data-action="toggle-workspace" data-workspace="${esc(path)}" aria-pressed="${selected}" title="${esc(t(selected ? 'cost.wsClear' : 'cost.wsFilter'))} · ${esc(path)}"`
+        : 'disabled';
+      return `
+        <button type="button" class="model-item workspace-item" ${attrs}>
+          <span class="model-item-top">
+            <span class="model-item-name"><span class="workspace-name truncate">${esc(baseName(path))}</span></span>
+            <span class="workspace-share num">${share}</span>
+            <span class="model-item-cost num mono">${fmtUsd(w.costUsd)}</span>
+          </span>
+          <span class="workspace-track" aria-hidden="true"><span style="width:${share}"></span></span>
+          <span class="model-item-sub num">
+            <span>${esc(t('cost.wsSub', { turns: num(w.turns), tok: fmtTokens(w.totalTokens) }))}</span>
+            ${known ? `<span class="truncate">${esc(workspaceParent(path))}</span>` : ''}
+          </span>
+        </button>
+      `;
+    }).join('');
+  }
+
   function renderModelCost(expanded) {
     if (state.analyticsError) {
       return {
@@ -783,9 +814,6 @@ function createAnalyticsUi(ctx) {
       });
       const visibleSessions = topSessions.slice(0, 20);
 
-      workspaces.sort((a, b) => num(b.costUsd, 0) - num(a.costUsd, 0));
-
-      const showSort = state.modelView === 'models' || state.modelView === 'sessions';
       html += `
         <div class="card-expanded">
           <div class="toolbar-inline">
@@ -795,14 +823,19 @@ function createAnalyticsUi(ctx) {
               <button type="button" class="${state.modelView === 'workspaces' ? 'active' : ''}" data-action="set-model-view" data-view="workspaces">${esc(t('cost.byWorkspace', { n: workspaces.length }))}</button>
             </div>
             ${
-              showSort
+              state.modelView !== 'workspaces'
                 ? `<div class="sort-pills">
                     <button type="button" class="sort-btn ${sortKey === 'cost' ? 'active' : ''}" data-action="set-model-sort" data-sort="cost">${esc(t('cost.sortCost'))}</button>
                     <button type="button" class="sort-btn ${sortKey === 'tokens' ? 'active' : ''}" data-action="set-model-sort" data-sort="tokens">${esc(t('cost.sortTokens'))}</button>
                     <button type="button" class="sort-btn ${sortKey === 'turns' ? 'active' : ''}" data-action="set-model-sort" data-sort="turns">${esc(t('cost.sortTurns'))}</button>
                     <button type="button" class="sort-btn ${sortKey === 'cache' ? 'active' : ''}" data-action="set-model-sort" data-sort="cache">${esc(t('cost.sortCache'))}</button>
                    </div>`
-                : ''
+                : `<div class="seg">
+                    ${[['cost', 'cost.wsCost'], ['turns', 'cost.sortTurns'], ['tokens', 'cost.sortTokens']].map(([sort, label]) => {
+                      const active = state.workspaceSort === sort;
+                      return `<button type="button" class="${active ? 'active' : ''}" data-action="set-workspace-sort" data-sort="${sort}" aria-pressed="${active}">${esc(t(label))}</button>`;
+                    }).join('')}
+                   </div>`
             }
           </div>
           <div class="model-list">
@@ -856,18 +889,7 @@ function createAnalyticsUi(ctx) {
                         </button>
                       `;
                     }).join('')
-                  : workspaces.map((w) => `
-                    <div class="model-item">
-                      <div class="model-item-top">
-                        <div class="model-item-name"><span class="truncate" title="${esc(w.workspace)}">${esc(baseName(w.workspace))}</span></div>
-                        <span class="model-item-cost num mono">${fmtUsd(w.costUsd)}</span>
-                      </div>
-                      <div class="model-item-sub num">
-                        <span>${esc(t('cost.wsSub', { turns: num(w.turns), tok: fmtTokens(w.totalTokens) }))}</span>
-                        <span class="truncate muted-note" style="max-width:160px">${esc(w.workspace || '')}</span>
-                      </div>
-                    </div>
-                  `).join('')
+                  : renderWorkspaceRows(workspaces)
             }
           </div>
         </div>

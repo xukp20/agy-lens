@@ -2,7 +2,8 @@
  * WAL-aware incremental SQLite indexer & telemetry query engine for AGY Lens.
  * Source conversation DBs are ALWAYS opened strictly read-only.
  */
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,7 +14,7 @@ import {
   parseStep15Metadata,
   parseTrajectoryMetaBlob,
 } from './protobuf.mjs';
-import { calculateTurnCost, inferPool, normalizeModelId } from './pricing.mjs';
+import { calculateTurnCost, computeTurnCostUsd, inferPool, normalizeModelId, resolveRate } from './pricing.mjs';
 import {
   buildSyncMeta,
   ensureSyncSchema,
@@ -27,6 +28,7 @@ import { computeCacheObservatory } from './cache_observatory.mjs';
 import {
   computeRequestSpeedSummary,
   computeSessionCacheFreshness,
+  queryRequestsPage,
 } from './request_speed.mjs';
 import {
   buildTurnAccountSql,
@@ -37,6 +39,7 @@ import {
   resolveConversationAccount,
 } from './accounts.mjs';
 import {
+  getTurnsTableMeta,
   loadAccountQueryContext,
   loadCanonicalIndexedFilesMap,
   queryAggregatedSpend,
@@ -487,18 +490,22 @@ function statDbAndWal(dbPath) {
   };
 }
 
-function listConversationDbs(sourceDirs, enabledSources, failedSources = null) {
+function listConversationDbs(sourceDirs, enabledSources, failedSources = null, missingDirs = null) {
   const results = [];
   for (const source of enabledSources) {
     const baseDir = sourceDirs[source];
     if (!baseDir) continue;
     const convDir = join(baseDir, 'conversations');
-    if (!existsSync(convDir)) continue;
     let entries;
     try {
       entries = readdirSync(convDir);
-    } catch {
-      if (failedSources) failedSources.add(source);
+    } catch (err) {
+      // Readiness probes tolerate an uninstalled host. Scans must distinguish it from an empty directory.
+      if (err.code === 'ENOENT') {
+        if (!missingDirs) continue;
+        missingDirs.add(source);
+      }
+      failedSources?.add(source);
       continue;
     }
     for (const name of entries) {
@@ -566,20 +573,21 @@ function loadLearnedEnums(cacheDb) {
   return map;
 }
 
-function indexSingleDb(cacheDb, entry, summariesMap, learnedEnums) {
+function indexSingleDb(cacheDb, entry, summariesMap, learnedEnums, staging = false) {
+  const prefix = staging ? 'temp.rebuild_' : 'main.';
   if (isReadOnlyTelemetryDb(cacheDb) && !isEphemeralMemoryTelemetryDb(cacheDb)) {
     return { changed: false, readOnly: true };
   }
   let stats;
   try {
     stats = statDbAndWal(entry.dbPath);
-  } catch {
-    return { changed: false, error: 'stat_failed' };
+  } catch (err) {
+    return { changed: false, error: err.code === 'ENOENT' ? 'missing' : 'stat_failed' };
   }
 
   const prev = cacheDb
     .prepare(
-      'SELECT db_mtime_ms, db_size, wal_mtime_ms, wal_size, max_step15_idx, max_gen_idx, title, workspace, last_activity_ms FROM indexed_files WHERE db_path = ?'
+      `SELECT db_mtime_ms, db_size, wal_mtime_ms, wal_size, max_step15_idx, max_gen_idx, title, workspace, last_activity_ms FROM ${prefix}indexed_files WHERE db_path = ?`
     )
     .get(entry.dbPath);
 
@@ -667,29 +675,33 @@ function indexSingleDb(cacheDb, entry, summariesMap, learnedEnums) {
   const insertedStepIdxs = new Set();
 
   const insertTurn = cacheDb.prepare(`
-    INSERT OR REPLACE INTO turns (
+    INSERT OR REPLACE INTO ${prefix}turns (
       conversation_id, step_idx, source,
       created_at_ms, first_token_at_ms, completed_at_ms, ttft_ms, gen_ms,
       model_enum, raw_model_id, canonical_model_id, display_name, pool, provider_enum, provider_request_id,
       uncached_in, cache_read, cache_create, thinking_out, visible_out, total_out,
       context_est, compact_limit
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${prefix}turns WHERE conversation_id = ? AND step_idx = ? AND source <> ?
+      )
   `);
 
   const upsertEnum = cacheDb.prepare(`
-    INSERT OR REPLACE INTO model_enums (model_enum, raw_model_id, display_name, updated_at)
+    INSERT OR REPLACE INTO ${prefix}model_enums (model_enum, raw_model_id, display_name, updated_at)
     VALUES (?, ?, ?, ?)
   `);
 
   const upsertFile = cacheDb.prepare(`
-    INSERT OR REPLACE INTO indexed_files (
+    INSERT OR REPLACE INTO ${prefix}indexed_files (
       db_path, conversation_id, source,
       db_mtime_ms, db_size, wal_mtime_ms, wal_size,
       max_step15_idx, max_gen_idx, title, workspace, last_activity_ms, indexed_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  cacheDb.exec('BEGIN IMMEDIATE');
+  // Rebuilds already have a source-wide transaction confined to TEMP.
+  if (!staging) cacheDb.exec('BEGIN IMMEDIATE');
   try {
     for (const [mEnum, rawId, disp] of newEnumEntries) {
       upsertEnum.run(mEnum, rawId, disp, now);
@@ -735,7 +747,7 @@ function indexSingleDb(cacheDb, entry, summariesMap, learnedEnums) {
       const completedAtMs = meta.completedAtMs ?? meta.firstTokenAtMs ?? meta.createdAtMs ?? 0;
       if (completedAtMs > lastActivityMs) lastActivityMs = completedAtMs;
 
-      insertTurn.run(
+      const inserted = insertTurn.run(
         entry.conversationId,
         sRow.idx,
         entry.source,
@@ -758,15 +770,19 @@ function indexSingleDb(cacheDb, entry, summariesMap, learnedEnums) {
         meta.visibleOut,
         meta.totalOut,
         gen?.contextEst ?? null,
-        gen?.compactLimit ?? null
+        gen?.compactLimit ?? null,
+        entry.conversationId,
+        sRow.idx,
+        entry.source
       );
+      if (!inserted.changes) throw new Error('Cross-source turn ownership collision');
       insertedStepIdxs.add(sRow.idx);
     }
 
     // Backfill gen_metadata fields onto already-indexed turns if gen_metadata landed after step_type=15.
     if (genByStepIdx.size > 0) {
       const updateTurnGen = cacheDb.prepare(`
-        UPDATE turns
+        UPDATE ${prefix}turns
         SET raw_model_id = COALESCE(NULLIF(?, ''), raw_model_id),
             canonical_model_id = ?,
             display_name = COALESCE(NULLIF(?, ''), display_name),
@@ -775,7 +791,7 @@ function indexSingleDb(cacheDb, entry, summariesMap, learnedEnums) {
             gen_ms = COALESCE(?, gen_ms),
             context_est = COALESCE(?, context_est),
             compact_limit = COALESCE(?, compact_limit)
-        WHERE conversation_id = ? AND step_idx = ?
+        WHERE conversation_id = ? AND step_idx = ? AND source = ?
       `);
       for (const [stepIdx, gen] of genByStepIdx.entries()) {
         if (insertedStepIdxs.has(stepIdx)) continue;
@@ -790,7 +806,8 @@ function indexSingleDb(cacheDb, entry, summariesMap, learnedEnums) {
           gen.contextEst,
           gen.compactLimit,
           entry.conversationId,
-          stepIdx
+          stepIdx,
+          entry.source
         );
       }
     }
@@ -810,8 +827,9 @@ function indexSingleDb(cacheDb, entry, summariesMap, learnedEnums) {
       lastActivityMs,
       now
     );
-    cacheDb.exec('COMMIT');
+    if (!staging) cacheDb.exec('COMMIT');
   } catch (err) {
+    if (staging) throw err;
     try {
       cacheDb.exec('ROLLBACK');
     } catch {
@@ -829,7 +847,7 @@ const indexMetaByDb = new WeakMap();
 function getIndexMeta(cacheDb) {
   let meta = indexMetaByDb.get(cacheDb);
   if (!meta) {
-    meta = { revision: 0, lastScanByKey: new Map() };
+    meta = { revision: 0, lastScanByKey: new Map(), bySource: {} };
     indexMetaByDb.set(cacheDb, meta);
   }
   return meta;
@@ -906,7 +924,7 @@ export function isDiskCacheReadyForSources(db, requiredSources = ['desktop', 'cl
     // 4. No unready source has local sessions to lose: allow attach if writer already scanned
     //    another source (versioned bitmask), has indexed rows, or has persisted user metadata
     //    (legacy DBs / tests on empty HOME).
-    if (readyBits > 0 || anySourceHasRows) return true;
+    if (readyBits > 0 || diskUserVer === INDEX_READY_MAGIC_V2 || anySourceHasRows) return true;
     const hasQuotaMeta = Boolean(
       db
         .prepare(
@@ -1016,6 +1034,98 @@ export function mirrorUserMetadataFromDiskDb(diskDb, memDb) {
   }
 }
 
+function scanSources(cacheDb, sources, staging) {
+  const sourceDirs = resolveSourceDirs();
+  const failedSources = new Set();
+  const missingDirs = new Set();
+  const entries = listConversationDbs(sourceDirs, sources, failedSources, missingDirs);
+  const bySource = {};
+  const complete = [];
+  let learnedEnums = loadLearnedEnums(cacheDb);
+  let changedDbs = 0;
+  for (const source of sources) {
+    const files = entries.filter((entry) => entry.source === source);
+    const paths = new Set(files.map((entry) => entry.dbPath));
+    const stats = {
+      discovered: files.length,
+      changed: 0,
+      missing: 0,
+      unreadable: failedSources.has(source) && !missingDirs.has(source) ? 1 : 0,
+    };
+    bySource[source] = stats;
+    if (!stats.unreadable) {
+      for (const row of cacheDb.prepare('SELECT db_path FROM indexed_files WHERE source = ?').iterate(source)) {
+        if (!paths.has(row.db_path)) stats.missing++;
+      }
+      if (missingDirs.has(source)) stats.missing = Math.max(1, stats.missing);
+    }
+    if (failedSources.has(source)) continue;
+
+    const summaries = loadSummariesMap(sourceDirs, [source]);
+    const enums = staging ? new Map(learnedEnums) : learnedEnums;
+    // A failed source rolls back its entire TEMP contribution, including learned enums.
+    if (staging) cacheDb.exec('BEGIN DEFERRED');
+    try {
+      for (const entry of files) {
+        const res = indexSingleDb(cacheDb, entry, summaries, enums, staging);
+        if (res.changed) stats.changed++;
+        if (res.error) {
+          if (res.error === 'missing') stats.missing++;
+          else stats.unreadable++;
+          failedSources.add(source);
+        }
+      }
+      if (staging) {
+        // Do not publish a partial directory if files appeared or vanished during the scan.
+        const current = listConversationDbs(sourceDirs, [source], failedSources, missingDirs);
+        if (
+          stats.changed !== files.length ||
+          current.length !== paths.size ||
+          current.some((entry) => !paths.has(entry.dbPath))
+        ) {
+          failedSources.add(source);
+        }
+        if (failedSources.has(source)) {
+          cacheDb.exec('ROLLBACK');
+          stats.changed = 0;
+        } else {
+          cacheDb.exec('COMMIT');
+          learnedEnums = enums;
+        }
+      }
+    } catch (err) {
+      if (staging && cacheDb.isTransaction) cacheDb.exec('ROLLBACK');
+      throw err;
+    }
+    if (!failedSources.has(source)) complete.push(source);
+    changedDbs += stats.changed;
+  }
+  return { scannedDbs: entries.length, changedDbs, bySource, complete, failedSources: [...failedSources], missingDirs };
+}
+
+function recordScan(cacheDb, scan, started, published = false) {
+  const meta = getIndexMeta(cacheDb);
+  meta.lastScanAt = Date.now();
+  Object.assign(meta.bySource, scan.bySource);
+  if (published || scan.changedDbs > 0) {
+    meta.revision++;
+    meta.lastIndexedChangeAt = meta.lastScanAt;
+  }
+  const { scannedDbs, changedDbs, failedSources } = scan;
+  return { scannedDbs, changedDbs, failedSources, elapsedMs: meta.lastScanAt - started };
+}
+
+function sourceBits(sources) {
+  return (sources.includes('cli') ? INDEX_READY_BIT_CLI : 0) |
+    (sources.includes('desktop') ? INDEX_READY_BIT_DESKTOP : 0);
+}
+
+function markSourcesReady(cacheDb, bits) {
+  const current = cacheDb.prepare('PRAGMA user_version').get().user_version;
+  const next = INDEX_READY_MAGIC_V2 | decodeIndexedSourceBits(current) | bits;
+  if (next !== current) cacheDb.exec(`PRAGMA user_version = ${next}`);
+}
+
 export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'], force = false } = {}) {
   const isMemoryDb = isEphemeralMemoryTelemetryDb(cacheDb);
   if (isReadOnlyTelemetryDb(cacheDb) && !isMemoryDb) {
@@ -1023,120 +1133,179 @@ export function runIncrementalIndex(cacheDb, { sources = ['desktop', 'cli'], for
   }
   const t0 = Date.now();
   const meta = getIndexMeta(cacheDb);
-  const sourcesKey = Array.isArray(sources) ? [...sources].sort().join(',') : 'cli,desktop';
+  sources = [...new Set(sources.filter((s) => s === 'desktop' || s === 'cli'))];
+  const sourcesKey = [...sources].sort().join(',');
   if (!force) {
     const prev = meta.lastScanByKey.get(sourcesKey);
     if (prev && t0 - prev.at < INCREMENTAL_INDEX_COALESCE_MS) {
       return {
         scannedDbs: prev.scannedDbs,
+        failedSources: [...prev.failedSources],
         changedDbs: 0,
         elapsedMs: 0,
         coalesced: true,
       };
     }
   }
-  const sourceDirs = resolveSourceDirs();
-  const failedSources = new Set();
-  const dbList = listConversationDbs(sourceDirs, sources, failedSources);
-  const summariesMap = loadSummariesMap(sourceDirs, sources);
-  const learnedEnums = loadLearnedEnums(cacheDb);
-
-  let changedDbs = 0;
-  for (const entry of dbList) {
-    const res = indexSingleDb(cacheDb, entry, summariesMap, learnedEnums);
-    if (res.changed) changedDbs++;
-    if (res?.error) failedSources.add(entry.source);
-  }
-
-  if (changedDbs > 0) {
-    meta.revision += 1;
-  }
-  if (!isMemoryDb && Array.isArray(sources) && sources.length > 0) {
-    // Only mark a source ready if EVERY conversation DB for that source succeeded without read/index errors.
-    const bitsToSet =
-      (sources.includes('cli') && !failedSources.has('cli') ? INDEX_READY_BIT_CLI : 0) |
-      (sources.includes('desktop') && !failedSources.has('desktop') ? INDEX_READY_BIT_DESKTOP : 0);
-    if (bitsToSet > 0 && ((meta.markedSourceBits || 0) & bitsToSet) !== bitsToSet) {
-      try {
-        const curVer = Number(cacheDb.prepare('PRAGMA user_version').get()?.user_version || 0);
-        const curBits = decodeIndexedSourceBits(curVer);
-        const nextBits = curBits | bitsToSet;
-        const nextVer = INDEX_READY_MAGIC_V2 | nextBits;
-        if (nextVer !== curVer) {
-          cacheDb.exec(`PRAGMA user_version = ${nextVer};`);
-        }
-        meta.markedSourceBits = (meta.markedSourceBits || 0) | bitsToSet;
-      } catch {
-        // ignore transient busy/readonly errors; will retry on next scan
-      }
+  const scan = scanSources(cacheDb, sources, false);
+  const bits = sourceBits(scan.complete);
+  // An empty machine still needs a scan marker for hot-attach, without declaring absent hosts ready.
+  const emptyScan =
+    sources.length > 0 && scan.missingDirs.size === sources.length &&
+    !cacheDb.prepare('SELECT 1 FROM indexed_files LIMIT 1').get() &&
+    !cacheDb.prepare('SELECT 1 FROM turns LIMIT 1').get();
+  if (!isMemoryDb && !cacheDb.isTransaction && (bits || emptyScan) && meta.markedSourceBits !== bits) {
+    try {
+      cacheDb.exec('BEGIN IMMEDIATE');
+      markSourcesReady(cacheDb, bits);
+      cacheDb.exec('COMMIT');
+      meta.markedSourceBits = bits;
+    } catch {
+      // Retry on the next scan after transient write contention.
+      if (cacheDb.isTransaction) cacheDb.exec('ROLLBACK');
     }
   }
-  meta.lastScanByKey.set(sourcesKey, { at: Date.now(), scannedDbs: dbList.length });
+  meta.lastScanByKey.set(sourcesKey, {
+    at: Date.now(), scannedDbs: scan.scannedDbs, failedSources: [...scan.failedSources],
+  });
+  return recordScan(cacheDb, scan, t0);
+}
 
-  return {
-    scannedDbs: dbList.length,
-    changedDbs,
-    elapsedMs: Date.now() - t0,
-  };
+function isStaleIndexLock(lockStat, ownerFile) {
+  if (Date.now() - lockStat.mtimeMs <= 2 * 60 * 1000) return false;
+  if (!existsSync(ownerFile)) return true;
+  // Large rebuilds can outlive the stale-lock window.
+  const contents = readFileSync(ownerFile, 'utf-8');
+  let pid;
+  try {
+    pid = JSON.parse(contents)?.pid;
+  } catch (err) {
+    if (err instanceof SyntaxError) return true;
+    throw err;
+  }
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return err.code === 'ESRCH';
+  }
 }
 
 function acquireIndexLock(dataDir) {
   if (!dataDir) return () => {};
   const lockDir = join(dataDir, '.index.lock');
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const ownerFile = join(lockDir, 'owner.json');
+  const token = randomUUID();
+  try {
+    mkdirSync(lockDir);
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+    const busy = new Error('Another index rebuild is currently in progress');
+    const staleDir = `${lockDir}.stale-${token}`;
     try {
+      const stale = statSync(lockDir);
+      if (!isStaleIndexLock(stale, ownerFile)) throw busy;
+      // Serialize contenders that observed the same stale directory. Creating the
+      // marker advances mtime, so a crashed reclaimer can itself age out.
+      mkdirSync(join(lockDir, `.reclaim-${stale.mtimeMs}`));
+      const current = statSync(lockDir);
+      if (current.ino !== stale.ino || current.birthtimeMs !== stale.birthtimeMs) throw busy;
+      renameSync(lockDir, staleDir);
+      rmSync(staleDir, { recursive: true, force: true });
       mkdirSync(lockDir);
-      writeFileSync(join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf-8');
-      return () => {
-        try {
-          rmSync(lockDir, { recursive: true, force: true });
-        } catch {
-          // ignore
-        }
-      };
-    } catch (err) {
-      if (err?.code !== 'EEXIST') return () => {};
-      try {
-        const age = Date.now() - statSync(lockDir).mtimeMs;
-        if (age > 2 * 60 * 1000) {
-          rmSync(lockDir, { recursive: true, force: true });
-          continue;
-        }
-      } catch {
-        // ignore
-      }
-      throw new Error('Another index rebuild is currently in progress');
+    } catch (reclaimErr) {
+      if (['ENOENT', 'EBUSY', 'EEXIST'].includes(reclaimErr.code)) throw busy;
+      throw reclaimErr;
     }
   }
-  return () => {};
+  const release = () => {
+    try {
+      if (JSON.parse(readFileSync(ownerFile, 'utf-8'))?.token !== token) return;
+      rmSync(lockDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+  };
+  try {
+    writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, ts: Date.now(), token }), 'utf-8');
+  } catch (err) {
+    release();
+    throw err;
+  }
+  return release;
 }
 
 export function rebuildIndex(cacheDb, { sources = ['desktop', 'cli'], dataDir = null } = {}) {
+  if (isReadOnlyTelemetryDb(cacheDb) && !isEphemeralMemoryTelemetryDb(cacheDb)) {
+    return { scannedDbs: 0, changedDbs: 0, elapsedMs: 0, readOnly: true };
+  }
+  if (cacheDb.isTransaction) throw new Error('Cannot rebuild inside a transaction');
+  const started = Date.now();
   const release = acquireIndexLock(dataDir);
+  const meta = getIndexMeta(cacheDb);
   try {
+    const revision = meta.revision;
+    const version = cacheDb.prepare('PRAGMA main.data_version').get().data_version;
+    // Clone the actual column order, including caches upgraded with ALTER TABLE.
+    cacheDb.exec(`
+      CREATE TEMP TABLE rebuild_turns AS SELECT * FROM main.turns WHERE 0;
+      CREATE UNIQUE INDEX temp.rebuild_turn_pk ON rebuild_turns(conversation_id, step_idx);
+      CREATE TEMP TABLE rebuild_indexed_files AS SELECT * FROM main.indexed_files WHERE 0;
+      CREATE UNIQUE INDEX temp.rebuild_file_pk ON rebuild_indexed_files(db_path);
+      CREATE TEMP TABLE rebuild_model_enums AS SELECT * FROM main.model_enums WHERE 0;
+      CREATE UNIQUE INDEX temp.rebuild_enum_pk ON rebuild_model_enums(model_enum);
+    `);
+    const requested = [...new Set(sources.filter((s) => s === 'desktop' || s === 'cli'))];
+    const scan = scanSources(cacheDb, requested, true);
+    if (!scan.complete.length) return recordScan(cacheDb, scan, started);
+
     cacheDb.exec('BEGIN IMMEDIATE');
     try {
-      // Never touch quota_anchors!
-      cacheDb.exec('DELETE FROM turns; DELETE FROM indexed_files;');
+      // data_version changes on commits from other connections. Check under the writer lock.
+      if (revision !== meta.revision || version !== cacheDb.prepare('PRAGMA main.data_version').get().data_version) {
+        throw new Error('Concurrent writer changed the index during rebuild');
+      }
+      const conflict = cacheDb.prepare(`
+        SELECT 1 FROM temp.rebuild_turns r JOIN main.turns t USING (conversation_id, step_idx)
+        WHERE t.source NOT IN (${scan.complete.map(() => '?').join(', ')}) LIMIT 1
+      `).get(...scan.complete);
+      if (conflict) throw new Error('Cross-source turn ownership collision');
+      for (const source of scan.complete) {
+        cacheDb.prepare('DELETE FROM main.turns WHERE source = ?').run(source);
+        cacheDb.prepare('DELETE FROM main.indexed_files WHERE source = ?').run(source);
+      }
+      cacheDb.exec(`
+        INSERT INTO main.turns SELECT * FROM temp.rebuild_turns;
+        INSERT INTO main.indexed_files SELECT * FROM temp.rebuild_indexed_files;
+        INSERT OR REPLACE INTO main.model_enums SELECT * FROM temp.rebuild_model_enums;
+      `);
+      if (!isEphemeralMemoryTelemetryDb(cacheDb)) markSourcesReady(cacheDb, sourceBits(scan.complete));
       cacheDb.exec('COMMIT');
     } catch (err) {
-      try {
-        cacheDb.exec('ROLLBACK');
-      } catch {
-        // ignore
-      }
+      if (cacheDb.isTransaction) cacheDb.exec('ROLLBACK');
       throw err;
     }
-    const meta = getIndexMeta(cacheDb);
-    meta.revision += 1;
     meta.lastScanByKey.clear();
-    return runIncrementalIndex(cacheDb, { sources, force: true });
+    return recordScan(cacheDb, scan, started, true);
   } finally {
-    release();
+    try {
+      cacheDb.exec(`
+        DROP TABLE IF EXISTS temp.rebuild_turns;
+        DROP TABLE IF EXISTS temp.rebuild_indexed_files;
+        DROP TABLE IF EXISTS temp.rebuild_model_enums;
+      `);
+    } finally {
+      release();
+    }
   }
 }
 
-export function getIndexStatus(cacheDb) {
+export function getIndexStatus(cacheDb, pricingState = null) {
+  return withReadSnapshot(cacheDb, () => readIndexStatus(cacheDb, pricingState));
+}
+
+function readIndexStatus(cacheDb, pricingState) {
   const rows = cacheDb
     .prepare(
       'SELECT source, COUNT(*) as cnt, MAX(indexed_at) as last_at FROM indexed_files GROUP BY source'
@@ -1152,12 +1321,41 @@ export function getIndexStatus(cacheDb) {
       lastIndexedAt = r.last_at;
     }
   }
-  const turnRow = cacheDb.prepare('SELECT COUNT(*) as cnt FROM turns').get();
+  const indexedTurns = cacheDb.prepare('SELECT COUNT(*) AS cnt FROM turns').get().cnt;
+  const nullCompletedTurns = cacheDb.prepare(
+    'SELECT COUNT(*) AS cnt FROM turns WHERE completed_at_ms IS NULL OR completed_at_ms <= 0'
+  ).get().cnt;
+  let unpricedRatio = null;
+  if (pricingState) {
+    // resolveRate falls back to the earliest slice. Rate availability depends only on the model.
+    const models = cacheDb.prepare(`
+      SELECT COALESCE(NULLIF(canonical_model_id, ''), 'unknown') AS model, COUNT(*) AS cnt
+      FROM turns GROUP BY 1
+    `);
+    let unpriced = 0;
+    for (const row of models.iterate()) {
+      if (!resolveRate(row.model, Date.now(), pricingState)) unpriced += row.cnt;
+    }
+    unpricedRatio = indexedTurns ? unpriced / indexedTurns : 0;
+  }
+  const meta = getIndexMeta(cacheDb);
+  const sourceStatus = (source, indexed) => ({
+    discovered: null, indexed, changed: null, missing: null, unreadable: null,
+    ...meta.bySource[source],
+  });
   return {
     desktopDbs,
     cliDbs,
-    indexedTurns: turnRow?.cnt || 0,
+    indexedTurns,
     lastIndexedAt,
+    bySource: {
+      desktop: sourceStatus('desktop', desktopDbs),
+      cli: sourceStatus('cli', cliDbs),
+    },
+    lastScanAt: meta.lastScanAt ?? null,
+    lastIndexedChangeAt: meta.lastIndexedChangeAt ?? lastIndexedAt,
+    nullCompletedTurns,
+    unpricedRatio,
   };
 }
 
@@ -1446,6 +1644,8 @@ export function buildSessionCacheTurnRows(turns, turnCosts = null) {
   return rows;
 }
 
+const SESSION_CHART_TURNS = 48;
+
 /**
  * Module-gated single-conversation telemetry for `GET /api/session`.
  * Never scans all conversation DBs.
@@ -1476,21 +1676,89 @@ export function getSessionSnapshot(
 
   const summariesMap = loadSummariesMap(sourceDirs, [entry.source]);
   const learnedEnums = loadLearnedEnums(cacheDb);
-  indexSingleDb(cacheDb, entry, summariesMap, learnedEnums);
+  if (indexSingleDb(cacheDb, entry, summariesMap, learnedEnums).changed) {
+    const meta = getIndexMeta(cacheDb);
+    meta.revision++;
+    meta.lastIndexedChangeAt = Date.now();
+  }
 
   const fileRow = cacheDb
     .prepare('SELECT title, workspace, indexed_at FROM indexed_files WHERE db_path = ?')
     .get(entry.dbPath);
   const turns = cacheDb
-    .prepare('SELECT * FROM turns WHERE conversation_id = ? ORDER BY step_idx ASC')
-    .all(entry.conversationId);
+    .prepare('SELECT * FROM turns WHERE conversation_id = ? AND source = ? ORDER BY step_idx ASC')
+    .iterate(entry.conversationId, entry.source);
 
   const wantAll = !modules || modules.size === 0;
   const wantLive = wantAll || modules.has('live-context');
   const wantCache = wantAll || modules.has('cache-diagnostics');
   const wantIo = wantAll || modules.has('io-flow');
 
-  const latestTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+  let totalUncachedIn = 0;
+  let totalCacheRead = 0;
+  let totalCacheCreate = 0;
+  let totalThinkingOut = 0;
+  let totalVisibleOut = 0;
+  let totalOut = 0;
+  let totalCostUsd = 0;
+  let totalSavedUsd = 0;
+  let longContextTurns = 0;
+  let unpricedTurns = 0;
+  let ttftSum = 0;
+  let ttftCnt = 0;
+  let genSum = 0;
+  let genCnt = 0;
+
+  let totalTurns = 0;
+  let firstTurnMs = null;
+  let latestTurn = null;
+  let minStart = Infinity;
+  let maxEnd = 0;
+  let sessionTruncations = 0;
+  const chartTurns = [];
+  const turnCosts = [];
+
+  for (const t of turns) {
+    totalTurns++;
+    const start = t.created_at_ms || t.completed_at_ms;
+    const end = t.completed_at_ms || t.created_at_ms;
+    if (firstTurnMs === null && end > 0) firstTurnMs = end;
+    if (start && start < minStart) minStart = start;
+    if (end && end > maxEnd) maxEnd = end;
+    if (wantLive && isBoundaryCutTurnPair(latestTurn, t)) sessionTruncations++;
+    latestTurn = t;
+    if (!wantCache && !wantIo) continue;
+
+    const cost = calculateTurnCost(t, pricingState);
+    if (wantCache) {
+      // Keep one extra row internally so even the returned predecessor has accurate diagnostics.
+      chartTurns.push(t);
+      turnCosts.push(cost);
+      if (chartTurns.length > SESSION_CHART_TURNS + 2) {
+        chartTurns.shift();
+        turnCosts.shift();
+      }
+    }
+    totalUncachedIn += t.uncached_in;
+    totalCacheRead += t.cache_read;
+    totalCacheCreate += t.cache_create;
+    totalThinkingOut += t.thinking_out;
+    totalVisibleOut += t.visible_out;
+    totalOut += t.total_out;
+    totalCostUsd += cost.costUsd;
+    totalSavedUsd += cost.cacheSavedUsd;
+    if (cost.longContext) longContextTurns++;
+    if (cost.unpriced) unpricedTurns++;
+    if (t.ttft_ms != null && t.ttft_ms >= 0) {
+      ttftSum += t.ttft_ms;
+      ttftCnt++;
+    }
+    if (t.gen_ms != null && t.gen_ms >= 0) {
+      genSum += t.gen_ms;
+      genCnt++;
+    }
+  }
+
   let liveContext = null;
   if (wantLive) {
     const latestGen = readLatestBreakdown(entry.dbPath);
@@ -1502,14 +1770,6 @@ export function getSessionSnapshot(
     const compactLimit = latestGen?.compactLimit ?? latestTurn?.compact_limit ?? 512000;
     const ratio = compactLimit > 0 ? contextUsed / compactLimit : 0;
 
-    let minStart = Infinity;
-    let maxEnd = 0;
-    for (const t of turns) {
-      const s = t.created_at_ms || t.completed_at_ms;
-      const e = t.completed_at_ms || t.created_at_ms;
-      if (s && s < minStart) minStart = s;
-      if (e && e > maxEnd) maxEnd = e;
-    }
     const sessionDurationMs = Number.isFinite(minStart) && maxEnd >= minStart ? maxEnd - minStart : 0;
 
     const lastReplyAtMs = latestTurn
@@ -1535,10 +1795,6 @@ export function getSessionSnapshot(
         if (sumMs > 0) lastTurnDurationMs = sumMs;
       }
     }
-    let sessionTruncations = 0;
-    for (let i = 1; i < turns.length; i++) {
-      if (isBoundaryCutTurnPair(turns[i - 1], turns[i])) sessionTruncations++;
-    }
     const cacheFreshness =
       lastReplyAtMs && modelId
         ? computeSessionCacheFreshness(cacheDb, {
@@ -1555,7 +1811,7 @@ export function getSessionSnapshot(
       contextUsed,
       compactLimit,
       ratio,
-      turnCount: turns.length,
+      turnCount: totalTurns,
       sessionDurationMs,
       lastReplyAtMs,
       lastTurnCold,
@@ -1570,92 +1826,50 @@ export function getSessionSnapshot(
   let cacheDiagnostics = null;
   let ioFlow = null;
 
-  if (wantCache || wantIo) {
-    let totalUncachedIn = 0;
-    let totalCacheRead = 0;
-    let totalCacheCreate = 0;
-    let totalThinkingOut = 0;
-    let totalVisibleOut = 0;
-    let totalOut = 0;
-    let totalCostUsd = 0;
-    let totalSavedUsd = 0;
-    let longContextTurns = 0;
-    let unpricedTurns = 0;
-    let ttftSum = 0;
-    let ttftCnt = 0;
-    let genSum = 0;
-    let genCnt = 0;
-
-    const turnCosts = [];
-
-    for (const t of turns) {
-      const cost = calculateTurnCost(t, pricingState);
-      turnCosts.push(cost);
-      totalUncachedIn += t.uncached_in;
-      totalCacheRead += t.cache_read;
-      totalCacheCreate += t.cache_create;
-      totalThinkingOut += t.thinking_out;
-      totalVisibleOut += t.visible_out;
-      totalOut += t.total_out;
-      totalCostUsd += cost.costUsd;
-      totalSavedUsd += cost.cacheSavedUsd;
-      if (cost.longContext) longContextTurns++;
-      if (cost.unpriced) unpricedTurns++;
-      if (t.ttft_ms != null && t.ttft_ms >= 0) {
-        ttftSum += t.ttft_ms;
-        ttftCnt++;
-      }
-      if (t.gen_ms != null && t.gen_ms >= 0) {
-        genSum += t.gen_ms;
-        genCnt++;
-      }
-    }
-
-    if (wantCache) {
-      const turnCacheRows = buildSessionCacheTurnRows(turns, turnCosts);
-      const last = turnCacheRows.length > 0 ? turnCacheRows[turnCacheRows.length - 1] : null;
-      const sessDenom = totalCacheRead + totalUncachedIn + totalCacheCreate;
-      cacheDiagnostics = {
-        lastTurn: last
-          ? {
-              hitRatio: last.hitRatio,
-              cacheRead: last.cacheRead,
-              uncachedIn: last.uncachedIn,
-              cold: last.cold,
-              firstTurn: last.firstTurn,
-              drop: last.drop,
-            }
-          : { hitRatio: 0, cacheRead: 0, uncachedIn: 0, cold: true, firstTurn: true, drop: false },
-        session: {
-          hitRatio: sessDenom > 0 ? totalCacheRead / sessDenom : 0,
-          totalCacheRead,
-          totalUncachedIn,
-          cacheSavedUsd: totalSavedUsd,
-        },
-        turns: turnCacheRows,
-      };
-    }
-
-    if (wantIo) {
-      ioFlow = {
-        uncachedIn: totalUncachedIn,
-        cacheRead: totalCacheRead,
-        cacheCreate: totalCacheCreate,
-        thinkingOut: totalThinkingOut,
-        visibleOut: totalVisibleOut,
-        totalOut,
-        totalTokens: totalUncachedIn + totalCacheRead + totalCacheCreate + totalOut,
-        avgTtftMs: ttftCnt > 0 ? Math.round(ttftSum / ttftCnt) : 0,
-        avgGenMs: genCnt > 0 ? Math.round(genSum / genCnt) : 0,
-        costUsd: totalCostUsd,
-        longContextTurns,
-        unpricedTurns,
-      };
-    }
+  if (wantCache) {
+    const turnCacheRows = buildSessionCacheTurnRows(chartTurns, turnCosts).slice(-SESSION_CHART_TURNS - 1);
+    const last = turnCacheRows.length > 0 ? turnCacheRows[turnCacheRows.length - 1] : null;
+    const sessDenom = totalCacheRead + totalUncachedIn + totalCacheCreate;
+    cacheDiagnostics = {
+      lastTurn: last
+        ? {
+            hitRatio: last.hitRatio,
+            cacheRead: last.cacheRead,
+            uncachedIn: last.uncachedIn,
+            cold: last.cold,
+            firstTurn: last.firstTurn,
+            drop: last.drop,
+          }
+        : { hitRatio: 0, cacheRead: 0, uncachedIn: 0, cold: true, firstTurn: true, drop: false },
+      session: {
+        hitRatio: sessDenom > 0 ? totalCacheRead / sessDenom : 0,
+        totalCacheRead,
+        totalUncachedIn,
+        cacheSavedUsd: totalSavedUsd,
+      },
+      totalTurns,
+      chartTruncated: totalTurns > SESSION_CHART_TURNS,
+      turns: turnCacheRows,
+    };
   }
 
-  const firstTurn = turns.find((t) => (t.completed_at_ms || t.created_at_ms || 0) > 0) || null;
-  const firstTurnMs = firstTurn ? Number(firstTurn.completed_at_ms || firstTurn.created_at_ms) : null;
+  if (wantIo) {
+    ioFlow = {
+      uncachedIn: totalUncachedIn,
+      cacheRead: totalCacheRead,
+      cacheCreate: totalCacheCreate,
+      thinkingOut: totalThinkingOut,
+      visibleOut: totalVisibleOut,
+      totalOut,
+      totalTokens: totalUncachedIn + totalCacheRead + totalCacheCreate + totalOut,
+      avgTtftMs: ttftCnt > 0 ? Math.round(ttftSum / ttftCnt) : 0,
+      avgGenMs: genCnt > 0 ? Math.round(genSum / genCnt) : 0,
+      costUsd: totalCostUsd,
+      longContextTurns,
+      unpricedTurns,
+    };
+  }
+
   const latestTurnTs = latestTurn
     ? Number(latestTurn.completed_at_ms || latestTurn.created_at_ms || 0)
     : Number(fileRow?.indexed_at || Date.now());
@@ -1893,6 +2107,69 @@ function queryTurnsWithWorkspace(
   });
 }
 
+export function normalizeAnalyticsDeviceScope(raw) {
+  return raw === 'peers_only' ? raw : normalizeDeviceScope(raw, 'local_only');
+}
+
+function isPeerOnlyScope(scope) {
+  return scope === 'peers_only' || Boolean(parsePeerFromScope(scope));
+}
+
+export function getRequests(cacheDb, pricingState, { workspace = '', deviceScope, ...options } = {}) {
+  if (isPeerOnlyScope(normalizeAnalyticsDeviceScope(deviceScope))) {
+    return queryRequestsPage(cacheDb, pricingState, { ...options, sources: [] });
+  }
+  if (!workspace) return queryRequestsPage(cacheDb, pricingState, options);
+
+  // Scope the pager's unqualified "turns" reads to canonical local conversations.
+  // Keep rowid for cost sorting. Rolling back the savepoint removes both TEMP objects.
+  cacheDb.exec('SAVEPOINT request_workspace');
+  try {
+    cacheDb.prepare(`
+      CREATE TEMP TABLE request_conversations AS
+      SELECT source, conversation_id FROM ${CANONICAL_INDEXED_FILES_SQL} WHERE workspace = ?
+    `).run(workspace);
+    cacheDb.exec(`
+      CREATE TEMP VIEW turns AS
+      SELECT t.rowid AS rowid, t.* FROM main.turns t
+      JOIN temp.request_conversations c USING (source, conversation_id)
+    `);
+    return queryRequestsPage(cacheDb, pricingState, options);
+  } finally {
+    cacheDb.exec('ROLLBACK TO request_workspace; RELEASE request_workspace');
+  }
+}
+
+function queryWideIo(cacheDb, pricingState, range, sources, workspace, accountId) {
+  return withReadSnapshot(cacheDb, () => {
+    const options = {
+      startExcl: Math.max(0, Math.ceil(range.fromMs) - 1),
+      endIncl: Math.floor(range.toMs),
+      allowedSources: sources,
+      includeNullCompleted: true,
+      accCtx: loadAccountQueryContext(cacheDb),
+      accountId,
+      allowedConvPairs: workspace
+        ? buildWorkspaceConvPairs(loadCanonicalIndexedFilesMap(cacheDb), workspace, sources)
+        : null,
+    };
+    const { buckets, turnsCount } = queryAggregatedSpend(cacheDb, pricingState, {
+      ...options,
+      includeIoStats: true,
+    });
+    // Regrouping fractional USD changes floating-point rounding. Keep the original
+    // addition order, reading only pricing inputs and no per-turn session metadata.
+    const rows = queryRawTurnsInRange(cacheDb, {
+      ...options,
+      selectColsAliased: `t.completed_at_ms, t.created_at_ms, t.canonical_model_id,
+        t.uncached_in, t.cache_read, t.cache_create, t.thinking_out, t.visible_out, t.total_out`,
+    });
+    let costUsd = 0;
+    for (const row of rows) costUsd += computeTurnCostUsd(row, pricingState);
+    return { buckets, turnsCount, costUsd };
+  });
+}
+
 /**
  * Multi-DB analytics for `GET /api/analytics`.
  */
@@ -1916,9 +2193,8 @@ export function getAnalytics(
   const nowMs = Date.now();
   const activeSources = [...new Set(sources.filter((s) => s === 'desktop' || s === 'cli'))];
   const accFilter = normalizeAccountIdFilter(accountId);
-  const normDeviceScope = normalizeDeviceScope(deviceScope, 'local_only');
-  const peerScopeId = parsePeerFromScope(normDeviceScope);
-  const isRemoteOnly = Boolean(peerScopeId);
+  const normDeviceScope = normalizeAnalyticsDeviceScope(deviceScope);
+  const isRemoteOnly = isPeerOnlyScope(normDeviceScope);
   const includeRemote = normDeviceScope !== 'local_only' && !workspace && hasSyncSchema(cacheDb);
   const remoteExcludedByWorkspace = Boolean(normDeviceScope !== 'local_only' && workspace);
   const indexStats = runIncrementalIndex(cacheDb, { sources: activeSources });
@@ -1931,8 +2207,19 @@ export function getAnalytics(
   const wantObs = wantAll || modules.has('cache-observatory');
   const wantReqSpeed = wantAll || modules.has('request-speed');
 
+  let wideIo = null;
+  if (
+    wantIo && !wantModel && !wantReqSpeed && !isRemoteOnly &&
+    activeSources.length > 0 && rangeObj.toMs - rangeObj.fromMs >= 30 * 86_400_000
+  ) {
+    const { cols } = getTurnsTableMeta(cacheDb);
+    const required = ['created_at_ms', 'thinking_out', 'visible_out', 'ttft_ms', 'gen_ms'];
+    if (required.every((column) => cols.has(column))) {
+      wideIo = queryWideIo(cacheDb, pricingState, rangeObj, activeSources, workspace, accFilter);
+    }
+  }
   const turns =
-    !isRemoteOnly && (wantIo || wantModel || wantReqSpeed)
+    !wideIo && !isRemoteOnly && (wantIo || wantModel || wantReqSpeed)
       ? queryTurnsWithWorkspace(cacheDb, {
           sources: activeSources,
           fromMs: rangeObj.fromMs,
@@ -1972,6 +2259,26 @@ export function getAnalytics(
   const modelMap = new Map();
   const wsMap = new Map();
   const sessionMap = new Map();
+
+  if (wideIo) {
+    totalCostUsd = wideIo.costUsd;
+    for (const b of wideIo.buckets) {
+      uncachedIn += b.raw_ui;
+      cacheRead += b.raw_cr;
+      cacheCreate += b.raw_cc;
+      thinkingOut += b.raw_thinking;
+      visibleOut += b.raw_visible;
+      totalOut += b.raw_tot_out;
+      if (b.unpriced) unpricedTurns += b.cnt;
+      if (b.longContext) longContextTurns += b.cnt;
+      ttftSum += b.ttft_sum ?? 0;
+      ttftCnt += b.ttft_count;
+      genSum += b.gen_sum ?? 0;
+      genCnt += b.gen_count;
+      if (b.first_ms > 0) minTs = Math.min(minTs, b.first_ms);
+      if (b.last_ms > maxTs) maxTs = b.last_ms;
+    }
+  }
 
   for (const t of turns) {
     const cost = calculateTurnCost(t, pricingState);
@@ -2082,7 +2389,7 @@ export function getAnalytics(
     }
   }
 
-  let totalTurnCount = turns.length;
+  let totalTurnCount = wideIo?.turnsCount ?? turns.length;
   for (const r of remoteRows) {
     const evaluated = evaluateRemoteRollupRow(r, pricingState);
     const rTurns = Number(r.turns_count || 0);

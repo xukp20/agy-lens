@@ -21,6 +21,7 @@ import {
   SyncStoreError,
   normalizePrefix,
   parseRetryAfterMs,
+  drainResponseBody,
   readResponseBufferBounded,
   runWithConcurrency,
   safeSyncFetch,
@@ -290,12 +291,14 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
     const refUrl = `${apiBase}/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(branch)}`;
     const refRes = await safeSyncFetch(refUrl, { headers: baseHeaders(), extraSecrets: [getToken()] });
     if (refRes.status === 200) {
+      await drainResponseBody(refRes);
       _branchReadyCache.set(branchCacheKey, Date.now());
       return true;
     }
     if (refRes.status !== 404 && refRes.status !== 409) {
       await classifyError(refRes, 'check branch');
     }
+    await drainResponseBody(refRes);
     _branchReadyCache.delete(branchCacheKey);
 
     // Check repo metadata to see default_branch
@@ -319,6 +322,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
           extraSecrets: [getToken()],
         });
         if (createRefRes.status === 201 || createRefRes.status === 422) {
+          await drainResponseBody(createRefRes);
           _branchReadyCache.set(branchCacheKey, Date.now());
           return true;
         }
@@ -327,6 +331,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
       _branchReadyCache.set(branchCacheKey, Date.now());
       return true;
     }
+    await drainResponseBody(defRes);
     // Empty repo: GitHub Contents API initializes branch automatically on first PUT
     return false;
   }
@@ -334,7 +339,10 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
   async function getFileMeta(path, ref = branch) {
     const url = `${apiBase}/repos/${owner}/${repo}/contents/${encodeGitHubPath(path)}?ref=${encodeURIComponent(ref)}`;
     const res = await safeSyncFetch(url, { headers: baseHeaders(), extraSecrets: [getToken()] });
-    if (res.status === 404) return null;
+    if (res.status === 404) {
+      await drainResponseBody(res);
+      return null;
+    }
     if (res.status !== 200) await classifyError(res, `stat ${path}`);
     // Contents API JSON includes base64 content for blobs up to 1 MiB (~1.4 MiB JSON); allow 2 MiB cap
     const json = JSON.parse((await readResponseBufferBounded(res, 2 * 1024 * 1024)).toString('utf-8'));
@@ -391,6 +399,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
         };
       }
       if ((res.status === 409 || res.status === 422) && attempt < maxAttempts) {
+        await drainResponseBody(res);
         continue;
       }
       await classifyError(res, `put ${rawKey}`);
@@ -409,8 +418,9 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
       const subPrefix = keyPrefix ? normalizePrefix(keyPrefix) : '';
       const filterFullPrefix = prefix && subPrefix ? `${prefix}/${subPrefix}` : prefix || subPrefix;
       const treeUrl = `${apiBase}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`;
-      const res = await safeSyncFetch(treeUrl, { headers: baseHeaders(), extraSecrets: [getToken()] });
+      const res = await safeSyncFetch(treeUrl, { operation: 'list', headers: baseHeaders(), extraSecrets: [getToken()] });
       if (res.status === 404 || res.status === 409) {
+        await drainResponseBody(res);
         _branchReadyCache.delete(branchCacheKey);
         return { items: [], warnings: [], truncated: false };
       }
@@ -446,7 +456,10 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
         headers: baseHeaders('application/vnd.github.raw+json'),
         extraSecrets: [getToken()],
       });
-      if (res.status === 404) throw new SyncNotFoundError(`Not found: ${rawKey}`);
+      if (res.status === 404) {
+        await drainResponseBody(res);
+        throw new SyncNotFoundError(`Not found: ${rawKey}`);
+      }
       if (res.status !== 200) await classifyError(res, `get ${rawKey}`);
       const data = await readResponseBufferBounded(res, MAX_STORE_BLOB_BYTES);
       const etag = normalizeSha(res.headers.get('etag') || '');
@@ -529,6 +542,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
             { headers: baseHeaders(), extraSecrets: [getToken()] }
           );
           if (refRes.status === 404) {
+            await drainResponseBody(refRes);
             _branchReadyCache.delete(branchCacheKey);
             const resultsByKey = new Map();
             for (const item of prepared) {
@@ -561,7 +575,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
           if (needsPrecheck) {
             const treeRes = await safeSyncFetch(
               `${apiBase}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(baseTreeSha)}?recursive=1`,
-              { headers: baseHeaders(), extraSecrets: [getToken()] }
+              { operation: 'list', headers: baseHeaders(), extraSecrets: [getToken()] }
             );
             if (treeRes.status !== 200) await classifyError(treeRes, 'read base tree');
             const treeJson = JSON.parse((await readResponseBufferBounded(treeRes, 4 * 1024 * 1024)).toString('utf-8'));
@@ -640,6 +654,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
             }
           );
           if (patchRefRes.status === 200) {
+            await drainResponseBody(patchRefRes);
             _branchReadyCache.set(branchCacheKey, Date.now());
             const resultsByKey = new Map();
             for (const item of prepared) {
@@ -648,6 +663,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
             return { resultsByKey };
           }
           if ((patchRefRes.status === 422 || patchRefRes.status === 409) && attempt < 2) {
+            await drainResponseBody(patchRefRes);
             continue;
           }
           await classifyError(patchRefRes, 'update sync ref');
@@ -658,8 +674,9 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
     /**
      * Atomically delete multiple keys in a single Git commit (`sha: null` tree entries).
      */
-    async deleteBatch(rawKeys, { message = 'agy-lens sync cleanup' } = {}) {
-      const uniquePaths = [...new Set((rawKeys || []).map((k) => fullKeyPath(k)))];
+    async deleteBatch(rawKeys, { message = 'agy-lens sync cleanup', ifMatchByKey } = {}) {
+      const targets = new Map((rawKeys || []).map((key) => [fullKeyPath(key), ifMatchByKey?.get(key)]));
+      const uniquePaths = [...targets.keys()];
       if (uniquePaths.length === 0) return { deletedCount: 0 };
       return runSerialized(async () => {
         for (let attempt = 0; attempt < 3; attempt++) {
@@ -668,7 +685,9 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
             { headers: baseHeaders(), extraSecrets: [getToken()] }
           );
           if (refRes.status === 404) {
+            await drainResponseBody(refRes);
             _branchReadyCache.delete(branchCacheKey);
+            if (ifMatchByKey) throw new SyncConflictError('GitHub branch disappeared before deletion');
             return { deletedCount: 0 };
           }
           if (refRes.status !== 200) await classifyError(refRes, 'read sync ref for deleteBatch');
@@ -682,20 +701,22 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
           const baseTreeSha = JSON.parse((await readResponseBufferBounded(commitGetRes, 256 * 1024)).toString('utf-8'))?.tree?.sha;
 
           // Filter requested paths against the captured tree so already-absent keys never fail GitHub tree creation
-          let presentPaths = uniquePaths;
           const treeRes = await safeSyncFetch(
             `${apiBase}/repos/${owner}/${repo}/git/trees/${encodeURIComponent(baseTreeSha)}?recursive=1`,
-            { headers: baseHeaders(), extraSecrets: [getToken()] }
+            { operation: 'list', headers: baseHeaders(), extraSecrets: [getToken()] }
           );
-          if (treeRes.status === 200) {
-            const treeJson = JSON.parse((await readResponseBufferBounded(treeRes, 4 * 1024 * 1024)).toString('utf-8'));
-            if (!treeJson.truncated) {
-              const existingSet = new Set(
-                (treeJson.tree || []).filter((e) => e.type === 'blob' && e.path).map((e) => e.path)
-              );
-              presentPaths = uniquePaths.filter((p) => existingSet.has(p));
+          if (treeRes.status !== 200) await classifyError(treeRes, 'list deletion tree');
+          const treeJson = JSON.parse((await readResponseBufferBounded(treeRes, 4 * 1024 * 1024)).toString('utf-8'));
+          if (treeJson.truncated || !Array.isArray(treeJson.tree)) {
+            throw new SyncStoreError('Incomplete GitHub deletion listing', { code: 'INCOMPLETE_LISTING' });
+          }
+          const existing = new Map(treeJson.tree.filter((e) => e.type === 'blob').map((e) => [e.path, e.sha]));
+          for (const [path, sha] of targets) {
+            if (ifMatchByKey && (!sha || existing.get(path) !== sha)) {
+              throw new SyncConflictError(`GitHub object changed before deletion: ${path}`);
             }
           }
+          const presentPaths = uniquePaths.filter((p) => existing.has(p));
           if (presentPaths.length === 0) return { deletedCount: 0 };
 
           const newTreeRes = await safeSyncFetch(`${apiBase}/repos/${owner}/${repo}/git/trees`, {
@@ -733,18 +754,27 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
               extraSecrets: [getToken()],
             }
           );
-          if (patchRefRes.status === 200) return { deletedCount: presentPaths.length };
-          if ((patchRefRes.status === 422 || patchRefRes.status === 409) && attempt < 2) continue;
+          if (patchRefRes.status === 200) {
+            await drainResponseBody(patchRefRes);
+            return { deletedCount: presentPaths.length };
+          }
+          if ((patchRefRes.status === 422 || patchRefRes.status === 409) && attempt < 2) {
+            await drainResponseBody(patchRefRes);
+            continue;
+          }
           await classifyError(patchRefRes, 'update sync ref after deleteBatch');
         }
         return { deletedCount: 0 };
       });
     },
 
-    async delete(rawKey) {
+    async delete(rawKey, { ifMatch } = {}) {
       const path = fullKeyPath(rawKey);
       return runSerialized(async () => {
         const existing = await getFileMeta(path);
+        if (ifMatch && existing?.sha !== ifMatch) {
+          throw new SyncConflictError(`GitHub object changed before deletion: ${rawKey}`);
+        }
         if (!existing) return { deleted: false };
         const url = `${apiBase}/repos/${owner}/${repo}/contents/${encodeGitHubPath(path)}`;
         const res = await safeSyncFetch(url, {
@@ -757,6 +787,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
           }),
           extraSecrets: [getToken()],
         });
+        if (res.status === 404 || res.status === 200) await drainResponseBody(res);
         if (res.status === 404) return { deleted: false };
         if (res.status !== 200) await classifyError(res, `delete ${rawKey}`);
         return { deleted: true };
@@ -781,6 +812,7 @@ export function createGitHubBlobStore(storeConfig = {}, storeAuth = {}) {
         objectCount: listed.items.length,
         hasMeta,
         privateRepo: Boolean(repoJson.private),
+        truncated: listed.truncated,
         warnings: repoJson.private ? listed.warnings : ['Repository is PUBLIC; a PRIVATE repository is strongly recommended even with E2EE', ...listed.warnings],
         capabilities,
       };

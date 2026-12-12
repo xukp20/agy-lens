@@ -309,6 +309,7 @@ export function ensureSyncSchema(db, { localMachineId = '', readOnly = false } =
       last_seq INTEGER NOT NULL DEFAULT 0,
       last_manifest_sha256 TEXT NOT NULL DEFAULT '',
       last_generated_at INTEGER NOT NULL DEFAULT 0,
+      last_heartbeat_at INTEGER NOT NULL DEFAULT 0,
       last_contact_at INTEGER NOT NULL DEFAULT 0,
       last_coverage_at INTEGER NOT NULL DEFAULT 0,
       rollup_hashes_json TEXT NOT NULL DEFAULT '{}',
@@ -369,6 +370,10 @@ export function ensureSyncSchema(db, { localMachineId = '', readOnly = false } =
   const peerCols = db.prepare('PRAGMA table_info(sync_peers)').all();
   if (peerCols.length > 0 && !peerCols.some((c) => c.name === 'sync_group_id')) {
     db.exec("ALTER TABLE sync_peers ADD COLUMN sync_group_id TEXT NOT NULL DEFAULT ''");
+  }
+
+  if (peerCols.length > 0 && !peerCols.some((c) => c.name === 'last_heartbeat_at')) {
+    db.exec('ALTER TABLE sync_peers ADD COLUMN last_heartbeat_at INTEGER NOT NULL DEFAULT 0');
   }
 
   // Safe additive column migration on remote_usage_rollups
@@ -551,8 +556,10 @@ export function listSyncPeers(db, { nowMs = Date.now(), includeIgnored = true } 
     }
     const lastContactAt = Number(r.last_contact_at || 0);
     const lastGeneratedAt = Number(r.last_generated_at || 0);
-    // Measure freshness from the peer's actual publication time (last_generated_at) so polling an offline peer's stale head doesn't falsely look fresh!
-    const freshnessRef = lastGeneratedAt > 0 ? lastGeneratedAt : lastContactAt;
+    // Contact is the receiver's polling time. Only authenticated publisher
+    // timestamps advance freshness for a live checkpoint.
+    const lastHeartbeatAt = Number(r.last_heartbeat_at || 0);
+    const freshnessRef = Math.max(lastGeneratedAt, lastHeartbeatAt) || lastContactAt;
     const stalenessMs = freshnessRef > 0 ? Math.max(0, nowMs - freshnessRef) : null;
     const stale = !r.ignored && (stalenessMs == null || stalenessMs > PEER_STALE_THRESHOLD_MS);
     return {
@@ -567,6 +574,7 @@ export function listSyncPeers(db, { nowMs = Date.now(), includeIgnored = true } 
       lastManifestSha256: r.last_manifest_sha256 || '',
       lastGeneratedAt: Number(r.last_generated_at || 0),
       lastContactAt,
+      lastHeartbeatAt,
       lastCoverageAt: Number(r.last_coverage_at || 0),
       ignored: Boolean(r.ignored),
       forkDetected: Boolean(r.fork_detected),
@@ -992,6 +1000,7 @@ export function buildSyncMeta(
       machineId: p.machineId,
       displayName: p.displayName,
       lastGeneratedAt: p.lastGeneratedAt,
+      lastHeartbeatAt: p.lastHeartbeatAt,
       lastContactAt: p.lastContactAt,
       stalenessMs: p.stalenessMs,
     })),
@@ -1008,6 +1017,7 @@ export function buildSyncMeta(
       arch: p.arch,
       activeAccounts: p.activeAccounts,
       lastGeneratedAt: p.lastGeneratedAt,
+      lastHeartbeatAt: p.lastHeartbeatAt,
       lastContactAt: p.lastContactAt,
       lastCoverageAt: p.lastCoverageAt,
       stalenessMs: p.stalenessMs,

@@ -2,11 +2,43 @@
  * Unified SyncBlobStore contract, typed errors, explicit backend capabilities,
  * destination-binding fingerprint, redirect-rejecting fetch helper, and store factory.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { MAX_ENCRYPTED_BLOB_BYTES, redactSecrets } from './sync_crypto.mjs';
 
 export const MAX_STORE_BLOB_BYTES = MAX_ENCRYPTED_BLOB_BYTES; // 4 MiB
 export const DEFAULT_HTTP_TIMEOUT_MS = 25_000;
+
+// Count transport attempts, including retries and page requests. Nested pull/push
+// calls keep individual totals while contributing to the enclosing syncNow.
+const counters = new AsyncLocalStorage();
+
+export async function withSyncOps(fn) {
+  const ops = { list: 0, get: 0, head: 0, put: 0, delete: 0, bytesIn: 0, bytesOut: 0 };
+  const parent = counters.getStore();
+  try {
+    const result = await counters.run(ops, fn);
+    return { ...result, ops: { ...ops } };
+  } catch (err) {
+    err.ops = ops;
+    throw err;
+  } finally {
+    if (parent) for (const key of Object.keys(ops)) parent[key] += ops[key];
+  }
+}
+
+export function recordSyncOp(op, bytesOut = 0, bytesIn = 0) {
+  const ops = counters.getStore();
+  if (!ops) return;
+  if (op) ops[op]++;
+  ops.bytesOut += bytesOut;
+  ops.bytesIn += bytesIn;
+}
+
+export function completeScan(listed) {
+  return Array.isArray(listed?.items) && listed.truncated === false && listed.complete !== false &&
+    Array.isArray(listed.warnings) && listed.warnings.length === 0;
+}
 
 export class SyncStoreError extends Error {
   constructor(message, { code = 'SYNC_STORE_ERROR', status = null, retryable = false, cause = null } = {}) {
@@ -365,7 +397,8 @@ export function computeDestinationBinding(storeConfig) {
   if (type === 's3') {
     let origin = '';
     try {
-      origin = new URL(String(cfg.endpoint || '').trim()).origin.toLowerCase();
+      const u = new URL(String(cfg.endpoint || '').trim());
+      origin = u.origin.toLowerCase() + u.pathname.replace(/\/+$/, '');
     } catch {
       origin = String(cfg.endpoint || '').trim().toLowerCase();
     }
@@ -400,6 +433,7 @@ export function computeDestinationBinding(storeConfig) {
 export async function readResponseBufferBounded(res, maxBytes = MAX_STORE_BLOB_BYTES) {
   if (!res.body) {
     const ab = await res.arrayBuffer();
+    recordSyncOp(null, 0, ab.byteLength);
     if (ab.byteLength > maxBytes) {
       throw new SyncStoreError(`Remote response exceeds ${maxBytes} byte cap`, { code: 'BLOB_TOO_LARGE' });
     }
@@ -413,6 +447,7 @@ export async function readResponseBufferBounded(res, maxBytes = MAX_STORE_BLOB_B
       const { done, value } = await reader.read();
       if (done) break;
       total += value.byteLength;
+      recordSyncOp(null, 0, value.byteLength);
       if (total > maxBytes) {
         try {
           await reader.cancel();
@@ -437,8 +472,14 @@ function sleepMs(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function drainResponseBody(res) {
+// Count discarded acknowledgements and retry responses too. Keep the
+// original error/status authoritative even if an error body is oversized.
+export async function drainResponseBody(res) {
   try {
+    if (counters.getStore() && res.body) {
+      await readResponseBufferBounded(res, 64 * 1024);
+      return;
+    }
     res?.body?.cancel?.().catch(() => {});
   } catch {
     // ignore
@@ -457,6 +498,7 @@ export async function safeSyncFetch(
   url,
   {
     method = 'GET',
+    operation = null,
     headers = {},
     body = undefined,
     timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
@@ -485,6 +527,8 @@ export async function safeSyncFetch(
     }
     let res;
     try {
+      const op = operation || ({ GET: 'get', HEAD: 'head', DELETE: 'delete', PROPFIND: 'list' })[upperMethod] || 'put';
+      recordSyncOp(op, bufferedBody == null ? 0 : Buffer.byteLength(bufferedBody));
       res = await fetch(url, {
         method: upperMethod,
         headers,
@@ -510,7 +554,7 @@ export async function safeSyncFetch(
         return res;
       }
       const loc = res.headers.get('location') || '';
-      drainResponseBody(res);
+      await drainResponseBody(res);
       throw new SyncStoreError(
         `Blocked HTTP ${res.status} redirect to ${redactSecrets(loc, extraSecrets)} (redirects are disallowed on authenticated sync requests)`,
         { code: 'SYNC_REDIRECT_BLOCKED', status: res.status, retryable: false }
@@ -530,11 +574,11 @@ export async function safeSyncFetch(
         if (mandatedMs > MAX_RETRY_WAIT_MS) {
           return res;
         }
-        drainResponseBody(res);
+        await drainResponseBody(res);
         await sleepMs(Math.max(250, mandatedMs));
         continue;
       }
-      drainResponseBody(res);
+      await drainResponseBody(res);
       const delay = Math.min(MAX_RETRY_WAIT_MS, 450 * 2 ** attempt + Math.floor(Math.random() * 250));
       await sleepMs(delay);
       continue;

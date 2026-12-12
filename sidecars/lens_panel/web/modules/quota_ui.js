@@ -14,11 +14,11 @@ function createQuotaUi(ctx) {
     fmt: {
       calibSubsetLabel,
       calibSubsetShort,
-      clamp,
+      clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
       esc,
       factorsToSubsetKey,
       fmtMultWithSe,
-      fmtPctDirect,
+      fmtPctDirect = (v, step = 1) => `${Number(v).toFixed(step < 1 ? 1 : 0)}%`,
       fmtRelTime,
       fmtResetClock,
       fmtTimeShort,
@@ -1034,6 +1034,16 @@ function createQuotaUi(ctx) {
     `;
   }
 
+  function resolveSwitchTrackMetrics(s, mode = 'remaining') {
+    if (!s) return null;
+    const idle5h = s.windowType === '5h' && s.cycleInferred && s.cycleState === 'awaiting_activity';
+    if (s.cycleExpired || idle5h || Number.isFinite(s.projectedRemainingPct) || Number.isFinite(s.latestAnchor?.remainingPct)) {
+      return resolveTrackMetrics(s, mode);
+    }
+    return null;
+  }
+
+  // Temporary frontend scorer until backend quota_pacing.mjs replaces it in v1.18.
   function computeRecommendedAccounts(byAccount) {
     const geminiRemByAcc = new Map();
     const empty = { bestGeminiId: '', best3pId: '', geminiRemByAcc };
@@ -1045,51 +1055,16 @@ function createQuotaUi(ctx) {
         const aid = entry?.account?.id;
         if (!aid) continue;
         const sums = Array.isArray(entry.summaries) ? entry.summaries : [];
-        const s7 = sums.find((s) => s.pool === pool && s.windowType === '7d' && s.latestAnchor != null);
-        const s5 = sums.find(
-          (s) =>
-            s.pool === pool &&
-            s.windowType === '5h' &&
-            (s.latestAnchor != null || s.projectedRemainingPct != null || s.cycleState === 'awaiting_activity')
-        );
-        if (!s7 && !s5) continue;
-
-        let rem7 = null;
-        if (s7) {
-          if (s7.cycleExpired) {
-            if (s7.cycleState === 'awaiting_activity') {
-              rem7 = 100;
-            } else if (s7.projectedRemainingPct != null) {
-              rem7 = s7.projectedRemainingPct;
-            } else {
-              const prevCap = num(s7.previousCycleEstimation?.estimatedPoolUsd, 0);
-              const spent = num(s7.cycleSpendUsd, 0);
-              rem7 = prevCap > 0 && spent > 0 ? clamp(100 - (spent / prevCap) * 100, 0, 100) : null;
-            }
-          } else {
-            const sup7 = Boolean(
-              s7.hierarchical?.bootstrapRejected || s7.hierarchical?.cutoffSuppressed
-            );
-            rem7 = s7.projectedRemainingPct ?? (sup7 ? null : (s7.latestAnchor?.remainingPct ?? null));
-          }
-        }
-        let rem5 = null;
-        if (s5) {
-          if (s5.cycleExpired) {
-            rem5 = s5.cycleState === 'awaiting_activity' ? 100 : (s5.projectedRemainingPct ?? null);
-          } else if (s5.cycleState === 'awaiting_activity') {
-            rem5 = 100;
-          } else {
-            const sup5 = Boolean(
-              s5.hierarchical?.bootstrapRejected || s5.hierarchical?.cutoffSuppressed
-            );
-            rem5 = s5.projectedRemainingPct ?? (sup5 ? null : (s5.latestAnchor?.remainingPct ?? null));
-          }
-        }
+        const s7 = sums.find((s) => s.pool === pool && s.windowType === '7d');
+        const s5 = sums.find((s) => s.pool === pool && s.windowType === '5h');
+        const rem7 = resolveSwitchTrackMetrics(s7)?.effRem;
+        const rem5 = resolveSwitchTrackMetrics(s5)?.effRem;
         if (pool === 'gemini' && rem7 != null) geminiRemByAcc.set(aid, num(rem7, 0));
 
         let score = null;
-        if (rem7 != null && rem5 != null) {
+        if (rem7 === 0) {
+          score = 0;
+        } else if (rem7 != null && rem5 != null) {
           score = rem5 <= 10 ? Math.min(rem7, rem5 * 1.5) : 0.65 * rem7 + 0.35 * rem5;
         } else if (rem7 != null) {
           score = rem7;
@@ -2707,6 +2682,9 @@ function createQuotaUi(ctx) {
   }
 
   return {
+    resolveTrackMetrics,
+    resolveSwitchTrackMetrics,
+    fmtDurationCompact,
     computeRecommendedAccounts,
     renderQuotaBudget,
     buildQuotaDetailPopoverHtml,

@@ -18,6 +18,7 @@ import {
   SyncStoreError,
   normalizePrefix,
   parseRetryAfterMs,
+  drainResponseBody,
   readResponseBufferBounded,
   safeSyncFetch,
   validateBlobKey,
@@ -109,6 +110,8 @@ export function createHttpBlobStore(storeConfig = {}, storeAuth = {}) {
       const subPrefix = keyPrefix ? normalizePrefix(keyPrefix) : '';
       const fullPrefix = prefix && subPrefix ? `${prefix}/${subPrefix}` : prefix || subPrefix;
       const items = [];
+      const warnings = new Set();
+      const cursors = new Set();
       let cursor = '';
       let pages = 0;
       const MAX_PAGES = 50;
@@ -119,15 +122,20 @@ export function createHttpBlobStore(storeConfig = {}, storeAuth = {}) {
         if (fullPrefix) qs.set('prefix', fullPrefix);
         if (cursor) qs.set('cursor', cursor);
         const url = `${baseStr}/v1/blobs${qs.toString() ? `?${qs.toString()}` : ''}`;
-        const res = await safeSyncFetch(url, { headers: headers(), extraSecrets });
+        const res = await safeSyncFetch(url, { operation: 'list', headers: headers(), extraSecrets });
         if (res.status !== 200) await classifyError(res, 'list');
         const json = JSON.parse((await readResponseBufferBounded(res, 2 * 1024 * 1024)).toString('utf-8'));
         if (!Array.isArray(json?.items)) {
           throw new SyncStoreError('Malformed HTTP sync list response', { code: 'MALFORMED_RESPONSE' });
         }
+        if (json.truncated || json.complete === false || json.incomplete) warnings.add('Incomplete HTTP listing');
+        for (const w of json.warnings || []) warnings.add(redactSecrets(String(w), extraSecrets));
         for (const it of json.items) {
           const rel = stripPrefix(String(it.key || ''));
-          if (!rel) continue;
+          if (!rel || (subPrefix && !rel.startsWith(`${subPrefix}/`))) {
+            warnings.add('Unexpected HTTP listing prefix');
+            continue;
+          }
           items.push({
             key: rel,
             size: Number(it.size || 0),
@@ -137,18 +145,23 @@ export function createHttpBlobStore(storeConfig = {}, storeAuth = {}) {
         }
         if (!json.nextCursor) {
           items.sort((a, b) => a.key.localeCompare(b.key));
-          return { items, warnings: [], truncated: false };
+          return { items, warnings: [...warnings], truncated: warnings.size > 0 };
         }
         cursor = String(json.nextCursor);
+        if (cursors.has(cursor)) return { items, warnings: [...warnings, 'Repeated HTTP cursor'], truncated: true };
+        cursors.add(cursor);
       }
-      return { items, warnings: ['HTTP listing hit pagination cap'], truncated: true };
+      return { items, warnings: [...warnings, 'HTTP listing hit pagination cap'], truncated: true };
     },
 
     async get(rawKey) {
       const fullKey = fullKeyPath(rawKey);
       const url = `${baseStr}/v1/blobs/${encodeKeyPath(fullKey)}`;
       const res = await safeSyncFetch(url, { headers: headers(), extraSecrets });
-      if (res.status === 404) throw new SyncNotFoundError(`Not found: ${rawKey}`);
+      if (res.status === 404) {
+        await drainResponseBody(res);
+        throw new SyncNotFoundError(`Not found: ${rawKey}`);
+      }
       if (res.status !== 200) await classifyError(res, `get ${rawKey}`);
       const data = await readResponseBufferBounded(res, MAX_STORE_BLOB_BYTES);
       const etag = (res.headers.get('etag') || '').replace(/^"|"$/g, '');
@@ -172,23 +185,30 @@ export function createHttpBlobStore(storeConfig = {}, storeAuth = {}) {
         extraSecrets,
       });
       if (res.status === 409 || res.status === 412) {
+        await drainResponseBody(res);
         throw new SyncConflictError(`HTTP sync precondition failed for ${rawKey}`);
       }
       if (res.status < 200 || res.status >= 300) {
         await classifyError(res, `put ${rawKey}`);
       }
       const etag = (res.headers.get('etag') || '').replace(/^"|"$/g, '');
+      await drainResponseBody(res);
       return { etag, size: buf.length };
     },
 
-    async delete(rawKey) {
+    async delete(rawKey, { ifMatch } = {}) {
       const fullKey = fullKeyPath(rawKey);
       const url = `${baseStr}/v1/blobs/${encodeKeyPath(fullKey)}`;
-      const res = await safeSyncFetch(url, { method: 'DELETE', headers: headers(), extraSecrets });
-      if (res.status === 404) return { deleted: false };
+      const extra = ifMatch ? { 'If-Match': `"${String(ifMatch).replace(/^"|"$/g, '')}"` } : {};
+      const res = await safeSyncFetch(url, { method: 'DELETE', headers: headers(extra), extraSecrets });
+      if (res.status === 404) {
+        await drainResponseBody(res);
+        return { deleted: false };
+      }
       if (res.status < 200 || res.status >= 300) {
         await classifyError(res, `delete ${rawKey}`);
       }
+      await drainResponseBody(res);
       return { deleted: true };
     },
 
@@ -197,6 +217,7 @@ export function createHttpBlobStore(storeConfig = {}, storeAuth = {}) {
       // Verify BOTH health and authenticated list (Codex P1-8: health alone is insufficient)
       const hRes = await safeSyncFetch(`${baseStr}/v1/health`, { headers: headers(), extraSecrets });
       if (hRes.status !== 200) await classifyError(hRes, 'health');
+      await drainResponseBody(hRes);
       const listed = await this.list('');
       const hasMeta = listed.items.some((i) => i.key === 'meta.json');
       return {
@@ -205,6 +226,7 @@ export function createHttpBlobStore(storeConfig = {}, storeAuth = {}) {
         objectCount: listed.items.length,
         hasMeta,
         warnings: listed.warnings,
+        truncated: listed.truncated,
         capabilities,
       };
     },

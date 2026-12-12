@@ -228,6 +228,187 @@ test('web UI modules + app.js boot cleanly across dark/light/reload/standalone s
   }
 });
 
+test('both contribution guides link to the design principles', () => {
+  for (const guide of ['CONTRIBUTING.md', 'CONTRIBUTING.zh-CN.md']) {
+    assert.match(fs.readFileSync(path.join(REPO_ROOT, guide), 'utf8'), /\]\(docs\/DESIGN-PRINCIPLES\.md\)/);
+  }
+});
+
+test('weekly exhaustion vetoes even a full 5h window in each recommendation pool', () => {
+  const ctx = vm.createContext({ window: {} });
+  for (const file of ['format.js', 'quota_ui.js']) {
+    vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'modules', file), 'utf8'), ctx);
+  }
+  const modules = ctx.window.__AGY_LENS_MODULES__;
+  const fmt = modules.format.createFormatHelpers({});
+  const { computeRecommendedAccounts } = modules.quotaUi.createQuotaUi({ fmt });
+  const entry = (id, weekly, short) => ({
+    account: { id },
+    summaries: [
+      { pool: 'gemini', windowType: '7d', latestAnchor: { remainingPct: weekly } },
+      { pool: '3p', windowType: '7d', cycleState: 'no_anchor_inferred', projectedRemainingPct: weekly },
+      ...['gemini', '3p'].map((pool) => ({ pool, windowType: '5h', latestAnchor: { remainingPct: short } })),
+    ],
+  });
+  const empty = entry('empty', 0, 100);
+  const available = entry('available', 30, 30);
+  const rec = computeRecommendedAccounts([empty, available]);
+  assert.equal(rec.bestGeminiId, 'available');
+  assert.equal(rec.best3pId, 'available');
+  assert.equal(rec.geminiRemByAcc.get('empty'), 0);
+  const exhausted = computeRecommendedAccounts([empty, entry('other', 0, 0)]);
+  assert.equal(exhausted.bestGeminiId, '');
+  assert.equal(exhausted.best3pId, '');
+});
+
+function createSwitchPickerHarness(accounts, byAccount) {
+  const state = {
+    query: { lang: 'en' }, config: { quotaDisplayMode: 'remaining' },
+    accountsState: { accounts, activeAccounts: accounts, activeBySource: { cli: 'a', desktop: 'a' } },
+    accSwitchOpen: true, accSwitchForm: { accountId: '', source: 'all', timeMode: 'now' },
+    quotaData: { byAccount },
+  };
+  const dom = { accountSwitchPopover: makeElement(), btnAccountSwitch: makeElement() };
+  const ctx = vm.createContext({ window: { innerWidth: 340, innerHeight: 720 }, state, dom, isReadOnlyMode: () => false });
+  for (const file of ['i18n.js', 'format.js', 'quota_ui.js']) {
+    vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'modules', file), 'utf8'), ctx);
+  }
+  const modules = ctx.window.__AGY_LENS_MODULES__;
+  const { t } = modules.i18n.createI18n({ state });
+  const fmt = modules.format.createFormatHelpers({ state, t });
+  const quotaUi = modules.quotaUi.createQuotaUi({ state, t, fmt });
+  Object.assign(ctx, { t, quotaUi }, fmt, quotaUi);
+  const app = fs.readFileSync(path.join(WEB_DIR, 'app.js'), 'utf8');
+  vm.runInContext(app.slice(app.indexOf('function positionAccountSwitchPopover('), app.indexOf('function renderSwitchNoticeBanner(')), ctx);
+  const render = () => {
+    ctx.renderAccountSwitchPopover();
+    const html = dom.accountSwitchPopover.innerHTML;
+    assert.match(html, /role="radiogroup"/);
+    const rows = html.match(/<button [^>]*data-action="set-acc-sw-target"[^>]*>[\s\S]*?<\/button>/g);
+    assert.equal(rows.length, state.accountsState.activeAccounts.length);
+    assert.equal(rows.filter((r) => r.includes('aria-checked="true"')).length, 1);
+    return rows;
+  };
+  return { state, fmt, render };
+}
+
+test('switch picker rejects an expired 5h window exhausted by inferred spend', () => {
+  const accounts = [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }];
+  const { render } = createSwitchPickerHarness(accounts, [
+    { account: accounts[0], summaries: [
+      { pool: 'gemini', windowType: '7d', latestAnchor: { remainingPct: 90 } },
+      {
+        pool: 'gemini', windowType: '5h', latestAnchor: { remainingPct: 80 },
+        cycleExpired: true, cycleInferred: true, cycleState: 'expired_inferred',
+        cycleWindowStart: Date.now() - 60000, cycleSpendUsd: 2.50,
+        projectedRemainingPct: null, previousCycleEstimation: { estimatedPoolUsd: 2 },
+      },
+    ] },
+    { account: accounts[1], summaries: [
+      { pool: 'gemini', windowType: '7d', latestAnchor: { remainingPct: 50 } },
+      { pool: 'gemini', windowType: '5h', latestAnchor: { remainingPct: 50 } },
+    ] },
+  ]);
+  const [a, b] = render();
+  assert.match(a, /7d.*90%[\s\S]*5h.*0\.0%/);
+  assert.match(a, />0%</);
+  assert.doesNotMatch(a, /recommended|>Rec</);
+  assert.match(b, />50%</);
+  assert.match(b, />Rec</);
+});
+
+test('switch picker renders isolated quota windows, current sources and recommended radio targets', () => {
+  const accounts = [
+    { id: 'a', name: 'Long <work> account', externalEmail: 'work@example.com', tier: 'pro' },
+    { id: 'b', name: 'Personal' },
+    { id: 'c', name: 'New' },
+  ];
+  const now = Date.now();
+  const byAccount = [
+    { account: accounts[0], summaries: [
+      { pool: 'gemini', windowType: '7d', latestAnchor: { remainingPct: 80, capturedAt: now }, cycleResetAt: now + 86400000 },
+      { pool: 'gemini', windowType: '5h', latestAnchor: { remainingPct: 50 }, projectedRemainingPct: 12, cycleResetAt: now + 1800000 },
+      { pool: '3p', windowType: '7d', latestAnchor: { remainingPct: 72 } },
+      { pool: '3p', windowType: '5h', cycleState: 'no_anchor_inferred', projectedRemainingPct: 25 },
+    ] },
+    { account: accounts[1], summaries: [
+      { pool: 'gemini', windowType: '7d', latestAnchor: { remainingPct: 90 } },
+      { pool: '3p', windowType: '7d', latestAnchor: { remainingPct: 0 } },
+    ] },
+    { account: accounts[2], summaries: [
+      { pool: 'gemini', windowType: '7d', latestAnchor: null, projectedRemainingPct: null },
+      { pool: '3p', windowType: '5h', latestAnchor: { remainingPct: 99 }, hierarchical: { cutoffSuppressed: true } },
+    ] },
+  ];
+  const { state, fmt, render } = createSwitchPickerHarness(accounts, byAccount);
+  const [a, b, c] = render();
+  assert.match(a, /recommended.*role="radio" aria-checked="false".*data-account-id="a"/);
+  assert.match(b, /recommended.*role="radio" aria-checked="true".*data-account-id="b"/);
+  assert.match(b, />Rec</);
+  assert.doesNotMatch(b, /Detected/);
+  assert.match(a, /Long &lt;work&gt; account/);
+  assert.match(a, /CLI\+IDE/);
+  assert.doesNotMatch(b, /CLI|IDE/);
+  assert.match(a, /work@example.com · Pro/);
+  assert.match(a, /data-tip="[^"]*Quota left/);
+  assert.ok(a.includes(fmt.fmtTimeShort(now + 86400000)));
+  assert.match(a, /Last anchor/);
+  assert.match(a, /30m/);
+  assert.match(a, /7d.*80%[\s\S]*5h.*12\.0%[\s\S]*7d.*72%[\s\S]*5h.*25\.0%/);
+  assert.match(a, /acc-mini-fill bad[^>]*width:12%/);
+  assert.match(a, /acc-mini-fill warn[^>]*width:25%/);
+  assert.match(b, />0%</);
+  assert.doesNotMatch(c, /recommended|acc-mini-fill|\d%/);
+  assert.match(c, /—/);
+
+  byAccount[2].summaries = [
+    { pool: 'gemini', windowType: '7d', latestAnchor: { remainingPct: 0 } },
+    { pool: 'gemini', windowType: '5h', latestAnchor: { remainingPct: 100 } },
+  ];
+  state.accSwitchForm.detectResult = { detection: { step1: { targetAccountId: 'c' } } };
+  const [, , exhausted] = render();
+  assert.match(exhausted, />Detected</);
+  assert.doesNotMatch(exhausted, /recommended|Recommended account|>Rec</);
+
+  state.query.lang = 'zh-CN';
+  state.config.quotaDisplayMode = 'used';
+  state.quotaOverviewByAccount = byAccount;
+  state.quotaData = null;
+  const [used, , detected] = render();
+  assert.match(used, /已用/);
+  assert.match(used, /acc-mini-fill bad[^>]*width:88%/);
+  assert.match(used, />75%</);
+  assert.match(used, />推荐</);
+  assert.match(detected, />已识别</);
+  assert.doesNotMatch(detected, /recommended|推荐/);
+  state.accountsState.activeAccounts = [accounts[0]];
+  state.quotaOverviewByAccount = null;
+  assert.doesNotMatch(render()[0], /acc-mini-fill|\d%/);
+  state.quotaData = { accountId: 'a', summaries: [{
+    pool: 'gemini', windowType: '7d', cycleExpired: true, cycleState: 'awaiting_activity',
+    latestAnchor: { remainingPct: 4 }, officialResetAt: now - 60000,
+  }] };
+  const [reset] = render();
+  assert.match(reset, /已重置/);
+  assert.ok(reset.includes(fmt.fmtTimeShort(now - 60000)));
+  assert.match(reset, />0%</);
+  state.query.lang = 'en';
+  state.config.quotaDisplayMode = 'remaining';
+  state.quotaData.summaries = [
+    { pool: 'gemini', windowType: '5h', cycleInferred: true, cycleState: 'awaiting_activity', cycleResetAt: now + 1800000 },
+    { pool: '3p', windowType: '7d', latestAnchor: { remainingPct: 66 }, cycleResetAt: now + 3600000 },
+  ];
+  const [idle] = render();
+  assert.match(idle, /acc-switch-reset [^"]*ok">↻ Reset</);
+  assert.doesNotMatch(idle, /30m|↻ 1h/);
+  assert.match(idle, /acc-mini-fill idle[^>]*width:100%/);
+  assert.match(idle, />100%</);
+  state.config.quotaDisplayMode = 'used';
+  assert.match(render()[0], /acc-mini-fill idle[^>]*width:0%/);
+  state.quotaData.accountId = 'b';
+  assert.doesNotMatch(render()[0], /acc-mini-fill|\d%/);
+});
+
 test('server_core exposes domain revision vector in /api/health and /api/config for cross-session sync', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lens-revs-'));
   const rt = createLensRuntime({ dataDir: tmpDir, mode: 'sidecar', readOnly: false });
@@ -3236,7 +3417,7 @@ test('round-6 regressions: hierarchical 5h 100% real-time projection and two-con
   }
 });
 
-test('wide two-column threshold, single-column adaptation, calendar fit, and read-only override survival', async () => {
+function createWebHarness() {
   const html = fs.readFileSync(path.join(WEB_DIR, 'index.html'), 'utf8');
   const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
   const moduleFiles = [
@@ -3250,7 +3431,7 @@ test('wide two-column threshold, single-column adaptation, calendar fit, and rea
     'settings_ui.js',
   ];
 
-  async function bootHarness({
+  return async function bootHarness({
     width = 720,
     clientWidth = null,
     readOnly = false,
@@ -3259,6 +3440,9 @@ test('wide two-column threshold, single-column adaptation, calendar fit, and rea
     initialUiState = {},
     expanded = { 'live-context': true, 'cache-diagnostics': true, 'calendar-trends': true },
     onPatchUiState = null,
+    onAnalytics = null,
+    onRequests = null,
+    deviceScope = null,
   } = {}) {
     const effClientW = clientWidth ?? width;
     const root = makeElement('html');
@@ -3440,8 +3624,10 @@ test('wide two-column threshold, single-column adaptation, calendar fit, and rea
             },
             ioFlow: { totalTokens: 74000, cacheRead: 65000, uncachedIn: 9000, thinkingOut: 500, visibleOut: 1200, costUsd: 0.1 },
           };
+        } else if (u.includes('/api/requests') && onRequests) {
+          payload = onRequests(new URL(u, ctx.location.href).searchParams);
         } else if (u.includes('/api/analytics')) {
-          payload = {
+          payload = onAnalytics ? onAnalytics(new URL(u, ctx.location.href).searchParams) : {
             calendarTrends: {
               days: [{ date: '2026-12-04', costUsd: 1.5, totalTokens: 50000, turns: 10 }],
               streakDays: 1,
@@ -3479,6 +3665,12 @@ test('wide two-column threshold, single-column adaptation, calendar fit, and rea
     vm.createContext(ctx);
     for (const name of moduleFiles) {
       vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'modules', name), 'utf8'), ctx, { filename: name });
+    }
+    if (deviceScope) {
+      ctx.__AGY_LENS_MODULES__.createSyncUi = ({ state }) => {
+        state.deviceScope = deviceScope;
+        return null;
+      };
     }
     vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'app.js'), 'utf8'), ctx, { filename: 'app.js' });
     await new Promise((r) => setTimeout(r, 40));
@@ -3528,6 +3720,13 @@ test('wide two-column threshold, single-column adaptation, calendar fit, and rea
       body,
       appEl,
       gridEl,
+      async click(id, dataset = {}) {
+        const target = { dataset, closest: (sel) => sel === '[data-action]' ? target : null };
+        for (const fn of elListeners.get(id).get('click')) {
+          await fn({ target, stopPropagation() {} });
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+      },
       globalBannerEl: byId.get('global-banner'),
       settingsBodyEl: byId.get('settings-body'),
       fireResize,
@@ -3543,8 +3742,12 @@ test('wide two-column threshold, single-column adaptation, calendar fit, and rea
         remoteUiRev += 1;
       },
     };
-  }
+  };
+}
 
+const bootHarness = createWebHarness();
+
+test('wide two-column threshold, single-column adaptation, calendar fit, and read-only override survival', async () => {
   // A. Writable mode: default 680px two-col, custom 1000px threshold, single-col SVG & calendar fit
   const h = await bootHarness({ width: 720, lang: 'en' });
   assert.equal(h.appEl.classList.contains('is-two-col-layout'), true, '720px >= 680px should boot two-col');
@@ -3737,4 +3940,174 @@ test('wide two-column threshold, single-column adaptation, calendar fit, and rea
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(fail503.getRemoteUiState().autoTwoColAbovePx, 1001, 'manual retry must persist pending 1001 threshold');
   assert.equal(fail503.globalBannerEl.classList.contains('hidden'), true, 'global banner must clear once manual retry succeeds');
+});
+
+test('workspace display decodes file URI segments once and preserves native paths and roots', () => {
+  const ctx = vm.createContext({ window: {} });
+  vm.runInContext(fs.readFileSync(path.join(WEB_DIR, 'modules', 'format.js'), 'utf8'), ctx);
+  const { baseName, workspaceParent } = ctx.window.__AGY_LENS_MODULES__.format.createFormatHelpers({});
+  for (const [path, name, parent] of [
+    ['file:///home/alice/My%20Work/%E6%B5%8B%E8%AF%95%201/', '测试 1', '~/My Work'],
+    ['file:///tmp/%E6%B5%8B%E8%AF%95/bad%ZZ', 'bad%ZZ', '/tmp/测试'],
+    ['file:///tmp/bad%/ok%2520', 'ok%20', '/tmp/bad%'],
+    ['file:///tmp/a%2Fb', 'a/b', '/tmp'],
+    ['/tmp/literal%20space', 'literal%20space', '/tmp'],
+    ['file:///', '/', ''],
+    ['file:///C%3A/', 'C:', ''],
+    ['C:\\', 'C:', ''],
+    ['file:///D:/My%20Project', 'My Project', 'D:'],
+    ['file://host/team%20share/Repo%201', 'Repo 1', '//host/team share'],
+    ['\\\\host\\share\\Repo\\', 'Repo', '//host/share'],
+  ]) {
+    assert.equal(baseName(path), name, path);
+    assert.equal(workspaceParent(path), parent, path);
+  }
+});
+
+test('workspace filter keeps the exact file URI while displaying decoded text', async () => {
+  const workspace = 'file:///tmp/My%20Work/%E6%B5%8B%E8%AF%95%20%26%20%3C1%3E';
+  let filter;
+  const { gridEl, click, ctx } = await bootHarness({
+    search: '?only=model-cost&expand=all',
+    onAnalytics: (params) => {
+      filter = params.get('workspace');
+      return { modelCost: { models: [{ canonicalId: 'test' }], workspaces: [{ workspace }] } };
+    },
+  });
+  await click('modules-grid', { action: 'set-model-view', view: 'workspaces' });
+  assert.match(gridEl.innerHTML, /测试 &amp; &lt;1&gt;/);
+  assert.match(gridEl.innerHTML, /\/tmp\/My Work/);
+  const raw = gridEl.innerHTML.match(/data-workspace="([^"]+)"/)[1];
+  assert.equal(raw, workspace);
+  await click('modules-grid', { action: 'toggle-workspace', workspace: raw });
+  assert.equal(filter, workspace);
+  assert.match(ctx.document.getElementById('workspace-filter').innerHTML, /测试 &amp; &lt;1&gt;/);
+});
+
+test('workspace rows sort independently, compact paths, and share local workspace spend', async () => {
+  const workspaces = [
+    { workspace: 'C:\\Users\\alice\\Documents\\projects\\win-repo\\', costUsd: 2, turns: 20, totalTokens: 3000 },
+    { workspace: '(unknown)', costUsd: 1, turns: 4, totalTokens: 9000 },
+    { workspace: '/cephfs/xukangping/dev/agent-tools/agy-lens', costUsd: 7, turns: 3, totalTokens: 5000 },
+  ];
+  const { gridEl, click } = await bootHarness({
+    width: 340, lang: 'en', search: '?only=model-cost&expand=all',
+    onAnalytics: () => ({ modelCost: { models: [{ canonicalId: 'test' }], totalCostUsd: 20, workspaces } }),
+  });
+  const gridClick = (dataset) => click('modules-grid', dataset);
+  await gridClick({ action: 'set-model-sort', sort: 'cache' });
+  await gridClick({ action: 'set-model-view', view: 'workspaces' });
+  const names = () => [...gridEl.innerHTML.matchAll(/class="workspace-name truncate">([^<]+)/g)].map((m) => m[1]);
+  assert.deepEqual(names(), ['agy-lens', 'win-repo', 'Unknown workspace']);
+  assert.match(gridEl.innerHTML, /data-sort="cost" aria-pressed="true"/);
+  assert.match(gridEl.innerHTML, /width:70\.0%/);
+  assert.match(gridEl.innerHTML, /…\/dev\/agent-tools/);
+  assert.match(gridEl.innerHTML, /~\/Documents\/projects/);
+  assert.match(gridEl.innerHTML, /20 turns · 3\.0k tok/);
+  assert.doesNotMatch(gridEl.innerHTML, /data-sort="cache"|data-workspace="\(unknown\)"/);
+  await gridClick({ action: 'set-workspace-sort', sort: 'turns' });
+  assert.deepEqual(names(), ['win-repo', 'Unknown workspace', 'agy-lens']);
+  await gridClick({ action: 'set-workspace-sort', sort: 'tokens' });
+  assert.deepEqual(names(), ['Unknown workspace', 'agy-lens', 'win-repo']);
+  await gridClick({ action: 'set-workspace-sort', sort: 'cost' });
+  assert.equal(names()[0], 'agy-lens');
+  await gridClick({ action: 'set-model-view', view: 'sessions' });
+  assert.match(gridEl.innerHTML, /sort-btn active" data-action="set-model-sort" data-sort="cache"/);
+});
+
+test('workspace filter sends the exact path, stays visible across views, and clears from row or header', async () => {
+  const workspace = 'C:\\Users\\alice\\projects\\测试 & #1+';
+  const requests = [];
+  const { gridEl, click, ctx } = await bootHarness({
+    search: '?only=model-cost&expand=all',
+    onAnalytics: (params) => {
+      requests.push(params);
+      const filtered = params.has('workspace');
+      return {
+        syncMeta: { remoteExcludedByWorkspace: filtered },
+        modelCost: {
+          models: [{ canonicalId: 'test' }],
+          workspaces: filtered ? [{ workspace }] : [{ workspace }, { workspace: '(unknown)' }],
+          topSessions: [{ conversationId: 'conv-1', workspace }],
+        },
+      };
+    },
+  });
+  const chip = ctx.document.getElementById('workspace-filter');
+  const toggle = () => click('modules-grid', { action: 'toggle-workspace', workspace });
+  await click('modules-grid', { action: 'set-model-view', view: 'workspaces' });
+  assert.match(gridEl.innerHTML, /未知工作区/);
+  const before = requests.length;
+  await click('modules-grid', { action: 'toggle-workspace', workspace: '(unknown)' });
+  assert.equal(requests.length, before);
+  assert.match(gridEl.innerHTML, /0\.0%/);
+  assert.doesNotMatch(gridEl.innerHTML, /NaN|Infinity/);
+  assert.match(gridEl.innerHTML, /data-action="toggle-workspace" data-workspace="C:\\Users\\alice\\projects\\测试 &amp; #1\+"/);
+  assert.equal(requests.at(-1).has('workspace'), false);
+  await toggle();
+  assert.equal(requests.at(-1).get('workspace'), workspace);
+  assert.match(gridEl.innerHTML, /aria-pressed="true"/);
+  assert.equal(chip.title, workspace);
+  assert.match(chip.innerHTML, /测试 &amp; #1\+/);
+  assert.match(chip.innerHTML, /仅本机/);
+  await toggle();
+  assert.equal(requests.at(-1).has('workspace'), false);
+  assert.ok(chip.classList.contains('hidden'));
+  await toggle();
+  await click('modules-grid', { action: 'set-model-view', view: 'sessions' });
+  assert.match(gridEl.innerHTML, /data-action="inspect-session" data-conv-id="conv-1"/);
+  assert.equal(chip.classList.contains('hidden'), false);
+  await click('workspace-filter');
+  assert.equal(requests.at(-1).has('workspace'), false);
+  assert.ok(chip.classList.contains('hidden'));
+});
+
+test('expanded request log follows the raw analytics workspace and resets pagination on set and clear', async () => {
+  const workspace = 'file:///tmp/My%20Work/测试 & #1+';
+  const pages = [];
+  let analyticsWorkspace;
+  const { click } = await bootHarness({
+    search: '?only=model-cost,request-speed&expand=all',
+    onAnalytics: (params) => {
+      analyticsWorkspace = params.get('workspace');
+      return { requestSpeed: { totals: { requests: 60 } } };
+    },
+    onRequests: (params) => {
+      const page = Number(params.get('page'));
+      pages.push([params.get('workspace'), page]);
+      return { page, total: 60, items: [] };
+    },
+  });
+  const goToPage = (page) => click('modules-grid', { action: 'req-page-nav', page });
+  await goToPage('3');
+  assert.deepEqual(pages.at(-1), [null, 3]);
+  await click('modules-grid', { action: 'toggle-workspace', workspace });
+  assert.equal(analyticsWorkspace, workspace);
+  assert.deepEqual(pages.at(-1), [analyticsWorkspace, 1]);
+  await goToPage('2');
+  assert.deepEqual(pages.at(-1), [workspace, 2]);
+  await click('workspace-filter');
+  assert.equal(analyticsWorkspace, null);
+  assert.deepEqual(pages.at(-1), [null, 1]);
+});
+
+test('clearing the workspace keeps the expanded request log and analytics on peers_only', async () => {
+  const analytics = [];
+  const requests = [];
+  const { click } = await bootHarness({
+    search: '?only=model-cost,request-speed&expand=all',
+    deviceScope: 'peers_only',
+    onAnalytics: (params) => {
+      analytics.push([params.get('deviceScope'), params.get('workspace')]);
+      return { requestSpeed: { totals: { requests: 0 } } };
+    },
+    onRequests: (params) => {
+      requests.push([params.get('deviceScope'), params.get('workspace')]);
+      return { page: 1, total: 0, items: [] };
+    },
+  });
+  await click('modules-grid', { action: 'toggle-workspace', workspace: '/project' });
+  await click('workspace-filter');
+  assert.deepEqual(analytics.slice(-2), [['peers_only', '/project'], ['peers_only', null]]);
+  assert.deepEqual(requests.slice(-2), analytics.slice(-2));
 });

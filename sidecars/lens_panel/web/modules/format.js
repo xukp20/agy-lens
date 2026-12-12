@@ -482,11 +482,32 @@ function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   }
 
+  function workspaceParts(p) {
+    const path = String(p).replaceAll('\\', '/');
+    const fileUri = /^file:\/\//i.test(path);
+    const parts = (fileUri ? path.slice(7) : path).replace(/\/+$/, '').split('/');
+    if (!fileUri) return parts;
+    // Split before decoding so an escaped slash stays in its original segment.
+    const decoded = parts.map((part) => {
+      try { return decodeURIComponent(part); } catch { return part; }
+    });
+    if (!decoded[0] && /^[A-Za-z]:$/.test(decoded[1])) decoded.shift();
+    else if (decoded[0] && !/^[A-Za-z]:$/.test(decoded[0])) decoded[0] = '//' + decoded[0];
+    return decoded;
+  }
+
   function baseName(p) {
-    if (!p) return t('common.unknownWorkspace');
-    const clean = String(p).replace(/^file:\/\//, '').replace(/\/+$/, '');
-    const parts = clean.split('/').filter(Boolean);
-    return parts.length ? parts[parts.length - 1] : clean;
+    if (!p || p === '(unknown)') return t('common.unknownWorkspace');
+    return workspaceParts(p).at(-1) || '/';
+  }
+
+  function workspaceParent(p) {
+    const parent = workspaceParts(p).slice(0, -1).join('/')
+      .replace(/^\/?(?:[A-Za-z]:\/)?(?:Users|home)\/[^/]+(?=\/|$)/, '~');
+    const parts = parent.replace(/^\/\//, '').split('/');
+    if (parts.length <= 3 && parent.length <= 26) return parent;
+    const tail = parts.slice(-2).join('/');
+    return tail.length <= 24 ? '…/' + tail : '…/' + parts.at(-1).slice(-22);
   }
 
   function poolLabel(pool) {
@@ -774,6 +795,7 @@ function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
     reconcileSelectedAccount,
     fmtLocalDateStr,
     baseName,
+    workspaceParent,
     poolLabel,
     sourceLabel,
     pricingSourceLabel,

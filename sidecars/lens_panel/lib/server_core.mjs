@@ -15,19 +15,20 @@ import {
   getDbIndexRevision,
   getIndexStatus,
   getMiniSummary,
+  getRequests,
   getSessionSnapshot,
   isDiskCacheReadyForSources,
   isValidConversationId,
   isValidCustomRangeBound,
   listRecentConversations,
   mirrorUserMetadataFromDiskDb,
+  normalizeAnalyticsDeviceScope,
   openTelemetryCacheDb,
   rebuildIndex,
   resolveDataDir,
   resolveTimeRange,
   runIncrementalIndex,
 } from './indexer.mjs';
-import { queryRequestsPage } from './request_speed.mjs';
 import {
   DEFAULTS_FILE,
   getOverridesPath,
@@ -139,7 +140,6 @@ import {
   runSshBootstrap,
 } from './sync_bootstrap.mjs';
 import { createGitHubPrivateRepo } from './sync_store_github.mjs';
-import { normalizeDeviceScope } from './sync_schema.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = resolve(__dirname, '..', '..', '..');
@@ -1728,7 +1728,7 @@ export function createLensRuntime({
       const modules = parseModulesSet(data?.modules);
       const accountId = normalizeAccountIdFilter(data?.account);
       const workspace = typeof data?.workspace === 'string' ? data.workspace : '';
-      const deviceScope = normalizeDeviceScope(data?.deviceScope, 'local_only');
+      const deviceScope = normalizeAnalyticsDeviceScope(data?.deviceScope);
       runIncrementalIndex(cacheDb, { sources });
       const idxRev = getDbIndexRevision(cacheDb);
       const modulesKey = modules ? `set:${[...modules].sort().join(',')}` : 'all';
@@ -1784,11 +1784,13 @@ export function createLensRuntime({
       return {
         range: rangeObj,
         accountId,
-        ...queryRequestsPage(cacheDb, pricingState, {
+        ...getRequests(cacheDb, pricingState, {
           fromMs: rangeObj.fromMs,
           toMs: rangeObj.toMs,
           sources,
           accountId,
+          workspace: typeof data?.workspace === 'string' ? data.workspace : '',
+          deviceScope: normalizeAnalyticsDeviceScope(data?.deviceScope),
           model: typeof data?.model === 'string' ? data.model : 'all',
           sourceFilter: typeof data?.sourceFilter === 'string' ? data.sourceFilter : 'all',
           flag: typeof data?.flag === 'string' ? data.flag : 'all',

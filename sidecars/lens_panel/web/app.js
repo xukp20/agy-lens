@@ -498,6 +498,7 @@
     userChangedRange: false,
     deviceScope: 'local_only',
     userChangedDeviceScope: false,
+    workspaceFilter: '',
     rangeKey: '7d',
     customFrom: '',
     customTo: '',
@@ -586,7 +587,8 @@
 
     ioScope: 'session', // 'session' | 'analytics'
     modelSort: 'cost', // 'cost' | 'turns' | 'tokens' | 'cache'
-    modelView: 'models', // 'models' | 'workspaces'
+    modelView: 'models', // 'models' | 'sessions' | 'workspaces'
+    workspaceSort: 'cost',
     calMetric: 'cost', // 'cost' | 'tokens' | 'turns'
     calScope: 'today', // 'today' | 'week' | '30d' | 'all'
     twoColActive: false,
@@ -922,6 +924,7 @@
     btnAccountSwitch: $('btn-account-switch'),
     rangeBar: $('range-bar'),
     rangePills: $('range-pills'),
+    workspaceFilter: $('workspace-filter'),
     customRangeRow: $('custom-range-row'),
     customFrom: $('custom-from'),
     customTo: $('custom-to'),
@@ -2087,6 +2090,8 @@
       const srcs = encodeURIComponent(getActiveSourcesList().join(','));
       const acc = encodeURIComponent(state.accountId || 'all');
       let qs = `range=${encodeURIComponent(state.rangeKey)}&sources=${srcs}&account=${acc}`;
+      qs += `&deviceScope=${encodeURIComponent(state.deviceScope || 'local_only')}`;
+      if (state.workspaceFilter) qs += `&workspace=${encodeURIComponent(state.workspaceFilter)}`;
       if (state.rangeKey === 'custom' && state.customFrom && state.customTo) {
         qs += `&from=${encodeURIComponent(state.customFrom)}&to=${encodeURIComponent(state.customTo)}`;
       }
@@ -2297,6 +2302,8 @@
         const srcs = encodeURIComponent(getActiveSourcesList().join(','));
         const mods = encodeURIComponent(analyticsMods.join(','));
         let qs = `range=${encodeURIComponent(state.rangeKey)}&sources=${srcs}&modules=${mods}&account=${accParam}&deviceScope=${encodeURIComponent(state.deviceScope || 'local_only')}`;
+        const workspace = state.workspaceFilter;
+        if (workspace) qs += `&workspace=${encodeURIComponent(workspace)}`;
         if (state.rangeKey === 'custom' && state.customFrom && state.customTo) {
           qs += `&from=${encodeURIComponent(state.customFrom)}&to=${encodeURIComponent(state.customTo)}`;
         }
@@ -2304,11 +2311,13 @@
         tasks.push(
           getJson(`/api/analytics?${qs}`)
             .then((d) => {
+              if (workspace !== state.workspaceFilter) return;
               recordCoreDataRev(d);
               state.analytics = d;
               state.analyticsError = null;
             })
             .catch((e) => {
+              if (workspace !== state.workspaceFilter) return;
               coreTaskFailures += 1;
               state.analyticsError = e.message;
             })
@@ -3387,6 +3396,18 @@
     );
 
     if (showAnalyticsBar) {
+      const path = state.workspaceFilter;
+      dom.workspaceFilter.classList.toggle('hidden', !path);
+      if (path) {
+        const local = state.analytics?.syncMeta?.remoteExcludedByWorkspace ? t('cost.wsLocal') : '';
+        dom.workspaceFilter.title = path;
+        dom.workspaceFilter.setAttribute('aria-label', [t('cost.wsClear'), path, local].filter(Boolean).join(' · '));
+        dom.workspaceFilter.innerHTML = `
+          <svg class="icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3h5l1.5 2h6.5v8h-13z"/></svg>
+          <span class="truncate">${esc(baseName(path))}</span>
+          ${local ? `<span class="workspace-local">${esc(local)}</span>` : ''}
+          <span aria-hidden="true">×</span>`;
+      }
       const pills = dom.rangeBar.querySelectorAll('.range-pill');
       pills.forEach((p) => {
         p.classList.toggle('active', p.dataset.range === state.rangeKey);
@@ -3735,6 +3756,71 @@
     return t('accounts.detectRecCandidateFirst', { time: timeStr });
   }
 
+  function renderAccountSwitchTarget(a, summaries, mode, { detected, recommended }) {
+    const selected = state.accSwitchForm.accountId === a.id;
+    const active = state.accountsState.activeBySource;
+    const sources = [active?.cli === a.id && t('source.cli'), active?.desktop === a.id && t('accounts.targetIde')]
+      .filter(Boolean).join('+');
+    const tier = a.tier && a.tier !== 'unknown' ? t(`accounts.tiers.${a.tier}`) : '';
+    const tip = [
+      [a.name, detected && t('accounts.targetDetected'), recommended && t('accounts.targetRecommended')].filter(Boolean).join(' · '),
+      [a.externalEmail !== a.name && a.externalEmail, tier].filter(Boolean).join(' · '),
+      t('accounts.targetQuota', { mode: t(`accounts.targetMode.${mode}`) }),
+    ];
+    const now = Date.now();
+    let lastAnchor = 0;
+    let nextReset = Infinity;
+    let hasReset = false;
+    let awaitingActivity = false;
+    const pools = ['gemini', '3p'].map((pool) => {
+      const label = t(pool === 'gemini' ? 'accounts.targetGemini' : 'accounts.target3p');
+      const name = pool === 'gemini' ? poolLabel(pool) : t('quota.pool3p');
+      let tightest = null;
+      for (const win of ['7d', '5h']) {
+        const s = summaries.find((item) => item.pool === pool && item.windowType === win);
+        const anchor = s?.latestAnchor;
+        lastAnchor = Math.max(lastAnchor, num(anchor?.capturedAt));
+        const idle = s?.cycleState === 'awaiting_activity';
+        const metrics = quotaUi.resolveSwitchTrackMetrics(s, mode);
+        if (metrics?.effRem != null && (!tightest || metrics.effRem < tightest.effRem)) tightest = metrics;
+        const resetAt = s?.cycleResetAt ?? (s?.cycleExpired
+          ? s.officialResetAt ?? s.prevCycleWindowEnd
+          : anchor?.effectiveResetAt ?? anchor?.resetAt);
+        if (idle) awaitingActivity = true;
+        else if (resetAt > now) nextReset = Math.min(nextReset, resetAt);
+        else if (resetAt) hasReset = true;
+        const detail = idle && (!resetAt || resetAt > now) ? t('quota.statusReset')
+          : resetAt ? t('quota.resetAt', { time: fmtTimeShort(resetAt) }) : '';
+        tip.push([`${name} ${win}`, metrics?.pctDisplay || '—', detail].filter(Boolean).join(' · '));
+      }
+      const pct = tightest ? Math.round(mode === 'used' ? 100 - tightest.effRem : tightest.effRem) : null;
+      const health = tightest?.healthCls || 'muted';
+      return `<span class="acc-switch-pool">
+        <span>${esc(label)}</span>
+        <span class="acc-switch-track">${pct == null ? '' : `<span class="acc-mini-fill ${health}" style="width:${pct}%"></span>`}</span>
+        <span class="acc-mini-pct ${health}">${pct == null ? '—' : `${pct}%`}</span>
+      </span>`;
+    });
+    if (lastAnchor) tip.push(t('accounts.targetAnchorAge', { ago: fmtRelTime(lastAnchor) }));
+    const showReset = awaitingActivity || (hasReset && !Number.isFinite(nextReset));
+    const reset = showReset ? t('quota.statusReset')
+      : Number.isFinite(nextReset) ? quotaUi.fmtDurationCompact(nextReset - now) : '';
+    const description = esc(tip.filter(Boolean).join('\n'));
+    return `<button type="button" class="acc-target-chip acc-switch-target${selected ? ' active' : ''}${recommended ? ' recommended' : ''}" role="radio" aria-checked="${selected}" data-action="set-acc-sw-target" data-account-id="${esc(a.id)}"
+        data-tip="${description}" data-tip-anchor="1" aria-description="${description}">
+      <span class="acc-switch-identity">
+        <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
+        <span class="truncate">${esc(a.name)}</span>
+        ${sources ? `<span class="acc-switch-source">${esc(sources)}</span>` : ''}
+        ${detected ? `<span class="acc-switch-tag">${esc(t('accounts.targetDetected'))}</span>` : ''}
+        ${recommended ? `<span class="acc-switch-tag ok">${esc(t('accounts.targetRec'))}</span>` : ''}
+        ${selected ? '<svg class="icon" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>' : ''}
+        ${reset ? `<span class="acc-switch-reset num${showReset ? ' ok' : ''}">↻ ${esc(reset)}</span>` : ''}
+      </span>
+      <span class="acc-switch-pools num">${pools.join('')}</span>
+    </button>`;
+  }
+
   function renderAccountSwitchPopover() {
     const pop = dom.accountSwitchPopover;
     if (!pop) return;
@@ -3747,7 +3833,10 @@
     const st = state.accountsState;
     const activeAccounts = Array.isArray(st.activeAccounts) ? st.activeAccounts : [];
     const f = state.accSwitchForm;
-    const recInfo = computeRecommendedAccounts(state.quotaOverviewByAccount || state.quotaData?.byAccount);
+    const scrollTop = pop.querySelector('.acc-switch-targets')?.scrollTop || 0;
+    const byAccount = state.quotaOverviewByAccount || state.quotaData?.byAccount;
+    const recInfo = computeRecommendedAccounts(byAccount);
+    const mode = state.config.quotaDisplayMode === 'used' ? 'used' : 'remaining';
     if (!f.accountId || !activeAccounts.some((a) => a.id === f.accountId)) {
       const cliCur = st.activeBySource?.cli;
       const bestNonCur =
@@ -3863,20 +3952,16 @@
       ${editingHintHtml}
       <form id="acc-switch-form" style="display:flex;flex-direction:column;gap:7px">
         <div class="field">
-          <label>${esc(t('accounts.targetAccount'))}</label>
-          <div class="acc-target-picker" role="radiogroup" aria-label="${esc(t('accounts.targetAccount'))}">
+          <label>${esc(t('accounts.targetAccount'))} · ${esc(t(`accounts.targetMode.${mode}`))}</label>
+          <div class="acc-switch-targets" role="radiogroup" aria-label="${esc(t('accounts.targetAccount'))}">
             ${activeAccounts
               .map((a) => {
-                const selected = f.accountId === a.id;
-                const isRec = a.id === detTargetId || a.id === recInfo.bestGeminiId || a.id === recInfo.best3pId;
-                const checkSvg = selected
-                  ? '<svg class="icon" width="11" height="11" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>'
-                  : '';
-                return `<button type="button" class="acc-target-chip ${selected ? 'active' : ''} ${isRec ? 'recommended' : ''}" role="radio" aria-checked="${selected}" data-action="set-acc-sw-target" data-account-id="${esc(a.id)}">
-                  <span class="acc-dot" style="background:${safeColor(a.color)}"></span>
-                  <span class="truncate">${esc(a.name)}</span>
-                  ${checkSvg}
-                </button>`;
+                const entry = byAccount?.find((item) => item?.account?.id === a.id);
+                const summaries = entry?.summaries ?? (state.quotaData?.accountId === a.id ? state.quotaData.summaries : null);
+                return renderAccountSwitchTarget(a, summaries || [], mode, {
+                  detected: a.id === detTargetId,
+                  recommended: a.id === recInfo.bestGeminiId || a.id === recInfo.best3pId,
+                });
               })
               .join('')}
           </div>
@@ -3884,9 +3969,9 @@
         <div class="field">
           <label>${esc(t('accounts.scopeLabel'))}</label>
           <div class="seg" style="width:100%">
-            <button type="button" style="flex:1" class="${f.source === 'all' ? 'active' : ''}" data-action="set-acc-sw-scope" data-scope="all">${esc(t('accounts.scopeAll'))}</button>
-            <button type="button" style="flex:1" class="${f.source === 'cli' ? 'active' : ''}" data-action="set-acc-sw-scope" data-scope="cli">${esc(t('accounts.scopeCli'))}</button>
-            <button type="button" style="flex:1" class="${f.source === 'desktop' ? 'active' : ''}" data-action="set-acc-sw-scope" data-scope="desktop">${esc(t('accounts.scopeDesktop'))}</button>
+            <button type="button" class="${f.source === 'all' ? 'active' : ''}" data-action="set-acc-sw-scope" data-scope="all">${esc(t('accounts.scopeAll'))}</button>
+            <button type="button" class="${f.source === 'cli' ? 'active' : ''}" data-action="set-acc-sw-scope" data-scope="cli">${esc(t('accounts.scopeCli'))}</button>
+            <button type="button" class="${f.source === 'desktop' ? 'active' : ''}" data-action="set-acc-sw-scope" data-scope="desktop">${esc(t('accounts.scopeDesktop'))}</button>
           </div>
         </div>
         <div class="field">
@@ -3917,6 +4002,8 @@
     pop.classList.remove('hidden');
     if (dom.btnAccountSwitch) dom.btnAccountSwitch.setAttribute('aria-expanded', 'true');
     positionAccountSwitchPopover();
+    if (scrollTop) pop.querySelector('.acc-switch-targets').scrollTop = scrollTop;
+    pop.querySelector('.acc-switch-target.active')?.scrollIntoView?.({ block: 'nearest' });
   }
 
   function renderSwitchNoticeBanner() {
@@ -6447,10 +6534,12 @@
       if (action === 'set-acc-sw-target') {
         const accId = actionEl.dataset.accountId || '';
         if (accId) {
+          hideTooltip();
           f.accountId = accId;
           f.preview = null;
           f.error = '';
           renderAccountSwitchPopover();
+          dom.accountSwitchPopover.querySelector('.acc-switch-target.active')?.focus();
         }
         return;
       }
@@ -7049,6 +7138,23 @@
     };
   }
 
+  function setWorkspaceFilter(path) {
+    state.workspaceFilter = path;
+    const rs = state.reqSpeed;
+    rs.reqSeq++; // Ignore pending pages even when the next refresh is queued.
+    rs.page = 1;
+    rs.expandedKey = '';
+    rs.data = null;
+    rs.error = '';
+    rs.loading = false;
+    state.selectedDay = null;
+    state.obsScatterSliceKey = '';
+    renderHeader();
+    refreshAll(true);
+  }
+
+  dom.workspaceFilter.addEventListener('click', () => setWorkspaceFilter(''));
+
   // Range Pills
   dom.rangeBar.addEventListener('click', async (e) => {
     const btn = e.target.closest('.range-pill');
@@ -7488,6 +7594,18 @@
       if (action === 'set-model-sort') {
         state.modelSort = actionEl.dataset.sort;
         renderGrid();
+        return;
+      }
+
+      if (action === 'set-workspace-sort') {
+        state.workspaceSort = actionEl.dataset.sort;
+        renderGrid();
+        return;
+      }
+
+      if (action === 'toggle-workspace') {
+        const path = actionEl.dataset.workspace;
+        if (path && path !== '(unknown)') setWorkspaceFilter(path === state.workspaceFilter ? '' : path);
         return;
       }
 

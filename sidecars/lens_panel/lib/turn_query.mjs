@@ -415,7 +415,8 @@ function shouldFallbackToAccountJoin(accCtx, accountId, allowedSources) {
  * Query SQL-aggregated spend / bucket rows over `(startExcl, endIncl]`.
  *
  * When `bucketDivisorMs === 86_400_000` (default): returns `{ spendUsd, turnsCount, buckets }`
- * with `modelSpendMap` updated if provided.
+ * with `modelSpendMap` updated if provided. `includeIoStats` adds raw token totals,
+ * latency sums/counts, completion bounds and long-context flags to each bucket.
  * When `bucketDivisorMs !== 86_400_000` (e.g. `900_000` for calendarTrends):
  * each bucket row also carries `time_bucket` and `day_bucket` so callers can map time buckets
  * accurately while pricing by exact UTC day.
@@ -435,6 +436,7 @@ export function queryAggregatedSpend(
     hasLegacyArgon = null,
     modelSpendMap = null,
     includeRawTokens = false,
+    includeIoStats = false,
     bucketDivisorMs = 86_400_000,
     allowedConvPairs = null,
   } = {}
@@ -467,8 +469,18 @@ export function queryAggregatedSpend(
       alias: 't',
       hasVisibleOut: tableMeta.hasVisibleOut,
       hasThinkingOut: tableMeta.hasThinkingOut,
-      includeRawTokens,
+      includeRawTokens: includeRawTokens || includeIoStats,
     });
+
+    if (includeIoStats) {
+      pb.sumColsSql += `,
+        SUM(t.thinking_out) AS raw_thinking, SUM(t.visible_out) AS raw_visible,
+        SUM(t.ttft_ms) FILTER (WHERE t.ttft_ms >= 0) AS ttft_sum,
+        COUNT(*) FILTER (WHERE t.ttft_ms >= 0) AS ttft_count,
+        SUM(t.gen_ms) FILTER (WHERE t.gen_ms >= 0) AS gen_sum,
+        COUNT(*) FILTER (WHERE t.gen_ms >= 0) AS gen_count,
+        MIN(t.completed_at_ms) AS first_ms, MAX(t.completed_at_ms) AS last_ms`;
+    }
 
     const useCustomTimeBucket = bucketDivisorMs !== 86_400_000;
     const customBucketDividesDay =
@@ -864,9 +876,10 @@ export function queryAggregatedSpend(
           );
         }
       }
-      if (useCustomTimeBucket || includeRawTokens) {
+      if (useCustomTimeBucket || includeRawTokens || includeIoStats) {
         r.costUsd = evalRes.unpriced ? 0 : evalRes.costUsd;
         r.unpriced = evalRes.unpriced;
+        if (includeIoStats) r.longContext = evalRes.longContext;
         buckets.push(r);
       }
     }

@@ -20,6 +20,7 @@ import {
   SyncStoreError,
   normalizePrefix,
   parseRetryAfterMs,
+  drainResponseBody,
   readResponseBufferBounded,
   safeSyncFetch,
   validateBlobKey,
@@ -82,7 +83,12 @@ function parseListObjectsV2Xml(xmlText) {
       code: 'MALFORMED_XML',
     });
   }
-  const isTruncated = /^true$/i.test(String(extractXmlTag(xmlText, 'IsTruncated') || '').trim());
+  const flag = extractXmlTag(xmlText, 'IsTruncated')?.trim();
+  const warnings = [];
+  if (!/<\/(?:[A-Za-z0-9_-]+:)?ListBucketResult>\s*$/i.test(xmlText) || !/^(true|false)$/i.test(flag)) {
+    warnings.push('Incomplete S3 ListObjectsV2 response');
+  }
+  const isTruncated = /^true$/i.test(flag);
   const nextToken = extractXmlTag(xmlText, 'NextContinuationToken') || null;
   const items = [];
   const blockRe = /<(?:[A-Za-z0-9_-]+:)?Contents\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_-]+:)?Contents>/gi;
@@ -102,7 +108,13 @@ function parseListObjectsV2Xml(xmlText) {
       mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : 0,
     });
   }
-  return { items, isTruncated, nextToken };
+  const count = extractXmlTag(xmlText, 'KeyCount');
+  if ((count != null && Number(count) !== items.length) ||
+      (xmlText.match(/<(?:[A-Za-z0-9_-]+:)?Contents\b/gi) || []).length !== items.length ||
+      (!isTruncated && nextToken)) {
+    warnings.push('Inconsistent S3 ListObjectsV2 response');
+  }
+  return { items, isTruncated, nextToken, warnings };
 }
 
 export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
@@ -234,6 +246,7 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
       try {
         res = await safeSyncFetch(wireUrl, {
           method,
+          operation: query['list-type'] ? 'list' : null,
           headers: wireHeaders,
           body: method === 'GET' || method === 'HEAD' || method === 'DELETE' ? undefined : bodyBuf,
           extraSecrets,
@@ -252,11 +265,7 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
         const ra = res.headers.get('retry-after');
         const mandatedMs = ra ? parseRetryAfterMs(ra, 0) : 0;
         if (mandatedMs > 10_000) return res;
-        try {
-          res.body?.cancel?.().catch(() => {});
-        } catch {
-          // ignore
-        }
+        await drainResponseBody(res);
         const delay = mandatedMs > 0 ? Math.max(250, mandatedMs) : Math.min(8000, 450 * 2 ** attempt + Math.floor(Math.random() * 250));
         await new Promise((r) => setTimeout(r, delay));
         continue;
@@ -310,6 +319,7 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
       const subPrefix = keyPrefix ? normalizePrefix(keyPrefix) : '';
       const fullPrefix = prefix && subPrefix ? `${prefix}/${subPrefix}` : prefix || subPrefix;
       const items = [];
+      const seenTokens = new Set();
       let continuationToken = null;
       let pages = 0;
       const MAX_PAGES = 50;
@@ -326,9 +336,13 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
         const parsed = parseListObjectsV2Xml(xmlText);
         for (const it of parsed.items) {
           const rel = stripPrefix(it.key);
-          if (!rel) continue;
+          if (!rel || (subPrefix && !rel.startsWith(`${subPrefix}/`))) {
+            parsed.warnings.push('Unexpected S3 listing prefix');
+            continue;
+          }
           items.push({ ...it, key: rel });
         }
+        if (parsed.warnings.length) return { items, warnings: parsed.warnings, truncated: true };
         if (!parsed.isTruncated) {
           return { items, warnings: [], truncated: false };
         }
@@ -338,6 +352,10 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
             { code: 'MALFORMED_PAGINATION' }
           );
         }
+        if (seenTokens.has(parsed.nextToken)) {
+          return { items, warnings: ['Repeated S3 continuation token'], truncated: true };
+        }
+        seenTokens.add(parsed.nextToken);
         continuationToken = parsed.nextToken;
       }
       return {
@@ -350,7 +368,10 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
     async get(rawKey) {
       const key = fullKeyPath(rawKey);
       const res = await s3Request({ method: 'GET', objectKey: key });
-      if (res.status === 404) throw new SyncNotFoundError(`Not found: ${rawKey}`);
+      if (res.status === 404) {
+        await drainResponseBody(res);
+        throw new SyncNotFoundError(`Not found: ${rawKey}`);
+      }
       if (res.status !== 200) await classifyS3Error(res, `get ${rawKey}`);
       const data = await readResponseBufferBounded(res, MAX_STORE_BLOB_BYTES);
       const etag = (res.headers.get('etag') || '').replace(/^"|"$/g, '');
@@ -370,24 +391,33 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
         const clean = String(opts.ifMatch).replace(/^"|"$/g, '');
         extraHeaders['if-match'] = `"${clean}"`;
       }
-      const res = await s3Request({ method: 'PUT', objectKey: key, body: buf, extraHeaders });
+      const res = await s3Request({
+        method: 'PUT', objectKey: key, body: buf, extraHeaders, maxRetries: opts.noRetry ? 0 : undefined,
+      });
       if (res.status === 412 || res.status === 409) {
+        await drainResponseBody(res);
         throw new SyncConflictError(`S3 conditional write failed for ${rawKey}`);
       }
       if (res.status < 200 || res.status >= 300) {
         await classifyS3Error(res, `put ${rawKey}`);
       }
       const etag = (res.headers.get('etag') || '').replace(/^"|"$/g, '');
+      await drainResponseBody(res);
       return { etag, size: buf.length };
     },
 
-    async delete(rawKey) {
+    async delete(rawKey, { ifMatch } = {}) {
       const key = fullKeyPath(rawKey);
-      const res = await s3Request({ method: 'DELETE', objectKey: key });
-      if (res.status === 404) return { deleted: false };
+      const extraHeaders = ifMatch ? { 'if-match': `"${String(ifMatch).replace(/^"|"$/g, '')}"` } : {};
+      const res = await s3Request({ method: 'DELETE', objectKey: key, extraHeaders });
+      if (res.status === 404) {
+        await drainResponseBody(res);
+        return { deleted: false };
+      }
       if (res.status < 200 || res.status >= 300) {
         await classifyS3Error(res, `delete ${rawKey}`);
       }
+      await drainResponseBody(res);
       return { deleted: true };
     },
 
@@ -401,6 +431,7 @@ export function createS3BlobStore(storeConfig = {}, storeAuth = {}) {
         objectCount: listed.items.length,
         hasMeta,
         warnings: listed.warnings,
+        truncated: listed.truncated,
         capabilities,
       };
     },

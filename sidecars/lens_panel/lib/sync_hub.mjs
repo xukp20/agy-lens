@@ -92,7 +92,7 @@ export async function startSyncHubServer({
 
   const fsStore = createFsBlobStore({ rootPath: resolvedDir });
   let inFlight = 0;
-  // Serialize conditional PUT checks per key in-process
+  // Serialize conditional PUT and DELETE checks per key in-process
   const keyLocks = new Map();
   function withKeyLock(key, fn) {
     const prev = keyLocks.get(key) || Promise.resolve();
@@ -144,7 +144,7 @@ export async function startSyncHubServer({
         const listed = await fsStore.list(prefix);
         const slice = listed.items.slice(startIdx, startIdx + PAGE_SIZE);
         const nextCursor = startIdx + PAGE_SIZE < listed.items.length ? String(startIdx + PAGE_SIZE) : null;
-        sendJson(res, 200, { items: slice, nextCursor });
+        sendJson(res, 200, { items: slice, nextCursor, truncated: listed.truncated, warnings: listed.warnings });
         return;
       }
 
@@ -235,7 +235,8 @@ export async function startSyncHubServer({
         }
 
         if (method === 'DELETE') {
-          const delRes = await withKeyLock(key, () => fsStore.delete(key));
+          const ifMatch = req.headers['if-match']?.replace(/^"|"$/g, '');
+          const delRes = await withKeyLock(key, () => fsStore.delete(key, { ifMatch }));
           sendJson(res, 200, { ok: true, deleted: delRes.deleted });
           return;
         }
