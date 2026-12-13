@@ -1,7 +1,7 @@
 {
-  "updatedAt": "2026-12-12T15:53:09.342Z",
+  "updatedAt": "2026-12-13T14:47:27.780Z",
   "latest": {
-    "capturedAt": "2026-12-12T15:53:09.342Z",
+    "capturedAt": "2026-12-13T14:47:27.780Z",
     "referrers": [
       {
         "referrer": "linux.do",
@@ -58,7 +58,7 @@
   "seenReferrers": {
     "Bing": {
       "firstSeen": "2026-11-24",
-      "lastSeen": "2026-12-12",
+      "lastSeen": "2026-12-13",
       "max14dCount": 13,
       "max14dUniques": 5,
       "lastSeen14dCount": 11,
@@ -66,7 +66,7 @@
     },
     "DuckDuckGo": {
       "firstSeen": "2026-12-09",
-      "lastSeen": "2026-12-12",
+      "lastSeen": "2026-12-13",
       "max14dCount": 1,
       "max14dUniques": 1,
       "lastSeen14dCount": 1,
@@ -74,7 +74,7 @@
     },
     "Google": {
       "firstSeen": "2026-11-27",
-      "lastSeen": "2026-12-12",
+      "lastSeen": "2026-12-13",
       "max14dCount": 38,
       "max14dUniques": 22,
       "lastSeen14dCount": 36,
@@ -82,7 +82,7 @@
     },
     "bitq-m.github.io": {
       "firstSeen": "2026-12-07",
-      "lastSeen": "2026-12-12",
+      "lastSeen": "2026-12-13",
       "max14dCount": 2,
       "max14dUniques": 2,
       "lastSeen14dCount": 2,
@@ -90,7 +90,7 @@
     },
     "chatgpt.com": {
       "firstSeen": "2026-12-12",
-      "lastSeen": "2026-12-12",
+      "lastSeen": "2026-12-13",
       "max14dCount": 7,
       "max14dUniques": 1,
       "lastSeen14dCount": 7,
@@ -98,7 +98,7 @@
     },
     "github.com": {
       "firstSeen": "2026-11-23",
-      "lastSeen": "2026-12-12",
+      "lastSeen": "2026-12-13",
       "max14dCount": 68,
       "max14dUniques": 20,
       "lastSeen14dCount": 59,
@@ -106,7 +106,7 @@
     },
     "linux.do": {
       "firstSeen": "2026-12-01",
-      "lastSeen": "2026-12-12",
+      "lastSeen": "2026-12-13",
       "max14dCount": 67,
       "max14dUniques": 56,
       "lastSeen14dCount": 67,
@@ -114,7 +114,7 @@
     },
     "mjjcp.com": {
       "firstSeen": "2026-12-06",
-      "lastSeen": "2026-12-12",
+      "lastSeen": "2026-12-13",
       "max14dCount": 2,
       "max14dUniques": 2,
       "lastSeen14dCount": 2,
@@ -122,7 +122,7 @@
     },
     "reddit.com": {
       "firstSeen": "2026-11-30",
-      "lastSeen": "2026-12-12",
+      "lastSeen": "2026-12-13",
       "max14dCount": 2,
       "max14dUniques": 1,
       "lastSeen14dCount": 2,
@@ -130,7 +130,7 @@
     },
     "t.co": {
       "firstSeen": "2026-12-01",
-      "lastSeen": "2026-12-12",
+      "lastSeen": "2026-12-13",
       "max14dCount": 31,
       "max14dUniques": 28,
       "lastSeen14dCount": 31,
@@ -645,6 +645,58 @@
       }
     ],
     "2026-12-12": [
+      {
+        "referrer": "linux.do",
+        "count": 67,
+        "uniques": 56
+      },
+      {
+        "referrer": "t.co",
+        "count": 31,
+        "uniques": 28
+      },
+      {
+        "referrer": "Google",
+        "count": 36,
+        "uniques": 22
+      },
+      {
+        "referrer": "github.com",
+        "count": 59,
+        "uniques": 20
+      },
+      {
+        "referrer": "Bing",
+        "count": 11,
+        "uniques": 5
+      },
+      {
+        "referrer": "bitq-m.github.io",
+        "count": 2,
+        "uniques": 2
+      },
+      {
+        "referrer": "mjjcp.com",
+        "count": 2,
+        "uniques": 2
+      },
+      {
+        "referrer": "chatgpt.com",
+        "count": 7,
+        "uniques": 1
+      },
+      {
+        "referrer": "reddit.com",
+        "count": 2,
+        "uniques": 1
+      },
+      {
+        "referrer": "DuckDuckGo",
+        "count": 1,
+        "uniques": 1
+      }
+    ],
+    "2026-12-13": [
       {
         "referrer": "linux.do",
         "count": 67,
