@@ -1,24 +1,24 @@
 # xukp20/agy-lens — Traffic & Download Archive
 
-Last updated: `2026-12-15T20:41:57.078Z`
+Last updated: `2026-12-16T12:43:09.802Z`
 
 ## Overview
 
 | Metric | All-Time Archived | Rolling 14d |
 | :--- | ---: | ---: |
-| Git Clones | 1212 | 805 (363 unique) |
-| Repo Views | 1047 | 629 (188 unique) |
-| Release Asset Downloads | 103 | — |
+| Git Clones | 1227 | 725 (323 unique) |
+| Repo Views | 1086 | 570 (171 unique) |
+| Release Asset Downloads | 104 | — |
 | Stars / Forks | 23 / 1 | — |
 
 ## Top Referrers (Last 14d)
 
 | Referrer | Views | Unique Visitors |
 | :--- | ---: | ---: |
-| linux.do | 60 | 48 |
-| github.com | 47 | 18 |
-| Google | 24 | 18 |
-| t.co | 14 | 11 |
+| linux.do | 50 | 42 |
+| Google | 23 | 18 |
+| github.com | 41 | 15 |
+| t.co | 8 | 7 |
 | Bing | 10 | 5 |
 | bitq-m.github.io | 2 | 2 |
 | mjjcp.com | 2 | 2 |
@@ -29,7 +29,7 @@ Last updated: `2026-12-15T20:41:57.078Z`
 
 | Tag | Asset | Downloads |
 | :--- | :--- | ---: |
-| v1.18.0 | `agy-lens-1.18.0.tgz` | 2 |
+| v1.18.0 | `agy-lens-1.18.0.tgz` | 3 |
 | v1.18.0 | `SHA256SUMS.txt` | 1 |
 | v1.17.2 | `agy-lens-1.17.2.tgz` | 1 |
 | v1.17.2 | `SHA256SUMS.txt` | 1 |
@@ -64,6 +64,8 @@ Last updated: `2026-12-15T20:41:57.078Z`
 
 | Date (UTC) | Clones (Unique) | Views (Unique) |
 | :--- | ---: | ---: |
+| 2026-12-15 | 8 (7) | 19 (9) |
+| 2026-12-14 | 7 (6) | 20 (10) |
 | 2026-12-13 | 30 (19) | 7 (3) |
 | 2026-12-12 | 53 (26) | 16 (8) |
 | 2026-12-11 | 38 (18) | 39 (6) |
@@ -92,5 +94,3 @@ Last updated: `2026-12-15T20:41:57.078Z`
 | 2026-11-18 | 0 (0) | 0 (0) |
 | 2026-11-17 | 0 (0) | 0 (0) |
 | 2026-11-16 | 0 (0) | 0 (0) |
-| 2026-11-15 | 0 (0) | 0 (0) |
-| 2026-11-14 | 0 (0) | 0 (0) |
