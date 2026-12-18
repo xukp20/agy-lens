@@ -1,13 +1,13 @@
 # xukp20/agy-lens — Traffic & Download Archive
 
-Last updated: `2026-12-17T07:34:46.920Z`
+Last updated: `2026-12-18T06:57:25.758Z`
 
 ## Overview
 
 | Metric | All-Time Archived | Rolling 14d |
 | :--- | ---: | ---: |
-| Git Clones | 1227 | 725 (323 unique) |
-| Repo Views | 1086 | 570 (171 unique) |
+| Git Clones | 1267 | 561 (264 unique) |
+| Repo Views | 1120 | 411 (137 unique) |
 | Release Asset Downloads | 104 | — |
 | Stars / Forks | 23 / 1 | — |
 
@@ -15,13 +15,13 @@ Last updated: `2026-12-17T07:34:46.920Z`
 
 | Referrer | Views | Unique Visitors |
 | :--- | ---: | ---: |
-| linux.do | 50 | 42 |
-| Google | 23 | 18 |
-| github.com | 41 | 15 |
-| t.co | 8 | 7 |
-| Bing | 10 | 5 |
+| linux.do | 35 | 28 |
+| github.com | 38 | 15 |
+| Google | 17 | 14 |
+| Bing | 3 | 2 |
 | bitq-m.github.io | 2 | 2 |
 | mjjcp.com | 2 | 2 |
+| t.co | 2 | 2 |
 | chatgpt.com | 16 | 1 |
 | DuckDuckGo | 1 | 1 |
 
@@ -64,6 +64,8 @@ Last updated: `2026-12-17T07:34:46.920Z`
 
 | Date (UTC) | Clones (Unique) | Views (Unique) |
 | :--- | ---: | ---: |
+| 2026-12-17 | 29 (22) | 9 (6) |
+| 2026-12-16 | 11 (7) | 25 (3) |
 | 2026-12-15 | 8 (7) | 19 (9) |
 | 2026-12-14 | 7 (6) | 20 (10) |
 | 2026-12-13 | 30 (19) | 7 (3) |
@@ -92,5 +94,3 @@ Last updated: `2026-12-17T07:34:46.920Z`
 | 2026-11-20 | 37 (24) | 15 (4) |
 | 2026-11-19 | 0 (0) | 0 (0) |
 | 2026-11-18 | 0 (0) | 0 (0) |
-| 2026-11-17 | 0 (0) | 0 (0) |
-| 2026-11-16 | 0 (0) | 0 (0) |
