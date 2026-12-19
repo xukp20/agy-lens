@@ -1053,7 +1053,7 @@ function normalizePoolHint(text) {
   const s = String(text || '').toLowerCase();
   if (!s) return null;
   if (/\b3p\b|third[-_\s]?party|claude|anthropic|gpt|openai|oss/.test(s)) return '3p';
-  if (/gemini|google|argon|neon|carbon|hydrogen|flash/.test(s)) return 'gemini';
+  if (/gemini|google|argon|neon|carbon|hydrogen|helium|flash/.test(s)) return 'gemini';
   return null;
 }
 

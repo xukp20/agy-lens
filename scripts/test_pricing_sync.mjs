@@ -307,3 +307,81 @@ test('v1.9.1: Gemini 4 Neon & Claude 5.5 use flat 1M standard rates and strip st
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('v1.18.1: Gemini Helium bundled defaults, versionless remote aliases, and stale-cache alias dedup', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-lens-helium-'));
+  try {
+    const cleanState = loadPricingState(dir);
+    const nowMs = Date.parse('2026-12-19T03:00:00Z');
+    const heliumRate = resolveRate('gemini-4-helium', nowMs, cleanState);
+    const hydroRate = resolveRate('gemini-4-hydrogen', nowMs, cleanState);
+    assert.equal(heliumRate.input_per_1m, 1.5);
+    assert.equal(heliumRate.output_per_1m, 7.5);
+    assert.equal(heliumRate.cache_read_per_1m, 0.075);
+    assert.equal(heliumRate.long_context_threshold, null);
+    assert.equal(heliumRate.input_per_1m, hydroRate.input_per_1m);
+    assert.equal(heliumRate.output_per_1m, hydroRate.output_per_1m);
+
+    assert.equal(normalizeModelId('gemini-helium'), 'gemini-4-helium');
+    assert.equal(normalizeModelId('gemini-helium-latest'), 'gemini-4-helium');
+    assert.equal(normalizeModelId('gemini-neon'), 'gemini-4-neon');
+    assert.equal(normalizeModelId('gemini-carbon-latest'), 'gemini-4-carbon');
+    assert.equal(normalizeModelId('', 1556), 'gemini-4-helium');
+
+    const litellm = {
+      'gemini/gemini-helium': {
+        litellm_provider: 'gemini',
+        input_cost_per_token: 1.5e-6,
+        output_cost_per_token: 7.5e-6,
+        cache_read_input_token_cost: 0.075e-6,
+      },
+      'gemini/gemini-4-helium-eap': {
+        litellm_provider: 'gemini',
+        input_cost_per_token: 1.5e-6,
+        output_cost_per_token: 7.5e-6,
+        cache_read_input_token_cost: 0.075e-6,
+      },
+    };
+    const openrouter = [
+      {
+        id: 'google/gemini-helium-latest',
+        pricing: { prompt: '1.5e-6', completion: '7.5e-6', input_cache_read: '0.075e-6' },
+      },
+      {
+        id: 'google/gemini-neon-latest',
+        pricing: { prompt: '3e-6', completion: '15e-6', input_cache_read: '0.15e-6' },
+      },
+    ];
+    const res = await syncRemotePricing(dir, {
+      observedModelIds: ['gemini-4-helium'],
+      fetchImpl: makeMockFetch(litellm, openrouter),
+    });
+    assert.equal(res.ok, true);
+    const syncedState = loadPricingState(dir);
+    assert.equal(syncedState.remote.models['gemini-4-helium']?.input_per_1m, 1.5);
+    assert.equal(syncedState.remote.models['gemini-4-neon']?.input_per_1m, 3);
+    assert.equal(syncedState.remote.models['gemini-helium'], undefined);
+    assert.equal(syncedState.remote.models['gemini-helium-latest'], undefined);
+
+    // Legacy remote caches predating v1.18.1 with raw alias keys must not emit duplicate pricing rows
+    writeJsonAtomic(
+      getRemoteCachePath(dir),
+      {
+        cacheVersion: REMOTE_CACHE_VERSION,
+        fetchedAt: nowMs,
+        models: {
+          'gemini-helium': { pool: 'gemini', effective_from: '2026-12-19', input_per_1m: 1.5, output_per_1m: 7.5 },
+          'gemini-helium-latest': { pool: 'gemini', effective_from: '2026-12-19', input_per_1m: 1.5, output_per_1m: 7.5 },
+        },
+      },
+      false
+    );
+    const listedIds = new Set(listPricingModels(loadPricingState(dir), nowMs).models.map((m) => m.canonicalId));
+    assert.equal(listedIds.has('gemini-4-helium'), true);
+    assert.equal(listedIds.has('gemini-helium'), false);
+    assert.equal(listedIds.has('gemini-helium-latest'), false);
+  } finally {
+    clearPricingJsonCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

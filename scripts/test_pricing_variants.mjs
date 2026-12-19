@@ -54,7 +54,7 @@ test('Static aliases and model enums work for old canonical IDs without hiding o
 
 test('Only safe suffixes match the longest known base and explicit prices win', (t) => {
   const { state } = fixture(t);
-  for (const id of [variant, 'gemini-4-carbon-20261212', neon + '-preview-2026-12-12', neon + '-rc2-a']) {
+  for (const id of [variant, 'gemini-4-carbon-20261212', 'gemini-4-helium-eap', neon + '-preview-2026-12-12', neon + '-rc2-a']) {
     const rate = resolveRateWithMeta(id, now, state);
     assert.equal(rate.matchedBy, 'variant_suffix');
     assert.equal(rate.autoMerged, true);

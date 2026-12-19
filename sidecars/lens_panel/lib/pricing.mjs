@@ -60,6 +60,7 @@ export const MODEL_ENUM_FALLBACK = {
   1322: 'gemini-3.8-flash',
   1401: 'claude-opus-5-5',
   1402: 'claude-opus-5-5',
+  1403: 'claude-sonnet-5-5',
   1418: 'gemini-4-argon',
   1427: 'gemini-4-carbon',
   1437: 'gemini-4-carbon',
@@ -68,11 +69,13 @@ export const MODEL_ENUM_FALLBACK = {
   1530: 'gemini-4-hydrogen',
   1532: 'gemini-4-neon',
   1535: 'gemini-4-neon',
+  1556: 'gemini-4-helium',
   1667: 'gemini-4-carbon',
 };
 
 const ORCHESTRATOR_ALIASES = {
   'gemini-pro-orchestrator-neon': 'gemini-4-neon',
+  'gemini-pro-orchestrator-helium': 'gemini-4-helium',
   'gemini-pro-orchestrator-argon': 'gemini-4-argon',
   'gemini-pro-orchestrator': 'gemini-4-carbon',
   'gemini-3-8-flash': 'gemini-3.8-flash',
@@ -376,7 +379,7 @@ function pricingAliases(state) {
 }
 
 // Check only the added suffix. A model's own tier/generation words belong to its base ID.
-const SAFE_VARIANT = /^(?:-([a-z]|preview|exp|experimental|beta|alpha|latest|stable|rc\d*|\d{8}|\d{4}-\d{2}-\d{2}))+$/;
+const SAFE_VARIANT = /^(?:-([a-z]|eap|preview|exp|experimental|beta|alpha|latest|stable|rc\d*|\d{8}|\d{4}-\d{2}-\d{2}))+$/;
 
 function pricingMatch(id, state, opts) {
   if (!id || typeof id !== 'string') return null;
@@ -1352,7 +1355,9 @@ export function listPricingModels(state, nowMs = Date.now(), { observedModelIds 
     ...Object.keys(state.defaults?.models || {}),
     ...Object.keys(state.overrides || {}),
   ]);
+  const aliasMap = pricingAliases(state);
   for (const remoteId of Object.keys(state.remote?.models || {})) {
+    if (aliasMap.has(remoteId)) continue;
     if (isRelevantPricingModel(remoteId, state.defaults, state.overrides, observedSet)) {
       allIds.add(remoteId);
     }

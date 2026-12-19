@@ -577,6 +577,8 @@ function createFormatHelpers({ state, DEFAULT_CONFIG, t }) {
     const map = {
       'gemini-4-neon': 'Neon',
       'gemini-4-hydrogen': 'Hydrogen',
+      'gemini-4-helium': 'Helium',
+      'gemini-helium': 'Helium',
       'gemini-4-carbon': 'Carbon',
       'gemini-4-argon': 'Argon',
       'gemini-3.8-flash': '3.8 Flash',

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-03",
-  "pricingVersion": "2026-12-03",
+  "updatedAt": "2026-12-19",
+  "pricingVersion": "2026-12-19",
   "sourceNote": "Calibrated cold-start weak priors (API-equiv USD). Pro: Gemini 100/25 (4x), 3P 5/2.5 (2x); Ultra 5x: Gemini 600/150 (4x), 3P 25/12.5 (2x); Ultra 20x: Gemini 2400/600 (4x), 3P 50/25 (2x). Actual single-cycle measurements always dominate once delta > 3-5%. Free/Trial/Unknown/Custom remain strictly null.",
   "tiers": {
     "pro": {

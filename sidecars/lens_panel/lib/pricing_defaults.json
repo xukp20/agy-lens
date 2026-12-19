@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "2026-12-03",
-  "updatedAt": "2026-12-03",
+  "version": "2026-12-19",
+  "updatedAt": "2026-12-19",
   "currency": "USD",
   "unit": "per_1m_tokens",
   "defaultAnchors": {
@@ -11,7 +11,7 @@
   "models": {
     "gemini-4-neon": {
       "pool": "gemini",
-      "aliases": ["gemini-pro-orchestrator-neon"],
+      "aliases": ["gemini-pro-orchestrator-neon", "gemini-neon", "gemini-neon-latest"],
       "rates": [
         {
           "effective_from": "2026-01-01",
@@ -29,7 +29,25 @@
     },
     "gemini-4-hydrogen": {
       "pool": "gemini",
-      "aliases": [],
+      "aliases": ["gemini-hydrogen", "gemini-hydrogen-latest"],
+      "rates": [
+        {
+          "effective_from": "2026-01-01",
+          "input_per_1m": 1.5,
+          "output_per_1m": 7.5,
+          "thinking_per_1m": 7.5,
+          "cache_read_per_1m": 0.075,
+          "cache_write_per_1m": 1.5,
+          "long_context_threshold": null,
+          "discount_multiplier": 1.0,
+          "promo_label": null,
+          "notes": "Standard flat 1M context rate (implicit caching)"
+        }
+      ]
+    },
+    "gemini-4-helium": {
+      "pool": "gemini",
+      "aliases": ["gemini-helium", "gemini-helium-latest", "gemini-pro-orchestrator-helium"],
       "rates": [
         {
           "effective_from": "2026-01-01",
@@ -47,7 +65,7 @@
     },
     "gemini-4-carbon": {
       "pool": "gemini",
-      "aliases": ["gemini-pro-orchestrator"],
+      "aliases": ["gemini-pro-orchestrator", "gemini-carbon", "gemini-carbon-latest"],
       "rates": [
         {
           "effective_from": "2026-01-01",
@@ -77,7 +95,7 @@
     },
     "gemini-4-argon": {
       "pool": "gemini",
-      "aliases": ["gemini-pro-orchestrator-argon"],
+      "aliases": ["gemini-pro-orchestrator-argon", "gemini-argon", "gemini-argon-latest"],
       "rates": [
         {
           "effective_from": "2026-01-01",
