@@ -36,11 +36,13 @@ import { promisify } from 'node:util';
 
 import {
   DEFAULT_ACCOUNT_ID,
+  addAccountSwitch,
   buildTurnAccountSql,
   findAccountByEmail,
   getSwitchGeneration,
   hasAccountSchema,
   listAccountsState,
+  loadAccountsSettings,
   mapPlanTierString,
   normalizeExternalEmail,
   recordSwitchUndoAnchors,
@@ -54,6 +56,7 @@ import { hasSyncSchema, queryRemoteQuotaSpend } from './sync_schema.mjs';
 
 const execFileAsync = promisify(execFile);
 
+const AUTH_SYNC_TRIGGERS = new Set(['login_wizard', 'account_switcher']);
 const STATE_FILENAME = 'auto_quota_state.json';
 const CLI_IDENTITY_FILENAME = 'cli_identity.json';
 export const EXTERNAL_SNAPSHOT_FILENAME = 'external_quota.json';
@@ -74,7 +77,6 @@ const BRIDGE_DEFAULT_MAX_AGE_MS = 10 * 60_000;
 const VALID_PROVIDERS = new Set([
   'agy_cli',
   'agy_cli_usage',
-  'agy_cli_statusline_probe',
   'agy_cli_statusline_bridge',
 ]);
 const VALID_ACCOUNT_MODES = new Set(['timeline', 'fixed']);
@@ -105,12 +107,12 @@ export function listAutoQuotaProviders({ platform = process.platform } = {}) {
     {
       id: 'agy_cli_usage',
       aliases: ['agy_cli'],
-      name: 'Official CLI (agy usage --json)',
-      description: 'Runs `agy usage --json` (with `-p "/usage"` fallback on older CLI versions) using 0 model tokens and exits cleanly.',
-      riskNotice: 'Safe default for background polling. Uses 0 model tokens without launching TUI; note that some CLI builds may initialize configured stdio MCP servers on invocation, so background polling is strictly cooldown- and activity-gated. Does not expose account email in current CLI builds.',
+      name: 'Official CLI (agy login --status + usage --json)',
+      description: 'Uses `agy login --status` (email) and `agy usage --json` (quota & reset times) with 0 model tokens and zero PTY on routine syncs; falls back to an isolated on-demand PTY only when plan_tier is unknown or CLI < 1.5.28.',
+      riskNotice: 'Recommended default across all platforms. Uses 0 model tokens without launching TUI on known accounts; background polling is strictly cooldown- and activity-gated.',
       capabilities: {
         quota: true,
-        email: false,
+        email: true,
         planTier: false,
         backgroundDefault: true,
         onDemandOnly: false,
@@ -124,29 +126,6 @@ export function listAutoQuotaProviders({ platform = process.platform } = {}) {
       },
       available: true,
       defaultForBackground: true,
-    },
-    {
-      id: 'agy_cli_statusline_probe',
-      aliases: [],
-      name: 'On-Demand PTY Identity Probe (statusLine)',
-      description: 'Spawns an isolated temporary PTY (POSIX PTY / Windows ConPTY) with inline `--settings` statusLine hook to read account email, plan_tier, and quota, then terminates.',
-      riskNotice: 'On-demand only (manual detect, S2 anomaly, or <=1/hr check). Briefly initializes CLI session runtime (MCP/hooks) inside an isolated temp dir; never modifies user settings.json.',
-      capabilities: {
-        quota: true,
-        email: true,
-        planTier: true,
-        backgroundDefault: false,
-        onDemandOnly: true,
-        passiveReadOnly: false,
-        zeroToken: true,
-      },
-      platformSupport: {
-        linux: true,
-        darwin: true,
-        win32: true,
-      },
-      available: true,
-      defaultForBackground: false,
     },
     {
       id: 'agy_cli_statusline_bridge',
@@ -928,6 +907,62 @@ async function execCliWithProxyRetry(
       err,
       stdout: out1,
       stderr: err1,
+    };
+  }
+}
+
+/**
+ * Lightweight (~30ms, zero-disk-side-effect, zero-PTY) identity lookup via `agy login --status` (CLI >= 1.5.28).
+ * Returns `{ ok: true, signedIn: true, email }` when signed in, `{ ok: true, signedIn: false, email: '' }` when signed out,
+ * or `{ ok: false, code }` on unsupported older CLIs / mock runners so callers degrade cleanly.
+ */
+export async function fetchAgyLoginStatusEmail({
+  cliPath = '',
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  fileExistsFn = isExecutableFile,
+  execFileFn = execFileAsync,
+  timeoutMs = 5000,
+} = {}) {
+  const resolved = resolveAgyCliPath({ cliPath, env, platform, homeDir, fileExistsFn });
+  if (!resolved) {
+    return { ok: false, code: 'not_installed', signedIn: null, email: '', cliPath: '' };
+  }
+  try {
+    const res = await execCliBinary(resolved, ['login', '--status'], {
+      timeoutMs,
+      env,
+      platform,
+      execFileFn,
+    });
+    const combined = `${res?.stdout || ''}\n${res?.stderr || ''}`;
+    const m = combined.match(/^\s*Signed in as ([^\s@]+@[^\s@]+)(?=\s|$)/im);
+    if (m?.[1]) {
+      return {
+        ok: true,
+        code: 'ok',
+        signedIn: true,
+        email: normalizeExternalEmail(m[1]),
+        cliPath: resolved,
+      };
+    }
+    return { ok: false, code: 'unrecognized_output', signedIn: null, email: '', cliPath: resolved };
+  } catch (err) {
+    const combined = `${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || ''}`;
+    const unsupported =
+      /flag provided but not defined|unknown (?:flag|command|option|subcommand)|unrecognized (?:flag|command|option)|^\s*Usage(?:\s+of\s+agy)?:/im.test(
+        combined
+      );
+    if (!unsupported && Number(err?.code) === 1 && /not signed in/i.test(combined)) {
+      return { ok: true, code: 'not_authenticated', signedIn: false, email: '', cliPath: resolved };
+    }
+    return {
+      ok: false,
+      code: unsupported ? 'unsupported' : 'error',
+      signedIn: null,
+      email: '',
+      cliPath: resolved,
     };
   }
 }
@@ -2436,11 +2471,11 @@ export function createAutoQuotaManager({
       }
     }
     notifySyncActivity('auth_op_start', {});
-    return () => {
+    return ({ discardPending = false } = {}) => {
       if (authOpLockToken === token) {
         authOpLockHeld = false;
         authOpLockToken = null;
-        notifySyncActivity('auth_op_end', {});
+        notifySyncActivity('auth_op_end', { discardPending });
       }
     };
   }
@@ -2613,6 +2648,7 @@ export function createAutoQuotaManager({
       accountId = '',
       forceIdentityProbe = false,
       wizardCompletedAtMs = null,
+      verifiedEmail = '',
       watcherEventAtMs = null,
       earlyBoundaryKey = '',
     } = {}
@@ -2620,7 +2656,8 @@ export function createAutoQuotaManager({
     if (readOnly) {
       return { ok: false, code: 'read_only', error: 'Auto quota sync is disabled in read-only mode' };
     }
-    if (authOpLockHeld && trigger !== 'login_wizard') {
+    const authSync = AUTH_SYNC_TRIGGERS.has(trigger);
+    if (authOpLockHeld && !authSync) {
       return {
         ok: false,
         code: 'auth_op_in_progress',
@@ -2650,8 +2687,8 @@ export function createAutoQuotaManager({
         });
       }
       const existing = await inFlight;
-      if (trigger === 'login_wizard') {
-        // Login wizard ALWAYS executes a brand-new post-login sync after in-flight drains.
+      if (authSync) {
+        // A pre-switch sample cannot satisfy a post-switch sync.
         continue;
       }
       if (!(trigger === 'manual' && existing?.code === 'near_switch')) {
@@ -2664,6 +2701,27 @@ export function createAutoQuotaManager({
       notifySyncActivity('sync_start', { trigger });
       const attemptStartedAt = Date.now();
       const explicitManualAcc = trigger === 'manual' ? accountId : '';
+      // Record a verified CLI-only switch before sampling the generation. A switch already
+      // recorded by the caller needs no second entry. Concurrent changes still invalidate the probe.
+      let authSwitchId = null;
+      const authEmail = authSync ? normalizeExternalEmail(verifiedEmail) : '';
+      if (authEmail && cfg.accountMode !== 'fixed' && hasAccountSchema(cacheDb)) {
+        const owner = findAccountByEmail(cacheDb, authEmail);
+        const active = resolveActiveAccountAt(cacheDb, { source: 'cli', atMs: attemptStartedAt });
+        if (
+          owner && owner.archivedAt == null && active.accountId !== owner.id &&
+          loadAccountsSettings(dataDir).autoApplyEmailSwitch
+        ) {
+          const { switchEntry } = addAccountSwitch(cacheDb, {
+            accountId: owner.id,
+            source: 'cli',
+            effectiveFromMs: wizardCompletedAtMs ?? attemptStartedAt,
+            origin: 'auto_email',
+            undoSnapshot: { prevActiveCliAccountId: active.accountId },
+          });
+          authSwitchId = switchEntry.id;
+        }
+      }
       const gateTargetAccId = resolveTargetAccount(cacheDb, cfg, { atMs: attemptStartedAt }).accountId;
       if (earlyBoundaryKey && gateTargetAccId) {
         const prevMap =
@@ -2745,9 +2803,30 @@ export function createAutoQuotaManager({
       const preProbeSwitchGen = hasAccountSchema(cacheDb) ? getSwitchGeneration(cacheDb) : null;
       persistState({ lastAttemptAt: attemptStartedAt, lastTrigger: trigger });
 
+      const preStatusCheck =
+        !explicitManualAcc && !authEmail
+          ? await fetchAgyLoginStatusEmail({
+              cliPath: cfg.cliPath,
+              env,
+              platform,
+              homeDir,
+              fileExistsFn,
+              execFileFn,
+            })
+          : null;
+      const preStatusEmail = preStatusCheck?.ok && preStatusCheck.signedIn ? preStatusCheck.email : '';
+      const knownIdentityEmail = preStatusEmail || authEmail;
+      const preStatusAcc =
+        knownIdentityEmail && hasAccountSchema(cacheDb) ? findAccountByEmail(cacheDb, knownIdentityEmail) : null;
+      const preStatusKnownWithTier = Boolean(
+        preStatusAcc && !preStatusAcc.archivedAt && preStatusAcc.tier && preStatusAcc.tier !== 'unknown'
+      );
+
       const hasPtyRunner = hasStatusLinePtyRunner({ platform, env, fileExistsFn, ptyRunnerFn });
+      const skipPtyForKnownAccount = preStatusKnownWithTier && !forceIdentityProbe;
       const usePtyPrimary =
-        (cfg.provider === 'agy_cli_statusline_probe' || Boolean(forceIdentityProbe)) &&
+        !skipPtyForKnownAccount &&
+        (authSync || Boolean(forceIdentityProbe)) &&
         allowOnDemandProbe &&
         hasPtyRunner &&
         !explicitManualAcc;
@@ -2763,10 +2842,10 @@ export function createAutoQuotaManager({
       if (usePtyPrimary) {
         const probePrimary = await probeIdentityOnDemand({
           dataDir,
-          force: trigger === 'manual' || Boolean(forceIdentityProbe) || trigger === 'login_wizard' || trigger === 'watcher_event',
+          force: trigger === 'manual' || Boolean(forceIdentityProbe) || authSync || trigger === 'watcher_event',
           reason:
-            trigger === 'login_wizard'
-              ? 'login_wizard_sync'
+            authSync
+              ? `${trigger}_sync`
               : trigger === 'watcher_event'
                 ? 'watcher_event_sync'
                 : trigger === 'manual'
@@ -2825,6 +2904,7 @@ export function createAutoQuotaManager({
         }
       }
 
+      let bracketedStatusEmail = '';
       if (!parsed) {
         raw = await fetchAgyUsageRaw({
           cliPath: cfg.cliPath,
@@ -2855,6 +2935,37 @@ export function createAutoQuotaManager({
             consecutiveFailures: Number(state.consecutiveFailures || 0) + 1,
           });
           return { ok: false, code: parsed.code, error: parsed.error };
+        }
+
+        // Bracketed zero-PTY identity verification: confirm `agy login --status` email remained
+        // identical across the `usage --json` call so buckets and email strictly belong to the same account.
+        if (preStatusEmail && !parsed.email && !authEmail && !explicitManualAcc) {
+          const postStatusCheck = await fetchAgyLoginStatusEmail({
+            cliPath: cfg.cliPath,
+            env,
+            platform,
+            homeDir,
+            fileExistsFn,
+            execFileFn,
+          });
+          if (postStatusCheck?.ok) {
+            if (postStatusCheck.signedIn && postStatusCheck.email === preStatusEmail) {
+              bracketedStatusEmail = preStatusEmail;
+            } else {
+              return {
+                ok: true,
+                code: trigger === 'auto' ? 'near_switch' : 'probe_switch_race',
+                status: 'unchanged',
+                layer: parsed?.layer || 'usage_json',
+                accountId: '',
+                matchedBy: 'login_status_race_discarded',
+                inserted: [],
+                skipped: [{ reason: 'probe_switch_race' }],
+                summary: [],
+                syncedAt: null,
+              };
+            }
+          }
         }
       }
 
@@ -2919,8 +3030,9 @@ export function createAutoQuotaManager({
             parsed = { ...parsed, email, buckets: [], layer: 'statusline_pty' };
           }
         }
-      } else if (liveCliEmail) {
-        email = normalizeExternalEmail(parsed.email);
+      } else if (liveCliEmail || authEmail || bracketedStatusEmail) {
+        // A locked or bracketed `agy login --status` check takes precedence over stale bridge snapshots.
+        email = normalizeExternalEmail(parsed.email || authEmail || bracketedStatusEmail);
         planTier = '';
         emailFromLiveOrFreshProbe = Boolean(email);
       } else {
@@ -3185,18 +3297,13 @@ export function createAutoQuotaManager({
         anchorSource: appliedAnchorSource,
       });
 
-      // Record auto-created anchor IDs into the A-level switch undo_snapshot so Undo cleanly removes them too.
-      if (
-        !readOnly &&
-        detection?.level === 'A' &&
-        detection?.switchEntry?.id &&
-        Array.isArray(applied.inserted) &&
-        applied.inserted.length > 0
-      ) {
+      // Record first anchors on the switch that established their account.
+      const switchId = detection?.level === 'A' ? detection.switchEntry?.id : authSwitchId;
+      if (!readOnly && switchId && applied.inserted?.length) {
         try {
           recordSwitchUndoAnchors(
             cacheDb,
-            detection.switchEntry.id,
+            switchId,
             applied.inserted.map((x) => x.id)
           );
         } catch {
@@ -3295,6 +3402,21 @@ export function createAutoQuotaManager({
   async function detectAccountSwitch(cacheDb, pricingState, autoCfg, { forceProbe = true } = {}) {
     const cfg = sanitizeAutoQuotaConfig(autoCfg);
 
+    const preStatus = await fetchAgyLoginStatusEmail({
+      cliPath: cfg.cliPath,
+      env,
+      platform,
+      homeDir,
+      fileExistsFn,
+      execFileFn,
+    });
+    const preStatusEmail = preStatus?.ok && preStatus.signedIn ? preStatus.email : '';
+    const preStatusAcc =
+      preStatusEmail && hasAccountSchema(cacheDb) ? findAccountByEmail(cacheDb, preStatusEmail) : null;
+    const preStatusKnownWithTier = Boolean(
+      preStatusAcc && !preStatusAcc.archivedAt && preStatusAcc.tier && preStatusAcc.tier !== 'unknown'
+    );
+
     const usageRaw = await fetchAgyUsageRaw({
       cliPath: cfg.cliPath,
       env,
@@ -3309,10 +3431,25 @@ export function createAutoQuotaManager({
       ? parseAgyUsageOutput(usageRaw.stdout, usageRaw.stderr, usageSampleAt)
       : { ok: false, buckets: [], email: '' };
 
+    let bracketedStatusEmail = '';
+    if (preStatusEmail && usageParsed.ok && !usageParsed.email) {
+      const postStatus = await fetchAgyLoginStatusEmail({
+        cliPath: cfg.cliPath,
+        env,
+        platform,
+        homeDir,
+        fileExistsFn,
+        execFileFn,
+      });
+      if (postStatus?.ok && postStatus.signedIn && postStatus.email === preStatusEmail) {
+        bracketedStatusEmail = preStatusEmail;
+      }
+    }
+
     const hasPtyRunner = hasStatusLinePtyRunner({ platform, env, fileExistsFn, ptyRunnerFn });
 
     let probeRes = null;
-    if (allowOnDemandProbe && hasPtyRunner) {
+    if (allowOnDemandProbe && hasPtyRunner && !preStatusKnownWithTier) {
       probeRes = await probeIdentityOnDemand({
         dataDir,
         force: forceProbe,
@@ -3330,7 +3467,7 @@ export function createAutoQuotaManager({
     const postProbeNowMs = Date.now();
     const latestSnap = getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, postProbeNowMs);
     const probeFresh = Boolean(probeRes?.ok && !probeRes.cached);
-    const liveUsageEmail = Boolean(usageParsed.ok && usageParsed.email);
+    const liveUsageEmail = Boolean(usageParsed.ok && (usageParsed.email || bracketedStatusEmail));
     const probeFreshEmail = Boolean(probeFresh && probeRes?.email);
     // Only live usage or a freshly executed PTY probe may drive persistent switch detection,
     // AND identity + quota buckets + observedAtMs MUST come from the exact same single sample
@@ -3348,7 +3485,7 @@ export function createAutoQuotaManager({
           ? Math.round(Number(probeRes.capturedAt))
           : postProbeNowMs;
     } else if (liveUsageEmail) {
-      email = normalizeExternalEmail(usageParsed.email);
+      email = normalizeExternalEmail(usageParsed.email || bracketedStatusEmail);
       planTier = '';
       buckets = Array.isArray(usageParsed.buckets) ? usageParsed.buckets : [];
       observedAtMs = usageSampleAt;
@@ -3566,8 +3703,24 @@ export function createAutoQuotaManager({
     const nowMs = Date.now();
     const hasPtyRunner = hasStatusLinePtyRunner({ platform, env, fileExistsFn, ptyRunnerFn });
 
+    const loginStatus = !readOnly
+      ? await fetchAgyLoginStatusEmail({
+          cliPath: cfg.cliPath,
+          env,
+          platform,
+          homeDir,
+          fileExistsFn,
+          execFileFn,
+        })
+      : null;
+    const statusEmail = loginStatus?.ok && loginStatus.signedIn ? loginStatus.email : '';
+    const statusBoundAcc = statusEmail && hasAccountSchema(cacheDb) ? findAccountByEmail(cacheDb, statusEmail) : null;
+    const statusKnownWithTier = Boolean(
+      statusBoundAcc && !statusBoundAcc.archivedAt && statusBoundAcc.tier && statusBoundAcc.tier !== 'unknown'
+    );
+
     let probeRes = null;
-    const canRunPtyProbe = !readOnly && allowOnDemandProbe && hasPtyRunner;
+    const canRunPtyProbe = !readOnly && allowOnDemandProbe && hasPtyRunner && !statusKnownWithTier;
     if (canRunPtyProbe) {
       const idPromise = probeIdentityOnDemand({
         dataDir,
@@ -3592,8 +3745,9 @@ export function createAutoQuotaManager({
     }
     const latestSnap = getLatestIdentitySnapshot(dataDir, BRIDGE_DEFAULT_MAX_AGE_MS, nowMs);
     // When caller explicitly requested a forced fresh probe and it failed, return ok: false
-    // instead of disguising a stale cached snapshot as a successful fresh identity probe.
-    if (force && canRunPtyProbe && (!probeRes || !probeRes.ok)) {
+    // instead of disguising a stale cached snapshot as a successful fresh identity probe
+    // (unless zero-PTY `agy login --status` already returned a fresh email).
+    if (force && canRunPtyProbe && (!probeRes || !probeRes.ok) && !statusEmail) {
       return {
         ok: false,
         code: probeRes?.code || 'probe_failed',
@@ -3608,8 +3762,15 @@ export function createAutoQuotaManager({
         cachedEmail: normalizeExternalEmail(latestSnap?.email || ''),
       };
     }
-    const usedFreshProbe = Boolean(probeRes?.ok && !probeRes.cached && probeRes.email);
-    const snap = probeRes?.ok && probeRes.email ? probeRes : !force ? latestSnap : null;
+    const usedFreshProbe = Boolean((probeRes?.ok && !probeRes.cached && probeRes.email) || statusEmail);
+    const snap =
+      probeRes?.ok && probeRes.email
+        ? probeRes
+        : statusEmail
+          ? { email: statusEmail, plan_tier: '', tier: statusBoundAcc?.tier || 'unknown', capturedAt: nowMs }
+          : !force
+            ? latestSnap
+            : null;
     const email = normalizeExternalEmail(snap?.email || '');
     const planTier = snap?.plan_tier || snap?.planTier || '';
     const tier = mapPlanTierString(planTier || snap?.tier || '');

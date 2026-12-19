@@ -197,7 +197,7 @@ Options for \`config set\`:
   --sources <cli,desktop|cli|desktop>    Enabled local telemetry sources
   --default-range <today|5h|7d|30d|all>  Default analytics time range
   --auto-quota-enabled <true|false>      Enable/disable auto quota probing
-  --auto-quota-provider <agy_cli_usage|agy_cli_statusline_probe|agy_cli_statusline_bridge>
+  --auto-quota-provider <agy_cli_usage|agy_cli_statusline_bridge>
                                          Auto quota provider (aliases: cli, statusline, bridge)
   --auto-quota-interval-min <minutes>    Auto quota polling interval (intervalMinutes)
   --auto-sync-min <minutes>              Background multi-device auto-sync interval (0 = off)
@@ -285,15 +285,12 @@ export async function runConfigCli(argv, { pluginRoot }) {
             usage: 'agy_cli_usage',
             agy_cli: 'agy_cli',
             agy_cli_usage: 'agy_cli_usage',
-            statusline: 'agy_cli_statusline_probe',
-            pty: 'agy_cli_statusline_probe',
-            agy_cli_statusline_probe: 'agy_cli_statusline_probe',
             bridge: 'agy_cli_statusline_bridge',
             agy_cli_statusline_bridge: 'agy_cli_statusline_bridge',
           };
           if (!provMap[rawProv]) {
             throw new Error(
-              `Invalid --auto-quota-provider "${flags['auto-quota-provider']}". Use agy_cli_usage | agy_cli_statusline_probe | agy_cli_statusline_bridge (or aliases: cli, statusline, bridge)`
+              `Invalid --auto-quota-provider "${flags['auto-quota-provider']}". Use agy_cli_usage | agy_cli_statusline_bridge (or aliases: cli, bridge)`
             );
           }
           patch.autoQuota.provider = provMap[rawProv];

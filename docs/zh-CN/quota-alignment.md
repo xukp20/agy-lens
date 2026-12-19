@@ -54,12 +54,11 @@ AGY Lens 为 **Gemini**（含 Argon）与 **Third-Party**（Claude & GPT）分�
   - **L3（档位基准弱先验）**：内置 `sidecars/lens_panel/data/quota_tier_priors.json`（带 `pricingVersion` 版本对齐标记；默认基线：`Pro` `$100/$25` & `$5/$2.5`、`Ultra 5×` `$600/$150` & `$25/$12.5`、`Ultra 20×` `$2400/$600` & `$50/$25`；未验证项如 `free`、`pro_trial`、`ultra_20x.3p` 严格留 `null` 绝不编造）。样本稀少时作为温和冷启动兜底，随实测积累自动退让；支持本地覆写及固定 GitHub raw URL 四重白名单只读同步（禁重定向、`< 32 KB`、强 Schema 与数值夹逼）。
 - **近似来源权重分解条**：在额度卡片与详情气泡中以 `≈` 标注各层近似贡献比例，纯先验估算时标注「冷启动参考」。
 
-## 6. 自适应采集源与三步智能切号（`v1.15.0`–`v1.17.0`）
+## 6. 自适应采集源与三步智能切号（`v1.15.0`–`v1.19.0`）
 
-- **默认常规主源（`agy_cli_usage`）**：优先调用官方 `agy usage --json`（旧版 CLI 的 `-p "/usage"` 兼容回退仅在手动对齐且 CLI 不支持新子命令时触发），支持双条件 1970 空闲重置哨兵（`resetAt ≤ 86_400_000 && remainingPct ≥ 99.995`）与基于 `reset_in_seconds` 的本地时钟参照对齐。
-- **按需 PTY 身份与额度探针（`agy_cli_statusline_probe`）**：完整支持 **Windows（无窗 ConPTY + 原子 JobObject）**、**Linux** 与 **macOS** 临时 PTY 探针（`0700` 临时目录、行内 `--settings`、跨进程单飞锁、`60s` 缓存、进程组/JobObject 强杀清理与失败退避自愈，绝不修改用户 `settings.json`）。探针会自动等待有效帧同时包含 `email` 与 4 路 `quota` 桶，稳定实现未绑定账号的邮箱自动回填。
-- **只读被动桥接与外部快照解耦**：除被动读取 `dataDir/cli_identity.json` 外，还支持默认关闭的只读 `external_quota.json` 外部伴随快照（字段白名单、`O_NOFOLLOW`、`≤ 32 KiB`、拒绝一切凭据键）。
-- **纯元数据切号监听与三端内置 CLI 登录向导**：默认关闭的元数据监听器仅关注非敏感时间戳与作用域文件变化（不读凭据、自触发屏蔽、噪点熔断），防抖后自动对齐；**Linux / macOS / Windows** 均内置官方 PKCE S256 CLI 登录/换号向导与独立的手动更新 CLI（`agy update`）按钮，后台短命探针自动禁用 CLI 后台自更新以消除 Windows 闪窗（完整安全边界与图示见 [额度监控方案对比与安全边界说明](quota-safety-and-architecture.md)）。
+- **零 PTY 默认主源（`agy_cli_usage`）**：自 `v1.19.0` 起，常规同步以无伪终端的 `agy login --status`（前置/后置防竞态邮箱核验）搭配 `agy usage --json` 为统一默认源，已知套餐档位的账号全程零 PTY；仅在未知 `plan_tier` 或旧版 CLI（`< 1.5.28`）场景下内部按需回退一次临时隔离目录 `statusLine` PTY 探针（不再暴露独立的 PTY 策略开关，旧版已存配置自动平滑回退到默认官方策略）。同时支持双条件 1970 空闲重置哨兵（`resetAt ≤ 86_400_000 && remainingPct ≥ 99.995`）与基于 `reset_in_seconds` 的本地时钟参照对齐。
+- **只读被动桥接与外部快照解耦**：支持被动读取 `dataDir/cli_identity.json`（`agy_cli_statusline_bridge`）以及默认关闭的只读 `external_quota.json` 外部伴随快照（字段白名单、`O_NOFOLLOW`、`≤ 32 KiB`、拒绝一切凭据键）。
+- **纯元数据切号监听与纯管道官方登录向导**：默认关闭的元数据监听器已覆盖 Linux `-unified` 凭据路径与 0 字节 `C/D/S` 会话标记存在性变化（仅看元数据、绝不读凭据、内置自触发屏蔽、外部磁盘门控与噪点熔断）；**Linux / macOS / Windows** 均已升级为基于纯标准输入输出管道的 `agy login --no-browser` 官方登录/换号向导（彻底移除复杂的伪终端模拟，支持直接粘贴完整回调 URL）与独立手动更新 CLI（`agy update`）按钮（完整安全边界与图示见 [额度监控方案对比与安全边界说明](quota-safety-and-architecture.md)）。
 - **三步切号状态机**：整合权威邮箱匹配（`S1`）、统一自适应容差指纹匹配（`S2`）、`IDLE_UNCERTAIN` 防全局重置误报、本地时钟 `5h/7d` 首轮反推（A 级自动落地回溯封顶 `≤ 30 分钟` 并支持无损撤销——在 `desktopSyncMode=auto` 且两端时间线一致时同步切换桌面端与 CLI，两端分离或 `prompt`/`off` 模式下仅写 `source='cli'` 并按需提供一键同步桌面端），以及 B/C 级单例待确认队列（pending 期间暂停写入 `quota_anchors` 防污染）。
 
 ## 7. 消耗速率预测、多账号智能选号与长周期性能扩展（`v1.18.0`）

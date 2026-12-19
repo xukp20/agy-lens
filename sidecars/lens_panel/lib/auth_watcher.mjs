@@ -3,18 +3,18 @@
  *
  * Hard privacy invariants:
  * - NEVER opens, reads, hashes, or logs host credential, OAuth token, daemon JSON, or pbtxt contents.
- * - ONLY calls `statSync` (existence, mtimeMs, size) and `readdirSync` (filenames).
+ * - ONLY calls `lstatSync` (existence, mtimeMs, size) and `readdirSync` (filenames).
  * - The ONLY JSON payloads read are AGY Lens's own user-configured bridge/snapshot files
  *   inside `dataDir` (`cli_identity.json`, `external_quota.json`).
  *
  * Anti-noise & stability invariants:
  * - `5s` lightweight stat poll + `6s` debounce (> poll interval so adjacent ticks coalesce).
  * - `30s` minimum trigger spacing; retains pending change during cooldown.
- * - Self-trigger suppression (`suppressFor(20s)`) around AGY Lens's own CLI sync/probe/wizard runs,
+ * - Self-trigger suppression (`suppressFor(4s)`) around AGY Lens's own CLI sync/probe/wizard runs,
  *   automatically re-baselining watched metadata when suppression clears.
  * - Per-source circuit breaker: >= 6 no-change triggers in 1h auto-mutes that source for 6h.
  */
-import { lstatSync, readdirSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -81,17 +81,23 @@ export function buildWatchedTargets({
 
   if (platform !== 'win32' && platform !== 'darwin') {
     // Linux / headless POSIX: CLI stores OAuth state in file-backed path when keyring is absent
+    for (const [id, dir, name] of [
+      ['cli', cliDir, 'antigravity-oauth-token'],
+      ['standalone', geminiDir, 'jetski-standalone-oauth-token'],
+    ]) {
+      const token = pathMod.join(dir, name);
+      targets.push(
+        { id: `${id}_oauth_meta`, kind: 'file_stat', strength: 'strong', path: token },
+        { id: `${id}_oauth_unified_meta`, kind: 'file_stat', strength: 'strong', path: `${token}-unified` },
+        { id: `${id}_unified_session`, kind: 'file_stat', mode: 'file_exists', strength: 'strong', path: `${token}-unified-session` }
+      );
+    }
     targets.push({
-      id: 'cli_oauth_meta',
+      id: 'antigravity_unified_session',
       kind: 'file_stat',
+      mode: 'file_exists',
       strength: 'strong',
-      path: pathMod.join(cliDir, 'antigravity-oauth-token'),
-    });
-    targets.push({
-      id: 'standalone_oauth_meta',
-      kind: 'file_stat',
-      strength: 'strong',
-      path: pathMod.join(geminiDir, 'jetski-standalone-oauth-token'),
+      path: pathMod.join(geminiDir, 'antigravity-unified-session'),
     });
   }
 
@@ -135,6 +141,10 @@ export function buildWatchedTargets({
 
 function sampleTargetSignature(target, { dataDir = '', nowMs = Date.now() } = {}) {
   try {
+    if (target.mode === 'file_exists' || target.kind === 'file_exists') {
+      const present = lstatSync(target.path).isFile();
+      return { ok: true, sig: present ? 'present' : 'absent', present };
+    }
     if (target.kind === 'file_stat') {
       const st = lstatSync(target.path);
       if (st.isSymbolicLink() || !st.isFile() || st.size === 0) {
@@ -204,6 +214,7 @@ export function createAuthWatcher({
   onAuthEvent = null,
   onExternalSnapshot = null,
   customTargets = null,
+  shouldSuppressExternal = null,
 } = {}) {
   const targets = Array.isArray(customTargets)
     ? customTargets
@@ -267,7 +278,22 @@ export function createAuthWatcher({
     }
   }
 
+  function discardPendingEvents() {
+    clearDebounceTimers();
+    pendingSources.clear();
+    pendingWhileInFlight = false;
+  }
+
+  // Check again at dispatch: a disk lock may have appeared during debounce or cooldown.
+  function externalGateClosed() {
+    if (!shouldSuppressExternal?.()) return false;
+    discardPendingEvents();
+    initializedLoginBaseline = false;
+    return true;
+  }
+
   function refreshBaseline(nowMs = nowFn()) {
+    if (externalGateClosed()) return;
     for (const t of targets) {
       const sample = sampleTargetSignature(t, { dataDir, nowMs });
       if (sample.ok) {
@@ -295,7 +321,10 @@ export function createAuthWatcher({
     clearDebounceTimers();
   }
 
-  function endSuppression(graceMs = selfSuppressMs) {
+  function endSuppression(opts = {}) {
+    // Preserve numeric grace periods for existing callers.
+    const { discardPending = false, graceMs = selfSuppressMs } = typeof opts === 'number' ? { graceMs: opts } : opts;
+    if (discardPending) discardPendingEvents();
     suppressDepth = Math.max(0, suppressDepth - 1);
     const nowMs = nowFn();
     suppressUntilMs = Math.max(suppressUntilMs, nowMs + Math.max(0, Number(graceMs) || 0));
@@ -322,6 +351,7 @@ export function createAuthWatcher({
 
   async function flushAuthEvent() {
     debounceTimer = null;
+    if (externalGateClosed()) return;
     const nowMs = nowFn();
     if (!loginWatcherEnabled || pendingSources.size === 0) {
       pendingSources.clear();
@@ -409,6 +439,7 @@ export function createAuthWatcher({
   }
 
   function pollOnce() {
+    if (externalGateClosed()) return;
     const nowMs = nowFn();
 
     // 1. External snapshot monitoring (independent of loginWatcherEnabled)
@@ -449,7 +480,7 @@ export function createAuthWatcher({
       if (sample.sig !== prev) {
         baselineMap.set(t.id, sample.sig);
         const isRemovalOrLogout =
-          sample.sig === 'absent' ||
+          (sample.sig === 'absent' && prev !== 'present') ||
           (t.kind === 'dir_names' && sample.sig === 'd:') ||
           (t.kind === 'identity_bridge' && sample.sig === 'id:none');
         if (!isRemovalOrLogout && !isSourceMuted(t.id, nowMs)) {
@@ -538,11 +569,12 @@ export function createAuthWatcher({
       watchedTargets: targets.map((t) => ({
         id: t.id,
         kind: t.kind,
+        ...(t.mode ? { mode: t.mode } : {}),
         strength: t.strength,
         muted: isSourceMuted(t.id, nowMs),
       })),
       mutedSources,
-      suppressed: isSuppressed(nowMs),
+      suppressed: isSuppressed(nowMs) || Boolean(shouldSuppressExternal?.()),
       lastEventAt: lastEventAt || null,
       lastEventKind: lastEventKind || '',
       lastTriggerAt: lastTriggerAt || null,

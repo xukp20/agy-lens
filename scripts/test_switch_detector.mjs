@@ -550,7 +550,7 @@ test('C4 HTTP routes: switch-proposals, confirm, dismiss, detect, and quota/auto
     await routes.get('POST /api/accounts')({ name: 'Second' });
 
     const provRes = await routes.get('GET /api/quota/auto/providers')({});
-    assert.equal(provRes.providers.length, 3);
+    assert.equal(provRes.providers.length, 2);
     assert.ok(provRes.bridgeSnippet.command.includes('cli_identity.json'));
 
     const detRes = await routes.get('POST /api/accounts/detect')({});
@@ -816,8 +816,8 @@ test('v1.17 split auto-apply switches (email vs strict dual-7d fingerprint), glo
       const cfg1 = rt.saveConfig({ seenOnboardingFeatures: ['auto_quota_alignment'] });
       assert.deepEqual(cfg1.seenOnboardingFeatures, ['auto_quota_alignment']);
       // Stale tab sends only another ID -> union preserves both!
-      const cfg2 = rt.saveConfig({ seenOnboardingFeatures: ['cloud_sync', 'invalid_id_ignored'] });
-      assert.deepEqual(cfg2.seenOnboardingFeatures.sort(), ['auto_quota_alignment', 'cloud_sync']);
+      const cfg2 = rt.saveConfig({ seenOnboardingFeatures: ['cloud_sync', 'local_account_switcher', 'invalid_id_ignored'] });
+      assert.deepEqual(cfg2.seenOnboardingFeatures.sort(), ['auto_quota_alignment', 'cloud_sync', 'local_account_switcher']);
     } finally {
       rt.close();
     }

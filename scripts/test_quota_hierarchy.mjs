@@ -790,6 +790,25 @@ test('C8 UI: i18n ZH/EN parity, CSP compliance, API wiring, attribution bar & ti
       fmt,
     });
     sUi.renderSettings();
+    if (st.runtime.readOnly) {
+      assert.ok(!settingsBody.innerHTML.includes('set-section-login-switch'));
+    } else {
+      assert.match(settingsBody.innerHTML, /id="set-section-accounts"[\s\S]*?<\/section>\s*<section class="set-section" id="set-section-login-switch"/);
+      assert.match(settingsBody.innerHTML, /data-section="login-switch" aria-expanded="true"/);
+      assert.ok(settingsBody.innerHTML.includes('登录与切号'));
+      assert.ok(settingsBody.innerHTML.includes('account-switcher-mount'));
+      assert.ok(settingsBody.innerHTML.includes('data-action="switcher-open-install"'));
+      assert.ok(settingsBody.innerHTML.includes('data-action="switcher-copy-cmd"'));
+      st.uiState = { collapsedSections: { 'settings:login-switch': true } };
+      sUi.renderSettings();
+      assert.match(settingsBody.innerHTML, /data-section="login-switch" aria-expanded="false"/);
+      assert.ok(!settingsBody.innerHTML.includes('cli-wizard-start'));
+      st.uiState.collapsedSections = { 'settings:accounts': true };
+      st.cliWizard = { data: { state: 'confirm_switch', currentEmail: 'test@example.com' } };
+      sUi.renderSettings();
+      assert.ok(settingsBody.innerHTML.includes('cli-wizard-confirm-switch'));
+      assert.ok(settingsBody.innerHTML.includes('test@example.com'));
+    }
     assert.ok(settingsBody.innerHTML.includes('set-section-quota-estimation'));
     assert.ok(settingsBody.innerHTML.includes('priors-table'));
     assert.ok(settingsBody.innerHTML.includes('save-quota-priors'));

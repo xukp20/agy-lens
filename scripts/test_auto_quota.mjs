@@ -6,7 +6,7 @@ import path from 'node:path';
 import { openTelemetryCacheDb } from '../sidecars/lens_panel/lib/indexer.mjs';
 import { loadPricingState } from '../sidecars/lens_panel/lib/pricing.mjs';
 import { addQuotaAnchor, getQuotaStatus } from '../sidecars/lens_panel/lib/quota.mjs';
-import { createAccount, addAccountSwitch } from '../sidecars/lens_panel/lib/accounts.mjs';
+import { createAccount, addAccountSwitch, saveAccountsSettings } from '../sidecars/lens_panel/lib/accounts.mjs';
 import { createLensRuntime } from '../sidecars/lens_panel/lib/server_core.mjs';
 import {
   DEFAULT_AUTO_QUOTA_CONFIG,
@@ -14,6 +14,7 @@ import {
   resolveAgyCliPath,
   getInstallGuidance,
   installAgyCli,
+  fetchAgyLoginStatusEmail,
   fetchAgyUsageRaw,
   parseAgyUsageOutput,
   isIdleFullBucket,
@@ -1090,21 +1091,21 @@ test('C1: fetchAgyUsageRaw tries agy usage --json first and falls back to legacy
 
 test('C1: listAutoQuotaProviders exposes provider metadata, capabilities, and platform support', () => {
   const linuxProviders = listAutoQuotaProviders({ platform: 'linux' });
-  assert.equal(linuxProviders.length, 3);
+  assert.equal(linuxProviders.length, 2);
   const ids = linuxProviders.map((p) => p.id);
-  assert.deepEqual(ids, ['agy_cli_usage', 'agy_cli_statusline_probe', 'agy_cli_statusline_bridge']);
+  assert.deepEqual(ids, ['agy_cli_usage', 'agy_cli_statusline_bridge']);
   for (const p of linuxProviders) {
     assert.ok(p.name && p.description && p.riskNotice);
     assert.ok(p.capabilities && p.platformSupport);
   }
-  const probeLinux = linuxProviders.find((p) => p.id === 'agy_cli_statusline_probe');
-  assert.equal(probeLinux.available, true);
-  assert.equal(probeLinux.platformSupport.win32, true);
+  const usageProv = linuxProviders.find((p) => p.id === 'agy_cli_usage');
+  assert.equal(usageProv.available, true);
+  assert.equal(usageProv.capabilities.email, true);
+  assert.equal(usageProv.platformSupport.win32, true);
 
-  const winProviders = listAutoQuotaProviders({ platform: 'win32' });
-  const probeWin = winProviders.find((p) => p.id === 'agy_cli_statusline_probe');
-  assert.equal(probeWin.available, true);
-  assert.equal(probeWin.platformSupport.win32, true);
+  // Legacy saved provider 'agy_cli_statusline_probe' normalizes cleanly to default 'agy_cli'
+  const migrated = sanitizeAutoQuotaConfig({ provider: 'agy_cli_statusline_probe' }, {});
+  assert.equal(migrated.provider, 'agy_cli');
 });
 
 test('C3: parseStatuslineIdentityPayload validates conversation_id==="" and maps plan_tier & quota', () => {
@@ -1529,6 +1530,12 @@ test('pauseAnchorWrite (pending_switch / idle_uncertain) and no_quota_buckets en
         fileExistsFn: () => true,
         execFileFn: async (_cmd, args) => {
           if (args.includes('--version')) return { stdout: '1.5.22\n', stderr: '' };
+          if (args[0] === 'login') {
+            const err = new Error('unknown command: login');
+            err.code = 2;
+            err.stderr = 'unknown command: login';
+            throw err;
+          }
           pendingCliCalls += 1;
           return {
             stdout: JSON.stringify({
@@ -1730,7 +1737,13 @@ test('pauseAnchorWrite (pending_switch / idle_uncertain) and no_quota_buckets en
       platform: 'win32',
       allowOnDemandProbe: false,
       fileExistsFn: () => true,
-      execFileFn: async () => {
+      execFileFn: async (_cmd, args) => {
+        if (args?.[0] === 'login') {
+          const err = new Error('unknown command: login');
+          err.code = 2;
+          err.stderr = 'unknown command: login';
+          throw err;
+        }
         idleCliCalls += 1;
         return {
           stdout: JSON.stringify({
@@ -1787,7 +1800,13 @@ test('pauseAnchorWrite (pending_switch / idle_uncertain) and no_quota_buckets en
       platform: 'win32',
       allowOnDemandProbe: false,
       fileExistsFn: () => true,
-      execFileFn: async () => {
+      execFileFn: async (_cmd, args) => {
+        if (args?.[0] === 'login') {
+          const err = new Error('unknown command: login');
+          err.code = 2;
+          err.stderr = 'unknown command: login';
+          throw err;
+        }
         noBucketCliCalls += 1;
         return {
           stdout: JSON.stringify({
@@ -1820,7 +1839,13 @@ test('pauseAnchorWrite (pending_switch / idle_uncertain) and no_quota_buckets en
       platform: 'win32',
       allowOnDemandProbe: false,
       fileExistsFn: () => true,
-      execFileFn: async () => {
+      execFileFn: async (_cmd, args) => {
+        if (args?.[0] === 'login') {
+          const err = new Error('unknown command: login');
+          err.code = 2;
+          err.stderr = 'unknown command: login';
+          throw err;
+        }
         if (failFirst) {
           failFirst = false;
           throw new Error('dial tcp timeout');
@@ -2183,4 +2208,198 @@ test('v1.17 per-pool spend gate (Gemini $3 OR 3P $0.50), idle=0-calls guard, and
     db.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('auth lock permits only fresh post-switch syncs, preserving the first anchor and detecting real races', async (t) => {
+  const dir = makeTempDataDir();
+  const { db } = openTelemetryCacheDb(dir);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const pricing = loadPricingState(dir);
+  const create = (name) => createAccount(db, { name, externalEmail: name + '@example.com' }).account;
+  const first = create('first');
+  const second = create('second');
+  let target = first;
+  let racing = false;
+  const observed = [];
+  const phases = [];
+  const manager = createAutoQuotaManager({
+    dataDir: dir,
+    fileExistsFn: () => true,
+    onSyncActivity: (phase, info) => phases.push([phase, info]),
+    ptyRunnerFn: async () => {
+      observed.push(db.prepare('SELECT account_id FROM account_switches ORDER BY id DESC LIMIT 1').get()?.account_id);
+      if (racing) addAccountSwitch(db, { source: 'cli', accountId: first.id });
+      return {
+        ok: true,
+        stdout: JSON.stringify({
+          conversation_id: '', email: target.externalEmail,
+          quota: { 'gemini-weekly': { remaining_fraction: 0.72, reset_in_seconds: 300000 } },
+        }),
+      };
+    },
+  });
+  const release = await manager.acquireAuthOpLock();
+  const sync = (trigger, options) => manager.syncNow(db, pricing, { cliPath: 'fake-agy' }, { trigger, ...options });
+  for (const trigger of ['manual', 'watcher_event', 'auto', 'unknown']) {
+    assert.equal((await sync(trigger)).code, 'auth_op_in_progress');
+  }
+  const wizard = await sync('login_wizard', { verifiedEmail: first.externalEmail, wizardCompletedAtMs: Date.now() });
+  assert.equal(wizard.accountId, first.id);
+  assert.equal(wizard.inserted.length, 1);
+  const undo = db.prepare('SELECT undo_snapshot FROM account_switches WHERE account_id = ?').get(first.id);
+  assert.deepEqual(JSON.parse(undo.undo_snapshot).createdAnchorIds, [wizard.inserted[0].id]);
+  target = second;
+  addAccountSwitch(db, { accountId: second.id, source: 'cli' });
+  const switched = await sync('account_switcher', { verifiedEmail: second.externalEmail });
+  assert.equal(switched.accountId, second.id);
+  assert.equal(switched.inserted.length, 1);
+  assert.deepEqual(observed, [first.id, second.id]);
+  assert.deepEqual(db.prepare('SELECT source FROM account_switches').all().map((row) => row.source), ['cli', 'cli']);
+  racing = true;
+  const race = await sync('account_switcher');
+  assert.equal(race.code, 'probe_switch_race');
+  assert.equal(race.inserted.length, 0);
+  racing = false;
+  saveAccountsSettings(dir, { autoApplyEmailSwitch: false });
+  const pending = await sync('login_wizard', { verifiedEmail: second.externalEmail, wizardCompletedAtMs: Date.now() });
+  assert.equal(pending.code, 'pending_switch');
+  assert.equal(pending.inserted.length, 0);
+  assert.equal(observed.at(-1), first.id);
+  assert.equal(manager.isAuthOpLocked(), true);
+  release({ discardPending: true });
+  assert.equal(manager.isAuthOpLocked(), false);
+  assert.deepEqual(phases.at(-1), ['auth_op_end', { discardPending: true }]);
+});
+
+test('v1.19: agy login --status provides zero-PTY bracketed email, skips PTY for known tiered accounts, and discards mid-fetch switch races', async (t) => {
+  const dir = makeTempDataDir();
+  const { db } = openTelemetryCacheDb(dir);
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const pricing = loadPricingState(dir);
+  const nowMs = Date.now();
+  const knownAcc = createAccount(db, {
+    name: 'KnownPro',
+    externalEmail: 'known.pro@example.com',
+    tier: 'pro',
+  }).account;
+  const resetIso = new Date(nowMs + 3 * 24 * 3600_000).toISOString();
+
+  // 1. Direct unit check on fetchAgyLoginStatusEmail
+  const okRes = await fetchAgyLoginStatusEmail({
+    cliPath: '/fake/agy',
+    fileExistsFn: () => true,
+    execFileFn: async () => ({ stdout: 'Signed in as Known.Pro@Example.com (Google OAuth).\n', stderr: '' }),
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.signedIn, true);
+  assert.equal(okRes.email, 'known.pro@example.com');
+
+  const signedOutRes = await fetchAgyLoginStatusEmail({
+    cliPath: '/fake/agy',
+    fileExistsFn: () => true,
+    execFileFn: async () => {
+      const err = new Error('not signed in');
+      err.code = 1;
+      err.stderr = "Error: not signed in; run 'agy login' to sign in";
+      throw err;
+    },
+  });
+  assert.equal(signedOutRes.ok, true);
+  assert.equal(signedOutRes.signedIn, false);
+
+  const unsupportedRes = await fetchAgyLoginStatusEmail({
+    cliPath: '/fake/agy',
+    fileExistsFn: () => true,
+    execFileFn: async () => {
+      const err = new Error('unknown flag');
+      err.code = 2;
+      err.stderr = 'flag provided but not defined: -status';
+      throw err;
+    },
+  });
+  assert.equal(unsupportedRes.ok, false);
+  assert.equal(unsupportedRes.code, 'unsupported');
+
+  // 2. Bracketed login --status skips PTY for known account with tier and auto-switches cleanly without PTY
+  saveAccountsSettings(dir, { autoApplyEmailSwitch: true, desktopSyncMode: 'off' });
+  let ptyCalls = 0;
+  let statusCalls = 0;
+  let currentLoginEmail = knownAcc.externalEmail;
+  let mutateMidFetch = false;
+
+  const manager = createAutoQuotaManager({
+    dataDir: dir,
+    allowOnDemandProbe: true,
+    fileExistsFn: () => true,
+    ptyRunnerFn: async () => {
+      ptyCalls += 1;
+      return {
+        ok: true,
+        stdout: JSON.stringify({
+          conversation_id: '',
+          email: 'brand.new@example.com',
+          plan_tier: 'Google AI Ultra (5x)',
+          quota: { 'gemini-weekly': { remaining_fraction: 0.88, reset_in_seconds: 250000 } },
+        }),
+      };
+    },
+    execFileFn: async (_cmd, args) => {
+      if (args[0] === 'login' && args[1] === '--status') {
+        statusCalls += 1;
+        return { stdout: `Signed in as ${currentLoginEmail} (Google OAuth).\n`, stderr: '' };
+      }
+      if (mutateMidFetch) currentLoginEmail = 'other@example.com';
+      return {
+        stdout: JSON.stringify({
+          status: 'SUCCESS',
+          num_turns: 0,
+          command: {
+            name: 'usage',
+            data: {
+              groups: [
+                {
+                  name: 'Gemini Models',
+                  buckets: [{ id: 'gemini-weekly', remaining_fraction: 0.65, reset_time: resetIso }],
+                },
+              ],
+            },
+          },
+        }),
+        stderr: '',
+      };
+    },
+  });
+
+  const knownSync = await manager.syncNow(
+    db,
+    pricing,
+    { cliPath: '/fake/agy' },
+    { trigger: 'watcher_event', watcherEventAtMs: nowMs }
+  );
+  assert.equal(knownSync.ok, true);
+  assert.equal(knownSync.accountId, knownAcc.id);
+  assert.equal(ptyCalls, 0, 'known account with tier must skip PTY probe');
+  assert.equal(statusCalls, 2, 'must bracket usage --json with pre and post login --status');
+
+  // 3. Mid-fetch identity change between pre and post login --status must discard buckets as probe_switch_race
+  mutateMidFetch = true;
+  const raceRes = await manager.syncNow(db, pricing, { cliPath: '/fake/agy' }, { trigger: 'manual' });
+  assert.equal(raceRes.ok, true);
+  assert.equal(raceRes.code, 'probe_switch_race');
+  assert.equal(raceRes.inserted.length, 0);
+  mutateMidFetch = false;
+
+  // 4. Unknown email still falls back to PTY on-demand probe (when enabled) to capture plan_tier
+  currentLoginEmail = 'brand.new@example.com';
+  const newPrefill = await manager.probeAccountIdentityOnly(db, { cliPath: '/fake/agy' }, { force: true });
+  assert.equal(newPrefill.ok, true);
+  assert.equal(newPrefill.email, 'brand.new@example.com');
+  assert.equal(newPrefill.tier, 'ultra_5x');
+  assert.equal(ptyCalls, 1, 'unknown new account may run PTY probe to learn plan_tier');
 });

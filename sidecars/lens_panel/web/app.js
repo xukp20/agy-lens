@@ -411,6 +411,7 @@
     updateMode: 'auto',
     dismissedUpdateVersion: '',
     seenOnboardingFeatures: [],
+    switcherAutoCapture: true,
     autoQuota: {
       enabled: false,
       provider: 'agy_cli',
@@ -477,12 +478,27 @@
 
     cliWizard: {
       data: null,
-      open: null,
       busy: false,
       pollTimer: null,
       copyStatus: '',
       msg: '',
       msgTone: ''
+    },
+
+    accountSwitcher: {
+      data: null,
+      busy: false,
+      scope: '',
+      linuxRestartServer: false,
+      copyStatus: '',
+      msg: '',
+      msgTone: '',
+      installModalOpen: false,
+      modalMode: 'install',
+      modalSlotId: '',
+      modalSlotName: '',
+      installBusy: false,
+      installError: ''
     },
 
     onboarding: {
@@ -491,6 +507,7 @@
       busy: false,
       error: '',
       syncStatusReady: false,
+      switcherStatusReady: false,
       draft: {},
       shownIds: []
     },
@@ -951,7 +968,9 @@
     popoutBackdrop: $('popout-backdrop'),
     popoutModal: $('popout-modal'),
     onboardingBackdrop: $('onboarding-backdrop'),
-    onboardingModal: $('onboarding-modal')
+    onboardingModal: $('onboarding-modal'),
+    switcherInstallBackdrop: $('switcher-install-backdrop'),
+    switcherInstallModal: $('switcher-install-modal')
   };
 
   // Self-heal update DOM anchors in case an older cached index.html was loaded.
@@ -1012,6 +1031,25 @@
     div.setAttribute('tabindex', '-1');
     document.body.appendChild(div);
     dom.onboardingModal = div;
+  }
+  if (!dom.switcherInstallBackdrop) {
+    const div = document.createElement('div');
+    div.id = 'switcher-install-backdrop';
+    div.className = 'modal-backdrop hidden';
+    div.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(div);
+    dom.switcherInstallBackdrop = div;
+  }
+  if (!dom.switcherInstallModal) {
+    const div = document.createElement('div');
+    div.id = 'switcher-install-modal';
+    div.className = 'modal-dialog switcher-install-modal hidden';
+    div.setAttribute('role', 'dialog');
+    div.setAttribute('aria-modal', 'true');
+    div.setAttribute('aria-labelledby', 'switcher-install-modal-title');
+    div.setAttribute('tabindex', '-1');
+    document.body.appendChild(div);
+    dom.switcherInstallModal = div;
   }
   if (!dom.switchNoticeBanner) {
     const main = $('main-content');
@@ -1261,6 +1299,7 @@
       seenOnboardingFeatures: Array.isArray(cfg.seenOnboardingFeatures)
         ? cfg.seenOnboardingFeatures.map((x) => String(x || '').trim()).filter(Boolean)
         : [],
+      switcherAutoCapture: typeof cfg.switcherAutoCapture === 'boolean' ? cfg.switcherAutoCapture : true,
       autoQuota: {
         ...DEFAULT_CONFIG.autoQuota,
         ...(cfg.autoQuota && typeof cfg.autoQuota === 'object' ? cfg.autoQuota : {})
@@ -3657,6 +3696,24 @@
     return followId;
   }
 
+  async function refreshAccountsState({ switchScope = null } = {}) {
+    try {
+      const d = await getJson('/api/accounts');
+      if (d) {
+        const followedId = updateAccountsState(d, { switchScope, accountsChanged: true });
+        if (followedId) {
+          void saveConfigPatch({ defaultAccountId: followedId });
+        }
+        renderAccountBar();
+        renderSettingsIfNotEditing();
+        void fetchAll({ silent: true, force: true });
+      }
+      return d;
+    } catch {
+      return null;
+    }
+  }
+
   function renderAccountBar() {
     if (!dom.accountBar) return;
     const multi = isMultiAccountActive();
@@ -4561,8 +4618,8 @@
 
   function ensureCliWizardPoll() {
     const st = state.cliWizard.data?.state || 'idle';
-    const active = ['checking', 'confirm_switch', 'logging_out', 'awaiting_url', 'awaiting_code', 'submitting_code', 'verifying'].includes(st);
-    const fast = ['checking', 'logging_out', 'awaiting_url', 'submitting_code', 'verifying'].includes(st);
+    const active = ['checking', 'confirm_switch', 'awaiting_url', 'awaiting_code', 'submitting_code', 'verifying'].includes(st);
+    const fast = ['checking', 'awaiting_url', 'submitting_code', 'verifying'].includes(st);
     if (active) {
       const wantMs = fast ? 800 : 2000;
       if (!state.cliWizard.pollTimer || state.cliWizard.pollMs !== wantMs) {
@@ -4588,7 +4645,8 @@
         await Promise.all([
           fetchAutoQuotaStatus({ forceProbe: true }),
           refreshAccountsState(),
-          fetchSwitchProposals({ silent: true })
+          fetchSwitchProposals({ silent: true }),
+          fetchAccountSwitcherStatus()
         ]);
       }
       if (!fromPoll || prevState !== nextState) {
@@ -4597,7 +4655,7 @@
       return res;
     } catch {
       const curSt = state.cliWizard.data?.state || 'idle';
-      const stillActive = ['checking', 'confirm_switch', 'logging_out', 'awaiting_url', 'awaiting_code', 'submitting_code', 'verifying'].includes(curSt);
+      const stillActive = ['checking', 'confirm_switch', 'awaiting_url', 'awaiting_code', 'submitting_code', 'verifying'].includes(curSt);
       if (!fromPoll || !stillActive) {
         stopCliWizardPoll();
       }
@@ -4700,6 +4758,358 @@
     }
   }
 
+  async function fetchAccountSwitcherStatus() {
+    const sw = state.accountSwitcher;
+    try {
+      const res = await getJson('/api/account-switcher/status');
+      sw.data = res;
+      if (!sw.scope && res?.platform) {
+        sw.scope = res.platform === 'linux' ? 'cli+hub' : 'desktop';
+      }
+      state.onboarding.switcherStatusReady = true;
+      renderSettingsIfNotEditing();
+      if (state.booted) renderOnboardingBanner();
+      return res;
+    } catch {
+      state.onboarding.switcherStatusReady = true;
+      return null;
+    }
+  }
+
+  async function captureAccountSwitcherSlot({ fromWizard = false } = {}) {
+    if (isReadOnlyMode()) return;
+    const sw = state.accountSwitcher;
+    sw.busy = true;
+    sw.msg = '';
+    sw.msgTone = '';
+    renderSettings();
+    try {
+      let label = '';
+      const candidateEmail = (
+        fromWizard
+          ? String(state.cliWizard.data?.result?.email || '')
+          : String(sw.data?.activeSlotSummary?.email || '')
+      ).trim().toLowerCase();
+      if (candidateEmail) {
+        const matched = (state.accountsState?.accounts || []).find(
+          (a) => String(a.externalEmail || '').trim().toLowerCase() === candidateEmail
+        );
+        const candidate = matched?.name || '';
+        if (candidate && /^[\p{L}\p{N} _.-]{1,48}$/u.test(candidate)) label = candidate;
+      }
+      const res = await postJson('/api/account-switcher/capture', label ? { label } : {});
+      if (res?.status) sw.data = res.status;
+      if (res?.ok) {
+        sw.msg = t('accounts.switcherCaptureOk');
+        sw.msgTone = 'ok';
+      } else {
+        sw.msg = res?.error || res?.errorCode || t('common.readFailed');
+        sw.msgTone = 'bad';
+      }
+    } catch (err) {
+      sw.msg = err.message || t('common.readFailed');
+      sw.msgTone = 'bad';
+    } finally {
+      sw.busy = false;
+      renderSettings();
+    }
+  }
+
+  async function switchAccountSwitcherSlot(slotId) {
+    if (isReadOnlyMode() || !slotId) return;
+    const sw = state.accountSwitcher;
+    const platform = sw.data?.platform || 'linux';
+    const scope = sw.scope || (platform === 'linux' ? 'cli+hub' : 'desktop');
+    const hot = platform === 'linux' ? scope === 'cli+hub' && !sw.linuxRestartServer : true;
+    const noRestart = false;
+    sw.busy = true;
+    sw.msg = '';
+    sw.msgTone = '';
+    renderSettings();
+    try {
+      const res = await postJson('/api/account-switcher/switch', { slotId, scope, noRestart, hot });
+      if (res?.status) sw.data = res.status;
+      const procs = Array.isArray(res?.processes) && res.processes.length > 0
+        ? res.processes
+        : Array.isArray(res?.receipt?.staleProcesses) && res.receipt.staleProcesses.length > 0
+          ? res.receipt.staleProcesses
+          : [];
+      const errCode = res?.errorCode || res?.receipt?.errorCode || '';
+      if (res?.ok && (res.mode === 'detached' || res.mode === 'async' || res.accepted)) {
+        sw.msg = t('accounts.switcherSwitchAsyncOk');
+        sw.msgTone = 'warn';
+        if (sw.pollTimer) {
+          clearInterval(sw.pollTimer);
+          sw.pollTimer = null;
+        }
+        let polls = 0;
+        sw.pollTimer = setInterval(async () => {
+          polls += 1;
+          const st = await fetchAccountSwitcherStatus();
+          if (polls >= 8 || (st && !st.hasLock && !st.hasJournal && st.pendingReceiptsCount === 0)) {
+            if (sw.pollTimer) {
+              clearInterval(sw.pollTimer);
+              sw.pollTimer = null;
+            }
+            if (st?.lastNotice?.status === 'failed') {
+              sw.msg = st.lastNotice.errorCode || t('common.readFailed');
+              sw.msgTone = 'bad';
+              renderSettingsIfNotEditing();
+            } else if (st?.lastNotice?.status === 'stale_ls') {
+              sw.msg = t('accounts.switcherStaleLsWarn');
+              sw.msgTone = 'warn';
+              await refreshAccountsState();
+              renderSettingsIfNotEditing();
+            } else if (st?.lastNotice?.status === 'committed') {
+              sw.msg = t('accounts.switcherSwitchSyncOk');
+              sw.msgTone = 'ok';
+              await refreshAccountsState();
+              renderSettingsIfNotEditing();
+            }
+          }
+        }, 3000);
+      } else if (res?.ok) {
+        sw.msg = res.receipt?.status === 'stale_ls' ? t('accounts.switcherStaleLsWarn') : t('accounts.switcherSwitchSyncOk');
+        sw.msgTone = res.receipt?.status === 'stale_ls' ? 'warn' : 'ok';
+        await Promise.all([
+          refreshAccountsState(),
+          fetchAutoQuotaStatus({ forceProbe: false }),
+          fetchSwitchProposals({ silent: true }),
+        ]);
+      } else if (procs.length > 0) {
+        const procText = procs.map((p) => `${p.name}(${p.pid})`).join(', ');
+        sw.msg = t('accounts.switcherBusyProcsErr', { procs: procText });
+        sw.msgTone = 'bad';
+      } else {
+        sw.msg = res?.error || errCode || t('common.readFailed');
+        sw.msgTone = 'bad';
+      }
+    } catch (err) {
+      sw.msg = err.message || t('common.readFailed');
+      sw.msgTone = 'bad';
+    } finally {
+      sw.busy = false;
+      renderSettings();
+    }
+  }
+
+  async function executeRemoveAccountSwitcherSlot(slotId) {
+    if (isReadOnlyMode() || !slotId) return;
+    const sw = state.accountSwitcher;
+    sw.installBusy = true;
+    sw.installError = '';
+    renderSwitcherInstallModal();
+    try {
+      const res = await postJson('/api/account-switcher/remove', { slotId });
+      if (res?.status) sw.data = res.status;
+      if (res?.ok) {
+        sw.installBusy = false;
+        sw.installModalOpen = false;
+        renderSwitcherInstallModal();
+        renderSettings();
+        return;
+      }
+      sw.installError = res?.error || res?.errorCode || t('common.readFailed');
+    } catch (err) {
+      sw.installError = err.message || t('common.readFailed');
+    } finally {
+      sw.installBusy = false;
+      renderSwitcherInstallModal();
+      renderSettings();
+    }
+  }
+
+  async function recoverAccountSwitcher() {
+    if (isReadOnlyMode()) return;
+    const sw = state.accountSwitcher;
+    sw.busy = true;
+    sw.msg = '';
+    sw.msgTone = '';
+    renderSettings();
+    try {
+      const res = await postJson('/api/account-switcher/recover', {});
+      if (res?.status) sw.data = res.status;
+      sw.msg = res?.ok ? t('accounts.switcherRecoverOk') : res?.error || res?.errorCode || t('common.readFailed');
+      sw.msgTone = res?.ok ? 'ok' : 'bad';
+      await refreshAccountsState();
+    } catch (err) {
+      sw.msg = err.message || t('common.readFailed');
+      sw.msgTone = 'bad';
+    } finally {
+      sw.busy = false;
+      renderSettings();
+    }
+  }
+
+  function renderSwitcherInstallModal() {
+    const modal = dom.switcherInstallModal;
+    const backdrop = dom.switcherInstallBackdrop;
+    if (!modal || !backdrop) return;
+    const sw = state.accountSwitcher;
+    if (!sw.installModalOpen) {
+      backdrop.classList.add('hidden');
+      modal.classList.add('hidden');
+      return;
+    }
+    const busy = Boolean(sw.installBusy);
+    const mode = sw.modalMode || 'install';
+    let modalTitle = t('accounts.switcherInstallModalTitle');
+    let bodyHtml = '';
+    let confirmCls = 'btn-sm primary';
+    let confirmLbl = busy ? t('accounts.switcherInstallModalInstalling') : t('accounts.switcherInstallModalConfirm');
+    if (mode === 'uninstall') {
+      modalTitle = t('accounts.switcherUninstallModalTitle');
+      bodyHtml = `<div class="sw-modal-lead">${esc(t('accounts.switcherUninstallConfirm'))}</div>`;
+      confirmCls = 'btn-sm danger';
+      confirmLbl = busy ? t('accounts.switcherUninstallBusyBtn') : t('accounts.switcherUninstallConfirmBtn');
+    } else if (mode === 'remove') {
+      modalTitle = t('accounts.switcherRemoveModalTitle');
+      const targetLine = sw.modalSlotName ? `<div class="sw-modal-note mono">${esc(sw.modalSlotName)}</div>` : '';
+      bodyHtml = `<div class="sw-modal-lead">${esc(t('accounts.switcherRemoveConfirm'))}</div>${targetLine}`;
+      confirmCls = 'btn-sm danger';
+      confirmLbl = busy ? t('accounts.switcherRemoveBusyBtn') : t('accounts.switcherRemoveConfirmBtn');
+    } else {
+      bodyHtml = `
+        <div class="sw-modal-lead">${esc(t('accounts.switcherInstallModalLead'))}</div>
+        <ul class="sw-modal-list">
+          <li>${esc(t('accounts.switcherInstallModalP1'))}</li>
+          <li>${esc(t('accounts.switcherInstallModalP2'))}</li>
+          <li>${esc(t('accounts.switcherInstallModalP3'))}</li>
+          <li>${esc(t('accounts.switcherInstallModalP4'))}</li>
+        </ul>
+        <div class="sw-modal-note">${esc(t('accounts.switcherInstallModalDisclaimer'))}</div>
+      `;
+    }
+    modal.innerHTML = `
+      <div class="modal-head">
+        <div class="modal-title-wrap">
+          <h3 id="switcher-install-modal-title" class="modal-title">${esc(modalTitle)}</h3>
+        </div>
+        <button type="button" class="icon-btn" data-action="switcher-install-cancel" title="${esc(t('common.close'))}" aria-label="${esc(t('common.close'))}" ${busy ? 'disabled' : ''}>
+          <svg class="icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        ${bodyHtml}
+        ${sw.installError ? `<div class="sw-notice bad"><span>${esc(sw.installError)}</span></div>` : ''}
+        <div class="modal-footer">
+          <button type="button" class="btn-sm" data-action="switcher-install-cancel" ${busy ? 'disabled' : ''}>${esc(t('common.cancel'))}</button>
+          <button type="button" class="${confirmCls}" data-action="switcher-install-confirm" ${busy ? 'disabled' : ''}>${esc(confirmLbl)}</button>
+        </div>
+      </div>
+    `;
+    backdrop.classList.remove('hidden');
+    modal.classList.remove('hidden');
+  }
+
+  function openSwitcherModal({ mode = 'install', slotId = '', slotName = '' } = {}) {
+    if (isReadOnlyMode()) return;
+    const sw = state.accountSwitcher;
+    sw.installModalOpen = true;
+    sw.modalMode = mode;
+    sw.modalSlotId = slotId;
+    sw.modalSlotName = slotName;
+    sw.installError = '';
+    renderSwitcherInstallModal();
+    if (dom.switcherInstallModal) dom.switcherInstallModal.focus({ preventScroll: true });
+  }
+
+  function closeSwitcherInstallModal() {
+    const sw = state.accountSwitcher;
+    if (sw.installBusy) return;
+    sw.installModalOpen = false;
+    sw.installError = '';
+    if (dom.switcherInstallBackdrop) dom.switcherInstallBackdrop.classList.add('hidden');
+    if (dom.switcherInstallModal) dom.switcherInstallModal.classList.add('hidden');
+  }
+
+  async function confirmSwitcherModalAction() {
+    const sw = state.accountSwitcher;
+    if (sw.modalMode === 'uninstall') {
+      await executeUninstallAccountSwitcher();
+    } else if (sw.modalMode === 'remove') {
+      await executeRemoveAccountSwitcherSlot(sw.modalSlotId);
+    } else {
+      await confirmInstallAccountSwitcher();
+    }
+  }
+
+  async function confirmInstallAccountSwitcher() {
+    if (isReadOnlyMode()) return;
+    const sw = state.accountSwitcher;
+    if (sw.installBusy) return;
+    sw.installBusy = true;
+    sw.installError = '';
+    renderSwitcherInstallModal();
+    try {
+      const res = await postJson('/api/account-switcher/install', { confirmed: true });
+      if (res?.status) sw.data = res.status;
+      if (res?.ok) {
+        sw.installBusy = false;
+        sw.installModalOpen = false;
+        sw.msg = t('accounts.switcherInstallOk');
+        sw.msgTone = 'ok';
+        renderSwitcherInstallModal();
+        renderSettings();
+        void markOnboardingSeen(['local_account_switcher']).then(() => renderOnboardingBanner());
+        return;
+      }
+      sw.installError = res?.error || res?.errorCode || t('common.readFailed');
+    } catch (err) {
+      sw.installError = err.message || t('common.readFailed');
+    } finally {
+      sw.installBusy = false;
+      renderSwitcherInstallModal();
+      renderSettings();
+    }
+  }
+
+  async function executeUninstallAccountSwitcher() {
+    if (isReadOnlyMode()) return;
+    const sw = state.accountSwitcher;
+    if (sw.installBusy) return;
+    sw.installBusy = true;
+    sw.installError = '';
+    renderSwitcherInstallModal();
+    try {
+      const res = await postJson('/api/account-switcher/uninstall', {});
+      if (res?.status) sw.data = res.status;
+      if (res?.ok) {
+        sw.installBusy = false;
+        sw.installModalOpen = false;
+        sw.msg = t('accounts.switcherUninstallOk');
+        sw.msgTone = 'ok';
+        renderSwitcherInstallModal();
+        renderSettings();
+        void markOnboardingSeen(['local_account_switcher']).then(() => renderOnboardingBanner());
+        return;
+      }
+      sw.installError = res?.error || res?.errorCode || t('common.readFailed');
+    } catch (err) {
+      sw.installError = err.message || t('common.readFailed');
+    } finally {
+      sw.installBusy = false;
+      renderSwitcherInstallModal();
+      renderSettings();
+    }
+  }
+
+  if (dom.switcherInstallBackdrop) {
+    dom.switcherInstallBackdrop.addEventListener('click', () => closeSwitcherInstallModal());
+  }
+  if (dom.switcherInstallModal) {
+    dom.switcherInstallModal.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-action]');
+      if (!btn) return;
+      const act = btn.dataset.action;
+      if (act === 'switcher-install-cancel') {
+        closeSwitcherInstallModal();
+      } else if (act === 'switcher-install-confirm') {
+        await confirmSwitcherModalAction();
+      }
+    });
+  }
+
   function getOnboardingFeatureCatalog() {
     const aqCfg = { ...DEFAULT_CONFIG.autoQuota, ...(state.config.autoQuota || {}) };
     const accSet = state.accountsState?.settings || {};
@@ -4708,6 +5118,9 @@
     const syncSt = syncUiRef?.getStatus ? syncUiRef.getStatus() : null;
     const syncEnabled = Boolean(syncSt?.config?.enabled);
     const syncKnown = Boolean(state.onboarding.syncStatusReady || syncSt);
+    const swData = state.accountSwitcher?.data || null;
+    const swEnabled = Boolean(swData?.installed && swData?.enabled && swData?.compatible);
+    const swKnown = Boolean(state.onboarding.switcherStatusReady || swData);
 
     return [
       {
@@ -4718,17 +5131,6 @@
         desc: t('onboarding.features.auto_quota_alignment.desc'),
         safety: t('onboarding.features.auto_quota_alignment.safety'),
         enabled: Boolean(aqCfg.enabled),
-        kind: cliKnownMissing ? 'prereq_cli' : 'toggle',
-        ready: !cliKnownMissing
-      },
-      {
-        id: 'pty_identity_probe',
-        title: t('onboarding.features.pty_identity_probe.title'),
-        loc: t('onboarding.features.pty_identity_probe.loc'),
-        help: t('autoQuota.ptyProviderHint'),
-        desc: t('onboarding.features.pty_identity_probe.desc'),
-        safety: t('onboarding.features.pty_identity_probe.safety'),
-        enabled: aqCfg.provider === 'agy_cli_statusline_probe',
         kind: cliKnownMissing ? 'prereq_cli' : 'toggle',
         ready: !cliKnownMissing
       },
@@ -4753,6 +5155,18 @@
         enabled: Boolean(accSet.autoApplyFingerprintSwitch),
         kind: 'toggle',
         ready: true
+      },
+      {
+        id: 'local_account_switcher',
+        title: t('onboarding.features.local_account_switcher.title'),
+        loc: t('onboarding.features.local_account_switcher.loc'),
+        help: t('accounts.switcherNotInstalledTip'),
+        desc: t('onboarding.features.local_account_switcher.desc'),
+        safety: t('onboarding.features.local_account_switcher.safety'),
+        enabled: swEnabled,
+        kind: 'jump_switcher',
+        ready: true,
+        pendingLoad: !swKnown
       },
       {
         id: 'cloud_sync',
@@ -4898,13 +5312,19 @@
           ctrlHtml = it.enabled
             ? `<span class="pill xs ok">${esc(t('onboarding.modalAlreadyOn'))}</span>`
             : `<button type="button" class="btn-xs" data-action="onboarding-jump-settings" data-target="sync" ${ro ? 'disabled' : ''}>${esc(t('onboarding.modalOpenSettingsBtn'))}</button>`;
+        } else if (it.kind === 'jump_switcher') {
+          ctrlHtml = it.enabled
+            ? `<span class="pill xs ok">${esc(t('onboarding.modalAlreadyOn'))}</span>`
+            : `<button type="button" class="btn-xs primary" data-action="onboarding-jump-settings" data-target="switcher" ${ro ? 'disabled' : ''}>${esc(t('onboarding.modalInstallSwitcherBtn'))}</button>`;
         }
         const prereqNote =
           it.kind === 'prereq_cli'
             ? `<div class="onb-card-safety" style="color:var(--warn)">${esc(t('onboarding.modalPrereqCli'))}</div>`
             : it.kind === 'jump_sync' && !it.enabled
               ? `<div class="onb-card-safety">${esc(t('onboarding.modalPrereqSync'))}</div>`
-              : '';
+              : it.kind === 'jump_switcher' && !it.enabled
+                ? `<div class="onb-card-safety">${esc(t('onboarding.modalPrereqSwitcher'))}</div>`
+                : '';
         return `
           <div class="onb-card ${it.kind === 'toggle' && checked ? 'is-selected' : ''}">
             <div class="onb-card-body">
@@ -4973,16 +5393,6 @@
       const aqPatch = {};
       if (dirty.has('auto_quota_alignment') && 'auto_quota_alignment' in draft) {
         aqPatch.enabled = Boolean(draft.auto_quota_alignment);
-      }
-      if (dirty.has('pty_identity_probe') && 'pty_identity_probe' in draft) {
-        if (draft.pty_identity_probe) {
-          aqPatch.provider = 'agy_cli_statusline_probe';
-          if (aqPatch.enabled === undefined && !state.config.autoQuota?.enabled) {
-            aqPatch.enabled = true;
-          }
-        } else if (state.config.autoQuota?.provider === 'agy_cli_statusline_probe') {
-          aqPatch.provider = 'agy_cli';
-        }
       }
       if (dirty.has('login_switch_watcher') && 'login_switch_watcher' in draft) {
         aqPatch.loginWatcherEnabled = Boolean(draft.login_switch_watcher);
@@ -5098,13 +5508,29 @@
         await skipOnboardingFeatures(state.onboarding.shownIds || []);
       } else if (act === 'onboarding-jump-settings') {
         const target = btn.dataset.target || '';
-        setSettingsSectionCollapsed(target === 'sync' ? 'settings:sync' : 'settings:auto-quota', false);
+        const sectionKey =
+          target === 'sync'
+            ? 'settings:sync'
+            : target === 'switcher'
+              ? 'settings:login-switch'
+              : 'settings:auto-quota';
+        setSettingsSectionCollapsed(sectionKey, false);
         closeOnboardingModal();
         openSettings();
         setTimeout(() => {
-          const secId = target === 'sync' ? 'set-section-sync' : 'set-section-auto-quota';
-          const secEl = document.getElementById(secId);
+          const secEl =
+            target === 'switcher'
+              ? document.getElementById('account-switcher-mount') || document.getElementById('set-section-login-switch')
+              : document.getElementById(target === 'sync' ? 'set-section-sync' : 'set-section-auto-quota');
           if (secEl) secEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          if (target === 'switcher') {
+            const swData = state.accountSwitcher?.data || null;
+            const swEnabled = Boolean(swData?.installed && swData?.enabled && swData?.compatible);
+            const canLocalInstall = swData ? swData.canLocalInstall !== false : true;
+            if (!swEnabled && canLocalInstall) {
+              openSwitcherModal({ mode: 'install' });
+            }
+          }
         }, 80);
       }
     });
@@ -5934,6 +6360,7 @@
       fetchAutoQuotaProviders();
     }
     void fetchCliWizardStatus();
+    void fetchAccountSwitcherStatus();
     fetchSwitchProposals({ silent: true });
     if (state.config.autoQuota?.enabled) fetchAutoQuotaStatus();
     if (isMultiAccountActive()) void ensureQuotaOverviewByAccount({ force: true });
@@ -9058,16 +9485,6 @@
       return;
     }
 
-    if (action === 'toggle-cli-wizard') {
-      e.stopPropagation();
-      const wiz = state.cliWizard;
-      const curOpen = wiz.open !== null && wiz.open !== undefined ? Boolean(wiz.open) : Boolean(wiz.data?.defaultExpanded);
-      wiz.open = !curOpen;
-      renderSettings();
-      if (wiz.open) void fetchCliWizardStatus();
-      return;
-    }
-
     if (action === 'toggle-settings-section') {
       e.stopPropagation();
       const secKey = actionEl.dataset.section || '';
@@ -9123,6 +9540,74 @@
       return;
     }
 
+    if (action === 'switcher-open-install') {
+      e.stopPropagation();
+      openSwitcherModal({ mode: 'install' });
+      return;
+    }
+
+    if (action === 'switcher-uninstall') {
+      e.stopPropagation();
+      openSwitcherModal({ mode: 'uninstall' });
+      return;
+    }
+
+    if (action === 'switcher-refresh') {
+      e.stopPropagation();
+      await fetchAccountSwitcherStatus();
+      return;
+    }
+
+    if (action === 'switcher-copy-cmd') {
+      e.stopPropagation();
+      const cmd = state.accountSwitcher.data?.installCommand || 'node extras/account-switcher/bin/agy-switcher.mjs install';
+      const ok = await copyTextWithFallback(cmd);
+      if (ok) {
+        state.accountSwitcher.copyStatus = t('accounts.switcherCopied');
+        renderSettings();
+        setTimeout(() => {
+          state.accountSwitcher.copyStatus = '';
+          renderSettingsIfNotEditing();
+        }, 1800);
+      }
+      return;
+    }
+
+    if (action === 'switcher-capture') {
+      e.stopPropagation();
+      await captureAccountSwitcherSlot({ fromWizard: actionEl.dataset.fromWizard === '1' });
+      return;
+    }
+
+    if (action === 'switcher-switch') {
+      e.stopPropagation();
+      await switchAccountSwitcherSlot(actionEl.dataset.slotId || '');
+      return;
+    }
+
+    if (action === 'switcher-remove') {
+      e.stopPropagation();
+      openSwitcherModal({
+        mode: 'remove',
+        slotId: actionEl.dataset.slotId || '',
+        slotName: actionEl.dataset.slotName || ''
+      });
+      return;
+    }
+
+    if (action === 'switcher-recover') {
+      e.stopPropagation();
+      await recoverAccountSwitcher();
+      return;
+    }
+
+    if (action === 'switcher-scope') {
+      e.stopPropagation();
+      state.accountSwitcher.scope = actionEl.dataset.scope === 'cli+hub' ? 'cli+hub' : 'cli';
+      renderSettings();
+      return;
+    }
+
     if (action === 'cli-wizard-copy-url') {
       e.stopPropagation();
       const url = state.cliWizard?.data?.authUrl || '';
@@ -9143,20 +9628,6 @@
             renderSettingsIfNotEditing();
           }, 1600);
         }
-      }
-      return;
-    }
-
-    if (action === 'cli-wizard-copy-manual') {
-      e.stopPropagation();
-      const ok = await copyTextWithFallback('agy');
-      if (ok) {
-        state.cliWizard.copyStatus = t('accounts.cliWizardCopied');
-        renderSettings();
-        setTimeout(() => {
-          state.cliWizard.copyStatus = '';
-          renderSettingsIfNotEditing();
-        }, 1600);
       }
       return;
     }
@@ -9875,6 +10346,20 @@
       resetRefreshTimer();
       renderHeader();
       await saveConfigPatch({ refreshSec: state.config.refreshSec });
+      return;
+    }
+
+    if (action === 'switcher-linux-restart') {
+      state.accountSwitcher.linuxRestartServer = Boolean(tgt.checked);
+      renderSettings();
+      return;
+    }
+
+    if (action === 'toggle-switcher-auto-capture') {
+      const enabled = Boolean(tgt.checked);
+      state.config.switcherAutoCapture = enabled;
+      renderSettings();
+      await saveConfigPatch({ switcherAutoCapture: enabled });
       return;
     }
 
@@ -10690,6 +11175,10 @@
 
   function positionTooltip(clientX, clientY) {
     const pad = 10;
+    // Reset to origin before measuring so a previous right-edge `left` cannot squeeze
+    // the shrink-to-fit box into narrow wrapped lines and cause incremental leftward drift.
+    dom.chartTooltip.style.left = '0px';
+    dom.chartTooltip.style.top = '0px';
     const rect = dom.chartTooltip.getBoundingClientRect();
     let x = clientX + 12;
     let y = clientY - rect.height - 10;
@@ -10747,6 +11236,9 @@
     if (!tipEl) return;
     if (state.quotaPinnedPool && tipEl.closest?.('.quota-pool-card')) return;
     if (tipEl.classList.contains('help-tip') || tipEl.dataset.tipAnchor === '1') {
+      if (e.relatedTarget?.closest?.('[data-tip]') === tipEl && !dom.chartTooltip.classList.contains('hidden')) {
+        return;
+      }
       showTooltipAtElement(tipEl);
     } else {
       showTooltip(tipEl, e.clientX, e.clientY);
@@ -11014,6 +11506,10 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (state.accountSwitcher?.installModalOpen) {
+        closeSwitcherInstallModal();
+        return;
+      }
       if (state.onboarding?.open) {
         closeOnboardingModal();
         return;
@@ -11335,6 +11831,7 @@
     void fetchAutoQuotaStatus().then(() => {
       renderOnboardingBanner();
     });
+    void fetchAccountSwitcherStatus();
     renderAll();
     renderOnboardingBanner();
     if (state.query.openSettings) openSettings();

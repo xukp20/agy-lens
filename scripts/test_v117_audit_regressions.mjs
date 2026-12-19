@@ -2,8 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
-import { EventEmitter } from 'node:events';
-import { PassThrough } from 'node:stream';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { openTelemetryCacheDb } from '../sidecars/lens_panel/lib/indexer.mjs';
 import {
@@ -36,150 +34,22 @@ function makeTmpDir(prefix = 'agy-v117-reg-') {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('v1.17 regression: wizard cancel during lock wait or logout poll stops trailing fetchUsageFn and syncOk separates sync error', async () => {
-  // 1. Cancel while waiting on auth op lock
-  let releaseLockResolve;
-  let usageCalls = 0;
-  const wizLock = createCliLoginWizard({
-    platform: 'linux',
-    resolveCliPathFn: () => '/usr/bin/fake-agy',
-    acquireAuthOpLockFn: () =>
-      new Promise((resolve) => {
-        releaseLockResolve = () => resolve(() => {});
-      }),
-    fetchUsageFn: async () => {
-      usageCalls += 1;
-      return { ok: false, code: 'not_authenticated' };
-    },
+test('v1.17 regression: cancelling while waiting on the auth lock releases it without probing', async () => {
+  const lock = Promise.withResolvers();
+  let releases = 0;
+  let probes = 0;
+  const wizard = createCliLoginWizard({
+    resolveCliPathFn: () => 'fake-agy',
+    acquireAuthOpLockFn: () => lock.promise,
+    execFileImpl: async () => { probes++; },
   });
-  const startP = wizLock.start({ mode: 'auto' });
-  wizLock.cancel();
-  releaseLockResolve();
-  await startP;
-  await new Promise((r) => setTimeout(r, 40));
-  assert.equal(usageCalls, 0, 'cancelled session waiting on lock must not proceed to fetchUsageFn');
-  wizLock.close();
-
-  // 2. Cancel during logging_out after /logout sent clears local pollInterval and does not fire usage poll
-  let logoutPollCalls = 0;
-  let fakeChild = null;
-  const wizLogout = createCliLoginWizard({
-    platform: 'linux',
-    resolveCliPathFn: () => '/usr/bin/fake-agy',
-    fetchUsageFn: async () => {
-      logoutPollCalls += 1;
-      return {
-        ok: true,
-        buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 80 }],
-      };
-    },
-    spawnPtyHelperFn: () => {
-      const child = new EventEmitter();
-      child.pid = 54321;
-      child.exitCode = null;
-      child.stdout = new PassThrough();
-      child.stdin = new PassThrough();
-      child.kill = () => {};
-      fakeChild = child;
-      setTimeout(() => {
-        child.stdout.write(JSON.stringify({ type: 'started', pid: 54322 }) + '\n');
-        child.stdout.write(
-          JSON.stringify({
-            type: 'out',
-            b64: Buffer.from('Type a message or /help\n> \n', 'utf8').toString('base64'),
-          }) + '\n'
-        );
-      }, 20);
-      return child;
-    },
-  });
-  try {
-    await wizLogout.start({ mode: 'switch' });
-    // Wait until prompt ready + /logout + Enter scheduled (~1.2s)
-    await new Promise((r) => setTimeout(r, 1250));
-    const callsBeforeCancel = logoutPollCalls;
-    wizLogout.cancel();
-    // Wait > 2.4s to ensure the 2.2s pollInterval does NOT fire after cancel
-    await new Promise((r) => setTimeout(r, 2400));
-    assert.equal(
-      logoutPollCalls,
-      callsBeforeCancel,
-      'cancelling after /logout must clear logout pollInterval so no trailing usage query fires'
-    );
-    assert.ok(fakeChild, 'fakeChild should have spawned');
-  } finally {
-    wizLogout.close();
-  }
-
-  // 3. Post-login sync failure still finishes as done with syncOk: false
-  let signedIn = false;
-  const wizSyncErr = createCliLoginWizard({
-    platform: 'linux',
-    resolveCliPathFn: () => '/usr/bin/fake-agy',
-    fetchUsageFn: async () =>
-      signedIn
-        ? { ok: true, buckets: [{ pool: 'gemini', windowType: '7d', remainingPct: 95 }] }
-        : { ok: false, code: 'not_authenticated' },
-    spawnPtyHelperFn: () => {
-      const child = new EventEmitter();
-      child.pid = 54330;
-      child.exitCode = null;
-      child.stdout = new PassThrough();
-      child.stdin = new PassThrough();
-      child.stdin.on('data', (chunk) => {
-        const raw = String(chunk);
-        for (const line of raw.split('\n').filter(Boolean)) {
-          if (line.startsWith('SEND:')) {
-            const decoded = Buffer.from(line.slice(5), 'base64').toString('utf8');
-            if (decoded.includes('4/0ValidCode')) {
-              signedIn = true;
-              child.stdout.write(
-                JSON.stringify({
-                  type: 'out',
-                  b64: Buffer.from('Successfully authenticated! Type a message\n', 'utf8').toString('base64'),
-                }) + '\n'
-              );
-            }
-          }
-        }
-      });
-      child.kill = () => {};
-      setTimeout(() => {
-        const url =
-          'https://accounts.google.com/o/oauth2/auth?client_id=cid&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&code_challenge=abc123&code_challenge_method=S256&state=SYNCERR';
-        child.stdout.write(
-          JSON.stringify({
-            type: 'out',
-            b64: Buffer.from(`Open URL:\n${url}\nPaste authorization code... `, 'utf8').toString('base64'),
-          }) + '\n'
-        );
-      }, 20);
-      return child;
-    },
-    onPostLoginSync: async () => {
-      throw new Error('simulated post-sync failure');
-    },
-  });
-  try {
-    await wizSyncErr.start({ mode: 'auto' });
-    const d1 = Date.now() + 3000;
-    while (Date.now() < d1 && wizSyncErr.getStatus().state !== 'awaiting_code') {
-      await new Promise((r) => setTimeout(r, 30));
-    }
-    const stAwait = wizSyncErr.getStatus();
-    assert.equal(stAwait.state, 'awaiting_code');
-    wizSyncErr.submitCode({ sessionId: stAwait.sessionId, code: '4/0ValidCode' });
-    const d2 = Date.now() + 5000;
-    while (Date.now() < d2 && !['done', 'error'].includes(wizSyncErr.getStatus().state)) {
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    const finalSt = wizSyncErr.getStatus();
-    assert.equal(finalSt.state, 'done');
-    assert.equal(finalSt.result?.syncOk, false);
-    assert.match(String(finalSt.result?.syncError || ''), /simulated post-sync failure/);
-  } finally {
-    wizSyncErr.close();
-  }
+  const started = wizard.start();
+  wizard.cancel();
+  lock.resolve(() => { releases++; });
+  assert.equal((await started).code, 'cancelled');
+  assert.equal(releases, 1);
+  assert.equal(probes, 0);
+  wizard.close();
 });
 
 test('v1.17 regression: strictUnique requires excluding active account on 7d resets (5h jump with shared 7d cannot auto-switch)', () => {
@@ -309,7 +179,7 @@ test('v1.17 regression: external snapshot rejects null remainingPct, isolates ap
     await new Promise((r) => setTimeout(r, 110));
     assert.equal(events.length, 0, 'must not fire while suppressed');
     fakeNow += 500;
-    watcher.endSuppression('test');
+    watcher.endSuppression({ graceMs: 0 });
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(events.length, 1, 'pending external event observed before suppression must flush after endSuppression');
     watcher.stop();

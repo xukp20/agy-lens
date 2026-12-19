@@ -61,10 +61,11 @@
 
 > **图解说明**：上图按数据流向展示了 AGY Lens `v1.17.0` 的完整安全闭环——**左列**仅凭文件元数据（`stat` 时间戳 / 作用域变化）或只读外部快照触发防抖事件，绝不打开凭据；**中列**严格限定在官方未修改的 `agy` CLI 边界内采集与登录（后台探针关闭自动更新以消除 Windows 闪窗），红框内六类高风险操作全线禁止；**右列**由三步切号状态机承接（支持一键无损撤销与三态桌面联动），并与多设备 E2EE 同步协同实现跨端额度真对齐与休眠唤醒补拉。
 
-基于上述实证，AGY Lens 坚持五项不可妥协的安全边界：
+基于上述实证，AGY Lens 坚持六项不可妥协的安全边界：
 
-1. **零凭证读取与存储**：绝不读取 OAuth token、系统 Keychain / DPAPI、cookie 或 `state.vscdb` 认证字段，绝不直连 Google 私有后端 API。
-2. **内置自动对齐仅走官方 CLI**：后台自动对齐仅执行官方 `agy usage --json`（默认 30 分钟冷却、按池消费门控 Gemini `$3.00` 或 3P `$0.50`、跨重置首轮 `≥ 10 分钟` 提前对齐、闲置 0 调用；旧版 `-p "/usage"` 兼容回退仅在手动对齐且旧版 CLI 不支持 `usage --json` 时启用），以及可选的跨平台（Windows 无窗 ConPTY + 原子 JobObject / Linux / macOS）临时隔离目录 `statusLine` PTY 身份探针；所有后台短命子进程默认注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true` 杜绝 Windows 后台更新闪窗，同时在设置页提供独立的手动 `agy update` 升级入口。
-3. **纯元数据登录/切号事件监听（默认关闭）**：不靠 30 秒高频轮询、更不读凭证，仅检查本机非敏感文件时间戳与 `daemon/hub_*.json` / `ls_*.json` 文件名集合变化，并内置自触发屏蔽与噪点源自动熔断，防抖后只触发一次官方对齐。
-4. **零留存官方 CLI 登录向导（PKCE S256）**：覆盖 **Linux / macOS / Windows** 全平台的内置官方换号向导，仅驱动官方原版 `agy` CLI 交互流（严格校验 `accounts.google.com` 与 PKCE `S256`），一次性授权码直接写入等待中的 CLI PTY 后立即销毁内存，绝不落盘或记日志。
+1. **主插件本体零凭证读取与存储**：AGY Lens 主插件（`sidecars/`）绝不读取 OAuth token、系统 Keychain / DPAPI、cookie 或 `state.vscdb` 认证字段，绝不直连 Google 私有后端 API。
+2. **内置自动对齐仅走官方 CLI（默认零 PTY）**：后台自动对齐默认仅执行零 PTY 的官方 `agy login --status` 与 `agy usage --json`（默认 30 分钟冷却、按池消费门控 Gemini `$3.00` 或 3P `$0.50`、跨重置首轮 `≥ 10 分钟` 提前对齐、闲置 0 调用；仅未知 `plan_tier` 或旧版 CLI `< 1.5.28` 时内部按需回退一次临时隔离目录 `statusLine` PTY 探针）；所有后台短命子进程默认注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true` 杜绝 Windows 后台更新闪窗，同时在设置页提供独立的手动 `agy update` 升级入口。
+3. **纯元数据登录/切号事件监听（默认关闭）**：不靠 30 秒高频轮询、更不读凭证，仅检查本机非敏感文件时间戳（含 Linux `-unified` 路径与 0 字节 `C/D/S` 会话标记）与 `daemon/hub_*.json` / `ls_*.json` 文件名集合变化，并内置自触发屏蔽、外部磁盘门控与噪点源自动熔断，防抖后只触发一次官方对齐。
+4. **零留存官方纯管道登录向导（`agy login --no-browser`）**：覆盖 **Linux / macOS / Windows** 全平台的内置官方换号向导，直接通过纯标准管道驱动官方 `agy login --no-browser` 与 `agy logout`（无需伪终端模拟，支持直接粘贴完整回调 URL，严格校验 `accounts.google.com` 与 PKCE `S256`），一次性授权码透传后立即销毁内存，绝不落盘或记日志。
 5. **通过只读 `external_quota.json` 干净解耦（默认关闭）**：若用户明确知情后愿意搭配外部独立伴随工具，可通过严格字段白名单、拒绝符号链接（`O_NOFOLLOW`）、拒绝一切敏感键、限 32 KiB 的只读本地快照接入 AGY Lens，既满足扩展性，又守住 AGY Lens 本体的绝对纯净。
+6. **可选独立本地切号模块的物理与打包隔离（`v1.19.0`）**：对于希望一键在自有本地账号间切换的用户，独立工具存放于仓库 `extras/account-switcher/`——**不打入 `npm pack`、不随主插件自动更新分发、`sidecars/` 零 `import`、零外部依赖、零联网、不做后台令牌刷新或私有查额**，仅在用户阅读风险提示并二次确认后于独立状态目录本地安装运行；AGY Lens 仅通过子进程与非敏感元数据索引/回执交互（同时明确声明：尽管采用本地静态换凭据方案，仍无法保证完全零风险，请仅在自有可信环境按需启用）。

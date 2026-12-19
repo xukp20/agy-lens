@@ -72,6 +72,7 @@ import {
   addAccountSwitch,
   createAccount,
   deleteAccountSwitch,
+  findAccountByEmail,
   listAccountsState,
   listAccountSwitchesPage,
   loadAccountsSettings,
@@ -113,6 +114,7 @@ import {
 } from './auto_quota.mjs';
 import { createAuthWatcher } from './auth_watcher.mjs';
 import { createCliLoginWizard } from './cli_login_wizard.mjs';
+import { createSwitcherBridge } from './switcher_bridge.mjs';
 import {
   clearAutoSwitchNotice,
   getPendingProposal,
@@ -294,14 +296,15 @@ export const DEFAULT_CONFIG = {
   defaultRange: '7d',
   defaultAccountId: 'all',
   seenOnboardingFeatures: [],
+  switcherAutoCapture: true,
   autoQuota: { ...DEFAULT_AUTO_QUOTA_CONFIG },
 };
 
 export const VALID_ONBOARDING_FEATURE_IDS = [
   'auto_quota_alignment',
-  'pty_identity_probe',
   'login_switch_watcher',
   'auto_apply_fingerprint_switch',
+  'local_account_switcher',
   'cloud_sync',
   'sync_preferences',
 ];
@@ -517,6 +520,10 @@ export function deepMergeConfig(base, patch) {
       base.seenOnboardingFeatures,
       patch.seenOnboardingFeatures
     ),
+    switcherAutoCapture:
+      typeof patch.switcherAutoCapture === 'boolean'
+        ? patch.switcherAutoCapture
+        : base.switcherAutoCapture !== false,
     autoQuota: sanitizeAutoQuotaConfig(base.autoQuota, patch.autoQuota),
   };
   for (const key of base.moduleOrder) {
@@ -757,30 +764,159 @@ export function createLensRuntime({
   const watcherPlatform = autoQuotaOptions?.platform || process.platform;
   const watcherHomeDir = autoQuotaOptions?.homeDir || homedir();
   const watcherEnv = autoQuotaOptions?.env || process.env;
+  const switcherBridge = createSwitcherBridge({
+    dataDir: resolvedDataDir,
+    platform: watcherPlatform,
+    homeDir: watcherHomeDir,
+    env: watcherEnv,
+    acquireAuthOpLockFn: () => autoQuotaMgr.acquireAuthOpLock(),
+    onReceiptCommitted: async (receipt, { lockAlreadyHeld = false } = {}) => {
+      if (readOnly) return null;
+      const release = lockAlreadyHeld ? null : await autoQuotaMgr.acquireAuthOpLock();
+      try {
+        const cfg = loadConfig();
+        const sources = enabledSourcesList(cfg, null);
+        runIncrementalIndex(cacheDb, { sources });
+        const pricingState = loadPricingState(resolvedDataDir);
+        const normEmail = normalizeExternalEmail(receipt?.email || '');
+        let targetAcc = normEmail ? findAccountByEmail(cacheDb, normEmail) : null;
+        if (targetAcc?.archivedAt) targetAcc = null;
+        if (!targetAcc && normEmail) {
+          const prefix = normEmail.split('@')[0] || 'Account';
+          const created = createAccount(cacheDb, {
+            name: prefix.slice(0, 32),
+            externalEmail: normEmail,
+          });
+          targetAcc = created?.account || null;
+        }
+        const switchSource = receipt?.scope === 'cli' ? 'cli' : 'all';
+        const effectiveFromMs =
+          Number.isFinite(Number(receipt?.switchedAtMs)) && Number(receipt.switchedAtMs) > 0
+            ? Number(receipt.switchedAtMs)
+            : Date.now();
+        if (targetAcc) {
+          const accSnap = listAccountsState(cacheDb, effectiveFromMs);
+          const curCli = accSnap?.activeBySource?.cli || '';
+          const curDesk = accSnap?.activeBySource?.desktop || '';
+          const alreadyActive =
+            switchSource === 'cli'
+              ? curCli === targetAcc.id
+              : curCli === targetAcc.id && curDesk === targetAcc.id;
+          if (!alreadyActive) {
+            addAccountSwitch(cacheDb, {
+              accountId: targetAcc.id,
+              source: switchSource,
+              effectiveFromMs,
+              origin: 'manual',
+              confidence: 'exact',
+              note: `Switched via agy-account-switcher (${receipt.scope || 'cli'})`,
+            });
+          }
+        }
+        const syncRes = await autoQuotaMgr.syncNow(cacheDb, pricingState, cfg.autoQuota, {
+          trigger: 'account_switcher',
+          verifiedEmail: normEmail || '',
+          forceIdentityProbe: false,
+        });
+        bumpStateRev('accounts');
+        return {
+          accountId: targetAcc?.id || syncRes?.accountId || '',
+          emailVerified: Boolean(normEmail && (!syncRes?.email || normalizeExternalEmail(syncRes.email) === normEmail)),
+          syncOk: Boolean(syncRes?.ok),
+        };
+      } finally {
+        release?.({ discardPending: true });
+      }
+    },
+  });
+  function isSwitcherAutoCaptureActive(cfg) {
+    if (readOnly || cfg?.switcherAutoCapture === false) return false;
+    const inst = switcherBridge.discoverInstallation();
+    return Boolean(inst.installed && inst.enabled && inst.compatible);
+  }
+
+  function configureAuthWatcherForConfig(cfg) {
+    if (readOnly) return;
+    authWatcher.configure({
+      loginWatcher: Boolean(cfg?.autoQuota?.loginWatcherEnabled) || isSwitcherAutoCaptureActive(cfg),
+      externalSnapshot: Boolean(cfg?.autoQuota?.externalSnapshotEnabled),
+    });
+  }
+
+  function resolveSwitcherLabelForEmail(emailStr) {
+    const clean = String(emailStr || '').trim().toLowerCase();
+    if (!clean || !hasAccountSchema(cacheDb)) return '';
+    const acc = findAccountByEmail(cacheDb, clean);
+    const name = String(acc?.name || '').trim();
+    return /^[\p{L}\p{N} _.-]{1,48}$/u.test(name) ? name : '';
+  }
+
+  async function maybeAutoCaptureSwitcher({ scopes = null, emailHint = '', lockAlreadyHeld = false } = {}) {
+    try {
+      const cfg = loadConfig();
+      if (!isSwitcherAutoCaptureActive(cfg)) return null;
+      const targetScopes =
+        Array.isArray(scopes) && scopes.length > 0
+          ? scopes
+          : watcherPlatform === 'linux'
+            ? ['cli', 'hub']
+            : ['keychain'];
+      let capturedAny = false;
+      for (const sc of targetScopes) {
+        const label = emailHint ? resolveSwitcherLabelForEmail(emailHint) : '';
+        const res = await switcherBridge.capture({ scope: sc, label, lockAlreadyHeld });
+        if (res?.ok && res.slot) {
+          capturedAny = true;
+          const slotEmail = String(res.slot.email || '').trim();
+          const matchedLabel = !res.slot.label && slotEmail ? resolveSwitcherLabelForEmail(slotEmail) : '';
+          if (matchedLabel) {
+            await switcherBridge.capture({ scope: sc, label: matchedLabel, lockAlreadyHeld });
+          }
+        }
+      }
+      if (capturedAny) bumpStateRev('accounts');
+      return { ok: capturedAny };
+    } catch {
+      return null;
+    }
+  }
+
   const authWatcher = createAuthWatcher({
     dataDir: resolvedDataDir,
     platform: watcherPlatform,
     homeDir: watcherHomeDir,
     env: watcherEnv,
+    shouldSuppressExternal: () =>
+      Boolean(autoQuotaOptions?.shouldSuppressExternal?.() || switcherBridge.shouldSuppressExternal()),
     onAuthEvent: async (ev) => {
       if (readOnly) return { changed: false };
       const cfg = loadConfig();
-      if (!cfg.autoQuota?.enabled) return { changed: false };
-      const sources = enabledSourcesList(cfg, null);
-      runIncrementalIndex(cacheDb, { sources });
-      const pricingState = loadPricingState(resolvedDataDir);
-      const res = await autoQuotaMgr.syncNow(cacheDb, pricingState, cfg.autoQuota, {
-        trigger: 'watcher_event',
-        watcherEventAtMs: ev?.observedAtMs ?? null,
-        forceIdentityProbe: true,
-      });
-      if (
-        res?.inserted?.length > 0 ||
-        res?.detection?.level === 'A' ||
-        res?.detection?.proposal ||
-        res?.autoBoundIdentity
-      ) {
-        bumpStateRev('accounts');
+      let res = { changed: false };
+      if (cfg.autoQuota?.enabled) {
+        const sources = enabledSourcesList(cfg, null);
+        runIncrementalIndex(cacheDb, { sources });
+        const pricingState = loadPricingState(resolvedDataDir);
+        res = await autoQuotaMgr.syncNow(cacheDb, pricingState, cfg.autoQuota, {
+          trigger: 'watcher_event',
+          watcherEventAtMs: ev?.observedAtMs ?? null,
+          forceIdentityProbe: true,
+        });
+        if (
+          res?.inserted?.length > 0 ||
+          res?.detection?.level === 'A' ||
+          res?.detection?.proposal ||
+          res?.autoBoundIdentity
+        ) {
+          bumpStateRev('accounts');
+        }
+      }
+      if (isSwitcherAutoCaptureActive(cfg)) {
+        const emailHint = String(res?.email || res?.detection?.email || res?.autoBoundIdentity?.email || '').trim();
+        await maybeAutoCaptureSwitcher({
+          scopes: watcherPlatform === 'linux' ? ['cli', 'hub'] : ['keychain'],
+          emailHint,
+          lockAlreadyHeld: false,
+        });
       }
       return res;
     },
@@ -795,11 +931,11 @@ export function createLensRuntime({
       }
     },
   });
-  autoQuotaMgr.setOnSyncActivity((phase) => {
+  autoQuotaMgr.setOnSyncActivity((phase, info) => {
     if (phase === 'sync_start' || phase === 'auth_op_start') {
       authWatcher.beginSuppression();
     } else if (phase === 'sync_end' || phase === 'auth_op_end') {
-      authWatcher.endSuppression();
+      authWatcher.endSuppression({ discardPending: info.discardPending });
     }
   });
   const cliLoginWizard = createCliLoginWizard({
@@ -807,24 +943,7 @@ export function createLensRuntime({
     env: autoQuotaOptions?.env || process.env,
     homeDir: watcherHomeDir,
     acquireAuthOpLockFn: () => autoQuotaMgr.acquireAuthOpLock(),
-    getCurrentIdentityFn: () => {
-      try {
-        const snap = getLatestIdentitySnapshot(resolvedDataDir);
-        const acc = resolveActiveAccountAt(cacheDb, { source: 'cli', atMs: Date.now() });
-        const accRow = acc?.accountId
-          ? cacheDb.prepare('SELECT id, name, external_email, tier FROM accounts WHERE id = ?').get(acc.accountId)
-          : null;
-        return {
-          signedIn: true,
-          email: snap?.email || accRow?.external_email || '',
-          planTier: snap?.plan_tier || '',
-          accountName: accRow?.name || '',
-        };
-      } catch {
-        return { signedIn: true };
-      }
-    },
-    onPostLoginSync: async ({ wizardCompletedAtMs }) => {
+    onPostLoginSync: async ({ wizardCompletedAtMs, email }) => {
       if (readOnly) return null;
       const cfg = loadConfig();
       const sources = enabledSourcesList(cfg, null);
@@ -833,21 +952,43 @@ export function createLensRuntime({
       const res = await autoQuotaMgr.syncNow(cacheDb, pricingState, cfg.autoQuota, {
         trigger: 'login_wizard',
         wizardCompletedAtMs,
-        forceIdentityProbe: true,
+        verifiedEmail: email,
+      });
+      await maybeAutoCaptureSwitcher({
+        scopes: watcherPlatform === 'linux' ? ['cli'] : ['keychain'],
+        emailHint: email,
+        lockAlreadyHeld: true,
       });
       bumpStateRev('accounts');
       return res;
     },
   });
   if (!readOnly) {
-    try {
-      const bootCfg = loadConfig();
-      authWatcher.configure({
-        loginWatcher: Boolean(bootCfg.autoQuota?.loginWatcherEnabled),
-        externalSnapshot: Boolean(bootCfg.autoQuota?.externalSnapshotEnabled),
-      });
-    } catch {
-      // ignore initial watcher boot errors
+    const startAuthWatcher = () => {
+      try {
+        const bootCfg = loadConfig();
+        configureAuthWatcherForConfig(bootCfg);
+      } catch {
+        // ignore initial watcher boot errors
+      }
+    };
+    const inst = switcherBridge.discoverInstallation();
+    if (inst.installed && inst.enabled && inst.compatible && switcherBridge.shouldSuppressExternal()) {
+      // Strict boot ordering: recover + consume pending switcher receipts before starting auth_watcher.
+      switcherBridge
+        .reconcilePending({ waitForLockMs: 2000 })
+        .then((res) => {
+          if (res?.skipped === 'locked') {
+            const retryTimer = setTimeout(() => {
+              switcherBridge.reconcilePending({ waitForLockMs: 5000 }).catch(() => {});
+            }, 5000);
+            retryTimer.unref?.();
+          }
+        })
+        .catch(() => {})
+        .finally(startAuthWatcher);
+    } else {
+      startAuthWatcher();
     }
   }
   const companionMgr = createCompanionWebManager({
@@ -1457,10 +1598,7 @@ export function createLensRuntime({
         touchActivity();
         const next = saveConfig(data, { stampPrefs: true });
         if (!readOnly) {
-          authWatcher.configure({
-            loginWatcher: Boolean(next.autoQuota?.loginWatcherEnabled),
-            externalSnapshot: Boolean(next.autoQuota?.externalSnapshotEnabled),
-          });
+          configureAuthWatcherForConfig(next);
         }
         maybeBackgroundSideEffects(next, ctx);
         return buildConfigPayload(next);
@@ -2185,6 +2323,110 @@ export function createLensRuntime({
         return cliLoginWizard.cancel({
           sessionId: typeof data?.sessionId === 'string' ? data.sessionId : '',
         });
+      }, { domain: 'accounts' })
+    );
+
+    register('GET', '/api/account-switcher/status', async (_data, ctx) => {
+      touchActivity();
+      const ro = isReqReadOnly(ctx);
+      if (!ro && switcherBridge.shouldSuppressExternal()) {
+        await switcherBridge.reconcilePending({ waitForLockMs: 300 });
+      }
+      return switcherBridge.getStatus({ readOnly: ro });
+    });
+
+    register(
+      'POST',
+      '/api/account-switcher/install',
+      guardWrite(async (data) => {
+        touchActivity();
+        const res = await switcherBridge.installLocal({ confirmed: data?.confirmed === true });
+        if (res?.ok) {
+          configureAuthWatcherForConfig(loadConfig());
+          await maybeAutoCaptureSwitcher();
+        }
+        const status = await switcherBridge.getStatus({ readOnly: false });
+        return { ...res, status };
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/account-switcher/uninstall',
+      guardWrite(async () => {
+        touchActivity();
+        const res = await switcherBridge.uninstallLocal();
+        configureAuthWatcherForConfig(loadConfig());
+        const status = await switcherBridge.getStatus({ readOnly: false });
+        return { ...res, status };
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/account-switcher/capture',
+      guardWrite(async (data) => {
+        touchActivity();
+        const reqScope = typeof data?.scope === 'string' ? data.scope : '';
+        const reqLabel = typeof data?.label === 'string' ? data.label : '';
+        const res = await switcherBridge.capture({ scope: reqScope, label: reqLabel });
+        if (!reqScope && watcherPlatform === 'linux') {
+          try {
+            const hubRes = await switcherBridge.capture({ scope: 'hub' });
+            if (hubRes?.ok && hubRes.slot && !hubRes.slot.label && hubRes.slot.email) {
+              const hubLbl = resolveSwitcherLabelForEmail(hubRes.slot.email);
+              if (hubLbl) await switcherBridge.capture({ scope: 'hub', label: hubLbl });
+            }
+          } catch {
+            // hub token optional on CLI-only Linux hosts
+          }
+        }
+        const status = await switcherBridge.getStatus({ readOnly: false });
+        return { ...res, status };
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/account-switcher/switch',
+      guardWrite(async (data) => {
+        touchActivity();
+        const res = await switcherBridge.switchSlot({
+          slotId: typeof data?.slotId === 'string' ? data.slotId : '',
+          scope: typeof data?.scope === 'string' ? data.scope : '',
+          noRestart: Boolean(data?.noRestart),
+          hot: Boolean(data?.hot),
+        });
+        if (res?.ok && res.mode === 'sync') {
+          bumpStateRev('accounts');
+        }
+        const status = await switcherBridge.getStatus({ readOnly: false });
+        return { ...res, status };
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/account-switcher/remove',
+      guardWrite(async (data) => {
+        touchActivity();
+        const res = await switcherBridge.removeSlot({
+          slotId: typeof data?.slotId === 'string' ? data.slotId : '',
+        });
+        const status = await switcherBridge.getStatus({ readOnly: false });
+        return { ...res, status };
+      }, { domain: 'accounts' })
+    );
+
+    register(
+      'POST',
+      '/api/account-switcher/recover',
+      guardWrite(async () => {
+        touchActivity();
+        const res = await switcherBridge.triggerRecover();
+        bumpStateRev('accounts');
+        const status = await switcherBridge.getStatus({ readOnly: false });
+        return { ...res, status };
       }, { domain: 'accounts' })
     );
 

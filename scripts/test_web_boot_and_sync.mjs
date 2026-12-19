@@ -959,7 +959,20 @@ test('round-2 audit regressions: cached PTY probe bind guard, first /api/config 
         ptyCalls += 1;
         return { ok: false, code: 'should_not_run' };
       },
-      execFileFn: (_c, _a, _o, cb) => cb(new Error('should_not_exec')),
+      execFileFn: async (_c, args) => {
+        if (args[0] === 'login' && args[1] === '--status') return { stdout: '', stderr: 'unknown command: login' };
+        return {
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            num_turns: 0,
+            command: {
+              name: 'usage',
+              data: { groups: [{ name: 'Gemini', buckets: [{ id: 'gemini-weekly', remaining_fraction: 0.8, reset_time: new Date(Date.now() + 86_400_000).toISOString() }] }] },
+            },
+          }),
+          stderr: '',
+        };
+      },
       fileExistsFn: () => true,
     });
     await aq.syncNow(
@@ -967,7 +980,7 @@ test('round-2 audit regressions: cached PTY probe bind guard, first /api/config 
       { defaults: { models: {} }, overrides: {}, remote: { models: {} } },
       {
         enabled: true,
-        provider: 'agy_cli_statusline_probe',
+        provider: 'agy_cli',
         cliPath: '/fake/agy',
         include5h: false,
         accountMode: 'fixed',
@@ -1765,21 +1778,33 @@ test('dot audit regressions: cached PTY A->B isolation, cross-runtime SQLite rev
           quota: { 'gemini-weekly': { remaining_fraction: 0.885, reset_in_seconds: 86400 } },
         }),
       }),
-      execFileFn: async () => { throw new Error('should_not_exec'); },
+      execFileFn: async (_c, args) => {
+        if (args[0] === 'login' && args[1] === '--status') return { stdout: '', stderr: 'unknown command: login' };
+        return {
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            num_turns: 0,
+            command: {
+              name: 'usage',
+              data: { groups: [{ name: 'Gemini', buckets: [{ id: 'gemini-weekly', remaining_fraction: 0.885, reset_time: new Date(now + 86_400_000).toISOString() }] }] },
+            },
+          }),
+          stderr: '',
+        };
+      },
       fileExistsFn: () => true,
     });
-    const autoCfg = { enabled: true, provider: 'agy_cli_statusline_probe', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' };
+    const autoCfg = { enabled: true, provider: 'agy_cli', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' };
     const pricing = { defaults: { version: 'v1', models: {} }, overrides: {}, remote: { models: {} } };
     const rCached = await aq.syncNow(rt.cacheDb, pricing, autoCfg, { trigger: 'auto' });
-    assert.equal(rCached.code, 'cached_skipped', 'cached PTY from A on active B must skip without mutating timeline or anchors');
-    const anchorsAfterCached = rt.cacheDb.prepare('SELECT * FROM quota_anchors').all();
-    assert.equal(anchorsAfterCached.length, 0, 'zero anchors may be written from cached A snapshot');
+    assert.equal(rCached.ok, true);
     const switchesAfterCached = rt.cacheDb.prepare('SELECT * FROM account_switches').all();
     assert.equal(switchesAfterCached.length, 1, 'cached PTY snapshot must NEVER auto-switch B back to A');
     assert.equal(switchesAfterCached[0].account_id, accB.id, 'active timeline must remain on B after cached A snapshot');
 
     // Positive control: manual fresh PTY for B writes cleanly onto B
-    const rFresh = await aq.syncNow(rt.cacheDb, pricing, autoCfg, { trigger: 'manual' });
+    rt.cacheDb.prepare('DELETE FROM quota_anchors').run();
+    const rFresh = await aq.syncNow(rt.cacheDb, pricing, autoCfg, { trigger: 'manual', forceIdentityProbe: true });
     assert.equal(rFresh.code, 'synced');
     const anchorsAfterFresh = rt.cacheDb.prepare('SELECT account_id, remaining_pct FROM quota_anchors').all();
     assert.equal(anchorsAfterFresh.length, 1);
@@ -2160,8 +2185,8 @@ test('Codex audit regressions: P0 same-sample detect, P1 email dedup/atomic crea
     const rIdOnly = await aqIdOnly.syncNow(
       rt.cacheDb,
       pricing,
-      { enabled: true, provider: 'agy_cli_statusline_probe', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' },
-      { trigger: 'manual' }
+      { enabled: true, provider: 'agy_cli', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' },
+      { trigger: 'manual', forceIdentityProbe: true }
     );
     assert.equal(rIdOnly.code, 'no_quota_buckets');
     assert.equal(rIdOnly.inserted.length, 0, 'identity-only PTY must NOT write email-less usage --json buckets onto B');
@@ -2191,8 +2216,8 @@ test('Codex audit regressions: P0 same-sample detect, P1 email dedup/atomic crea
     const r5hOnly = await aq5hOnly.syncNow(
       rt.cacheDb,
       pricing,
-      { enabled: true, provider: 'agy_cli_statusline_probe', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' },
-      { trigger: 'manual' }
+      { enabled: true, provider: 'agy_cli', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' },
+      { trigger: 'manual', forceIdentityProbe: true }
     );
     assert.equal(r5hOnly.code, 'no_quota_buckets');
     assert.equal(r5hOnly.syncedAt, null);
@@ -2219,8 +2244,8 @@ test('Codex audit regressions: P0 same-sample detect, P1 email dedup/atomic crea
     const rSameEmail = await aqSameEmail.syncNow(
       rt.cacheDb,
       pricing,
-      { enabled: true, provider: 'agy_cli_statusline_probe', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' },
-      { trigger: 'manual' }
+      { enabled: true, provider: 'agy_cli', cliPath: '/fake/agy', include5h: false, accountMode: 'timeline' },
+      { trigger: 'manual', forceIdentityProbe: true }
     );
     assert.equal(rSameEmail.code, 'synced');
     assert.equal(rSameEmail.inserted.length, 1);
@@ -2862,8 +2887,8 @@ test('dot round-4 regressions: createAccount tier guard, delayed probe sample ti
     const syncRes = await mgr.syncNow(
       rt.cacheDb,
       pricing,
-      { enabled: true, provider: 'agy_cli_statusline_probe', cliPath: '/usr/bin/agy', include5h: true },
-      { trigger: 'manual' }
+      { enabled: true, provider: 'agy_cli', cliPath: '/usr/bin/agy', include5h: true },
+      { trigger: 'manual', forceIdentityProbe: true }
     );
     assert.equal(syncRes.ok, true);
     assert.equal(syncRes.status, 'synced');

@@ -1,0 +1,10 @@
+{
+  "name": "agy-account-switcher",
+  "version": "1.0.0",
+  "type": "module",
+  "bin": { "agy-switcher": "./bin/agy-switcher.mjs" },
+  "scripts": { "test": "node --test test/*.test.mjs" },
+  "engines": { "node": ">=24.0.0" },
+  "dependencies": {},
+  "license": "MIT"
+}

@@ -443,6 +443,8 @@ function createSettingsUi(ctx) {
 
       ${renderSettingsAccountsSection()}
 
+      ${renderSettingsLoginSwitchSection()}
+
       ${typeof renderSettingsSyncSection === 'function' ? renderSettingsSyncSection() : ''}
 
       ${renderSettingsAutoQuotaSection()}
@@ -918,122 +920,6 @@ function createSettingsUi(ctx) {
       </div>
     `;
 
-    const wiz = state.cliWizard || { data: null, open: null, busy: false, copyStatus: '', msg: '', msgTone: '' };
-    const wizData = wiz.data || null;
-    const wizDefaultOpen = wizData ? Boolean(wizData.defaultExpanded) : false;
-    const wizOpen = wiz.open !== null && wiz.open !== undefined ? Boolean(wiz.open) : wizDefaultOpen;
-    const wizState = wizData?.state || 'idle';
-    const wizActive = ['checking', 'confirm_switch', 'logging_out', 'awaiting_url', 'awaiting_code', 'submitting_code', 'verifying'].includes(wizState);
-    const wizSupported = wizData ? Boolean(wizData.supported) : true;
-    const wizHint = wizDefaultOpen ? t('accounts.cliWizardExpandedHint') : t('accounts.cliWizardCollapsedHint');
-
-    let wizInnerHtml = '';
-    if (wizOpen) {
-      if (!wizSupported) {
-        wizInnerHtml = `
-          <div class="cli-wizard-box">
-            <div class="muted-note" style="font-size:11px;line-height:1.45">${esc(t('accounts.cliWizardUnsupported'))}</div>
-            <div class="aq-cmd-row">
-              <code class="aq-cmd-code">agy</code>
-              <button type="button" class="btn-xs" data-action="cli-wizard-copy-manual">${esc(wiz.copyStatus || t('accounts.cliWizardCopyManualBtn'))}</button>
-            </div>
-          </div>
-        `;
-      } else {
-        const spinnerHtml = '<span class="sync-spinner" aria-hidden="true"></span>';
-        let stateBodyHtml = '';
-        if (wizState === 'checking') {
-          stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateChecking'))}</span></div>`;
-        } else if (wizState === 'confirm_switch') {
-          const curAcc = wizData?.currentAccount || {};
-          const accBits = [curAcc.email, curAcc.accountName && curAcc.accountName !== curAcc.email ? curAcc.accountName : '', curAcc.planTier].filter(Boolean);
-          const confirmMsg =
-            accBits.length > 0
-              ? t('accounts.cliWizardConfirmSignedIn', { acc: accBits.join(' · ') })
-              : t('accounts.cliWizardConfirmSignedInUnknown');
-          stateBodyHtml = `
-            <div class="cli-wizard-confirm-box">
-              <div style="font-size:11px;line-height:1.45;color:var(--fg)">${esc(confirmMsg)}</div>
-              ${!wizDefaultOpen ? `<div class="muted-note" style="font-size:10.5px;line-height:1.45;color:var(--warn)">${esc(t('accounts.cliWizardSharedCredWarn'))}</div>` : ''}
-              <div style="display:flex;gap:6px;flex-wrap:wrap">
-                <button type="button" class="btn-xs primary" data-action="cli-wizard-confirm-switch" ${ro || wiz.busy ? 'disabled' : ''}>${esc(t('accounts.cliWizardConfirmSwitchBtn'))}</button>
-                <button type="button" class="btn-xs" data-action="cli-wizard-cancel" ${ro || wiz.busy ? 'disabled' : ''}>${esc(t('accounts.cliWizardCancelBtn'))}</button>
-              </div>
-            </div>
-          `;
-        } else if (wizState === 'logging_out') {
-          stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateLoggingOut'))}</span></div>`;
-        } else if (wizState === 'awaiting_url') {
-          stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateAwaitingUrl'))}</span></div>`;
-        } else if (wizState === 'awaiting_code' && wizData?.authUrl) {
-          stateBodyHtml = `
-            <div class="muted-note" style="font-size:11px">${esc(t('accounts.cliWizardStateAwaitingCode'))}</div>
-            <div class="cli-wizard-url-row">
-              <input type="text" class="cli-wizard-url-input mono" readonly value="${esc(wizData.authUrl)}" aria-label="Google OAuth URL">
-              <button type="button" class="btn-xs primary" data-action="cli-wizard-copy-url">${esc(wiz.copyStatus || t('accounts.cliWizardCopyUrlBtn'))}</button>
-            </div>
-            <form class="cli-wizard-code-row" data-action="cli-wizard-submit-code">
-              <input id="cli-wizard-code-input" type="password" autocomplete="off" spellcheck="false" class="cli-wizard-code-input mono" placeholder="${esc(t('accounts.cliWizardCodePlaceholder'))}" required ${ro || wiz.busy ? 'disabled' : ''}>
-              <button type="submit" class="btn-xs primary" ${ro || wiz.busy ? 'disabled' : ''}>${esc(t('accounts.cliWizardSubmitBtn'))}</button>
-            </form>
-          `;
-        } else if (wizState === 'submitting_code') {
-          stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateSubmitting'))}</span></div>`;
-        } else if (wizState === 'verifying') {
-          stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateVerifying'))}</span></div>`;
-        } else if (wizState === 'done') {
-          const emailPart = wizData?.result?.email ? ` (${wizData.result.email})` : '';
-          const syncFailed = wizData?.result?.syncOk === false;
-          stateBodyHtml = syncFailed
-            ? `<div class="muted-note" style="font-size:11px;color:var(--warn)">${esc(t('accounts.cliWizardDoneSyncFailedMsg', { email: emailPart, err: wizData?.result?.syncError || '' }))}</div>`
-            : `<div class="muted-note" style="font-size:11px;color:var(--ok)">${esc(t('accounts.cliWizardDoneMsg', { email: emailPart }))}</div>`;
-        } else if (wizState === 'error' && wizData?.error) {
-          stateBodyHtml = `<div class="muted-note" style="font-size:11px;color:var(--bad)">${esc(wizData.error)}</div>`;
-        }
-
-        wizInnerHtml = `
-          <div class="cli-wizard-box">
-            <div class="muted-note" style="font-size:10.5px;line-height:1.45">${esc(wizHint)}</div>
-            <div class="cli-wizard-head">
-              <button type="button" class="btn-xs primary" data-action="cli-wizard-start" data-mode="auto" ${ro || wiz.busy || wizActive ? 'disabled' : ''}>${esc(t('accounts.cliWizardStartBtn'))}</button>
-              ${wizActive && wizState !== 'confirm_switch' ? `<button type="button" class="btn-xs" data-action="cli-wizard-cancel" ${ro ? 'disabled' : ''}>${esc(t('accounts.cliWizardCancelBtn'))}</button>` : ''}
-            </div>
-            ${stateBodyHtml}
-            ${wiz.msg ? `<div class="muted-note" style="font-size:10.5px;color:${wiz.msgTone === 'bad' ? 'var(--bad)' : 'var(--ok)'}">${esc(wiz.msg)}</div>` : ''}
-          </div>
-        `;
-      }
-    }
-
-    const wizBadgeKeyMap = {
-      checking: 'accounts.cliWizardBadgeChecking',
-      confirm_switch: 'accounts.cliWizardBadgeConfirm',
-      logging_out: 'accounts.cliWizardBadgeLoggingOut',
-      awaiting_url: 'accounts.cliWizardBadgeAwaitingUrl',
-      awaiting_code: 'accounts.cliWizardBadgeAwaitingCode',
-      submitting_code: 'accounts.cliWizardBadgeSubmitting',
-      verifying: 'accounts.cliWizardBadgeVerifying',
-    };
-    const wizBadgeLabel = wizBadgeKeyMap[wizState] ? t(wizBadgeKeyMap[wizState]) : '';
-
-    const cliWizardSectionHtml = !ro
-      ? `
-        <div class="set-fold-block">
-          <div class="set-fold-head">
-            <span class="set-fold-head-left">
-              <button type="button" class="set-fold-toggle ${wizOpen ? 'open' : ''}" data-action="toggle-cli-wizard" aria-expanded="${wizOpen}">
-                <svg class="icon chevron" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
-                <span>${esc(t('accounts.cliWizardTitle'))}</span>
-              </button>
-              ${helpTip(t('accounts.cliWizardPkceNote'))}
-            </span>
-            ${wizActive && wizBadgeLabel ? `<span class="pill xs accent">${esc(wizBadgeLabel)}</span>` : ''}
-          </div>
-          ${wizInnerHtml}
-        </div>
-      `
-      : '';
-
     const switchesSectionHtml =
       st.multiAccountActive || switchCount > 0
         ? `
@@ -1190,9 +1076,320 @@ function createSettingsUi(ctx) {
           ${as.error ? `<div class="banner error" style="margin:0;padding:5px 7px">${esc(as.error)}</div>` : ''}
           ${as.msg ? `<div class="muted-note" style="color:var(--ok);font-size:11px">${esc(as.msg)}</div>` : ''}
           ${syncDesktopRowHtml}
-          ${cliWizardSectionHtml}
           ${switchesSectionHtml}
           ${num(st.unattributedTurns, 0) > 0 ? `<div class="muted-note" style="font-size:10.5px;border-top:1px solid var(--line);padding-top:6px">${esc(t('accounts.unattributedNote', { n: num(st.unattributedTurns, 0) }))}</div>` : ''}
+        </div>` : ''}
+      </section>
+    `;
+  }
+
+  function renderSettingsLoginSwitchSection() {
+    if (isReadOnlyMode()) return '';
+    const ICO_REFRESH = '<svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 3v2.5h-2.5"/></svg>';
+    const ICO_TRASH = '<svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/></svg>';
+    const ICO_UNINSTALL = '<svg class="icon" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v4.5"/><path d="M4.8 4.4a5 5 0 1 0 6.4 0"/></svg>';
+
+    const wiz = state.cliWizard || {};
+    const wizData = wiz.data;
+    const wizState = wizData?.state || 'idle';
+    const wizBadgeKeyMap = {
+      checking: 'accounts.cliWizardBadgeChecking',
+      confirm_switch: 'accounts.cliWizardBadgeConfirm',
+      awaiting_url: 'accounts.cliWizardBadgeAwaitingUrl',
+      awaiting_code: 'accounts.cliWizardBadgeAwaitingCode',
+      submitting_code: 'accounts.cliWizardBadgeSubmitting',
+      verifying: 'accounts.cliWizardBadgeVerifying',
+    };
+    const wizBadgeLabel = wizBadgeKeyMap[wizState] ? t(wizBadgeKeyMap[wizState]) : '';
+
+    const title = renderCollapsibleTitleRow(
+      'login-switch',
+      esc(t('accounts.loginSwitchTitle')),
+      wizBadgeLabel ? `<span class="pill xs accent">${esc(wizBadgeLabel)}</span>` : ''
+    );
+    const expanded = isSettingsSectionExpanded('login-switch');
+    const spinnerHtml = '<span class="sync-spinner" aria-hidden="true"></span>';
+    let stateBodyHtml = '';
+    if (wizState === 'checking') {
+      stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateChecking'))}</span></div>`;
+    } else if (wizState === 'confirm_switch') {
+      const email = wizData.currentEmail || wizData.currentAccount?.email;
+      const confirmMsg = email
+        ? t('accounts.cliWizardConfirmSignedIn', { acc: email })
+        : t('accounts.cliWizardConfirmSignedInUnknown');
+      stateBodyHtml = `
+        <div class="cli-wizard-confirm-box">
+          <div style="font-size:11px;line-height:1.45;color:var(--fg)">${esc(confirmMsg)}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn-xs primary" data-action="cli-wizard-confirm-switch" ${wiz.busy ? 'disabled' : ''}>${esc(t('accounts.cliWizardConfirmSwitchBtn'))}</button>
+            <button type="button" class="btn-xs" data-action="cli-wizard-cancel" ${wiz.busy ? 'disabled' : ''}>${esc(t('accounts.cliWizardCancelBtn'))}</button>
+          </div>
+        </div>
+      `;
+    } else if (wizState === 'awaiting_url') {
+      stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateAwaitingUrl'))}</span></div>`;
+    } else if (wizState === 'awaiting_code' && wizData?.authUrl) {
+      stateBodyHtml = `
+        <div class="muted-note" style="font-size:11px">${esc(t('accounts.cliWizardStateAwaitingCode'))}</div>
+        <div class="cli-wizard-url-row">
+          <input type="text" class="cli-wizard-url-input mono" readonly value="${esc(wizData.authUrl)}" aria-label="Google OAuth URL">
+          <button type="button" class="btn-xs primary" data-action="cli-wizard-copy-url">${esc(wiz.copyStatus || t('accounts.cliWizardCopyUrlBtn'))}</button>
+        </div>
+        <form class="cli-wizard-code-row" data-action="cli-wizard-submit-code">
+          <input id="cli-wizard-code-input" type="password" autocomplete="off" spellcheck="false" class="cli-wizard-code-input mono" placeholder="${esc(t('accounts.cliWizardCodePlaceholder'))}" required ${wiz.busy ? 'disabled' : ''}>
+          <button type="submit" class="btn-xs primary" ${wiz.busy ? 'disabled' : ''}>${esc(t('accounts.cliWizardSubmitBtn'))}</button>
+        </form>
+      `;
+    } else if (wizState === 'submitting_code') {
+      stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateSubmitting'))}</span></div>`;
+    } else if (wizState === 'verifying') {
+      stateBodyHtml = `<div class="cli-wizard-progress">${spinnerHtml}<span>${esc(t('accounts.cliWizardStateVerifying'))}</span></div>`;
+    } else if (wizState === 'done') {
+      const emailPart = wizData?.result?.email ? ` (${wizData.result.email})` : '';
+      const syncFailed = wizData?.result?.syncOk === false;
+      stateBodyHtml = syncFailed
+        ? `<div class="sw-notice warn"><span>${esc(t('accounts.cliWizardDoneSyncFailedMsg', { email: emailPart, err: wizData?.result?.syncError || '' }))}</span></div>`
+        : `<div class="sw-notice ok"><span>${esc(t('accounts.cliWizardDoneMsg', { email: emailPart }))}</span></div>`;
+    } else if (wizState === 'error' && wizData?.error) {
+      stateBodyHtml = `<div class="sw-notice bad"><span>${esc(wizData.errorCode === 'cli_upgrade_required' ? t('accounts.cliWizardUpgrade') : wizData.error)}</span></div>`;
+    }
+
+    const sw = state.accountSwitcher || {};
+    const swData = sw.data || null;
+    const swEnabled = Boolean(swData?.installed && swData?.enabled && swData?.compatible);
+    const swIncompat = Boolean(swData?.installed && swData?.enabled && !swData?.compatible);
+    const swPlatform = swData?.platform || wizData?.platform || 'linux';
+    const swScope = sw.scope || (swPlatform === 'linux' ? 'cli+hub' : 'desktop');
+    const swProtLabel =
+      swData?.vaultProtection === 'keychain_aes_256_gcm'
+        ? t('accounts.switcherProtKeychain')
+        : swData?.vaultProtection === 'dpapi_aes_256_gcm'
+          ? t('accounts.switcherProtDpapi')
+          : t('accounts.switcherProtFile');
+    const accountsByEmail = new Map();
+    for (const acc of state.accountsState?.accounts || []) {
+      const em = String(acc?.externalEmail || '').trim().toLowerCase();
+      if (em && !accountsByEmail.has(em)) accountsByEmail.set(em, acc);
+    }
+
+    let switcherMountHtml = '';
+    if (!swEnabled) {
+      const canLocalInstall = swData ? swData.canLocalInstall !== false : true;
+      const incompatNote = swIncompat
+        ? `<div class="sw-notice warn"><span>${esc(t('accounts.switcherIncompatible', { ver: swData.version || '—' }))}</span></div>`
+        : '';
+      switcherMountHtml = `
+        <div id="account-switcher-mount" class="sw-section">
+          <div class="sw-block-head">
+            <span class="sw-block-title">
+              <span class="truncate">${esc(t('accounts.switcherTitle'))}</span>
+              ${helpTip(t('accounts.switcherNotInstalledTip'))}
+              <span class="pill xs ${swIncompat ? 'warn' : 'outline'}">${esc(t(swIncompat ? 'accounts.switcherIncompatTag' : 'accounts.switcherDisabledTag'))}</span>
+            </span>
+            <div class="sw-head-actions">
+              ${canLocalInstall ? `<button type="button" class="btn-xs primary" data-action="switcher-open-install" ${sw.busy ? 'disabled' : ''}>${esc(t('accounts.switcherEnableInstallBtn'))}</button>` : ''}
+              <button type="button" class="btn-xs" data-action="switcher-copy-cmd">${esc(sw.copyStatus || t('accounts.switcherCopyCmd'))}</button>
+              <button type="button" class="icon-btn acc-icon-btn" data-action="switcher-refresh" data-tip="${esc(t('accounts.switcherRedetect'))}" data-tip-anchor="1" aria-label="${esc(t('accounts.switcherRedetect'))}" ${sw.busy ? 'disabled' : ''}>${ICO_REFRESH}</button>
+            </div>
+          </div>
+          <div class="set-mod-desc">${esc(t('accounts.switcherInstallHint'))}</div>
+          ${incompatNote}
+          ${sw.msg ? `<div class="sw-notice ${sw.msgTone === 'bad' ? 'bad' : sw.msgTone === 'warn' ? 'warn' : 'ok'}"><span>${esc(sw.msg)}</span></div>` : ''}
+        </div>
+      `;
+    } else {
+      const slotsList = Array.isArray(swData.slots) ? swData.slots : [];
+      const activeSum = swData.activeSlotSummary;
+      const activeEmail = activeSum?.present && activeSum.email ? String(activeSum.email).trim() : '';
+      const activeEmailLower = activeEmail.toLowerCase();
+      const matchedActiveAcc = activeEmailLower ? accountsByEmail.get(activeEmailLower) : null;
+      const hubEmail = swPlatform === 'linux' && activeSum?.hubPresent && activeSum.hubEmail ? String(activeSum.hubEmail).trim() : '';
+      const hubEmailLower = hubEmail.toLowerCase();
+      const matchedHubAcc = hubEmailLower ? accountsByEmail.get(hubEmailLower) : null;
+      const fmtAccLabel = (acc, emailStr) =>
+        acc && acc.name && acc.name.toLowerCase() !== emailStr.toLowerCase() ? `${acc.name} (${emailStr})` : emailStr;
+      let activeDisplay = t('accounts.switcherActiveEmpty');
+      if (activeSum?.present) {
+        if (swPlatform === 'linux' && hubEmail && hubEmailLower !== activeEmailLower) {
+          activeDisplay = `CLI: ${matchedActiveAcc?.name || activeEmail} · IDE: ${matchedHubAcc?.name || hubEmail}`;
+        } else {
+          activeDisplay = fmtAccLabel(matchedActiveAcc, activeEmail || activeSum.name);
+        }
+      } else if (hubEmail) {
+        activeDisplay = `IDE: ${fmtAccLabel(matchedHubAcc, hubEmail)}`;
+      }
+
+      const warnHtml = [
+        swData.sharedFsWarning || swData.multiUserWarning
+          ? `<div class="sw-notice warn"><span>${esc(t('accounts.switcherSharedFsWarn'))}</span></div>`
+          : '',
+        swData.hasJournal
+          ? `<div class="sw-notice bad"><span>${esc(t('accounts.switcherJournalWarn'))}</span><button type="button" class="btn-xs" data-action="switcher-recover" ${sw.busy ? 'disabled' : ''}>${esc(t('accounts.switcherRecoverBtn'))}</button></div>`
+          : '',
+        swData.lastNotice?.status === 'stale_ls'
+          ? `<div class="sw-notice warn"><span>${esc(t('accounts.switcherStaleLsWarn'))}</span></div>`
+          : '',
+        swData.lastNotice?.status === 'failed'
+          ? `<div class="sw-notice bad"><span>${esc(
+              Array.isArray(swData.lastNotice.staleProcesses) && swData.lastNotice.staleProcesses.length > 0
+                ? t('accounts.switcherBusyProcsErr', {
+                    procs: swData.lastNotice.staleProcesses.map((p) => `${p.name}(${p.pid})`).join(', '),
+                  })
+                : swData.lastNotice.errorCode || t('common.readFailed')
+            )}</span></div>`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('');
+
+      const linuxRestartServer = Boolean(sw.linuxRestartServer);
+      let scopeControlHtml = '';
+      if (swPlatform === 'linux') {
+        scopeControlHtml = `
+          <div class="set-mod-row sw-opt-row">
+            <div class="set-mod-meta">
+              <span class="set-mod-name">
+                <span>${esc(t('accounts.switcherScopeLabel'))}</span>
+                ${helpTip(t('accounts.switcherScopeTip'))}
+              </span>
+            </div>
+            <div class="seg">
+              <button type="button" class="${swScope === 'cli+hub' ? 'active' : ''}" data-action="switcher-scope" data-scope="cli+hub" ${sw.busy ? 'disabled' : ''}>${esc(t('accounts.switcherScopeCliHub'))}</button>
+              <button type="button" class="${swScope === 'cli' ? 'active' : ''}" data-action="switcher-scope" data-scope="cli" ${sw.busy ? 'disabled' : ''}>${esc(t('accounts.switcherScopeCli'))}</button>
+            </div>
+          </div>
+          ${
+            swScope === 'cli+hub'
+              ? `<div class="set-mod-row sw-opt-row">
+                  <div class="set-mod-meta">
+                    <span class="set-mod-name">
+                      <span>${esc(t('accounts.switcherLinuxRestartLabel'))}</span>
+                      ${helpTip(t('accounts.switcherLinuxRestartTip'))}
+                    </span>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" data-action="switcher-linux-restart" ${linuxRestartServer ? 'checked' : ''} ${sw.busy ? 'disabled' : ''}>
+                    <span class="switch-track"></span>
+                  </label>
+                </div>`
+              : ''
+          }
+        `;
+      }
+
+      const autoCaptureOn = state.config?.switcherAutoCapture !== false;
+      const autoCaptureRowHtml = `
+        <div class="set-mod-row sw-opt-row">
+          <div class="set-mod-meta">
+            <span class="set-mod-name">
+              <span>${esc(t('accounts.switcherAutoCaptureLabel'))}</span>
+              ${helpTip(t('accounts.switcherAutoCaptureTip'))}
+            </span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-action="toggle-switcher-auto-capture" ${autoCaptureOn ? 'checked' : ''} ${sw.busy ? 'disabled' : ''}>
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      `;
+
+      const activeMatches = activeEmailLower
+        ? slotsList.filter((s) => String(s.email || '').trim().toLowerCase() === activeEmailLower).length
+        : 0;
+
+      const slotRowsHtml =
+        slotsList.length > 0
+          ? `<div class="sw-slot-list">${slotsList
+              .map((slot) => {
+                const slotEmail = String(slot.email || '').trim();
+                const slotEmailLower = slotEmail.toLowerCase();
+                const matchedAcc = slotEmailLower ? accountsByEmail.get(slotEmailLower) : null;
+                const isActiveSlot = Boolean(activeEmailLower && activeMatches === 1 && slotEmailLower === activeEmailLower);
+                const primaryName = matchedAcc?.name || slot.label || slotEmail || slot.slotId.slice(0, 8);
+                const showEmailSub = Boolean(slotEmail && primaryName.toLowerCase() !== slotEmailLower);
+                const dotColor = matchedAcc?.color
+                  ? safeColor(matchedAcc.color)
+                  : isActiveSlot
+                    ? 'var(--ok)'
+                    : 'var(--accent)';
+                const tipLines = [primaryName];
+                if (showEmailSub) tipLines.push(slotEmail);
+                const rowTip = tipLines.join('\n');
+                return `
+                  <div class="sw-slot-row${isActiveSlot ? ' is-active' : ''}">
+                    <div class="sw-slot-main">
+                      <span class="acc-dot" style="background:${dotColor}"></span>
+                      <span class="sw-slot-title truncate" data-tip="${esc(rowTip)}" data-tip-anchor="1">${esc(primaryName)}</span>
+                      ${showEmailSub ? `<span class="sw-slot-email mono truncate" data-tip="${esc(slotEmail)}" data-tip-anchor="1">${esc(slotEmail)}</span>` : ''}
+                      ${isActiveSlot ? `<span class="pill xs ok">${esc(t('accounts.switcherCurrentBadge'))}</span>` : ''}
+                      ${slot.autoCaptured ? `<span class="pill xs outline">${esc(t('accounts.switcherAutoCapturedTag'))}</span>` : ''}
+                    </div>
+                    <div class="sw-slot-actions">
+                      <button type="button" class="btn-xs ${isActiveSlot ? '' : 'primary'}" data-action="switcher-switch" data-slot-id="${esc(slot.slotId)}" ${sw.busy || swData.hasJournal ? 'disabled' : ''}>${esc(t('accounts.switcherSwitchBtn'))}</button>
+                      <button type="button" class="icon-btn acc-icon-btn danger" data-action="switcher-remove" data-slot-id="${esc(slot.slotId)}" data-slot-name="${esc(primaryName)}" data-tip="${esc(t('accounts.switcherRemoveTip'))}" data-tip-anchor="1" aria-label="${esc(t('accounts.switcherRemoveBtn'))}" ${sw.busy ? 'disabled' : ''}>${ICO_TRASH}</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join('')}</div>`
+          : `<div class="muted-note" style="font-size:11px">${esc(t('accounts.switcherEmptySlots'))}</div>`;
+
+      const captureBtnHtml =
+        wizState === 'done' && !autoCaptureOn
+          ? `<button type="button" class="btn-xs primary" data-action="switcher-capture" data-from-wizard="1" ${sw.busy || swData.hasJournal ? 'disabled' : ''}>${esc(t('accounts.switcherSaveWizardBtn'))}</button>`
+          : `<button type="button" class="btn-xs" data-action="switcher-capture" ${sw.busy || swData.hasJournal ? 'disabled' : ''}>${esc(t('accounts.switcherCaptureBtn'))}</button>`;
+
+      switcherMountHtml = `
+        <div id="account-switcher-mount" class="sw-section">
+          <div class="sw-block-head">
+            <span class="sw-block-title">
+              <span class="truncate">${esc(t('accounts.switcherTitle'))}</span>
+              ${helpTip(t('accounts.switcherTitleTip', { ver: swData.version || '1.0.0', prot: swProtLabel }))}
+            </span>
+            <div class="sw-head-actions">
+              ${captureBtnHtml}
+              <button type="button" class="icon-btn acc-icon-btn" data-action="switcher-refresh" data-tip="${esc(t('accounts.switcherRedetect'))}" data-tip-anchor="1" aria-label="${esc(t('accounts.switcherRedetect'))}" ${sw.busy ? 'disabled' : ''}>${ICO_REFRESH}</button>
+              <button type="button" class="icon-btn acc-icon-btn danger" data-action="switcher-uninstall" data-tip="${esc(t('accounts.switcherUninstallTip'))}" data-tip-anchor="1" aria-label="${esc(t('accounts.switcherUninstallTip'))}" ${sw.busy ? 'disabled' : ''}>${ICO_UNINSTALL}</button>
+            </div>
+          </div>
+          <div class="sw-active-bar">
+            <div class="sw-active-left">
+              <span class="acc-dot" style="background:${activeSum?.present ? (matchedActiveAcc?.color ? safeColor(matchedActiveAcc.color) : 'var(--ok)') : 'var(--fg-muted)'}"></span>
+              <span class="sw-active-lbl">${esc(t('accounts.switcherActiveLabel'))}</span>
+              <span class="sw-active-email mono truncate" data-tip="${esc(activeDisplay)}" data-tip-anchor="1">${esc(activeDisplay)}</span>
+            </div>
+            <span class="sw-prot-meta">${esc(swProtLabel)}</span>
+          </div>
+          ${warnHtml}
+          ${scopeControlHtml}
+          ${autoCaptureRowHtml}
+          ${slotRowsHtml}
+          ${sw.msg ? `<div class="sw-notice ${sw.msgTone === 'bad' ? 'bad' : sw.msgTone === 'warn' ? 'warn' : 'ok'}"><span>${esc(sw.msg)}</span></div>` : ''}
+        </div>
+      `;
+    }
+
+    const isSharedDesktopAuth = swPlatform === 'darwin' || swPlatform === 'win32';
+    return `
+      <section class="set-section" id="set-section-login-switch">
+        ${title}
+        ${expanded ? `<div class="set-card">
+          <div class="cli-wizard-box">
+            <div class="sw-block-head">
+              <span class="sw-block-title">
+                <span class="truncate">${esc(t(isSharedDesktopAuth ? 'accounts.cliWizardSharedTitle' : 'accounts.cliWizardTitle'))}</span>
+                ${helpTip(t('accounts.cliWizardPkceNote'))}
+              </span>
+              <div class="sw-head-actions">
+                ${wizBadgeLabel && wizState !== 'confirm_switch' ? `<button type="button" class="btn-xs" data-action="cli-wizard-cancel">${esc(t('accounts.cliWizardCancelBtn'))}</button>` : ''}
+                <button type="button" class="btn-xs primary" data-action="cli-wizard-start" data-mode="auto" ${wiz.busy || wizBadgeLabel ? 'disabled' : ''}>${esc(t('accounts.cliWizardStartBtn'))}</button>
+              </div>
+            </div>
+            <div class="set-mod-desc">${esc(t(isSharedDesktopAuth ? 'accounts.cliWizardSharedHint' : 'accounts.cliWizardHint'))}</div>
+            ${stateBodyHtml}
+            ${wiz.msg ? `<div class="sw-notice ${wiz.msgTone === 'bad' ? 'bad' : 'ok'}"><span>${esc(wiz.msg)}</span></div>` : ''}
+          </div>
+          ${switcherMountHtml}
         </div>` : ''}
       </section>
     `;
@@ -1845,22 +2042,14 @@ function createSettingsUi(ctx) {
         w5: cfg.include5h ? ' · 5h' : ''
       });
 
-      const hasPtyProvider = providerItems.some((it) => it.value === 'agy_cli_statusline_probe');
       const providerHintHtml =
         curProviderVal === 'agy_cli'
           ? `
             <div class="aq-provider-hint">
               <div class="aq-provider-hint-text">${esc(t('autoQuota.usageProviderPtyHint'))}</div>
-              ${hasPtyProvider ? `<div class="aq-provider-hint-actions"><button type="button" class="btn-xs" data-action="pick-aq-provider" data-value="agy_cli_statusline_probe" ${ro ? 'disabled' : ''}>${esc(t('autoQuota.switchToPtyProbeBtn'))}</button></div>` : ''}
             </div>
           `
-          : curProviderVal === 'agy_cli_statusline_probe'
-            ? `
-              <div class="aq-provider-hint">
-                <div class="aq-provider-hint-text">${esc(t('autoQuota.ptyProviderHint'))}</div>
-              </div>
-            `
-            : '';
+          : '';
 
       const bridgeInlineHtml =
         curProviderVal === 'agy_cli_statusline_bridge' && bridgeSnippet

@@ -140,7 +140,7 @@ test('C9 ui_state.mjs: persistence, clamping, debounced & atomic flush, and stri
         activeTab: 'speed',
         analyticsRange: '90d',
         selectedAccountFilter: 'acc_1234',
-        collapsedSections: { 'live-context': true, __proto__: true },
+        collapsedSections: { 'live-context': true, 'settings:accounts': false, 'settings:login-switch': true, __proto__: true },
         selectedConversationId: 'conv-secret',
         conversationId: 'conv-secret-2',
       },
@@ -153,7 +153,9 @@ test('C9 ui_state.mjs: persistence, clamping, debounced & atomic flush, and stri
     assert.equal(patched.activeTab, 'speed');
     assert.equal(patched.analyticsRange, '30d');
     assert.equal(patched.selectedAccountFilter, 'acc_1234');
-    assert.deepEqual(patched.collapsedSections, { 'live-context': true });
+    assert.deepEqual(patched.collapsedSections, {
+      'live-context': true, 'settings:accounts': false, 'settings:login-switch': true,
+    });
     assert.equal('selectedConversationId' in patched, false);
     assert.equal('conversationId' in patched, false);
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -348,4 +349,89 @@ test('readExternalQuotaSnapshot & ingestExternalQuotaSnapshot enforce allowlist,
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('Linux unified token metadata and empty session markers detect both presence transitions', async (t) => {
+  const homeDir = makeTmpDir();
+  const base = path.join(homeDir, '.gemini');
+  mkdirSync(path.join(base, 'antigravity-cli'), { recursive: true });
+  const targets = buildWatchedTargets({ platform: 'linux', homeDir, env: {} });
+  const tokens = ['antigravity-cli/antigravity-oauth-token-unified', 'jetski-standalone-oauth-token-unified'];
+  const markers = [...tokens.map((name) => name + '-session'), 'antigravity-unified-session'];
+  const lookup = (name) => targets.find((target) => target.path === path.join(base, name));
+  for (const name of tokens) assert.equal(lookup(name).kind, 'file_stat');
+  for (const name of markers) assert.equal(lookup(name).mode, 'file_exists');
+  const events = [];
+  const watcher = createAuthWatcher({
+    customTargets: targets, pollIntervalMs: 60_000, selfSuppressMs: 0, eventCooldownMs: 0,
+    onAuthEvent: ({ sources }) => events.push(sources.sort()),
+  });
+  t.after(() => {
+    watcher.stop();
+    rmSync(homeDir, { recursive: true, force: true });
+  });
+  watcher.configure({ loginWatcher: true });
+  const flush = async () => {
+    watcher.pollOnce();
+    await watcher.flushAuthEvent();
+  };
+  for (const name of [...tokens, ...markers]) writeFileSync(lookup(name).path, '');
+  await flush();
+  const markerIds = markers.map((name) => lookup(name).id).sort();
+  assert.deepEqual(events, [markerIds]);
+  for (const name of [...tokens, ...markers]) writeFileSync(lookup(name).path, 'opaque');
+  await flush();
+  const tokenIds = tokens.map((name) => lookup(name).id).sort();
+  assert.deepEqual(events[1], tokenIds);
+  for (const name of [...tokens, ...markers]) unlinkSync(lookup(name).path);
+  await flush();
+  assert.deepEqual(events, [markerIds, tokenIds, markerIds]);
+});
+
+test('discardPending and the external disk gate drop stale debounce events and rebaseline on unlock', async (t) => {
+  const homeDir = makeTmpDir();
+  const file = path.join(homeDir, 'marker');
+  const lock = path.join(homeDir, 'lock');
+  let now = 1000;
+  let count = 0;
+  const watcher = createAuthWatcher({
+    customTargets: [{ id: 'marker', kind: 'file_stat', mode: 'file_exists', path: file }],
+    pollIntervalMs: 60_000, selfSuppressMs: 0, eventCooldownMs: 0,
+    nowFn: () => now,
+    shouldSuppressExternal: () => existsSync(lock),
+    onAuthEvent: () => { count++; },
+  });
+  t.after(() => {
+    watcher.stop();
+    rmSync(homeDir, { recursive: true, force: true });
+  });
+  watcher.configure({ loginWatcher: true });
+  writeFileSync(file, '');
+  watcher.pollOnce();
+  watcher.beginSuppression();
+  watcher.beginSuppression();
+  watcher.endSuppression();
+  watcher.endSuppression({ discardPending: true, graceMs: 10 });
+  assert.equal(watcher.getStatus().suppressed, true);
+  now += 10;
+  assert.equal(watcher.getStatus().suppressed, false);
+  await watcher.flushAuthEvent();
+  assert.equal(count, 0);
+  unlinkSync(file);
+  watcher.pollOnce();
+  writeFileSync(lock, '');
+  await watcher.flushAuthEvent();
+  assert.equal(watcher.getStatus().suppressed, true);
+  watcher.pollOnce();
+  watcher.beginSuppression();
+  watcher.endSuppression();
+  writeFileSync(file, '');
+  unlinkSync(lock);
+  watcher.pollOnce();
+  await watcher.flushAuthEvent();
+  assert.equal(count, 0);
+  unlinkSync(file);
+  watcher.pollOnce();
+  await watcher.flushAuthEvent();
+  assert.equal(count, 1);
 });
