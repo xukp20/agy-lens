@@ -59,6 +59,7 @@ test('switcher_bridge: uninstalled state, read-only hiding, install + capture + 
   const testEnv = {
     PATH: `${fakeBin}:${process.env.PATH || ''}`,
     HOME: fakeHome,
+    XDG_RUNTIME_DIR: path.join(root, 'xdg-runtime'),
     AGY_SWITCHER_HOME: switcherHome,
   };
 
@@ -200,6 +201,7 @@ test('switcher_bridge: disk gate suppresses watcher on pending receipt and boot 
   const testEnv = {
     PATH: `${fakeBin}:${process.env.PATH || ''}`,
     HOME: fakeHome,
+    XDG_RUNTIME_DIR: path.join(root, 'xdg-runtime'),
     AGY_SWITCHER_HOME: switcherHome,
   };
   execFileSync(process.execPath, [SWITCHER_BIN, 'install', '--json'], { env: testEnv });
@@ -285,6 +287,7 @@ test('switcher_bridge: 1-click local install requires confirmed=true and uninsta
   const testEnv = {
     PATH: process.env.PATH || '',
     HOME: fakeHome,
+    XDG_RUNTIME_DIR: path.join(root, 'xdg-runtime'),
     AGY_SWITCHER_HOME: switcherHome,
   };
 
