@@ -1,14 +1,14 @@
 {
-  "updatedAt": "2026-12-19T06:43:38.288Z",
+  "updatedAt": "2026-12-20T06:51:37.622Z",
   "last14d": {
-    "count": 515,
-    "uniques": 241,
-    "capturedAt": "2026-12-19T06:43:38.288Z"
+    "count": 473,
+    "uniques": 218,
+    "capturedAt": "2026-12-20T06:51:37.622Z"
   },
   "totals": {
-    "count": 1277,
-    "sumDailyUniques": 708,
-    "recordedDays": 41
+    "count": 1312,
+    "sumDailyUniques": 726,
+    "recordedDays": 42
   },
   "days": {
     "2026-11-08": {
@@ -174,6 +174,10 @@
     "2026-12-18": {
       "count": 10,
       "uniques": 6
+    },
+    "2026-12-19": {
+      "count": 35,
+      "uniques": 18
     }
   }
 }
