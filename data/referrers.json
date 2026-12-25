@@ -1,7 +1,7 @@
 {
-  "updatedAt": "2026-12-24T07:41:35.857Z",
+  "updatedAt": "2026-12-25T07:54:19.121Z",
   "latest": {
-    "capturedAt": "2026-12-24T07:41:35.857Z",
+    "capturedAt": "2026-12-25T07:54:19.121Z",
     "referrers": [
       {
         "referrer": "linux.do",
@@ -38,7 +38,7 @@
   "seenReferrers": {
     "Bing": {
       "firstSeen": "2026-11-24",
-      "lastSeen": "2026-12-24",
+      "lastSeen": "2026-12-25",
       "max14dCount": 13,
       "max14dUniques": 5,
       "lastSeen14dCount": 3,
@@ -54,7 +54,7 @@
     },
     "Google": {
       "firstSeen": "2026-11-27",
-      "lastSeen": "2026-12-24",
+      "lastSeen": "2026-12-25",
       "max14dCount": 38,
       "max14dUniques": 22,
       "lastSeen14dCount": 9,
@@ -70,7 +70,7 @@
     },
     "chatgpt.com": {
       "firstSeen": "2026-12-12",
-      "lastSeen": "2026-12-24",
+      "lastSeen": "2026-12-25",
       "max14dCount": 19,
       "max14dUniques": 2,
       "lastSeen14dCount": 19,
@@ -78,7 +78,7 @@
     },
     "github.com": {
       "firstSeen": "2026-11-23",
-      "lastSeen": "2026-12-24",
+      "lastSeen": "2026-12-25",
       "max14dCount": 68,
       "max14dUniques": 20,
       "lastSeen14dCount": 25,
@@ -86,7 +86,7 @@
     },
     "linux.do": {
       "firstSeen": "2026-12-01",
-      "lastSeen": "2026-12-24",
+      "lastSeen": "2026-12-25",
       "max14dCount": 67,
       "max14dUniques": 56,
       "lastSeen14dCount": 18,
@@ -110,7 +110,7 @@
     },
     "t.co": {
       "firstSeen": "2026-12-01",
-      "lastSeen": "2026-12-24",
+      "lastSeen": "2026-12-25",
       "max14dCount": 31,
       "max14dUniques": 28,
       "lastSeen14dCount": 2,
@@ -1169,6 +1169,38 @@
       }
     ],
     "2026-12-24": [
+      {
+        "referrer": "linux.do",
+        "count": 18,
+        "uniques": 14
+      },
+      {
+        "referrer": "github.com",
+        "count": 25,
+        "uniques": 13
+      },
+      {
+        "referrer": "Google",
+        "count": 9,
+        "uniques": 9
+      },
+      {
+        "referrer": "chatgpt.com",
+        "count": 19,
+        "uniques": 2
+      },
+      {
+        "referrer": "Bing",
+        "count": 3,
+        "uniques": 2
+      },
+      {
+        "referrer": "t.co",
+        "count": 2,
+        "uniques": 2
+      }
+    ],
+    "2026-12-25": [
       {
         "referrer": "linux.do",
         "count": 18,
