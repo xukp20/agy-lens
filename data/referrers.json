@@ -1,7 +1,7 @@
 {
-  "updatedAt": "2026-12-28T08:35:53.055Z",
+  "updatedAt": "2026-12-29T08:40:04.682Z",
   "latest": {
-    "capturedAt": "2026-12-28T08:35:53.055Z",
+    "capturedAt": "2026-12-29T08:40:04.682Z",
     "referrers": [
       {
         "referrer": "github.com",
@@ -20,8 +20,8 @@
       },
       {
         "referrer": "chatgpt.com",
-        "count": 7,
-        "uniques": 2
+        "count": 3,
+        "uniques": 1
       },
       {
         "referrer": "Bing",
@@ -33,7 +33,7 @@
   "seenReferrers": {
     "Bing": {
       "firstSeen": "2026-11-24",
-      "lastSeen": "2026-12-28",
+      "lastSeen": "2026-12-29",
       "max14dCount": 13,
       "max14dUniques": 5,
       "lastSeen14dCount": 1,
@@ -49,7 +49,7 @@
     },
     "Google": {
       "firstSeen": "2026-11-27",
-      "lastSeen": "2026-12-28",
+      "lastSeen": "2026-12-29",
       "max14dCount": 38,
       "max14dUniques": 22,
       "lastSeen14dCount": 7,
@@ -65,15 +65,15 @@
     },
     "chatgpt.com": {
       "firstSeen": "2026-12-12",
-      "lastSeen": "2026-12-28",
+      "lastSeen": "2026-12-29",
       "max14dCount": 19,
       "max14dUniques": 2,
-      "lastSeen14dCount": 7,
-      "lastSeen14dUniques": 2
+      "lastSeen14dCount": 3,
+      "lastSeen14dUniques": 1
     },
     "github.com": {
       "firstSeen": "2026-11-23",
-      "lastSeen": "2026-12-28",
+      "lastSeen": "2026-12-29",
       "max14dCount": 68,
       "max14dUniques": 20,
       "lastSeen14dCount": 16,
@@ -81,7 +81,7 @@
     },
     "linux.do": {
       "firstSeen": "2026-12-01",
-      "lastSeen": "2026-12-28",
+      "lastSeen": "2026-12-29",
       "max14dCount": 67,
       "max14dUniques": 56,
       "lastSeen14dCount": 6,
@@ -1301,6 +1301,33 @@
         "referrer": "chatgpt.com",
         "count": 7,
         "uniques": 2
+      },
+      {
+        "referrer": "Bing",
+        "count": 1,
+        "uniques": 1
+      }
+    ],
+    "2026-12-29": [
+      {
+        "referrer": "github.com",
+        "count": 16,
+        "uniques": 10
+      },
+      {
+        "referrer": "Google",
+        "count": 7,
+        "uniques": 7
+      },
+      {
+        "referrer": "linux.do",
+        "count": 6,
+        "uniques": 6
+      },
+      {
+        "referrer": "chatgpt.com",
+        "count": 3,
+        "uniques": 1
       },
       {
         "referrer": "Bing",
