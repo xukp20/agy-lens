@@ -1,22 +1,22 @@
 {
-  "updatedAt": "2026-12-29T08:40:04.682Z",
+  "updatedAt": "2026-12-30T08:16:42.717Z",
   "latest": {
-    "capturedAt": "2026-12-29T08:40:04.682Z",
+    "capturedAt": "2026-12-30T08:16:42.717Z",
     "referrers": [
       {
         "referrer": "github.com",
-        "count": 16,
+        "count": 14,
         "uniques": 10
       },
       {
         "referrer": "Google",
-        "count": 7,
-        "uniques": 7
+        "count": 6,
+        "uniques": 6
       },
       {
         "referrer": "linux.do",
-        "count": 6,
-        "uniques": 6
+        "count": 3,
+        "uniques": 3
       },
       {
         "referrer": "chatgpt.com",
@@ -33,7 +33,7 @@
   "seenReferrers": {
     "Bing": {
       "firstSeen": "2026-11-24",
-      "lastSeen": "2026-12-29",
+      "lastSeen": "2026-12-30",
       "max14dCount": 13,
       "max14dUniques": 5,
       "lastSeen14dCount": 1,
@@ -49,11 +49,11 @@
     },
     "Google": {
       "firstSeen": "2026-11-27",
-      "lastSeen": "2026-12-29",
+      "lastSeen": "2026-12-30",
       "max14dCount": 38,
       "max14dUniques": 22,
-      "lastSeen14dCount": 7,
-      "lastSeen14dUniques": 7
+      "lastSeen14dCount": 6,
+      "lastSeen14dUniques": 6
     },
     "bitq-m.github.io": {
       "firstSeen": "2026-12-07",
@@ -65,7 +65,7 @@
     },
     "chatgpt.com": {
       "firstSeen": "2026-12-12",
-      "lastSeen": "2026-12-29",
+      "lastSeen": "2026-12-30",
       "max14dCount": 19,
       "max14dUniques": 2,
       "lastSeen14dCount": 3,
@@ -73,19 +73,19 @@
     },
     "github.com": {
       "firstSeen": "2026-11-23",
-      "lastSeen": "2026-12-29",
+      "lastSeen": "2026-12-30",
       "max14dCount": 68,
       "max14dUniques": 20,
-      "lastSeen14dCount": 16,
+      "lastSeen14dCount": 14,
       "lastSeen14dUniques": 10
     },
     "linux.do": {
       "firstSeen": "2026-12-01",
-      "lastSeen": "2026-12-29",
+      "lastSeen": "2026-12-30",
       "max14dCount": 67,
       "max14dUniques": 56,
-      "lastSeen14dCount": 6,
-      "lastSeen14dUniques": 6
+      "lastSeen14dCount": 3,
+      "lastSeen14dUniques": 3
     },
     "mjjcp.com": {
       "firstSeen": "2026-12-06",
@@ -1323,6 +1323,33 @@
         "referrer": "linux.do",
         "count": 6,
         "uniques": 6
+      },
+      {
+        "referrer": "chatgpt.com",
+        "count": 3,
+        "uniques": 1
+      },
+      {
+        "referrer": "Bing",
+        "count": 1,
+        "uniques": 1
+      }
+    ],
+    "2026-12-30": [
+      {
+        "referrer": "github.com",
+        "count": 14,
+        "uniques": 10
+      },
+      {
+        "referrer": "Google",
+        "count": 6,
+        "uniques": 6
+      },
+      {
+        "referrer": "linux.do",
+        "count": 3,
+        "uniques": 3
       },
       {
         "referrer": "chatgpt.com",
