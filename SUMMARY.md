@@ -1,25 +1,24 @@
 # xukp20/agy-lens — Traffic & Download Archive
 
-Last updated: `2026-12-30T08:16:42.717Z`
+Last updated: `2026-12-31T08:18:47.282Z`
 
 ## Overview
 
 | Metric | All-Time Archived | Rolling 14d |
 | :--- | ---: | ---: |
-| Git Clones | 1536 | 309 (177 unique) |
-| Repo Views | 1214 | 128 (57 unique) |
-| Release Asset Downloads | 122 | — |
+| Git Clones | 1556 | 318 (183 unique) |
+| Repo Views | 1220 | 109 (58 unique) |
+| Release Asset Downloads | 123 | — |
 | Stars / Forks | 23 / 1 | — |
 
 ## Top Referrers (Last 14d)
 
 | Referrer | Views | Unique Visitors |
 | :--- | ---: | ---: |
-| github.com | 14 | 10 |
+| github.com | 11 | 9 |
 | Google | 6 | 6 |
-| linux.do | 3 | 3 |
+| linux.do | 5 | 5 |
 | chatgpt.com | 3 | 1 |
-| Bing | 1 | 1 |
 
 ## Release Asset Downloads
 
@@ -27,7 +26,7 @@ Last updated: `2026-12-30T08:16:42.717Z`
 | :--- | :--- | ---: |
 | v1.19.0 | `agy-lens-1.19.0.tgz` | 10 |
 | v1.19.0 | `SHA256SUMS.txt` | 5 |
-| v1.18.1 | `agy-lens-1.18.1.tgz` | 2 |
+| v1.18.1 | `agy-lens-1.18.1.tgz` | 3 |
 | v1.18.1 | `SHA256SUMS.txt` | 1 |
 | v1.18.0 | `agy-lens-1.18.0.tgz` | 3 |
 | v1.18.0 | `SHA256SUMS.txt` | 1 |
@@ -60,6 +59,7 @@ Last updated: `2026-12-30T08:16:42.717Z`
 
 | Date (UTC) | Clones (Unique) | Views (Unique) |
 | :--- | ---: | ---: |
+| 2026-12-30 | 20 (15) | 6 (3) |
 | 2026-12-29 | 20 (13) | 4 (3) |
 | 2026-12-28 | 11 (9) | 2 (2) |
 | 2026-12-27 | 26 (20) | 24 (6) |
@@ -89,4 +89,3 @@ Last updated: `2026-12-30T08:16:42.717Z`
 | 2026-12-03 | 76 (41) | 78 (21) |
 | 2026-12-02 | 128 (53) | 115 (31) |
 | 2026-12-01 | 33 (24) | 35 (14) |
-| 2026-11-30 | 62 (31) | 63 (26) |
