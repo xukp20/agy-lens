@@ -1,16 +1,16 @@
 {
-  "updatedAt": "2026-12-31T08:18:47.282Z",
-  "totalAssetDownloads": 123,
+  "updatedAt": "2027-01-01T08:44:03.945Z",
+  "totalAssetDownloads": 128,
   "releaseCount": 41,
   "releases": [
     {
       "tag": "v1.19.0",
       "publishedAt": "2026-12-19T12:09:36Z",
-      "totalDownloads": 15,
+      "totalDownloads": 16,
       "assets": [
         {
           "name": "agy-lens-1.19.0.tgz",
-          "downloads": 10,
+          "downloads": 11,
           "sizeBytes": 820938
         },
         {
@@ -23,11 +23,11 @@
     {
       "tag": "v1.18.1",
       "publishedAt": "2026-12-19T03:17:54Z",
-      "totalDownloads": 4,
+      "totalDownloads": 5,
       "assets": [
         {
           "name": "agy-lens-1.18.1.tgz",
-          "downloads": 3,
+          "downloads": 4,
           "sizeBytes": 816597
         },
         {
@@ -40,11 +40,11 @@
     {
       "tag": "v1.18.0",
       "publishedAt": "2026-12-12T06:57:50Z",
-      "totalDownloads": 4,
+      "totalDownloads": 5,
       "assets": [
         {
           "name": "agy-lens-1.18.0.tgz",
-          "downloads": 3,
+          "downloads": 4,
           "sizeBytes": 816465
         },
         {
@@ -57,11 +57,11 @@
     {
       "tag": "v1.17.2",
       "publishedAt": "2026-12-12T04:44:37Z",
-      "totalDownloads": 2,
+      "totalDownloads": 3,
       "assets": [
         {
           "name": "agy-lens-1.17.2.tgz",
-          "downloads": 1,
+          "downloads": 2,
           "sizeBytes": 781781
         },
         {
@@ -74,11 +74,11 @@
     {
       "tag": "v1.17.1",
       "publishedAt": "2026-12-11T12:01:44Z",
-      "totalDownloads": 2,
+      "totalDownloads": 3,
       "assets": [
         {
           "name": "agy-lens-1.17.1.tgz",
-          "downloads": 1,
+          "downloads": 2,
           "sizeBytes": 764793
         },
         {
@@ -698,6 +698,10 @@
     },
     "2026-12-31": {
       "totalAssetDownloads": 123,
+      "releaseCount": 41
+    },
+    "2027-01-01": {
+      "totalAssetDownloads": 128,
       "releaseCount": 41
     }
   }
