@@ -1,6 +1,6 @@
 # xukp20/agy-lens — Traffic & Download Archive
 
-Last updated: `2027-01-01T08:44:03.945Z`
+Last updated: `2027-01-02T08:06:17.405Z`
 
 ## Overview
 
@@ -8,7 +8,7 @@ Last updated: `2027-01-01T08:44:03.945Z`
 | :--- | ---: | ---: |
 | Git Clones | 1609 | 342 (175 unique) |
 | Repo Views | 1225 | 105 (55 unique) |
-| Release Asset Downloads | 128 | — |
+| Release Asset Downloads | 130 | — |
 | Stars / Forks | 24 / 1 | — |
 
 ## Top Referrers (Last 14d)
@@ -24,7 +24,7 @@ Last updated: `2027-01-01T08:44:03.945Z`
 
 | Tag | Asset | Downloads |
 | :--- | :--- | ---: |
-| v1.19.0 | `agy-lens-1.19.0.tgz` | 11 |
+| v1.19.0 | `agy-lens-1.19.0.tgz` | 13 |
 | v1.19.0 | `SHA256SUMS.txt` | 5 |
 | v1.18.1 | `agy-lens-1.18.1.tgz` | 4 |
 | v1.18.1 | `SHA256SUMS.txt` | 1 |
